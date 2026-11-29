@@ -1,0 +1,75 @@
+Лицензия на редактор «Ялкен» и его компоненты
+
+Редакция 1.0 от 29 ноября 2026 года
+© 2026 Кирилл Пономарев
+
+1. Предмет лицензии
+
+Кирилл Пономарев (далее — Лицензиар) предоставляет настоящую лицензию на редактор «Ялкен», его исходный и объектный код, программные модули, библиотеки, сборки, документацию, графику и оригинальные элементы оформления интерфейса (далее — Материалы).
+
+Лицензия распространяется на Материалы в пределах прав, принадлежащих Лицензиару. Все права, прямо не предоставленные настоящей лицензией, сохраняются за соответствующими правообладателями.
+
+2. Локальное использование и изменение
+
+Лицензиар предоставляет вам безвозмездную простую (неисключительную) лицензию, действующую во всём мире в течение срока действия исключительного права.
+
+На устройствах под своим контролем вы вправе для собственных нужд, включая профессиональные и коммерческие, устанавливать, запускать, изучать, копировать, разбирать, изменять, собирать и перерабатывать Материалы. Вы можете создавать резервные копии, использовать отдельные компоненты в собственных локальных программах и пользоваться любыми сделанными вами модификациями.
+
+Разрешается демонстрировать интерфейс Ялкена и публиковать снимки экрана и видеозаписи его работы.
+
+3. Запрет распространения и передачи
+
+За исключением случаев, прямо предусмотренных пунктами 2 и 4 настоящей лицензии, без предварительного письменного разрешения Лицензиара запрещается:
+
+1. Публиковать, распространять, продавать, сдавать в аренду, размещать для скачивания или иным способом передавать третьим лицам Материалы либо их охраняемые части. Запрет действует и при передаче одной копии одному лицу, в том числе бесплатно.
+2. Передавать третьим лицам изменённые версии редактора, сборки, модули, патчи и иные переработки, содержащие охраняемые части Материалов. Смена названия, переименование элементов, изменение структуры, перевод кода на другой язык программирования или смена формата поставки сами по себе не дают разрешения на передачу.
+3. Включать Материалы либо их охраняемые части в другой продукт, приложение, библиотеку, пакет или сервис, распространяемый или предоставляемый третьим лицам.
+4. Предоставлять третьим лицам возможность самостоятельно пользоваться работающим экземпляром Ялкена, его модификацией или отдельными компонентами, в том числе через сайт, API или удалённый доступ. Запрет действует и в случае, когда копия программы пользователю не передаётся.
+5. Выдавать сублицензии на Материалы или предоставлять другим лицам права на них от имени Лицензиара.
+
+Разрешение на демонстрацию интерфейса по пункту 2 не даёт права переносить охраняемые элементы оформления Ялкена в распространяемое программное обеспечение. Настоящая лицензия не предоставляет права выдавать другой продукт за Ялкен или создавать ложное впечатление, что Лицензиар выпустил либо одобрил такой продукт.
+
+4. Заключительные положения
+
+Независимая разработка программ со сходными функциями без заимствования охраняемых элементов Материалов настоящей лицензией не ограничивается. Права, которые не могут быть ограничены договором, сохраняются в объёме, установленном применимым законодательством.
+
+Используя предоставленные настоящей лицензией разрешения, вы принимаете её условия. Материалы предоставляются «как есть». В пределах, допускаемых применимым законодательством, Лицензиар не предоставляет дополнительных гарантий и не принимает на себя обязанностей по поддержке, исправлению или обновлению Материалов, включая изменённые пользователем версии.
+
+--- English translation ---
+
+License for the Yalken Editor and Its Components
+
+Version 1.0, 29 November 2026
+© 2026 Kirill Ponomarev
+
+1. Subject of the license
+
+Kirill Ponomarev (the Licensor) grants this license for the Yalken editor, its source and object code, software modules, libraries, builds, documentation, graphics and original interface design elements (the Materials).
+
+This license applies to the Materials to the extent of the rights held by the Licensor. All rights not expressly granted under this license remain with their respective rights holders.
+
+2. Local use and modification
+
+The Licensor grants you a royalty-free, non-exclusive, worldwide license for the term of the exclusive right.
+
+On devices under your control, you may install, run, study, copy, disassemble, modify, build and adapt the Materials for your own purposes, including professional and commercial purposes. You may make backup copies, use individual components in your own local programs and use any modifications you make.
+
+You may display the Yalken interface and publish screenshots and video recordings of it in operation.
+
+3. Prohibition on distribution and transfer
+
+Except as expressly provided in sections 2 and 4 of this license, you must not do any of the following without the Licensor’s prior written permission:
+
+1. Publish, distribute, sell, rent, make available for download or otherwise transfer the Materials or their protected parts to third parties. This prohibition also applies to the transfer of a single copy to one person, including a transfer free of charge.
+2. Transfer to third parties modified versions of the editor, builds, modules, patches or other adaptations containing protected parts of the Materials. A change of name, renaming of elements, a change of structure, translation of the code into another programming language or a change of delivery format does not in itself grant permission to transfer the borrowed elements.
+3. Incorporate the Materials or their protected parts into another product, application, library, package or service distributed or provided to third parties.
+4. Enable third parties to use a running instance of Yalken, a modification of it or individual components themselves, including through a website, API or remote access. This prohibition applies even if no copy of the program is transferred to the user.
+5. Sublicense the Materials or grant other persons rights in them on behalf of the Licensor.
+
+Permission to display the interface under section 2 does not give you the right to incorporate protected Yalken design elements into software you distribute. This license grants no right to pass off another product as Yalken or create a false impression that the Licensor released or endorsed that product.
+
+4. Final provisions
+
+This license does not restrict the independent development of programs with similar functionality without borrowing protected elements of the Materials. Rights that cannot be restricted by contract are preserved to the extent established by applicable law.
+
+By exercising the permissions granted under this license, you accept its terms. The Materials are provided “as is”. To the extent permitted by applicable law, the Licensor provides no additional warranties and undertakes no obligations to support, correct or update the Materials, including versions modified by the user.
