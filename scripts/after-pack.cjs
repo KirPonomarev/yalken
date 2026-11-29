@@ -52,6 +52,18 @@ async function afterPack(context) {
   if (process.env.YALKEN_ATLAS_LANGUAGE_RESOURCES) {
     require('./build-atlas-language-resources.cjs').assertPublicBinaryDistributionAllowed();
   }
+  // Selecting the same source as extraResources excludes it from app.asar.
+  // Copy the user-visible notices after the archive has been built.
+  const licensesDir = path.join(context.packager.getResourcesDir(context.appOutDir), 'licenses');
+  fs.mkdirSync(licensesDir, { recursive: true });
+  const licenses = [
+    ['LICENSE', 'Yalken-LICENSE.txt'],
+    ['NOTICE', 'NOTICE.txt'],
+    ['THIRD_PARTY_NOTICES.txt', 'THIRD_PARTY_NOTICES.txt'],
+  ];
+  for (const [source, destination] of licenses) {
+    fs.copyFileSync(path.join(context.packager.projectDir, source), path.join(licensesDir, destination));
+  }
   if (context.electronPlatformName !== 'darwin') return;
   hardenMacTransportSecurity(context);
   const productFilename = context.packager.appInfo.productFilename;

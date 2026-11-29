@@ -60,20 +60,6 @@
       "!src/**/*.ts",
       "!src/contracts/**/*"
     ],
-    "extraResources": [
-      {
-        "from": "LICENSE",
-        "to": "licenses/Yalken-LICENSE.txt"
-      },
-      {
-        "from": "NOTICE",
-        "to": "licenses/NOTICE.txt"
-      },
-      {
-        "from": "THIRD_PARTY_NOTICES.txt",
-        "to": "licenses/THIRD_PARTY_NOTICES.txt"
-      }
-    ],
     "appId": "com.kirpon.writereditor",
     "productName": "Yalken",
     "afterPack": "scripts/after-pack.cjs",
