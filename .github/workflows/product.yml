@@ -65,3 +65,61 @@ jobs:
             assert.ok(statFile(process.argv[2], path).size > 0, path);
           }
           NODE
+
+  benchmark:
+    name: Compare public tree checks
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Compare both implementations on identical Git objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import statistics
+          import subprocess
+          import time
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          base = git("rev-parse", "HEAD^").decode().strip()
+          expected_count = git("ls-tree", "-r", "-z", base).count(bytes([0]))
+          scripts = {}
+          samples = {"baseline": [], "candidate": []}
+          for label, revision in [("baseline", base), ("candidate", "HEAD")]:
+              script = Path(os.environ["RUNNER_TEMP"]) / (label + ".mjs")
+              script.write_bytes(git("show", revision + ":scripts/check-public-tree.mjs"))
+              scripts[label] = script
+
+          def measure(label):
+              start = time.perf_counter()
+              result = subprocess.check_output(["node", scripts[label], base], text=True).strip()
+              elapsed = time.perf_counter() - start
+              if result != f"Checked {expected_count} tracked public files.":
+                  raise ValueError(result)
+              return elapsed
+
+          for label in scripts:
+              measure(label)
+          for label in ("baseline", "candidate", "candidate", "baseline",
+                        "candidate", "baseline", "baseline", "candidate"):
+              samples[label].append(round(measure(label), 5))
+          summary = {label: statistics.median(times) for label, times in samples.items()}
+          print("YALKEN_GIT_BENCH_RESULT=" + json.dumps({
+              "base": base, "files": expected_count, "samples_seconds": samples,
+              "median_seconds": summary,
+          }, sort_keys=True))
+          PY

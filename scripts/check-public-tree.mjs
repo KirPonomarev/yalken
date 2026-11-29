@@ -32,6 +32,54 @@ const tree = revision
   ? ['ls-tree', '-r', '-z', revision]
   : ['ls-files', '--stage', '-z'];
 const files = execFileSync('git', tree, { encoding: 'utf8' }).split('\0').filter(Boolean);
+const blobLimit = 32 * 1024 * 1024;
+const batchLimit = 16 * 1024 * 1024;
+
+function* readBlobs(entries) {
+  if (!entries.length) return;
+  const input = entries.map(entry => entry.oid).join('\n') + '\n';
+  const metadata = execFileSync('git', ['cat-file', '--batch-check'], {
+    input, encoding: 'ascii', maxBuffer: Math.max(1024, entries.length * 100),
+  }).trimEnd().split('\n');
+  if (metadata.length !== entries.length) throw new Error('Incomplete Git object list');
+
+  let first = 0;
+  let batchBytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const [oid, type, length] = metadata[i].split(' ');
+    const size = Number(length);
+    if (oid !== entries[i].oid || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || size > blobLimit) {
+      throw new Error(`Invalid or oversized Git blob for ${entries[i].file}`);
+    }
+    const frameBytes = metadata[i].length + 1 + size + 1;
+    if (i > first && batchBytes + frameBytes > batchLimit) {
+      yield* readBatch(entries, metadata, first, i, batchBytes);
+      first = i;
+      batchBytes = 0;
+    }
+    batchBytes += frameBytes;
+  }
+  yield* readBatch(entries, metadata, first, entries.length, batchBytes);
+}
+
+function* readBatch(entries, metadata, start, end, batchBytes) {
+  const input = entries.slice(start, end).map(entry => entry.oid).join('\n') + '\n';
+  const output = execFileSync('git', ['cat-file', '--batch', '--buffer'], { input, maxBuffer: batchBytes });
+  if (output.length !== batchBytes) throw new Error('Incomplete Git batch');
+  let offset = 0;
+  for (let i = start; i < end; i++) {
+    const header = metadata[i];
+    const size = Number(header.slice(header.lastIndexOf(' ') + 1));
+    const body = offset + header.length + 1;
+    if (output.toString('ascii', offset, body) !== header + '\n' || output[body + size] !== 10) {
+      throw new Error(`Unexpected Git batch response for ${entries[i].file}`);
+    }
+    yield { file: entries[i].file, bytes: output.subarray(body, body + size) };
+    offset = body + size + 1;
+  }
+}
+
+const entries = [];
 for (const entry of files) {
   const tab = entry.indexOf('\t');
   const [mode, second, third] = entry.slice(0, tab).split(' ');
@@ -40,7 +88,9 @@ for (const entry of files) {
     problems.push(`${file}: unsupported Git entry`);
     continue;
   }
-  const bytes = execFileSync('git', ['cat-file', 'blob', revision ? third : second], { maxBuffer: 32 * 1024 * 1024 });
+  entries.push({ file, oid: revision ? third : second });
+}
+for (const { file, bytes } of readBlobs(entries)) {
   if (binaryAssets.has(file)) {
     if (createHash('sha256').update(bytes).digest('hex') !== binaryAssets.get(file)) {
       problems.push(`${file}: binary asset needs review`);
