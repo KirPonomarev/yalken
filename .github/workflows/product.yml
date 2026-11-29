@@ -1,0 +1,67 @@
+name: Editor checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    name: Product tests and macOS application
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Run product tests
+        run: npm test
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE

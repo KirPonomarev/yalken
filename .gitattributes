@@ -1,0 +1,2 @@
+# Preserve the original third-party license bytes.
+src/renderer/assets/fonts/RobotoMono-OFL.txt -text -whitespace

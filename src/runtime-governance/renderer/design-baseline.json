@@ -1,0 +1,36 @@
+{
+  "lockedTargetIds": [
+    "DESIGN_LAYER_BASELINE",
+    "TOKENS",
+    "TYPOGRAPHY",
+    "SKINS",
+    "SUPPORTED_MODES",
+    "TEXT_TRUTH_UNTOUCHED",
+    "RECOVERY_TRUTH_UNTOUCHED",
+    "COMMAND_SEMANTICS_UNTOUCHED",
+    "NO_SHELL_OR_SPATIAL_RUNTIME_CLOSURE_CLAIM"
+  ],
+  "profileIds": [
+    "BASELINE",
+    "SAFE",
+    "FOCUS",
+    "COMPACT"
+  ],
+  "designLayerSurfaceIds": [
+    "TOKENS",
+    "TYPOGRAPHY",
+    "SKINS",
+    "SUPPORTED_MODES"
+  ],
+  "scope": {
+    "designLayerOnly": true,
+    "shellRuntimeClosureClaimed": false,
+    "spatialRuntimeClosureClaimed": false,
+    "touchesCommandSemantics": false,
+    "touchesDocumentTruth": false,
+    "touchesRecoveryTruth": false
+  },
+  "proof": {
+    "noFalsePhase04DesignBaselineGreenTrue": true
+  }
+}
