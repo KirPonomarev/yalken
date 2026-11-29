@@ -1,0 +1,243 @@
+{
+  "version": "v1",
+  "fonts": [
+    {
+      "id": "font-palatino",
+      "label": "Palatino",
+      "value": "Palatino, 'Palatino Linotype', 'Book Antiqua', serif"
+    },
+    {
+      "id": "font-georgia",
+      "label": "Georgia",
+      "value": "Georgia, serif"
+    },
+    {
+      "id": "font-times-new-roman",
+      "label": "Times New Roman",
+      "value": "'Times New Roman', Times, serif"
+    },
+    {
+      "id": "font-helvetica",
+      "label": "Helvetica",
+      "value": "Helvetica, Arial, sans-serif"
+    },
+    {
+      "id": "font-arial",
+      "label": "Arial",
+      "value": "Arial, sans-serif"
+    },
+    {
+      "id": "font-sf-pro",
+      "label": "SF Pro",
+      "value": "-apple-system, system-ui, sans-serif"
+    },
+    {
+      "id": "font-courier",
+      "label": "Courier",
+      "value": "'Courier New', Courier, monospace"
+    }
+  ],
+  "menus": [
+    {
+      "id": "file",
+      "label": "Документ",
+      "items": [
+        {
+          "id": "file-new",
+          "label": "Новый документ",
+          "accelerator": "CmdOrCtrl+N",
+          "actionId": "newDocument"
+        },
+        {
+          "id": "file-open",
+          "label": "Открыть проект...",
+          "accelerator": "CmdOrCtrl+O",
+          "actionId": "openDocument"
+        },
+        {
+          "id": "file-open-alt",
+          "label": "Открыть другой проект",
+          "actionId": "openDocument"
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "file-save",
+          "label": "Сохранить",
+          "accelerator": "CmdOrCtrl+S",
+          "actionId": "saveDocument"
+        },
+        {
+          "id": "file-save-quick",
+          "label": "Быстрое сохранение",
+          "accelerator": "CmdOrCtrl+Shift+S",
+          "actionId": "saveDocument"
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "file-session",
+          "label": "Сеанс",
+          "items": [
+            {
+              "id": "file-session-save",
+              "label": "Сохранить перед выходом",
+              "actionId": "saveDocument"
+            },
+            {
+              "id": "file-quit",
+              "label": "Закрыть Yalken",
+              "accelerator": "$platformQuit",
+              "actionId": "quitApp"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "edit",
+      "label": "Редактирование",
+      "items": [
+        {
+          "id": "edit-history",
+          "label": "История",
+          "items": [
+            {
+              "id": "edit-undo",
+              "role": "undo"
+            },
+            {
+              "id": "edit-redo",
+              "role": "redo"
+            }
+          ]
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "edit-clipboard",
+          "label": "Буфер обмена",
+          "items": [
+            {
+              "id": "edit-cut",
+              "role": "cut"
+            },
+            {
+              "id": "edit-copy",
+              "role": "copy"
+            },
+            {
+              "id": "edit-paste",
+              "role": "paste"
+            }
+          ]
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "edit-select-all",
+          "role": "selectAll"
+        }
+      ]
+    },
+    {
+      "id": "view",
+      "label": "Оформление",
+      "items": [
+        {
+          "id": "view-font",
+          "label": "Шрифт редактора",
+          "submenuFrom": "fonts"
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "view-font-size",
+          "label": "Размер текста",
+          "items": [
+            {
+              "id": "view-font-increase",
+              "label": "Увеличить текст",
+              "actionId": "setFontSize",
+              "actionArg": "increase"
+            },
+            {
+              "id": "view-font-decrease",
+              "label": "Уменьшить текст",
+              "actionId": "setFontSize",
+              "actionArg": "decrease"
+            },
+            {
+              "id": "view-font-reset",
+              "label": "Сбросить размер",
+              "actionId": "setFontSize",
+              "actionArg": "reset"
+            }
+          ]
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "view-theme",
+          "label": "Тема приложения",
+          "items": [
+            {
+              "id": "view-theme-light",
+              "label": "Светлая",
+              "actionId": "setTheme",
+              "actionArg": "light"
+            },
+            {
+              "id": "view-theme-dark",
+              "label": "Тёмная",
+              "actionId": "setTheme",
+              "actionArg": "dark"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "quick",
+      "label": "Быстрые действия",
+      "items": [
+        {
+          "id": "quick-new",
+          "label": "Новый документ",
+          "actionId": "newDocument"
+        },
+        {
+          "id": "quick-open",
+          "label": "Открыть проект...",
+          "actionId": "openDocument"
+        },
+        {
+          "id": "quick-save",
+          "label": "Сохранить",
+          "actionId": "saveDocument"
+        },
+        {
+          "type": "separator"
+        },
+        {
+          "id": "quick-theme-light",
+          "label": "Светлая тема",
+          "actionId": "setTheme",
+          "actionArg": "light"
+        },
+        {
+          "id": "quick-theme-dark",
+          "label": "Тёмная тема",
+          "actionId": "setTheme",
+          "actionArg": "dark"
+        }
+      ]
+    }
+  ]
+}

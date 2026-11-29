@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "artifactPath": "docs/OPS/ARTIFACTS/menu/menu.normalized.json",
+  "normalizedHashSha256": "927766b8786be74c5ee01dae7528496f3f93ce9167f5ebcb8bca82e4541bc17e",
+  "artifactBytesSha256": "2fa45197ade2080dea81f47fff9477ca03b1294e723c5c31e3c4fb3091ea769b",
+  "snapshotId": "menu-desktop-456c9d24ef7a5b13",
+  "hashMethod": "sha256(raw-file-bytes)",
+  "lockedAt": "2026-11-03T14:57:06.610Z",
+  "lockedFromSourceSha256": "456c9d24ef7a5b138f62a19c6272c5d71d43f55538bacb5ba27269de7e0cdf29"
+}

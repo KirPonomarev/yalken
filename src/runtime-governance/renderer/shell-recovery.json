@@ -1,0 +1,15 @@
+{
+  "lockedTargetIds": [
+    "BOUNDED_SPATIAL_SHELL",
+    "MOVABLE_SIDE_CONTAINERS",
+    "SAFE_RESTORE_AND_LAYOUT_RECOVERY",
+    "INVALID_LAYOUT_AND_MISSING_MONITOR_RECOVERY",
+    "PROJECT_SCOPED_SPATIAL_LAYOUT_SNAPSHOTS",
+    "EDITOR_ROOT_FIXED_DOCKED"
+  ],
+  "proof": {
+    "noFalsePhase05GreenTrue": true,
+    "phase05InvalidLayoutAndMissingMonitorRecoveryBaselinePassTrue": true,
+    "phase05LayoutRecoveryLastStableBaselinePassTrue": true
+  }
+}

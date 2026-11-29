@@ -1,0 +1,306 @@
+{
+  "version": "v1",
+  "locales": ["base", "ru", "en"],
+  "entries": {
+    "menu.file": {
+      "base": "Документ",
+      "ru": "Документ",
+      "en": "Document"
+    },
+    "menu.file.open": {
+      "base": "Открыть проект...",
+      "ru": "Открыть проект...",
+      "en": "Open Project..."
+    },
+    "menu.file.save": {
+      "base": "Сохранить",
+      "ru": "Сохранить",
+      "en": "Save"
+    },
+    "menu.file.importDocxContent": {
+      "base": "Import DOCX Content (Content only)...",
+      "ru": "Импорт содержимого DOCX (только содержимое)...",
+      "en": "Import DOCX Content (Content only)..."
+    },
+    "menu.file.importTxtContent": {
+      "base": "Import TXT Content...",
+      "ru": "Импорт содержимого TXT...",
+      "en": "Import TXT Content..."
+    },
+    "menu.file.importMarkdownContent": {
+      "base": "Import Markdown Content...",
+      "ru": "Импорт содержимого Markdown...",
+      "en": "Import Markdown Content..."
+    },
+    "menu.file.importFullArchive": {
+      "base": "Import Full Project Archive...",
+      "ru": "Импорт полного архива проекта...",
+      "en": "Import Full Project Archive..."
+    },
+    "menu.file.exportDocx": {
+      "base": "Export DOCX (Minimal)...",
+      "ru": "Экспорт DOCX (минимальный)...",
+      "en": "Export DOCX (Minimal)..."
+    },
+    "menu.file.exportPdf": {
+      "base": "Export PDF...",
+      "ru": "Экспорт PDF...",
+      "en": "Export PDF..."
+    },
+    "menu.file.exportFullArchive": {
+      "base": "Export Full Project Archive...",
+      "ru": "Экспорт полного архива проекта...",
+      "en": "Export Full Project Archive..."
+    },
+    "menu.file.exportBlackBoxManualCoreCapsule": {
+      "base": "Export Black Box Manual CORE Capsule...",
+      "ru": "Экспорт Black Box CORE Capsule...",
+      "en": "Export Black Box Manual CORE Capsule..."
+    },
+    "menu.file.exportMarkdown": {
+      "base": "Export Markdown...",
+      "ru": "Экспорт Markdown...",
+      "en": "Export Markdown..."
+    },
+    "menu.file.exportCurrentSceneTxt": {
+      "base": "Экспорт TXT текущей сцены",
+      "ru": "Экспорт TXT текущей сцены",
+      "en": "Export Current Scene TXT"
+    },
+    "menu.file.exportSelectedScenesTxt": {
+      "base": "Экспорт TXT выбранных сцен",
+      "ru": "Экспорт TXT выбранных сцен",
+      "en": "Export Selected Scenes TXT"
+    },
+    "menu.file.exportAllScenesTxt": {
+      "base": "Экспорт TXT всех сцен",
+      "ru": "Экспорт TXT всех сцен",
+      "en": "Export All Scenes TXT"
+    },
+    "menu.edit": {
+      "base": "Редактирование",
+      "ru": "Редактирование",
+      "en": "Edit"
+    },
+    "menu.edit.undo": {
+      "base": "Undo",
+      "ru": "Отменить",
+      "en": "Undo"
+    },
+    "menu.edit.redo": {
+      "base": "Redo",
+      "ru": "Повторить",
+      "en": "Redo"
+    },
+    "menu.view": {
+      "base": "View",
+      "ru": "Вид",
+      "en": "View"
+    },
+    "menu.view.settings": {
+      "base": "Settings",
+      "ru": "Настройки",
+      "en": "Settings"
+    },
+    "menu.view.presentation": {
+      "base": "Presentation Mode",
+      "ru": "Режим меню",
+      "en": "Presentation Mode"
+    },
+    "menu.view.presentation.classic": {
+      "base": "Classic",
+      "ru": "Классический",
+      "en": "Classic"
+    },
+    "menu.view.presentation.compact": {
+      "base": "Compact",
+      "ru": "Компактный",
+      "en": "Compact"
+    },
+    "menu.view.language": {
+      "base": "Language",
+      "ru": "Язык",
+      "en": "Language"
+    },
+    "menu.view.language.base": {
+      "base": "Base",
+      "ru": "Базовый",
+      "en": "Base"
+    },
+    "menu.view.language.ru": {
+      "base": "Русский",
+      "ru": "Русский",
+      "en": "Russian"
+    },
+    "menu.view.language.en": {
+      "base": "English",
+      "ru": "Английский",
+      "en": "English"
+    },
+    "menu.view.customization": {
+      "base": "Menu Customization",
+      "ru": "Настройка меню",
+      "en": "Menu Customization"
+    },
+    "menu.view.customization.visibility": {
+      "base": "Visibility",
+      "ru": "Видимость",
+      "en": "Visibility"
+    },
+    "menu.view.customization.order": {
+      "base": "Order",
+      "ru": "Порядок",
+      "en": "Order"
+    },
+    "menu.view.customization.reset": {
+      "base": "Reset Menu Customization",
+      "ru": "Сбросить настройку меню",
+      "en": "Reset Menu Customization"
+    },
+    "menu.view.customization.moveEarlier": {
+      "base": "Move Earlier",
+      "ru": "Переместить выше",
+      "en": "Move Earlier"
+    },
+    "menu.view.customization.moveLater": {
+      "base": "Move Later",
+      "ru": "Переместить ниже",
+      "en": "Move Later"
+    },
+    "menu.view.safeReset": {
+      "base": "Safe Reset",
+      "ru": "Безопасный сброс",
+      "en": "Safe Reset"
+    },
+    "menu.view.restoreLastStable": {
+      "base": "Restore Last Stable",
+      "ru": "Восстановить последнюю стабильную",
+      "en": "Restore Last Stable"
+    },
+    "menu.view.mode.write": {
+      "base": "Write Mode",
+      "ru": "Режим письма",
+      "en": "Write Mode"
+    },
+    "menu.view.mode.plan": {
+      "base": "Plan Mode",
+      "ru": "Режим плана",
+      "en": "Plan Mode"
+    },
+    "menu.view.mode.review": {
+      "base": "Review Mode",
+      "ru": "Режим ревью",
+      "en": "Review Mode"
+    },
+    "menu.insert": {
+      "base": "Insert",
+      "ru": "Вставка",
+      "en": "Insert"
+    },
+    "menu.insert.addCard": {
+      "base": "Add Card",
+      "ru": "Добавить карточку",
+      "en": "Add Card"
+    },
+    "menu.format": {
+      "base": "Format",
+      "ru": "Формат",
+      "en": "Format"
+    },
+    "menu.format.alignLeft": {
+      "base": "Align Left",
+      "ru": "Выровнять влево",
+      "en": "Align Left"
+    },
+    "menu.plan": {
+      "base": "Plan",
+      "ru": "План",
+      "en": "Plan"
+    },
+    "menu.plan.openMode": {
+      "base": "Open Plan Mode",
+      "ru": "Открыть режим плана",
+      "en": "Open Plan Mode"
+    },
+    "menu.review": {
+      "base": "Review",
+      "ru": "Ревью",
+      "en": "Review"
+    },
+    "menu.review.importLocalPacket": {
+      "base": "Import Review Packet for Exact Apply...",
+      "ru": "Импортировать Review Packet для точного применения...",
+      "en": "Import Review Packet for Exact Apply..."
+    },
+    "menu.review.exportLocalPacket": {
+      "base": "Export Review Packet...",
+      "ru": "Экспортировать Review Packet...",
+      "en": "Export Review Packet..."
+    },
+    "menu.review.exportDocxReviewPacket": {
+      "base": "Export Review DOCX Packet...",
+      "ru": "Экспортировать Review DOCX Packet...",
+      "en": "Export Review DOCX Packet..."
+    },
+    "menu.review.exportFullManuscriptDocxReviewPacket": {
+      "base": "Export Full Manuscript Review DOCX Packet...",
+      "ru": "Экспортировать полный manuscript Review DOCX Packet...",
+      "en": "Export Full Manuscript Review DOCX Packet..."
+    },
+    "menu.review.openDocxReviewPreviewSession": {
+      "base": "Open DOCX Review (Comments; tracked text candidates are manual-only)...",
+      "ru": "Открыть DOCX Review (комментарии; кандидаты правок только вручную)...",
+      "en": "Open DOCX Review (Comments; tracked text candidates are manual-only)..."
+    },
+    "menu.review.openMode": {
+      "base": "Open Review Mode",
+      "ru": "Открыть режим ревью",
+      "en": "Open Review Mode"
+    },
+    "menu.review.clearSession": {
+      "base": "Clear Review Session",
+      "ru": "Очистить review session",
+      "en": "Clear Review Session"
+    },
+    "menu.review.cancelOperation": {
+      "base": "Cancel Review Operation",
+      "ru": "Отменить операцию ревью",
+      "en": "Cancel Review Operation"
+    },
+    "menu.review.recovery": {
+      "base": "Recovery",
+      "ru": "Восстановление",
+      "en": "Recovery"
+    },
+    "menu.tools": {
+      "base": "Tools",
+      "ru": "Инструменты",
+      "en": "Tools"
+    },
+    "menu.tools.diagnostics": {
+      "base": "Diagnostics",
+      "ru": "Диагностика",
+      "en": "Diagnostics"
+    },
+    "menu.window": {
+      "base": "Window",
+      "ru": "Окно",
+      "en": "Window"
+    },
+    "menu.window.backToWrite": {
+      "base": "Back To Write Mode",
+      "ru": "Вернуться в режим письма",
+      "en": "Back To Write Mode"
+    },
+    "menu.help": {
+      "base": "Help",
+      "ru": "Справка",
+      "en": "Help"
+    },
+    "menu.help.aboutLicenses": {
+      "base": "О программе и лицензии",
+      "ru": "О программе и лицензии",
+      "en": "About and Licenses"
+    }
+  }
+}

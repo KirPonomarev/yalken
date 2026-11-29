@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src/renderer/editor.bundle.js
+src/preload.bundle.cjs
+.DS_Store
+.env
+.env.*
+*.log
+*.pem
+*.p12
+*.key
+*.zip
+*.docx
+!test/fixtures/docx-pending-deleted-comment-import.docx
