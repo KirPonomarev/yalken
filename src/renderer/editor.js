@@ -11640,6 +11640,16 @@ function handleProjectLibraryKeydown(event) {
 async function runProjectLifecycleAndRefresh(commandId, payload, statusText) {
   const result = await dispatchUiCommand(commandId, payload);
   const value = unwrapBridgeResult(result);
+  if (commandId === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_CREATE) {
+    if (result?.ok === true && value?.created !== true) {
+      setProjectLibraryStatus(value?.cancelled === true ? 'Создание книги отменено' : 'Команда не выполнена');
+      return false;
+    }
+    if (result?.ok === false && result.error?.reason === 'PROJECT_RECOVERY_PENDING') {
+      setProjectLibraryStatus('Есть автосохранённый черновик. Вернитесь к нему или восстановите его, затем сохраните перед созданием книги.');
+      return false;
+    }
+  }
   if (!result || result.ok !== true) {
     setProjectLibraryStatus(value && typeof value.reason === 'string' ? value.reason : 'Команда не выполнена');
     return false;
