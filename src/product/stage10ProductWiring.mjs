@@ -758,6 +758,13 @@ function appendRecoveryCompensation({
   return { ok: true, applied, recoveryProvenance, payload };
 }
 
+function refuseLiveObjectCustodyWrite(commandId, payload) {
+  if (commandId !== CORE_COMMAND_IDS.ATLAS_CONTINUITY_FACT_RECORD || !payload || !Object.hasOwn(payload, 'objectCustody')) {
+    return null;
+  }
+  return { ok: false, error: typedError('E_OBJECT_CUSTODY_READER_ONLY', commandId, 'OBJECT_CUSTODY_READER_ONLY') };
+}
+
 async function dispatchCoreCommand({
   session,
   persistencePort,
@@ -769,6 +776,8 @@ async function dispatchCoreCommand({
   ts,
   canonicalProjectTruth,
 }) {
+  const refusal = refuseLiveObjectCustodyWrite(commandId, payload);
+  if (refusal) return refusal;
   const canonicalCoreState = readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'coreState');
   const canonicalPrepareMutation = readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'prepareMutation');
   const assertSourceCurrent = atlasBookCommandPolicy(commandId)
@@ -1386,7 +1395,8 @@ async function dispatchCollabApplyEventLog({ session, persistencePort, authority
     initialStateHash: preStateHash,
     domainEventPort,
     hashState: (state) => hashCoreState(state),
-    applyCommand: (state, command) => reduceCoreState(state, command),
+    applyCommand: (state, command) => refuseLiveObjectCustodyWrite(command.type, command.payload)
+      ?? reduceCoreState(state, command),
     knownEventIds: priorEventIds,
     knownOpIds: priorOpIds,
     requireStrictEnvelope: true,

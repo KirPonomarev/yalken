@@ -1,3 +1,5 @@
+import { assertObjectCustodyState, copyObjectCustody, OBJECT_CUSTODY_ERROR, readObjectCustodyIntent, saveObjectCustody } from './atlas-object-custody-v1.mjs';
+export { readObjectCustody } from './atlas-object-custody-v1.mjs';
 import { hashCanonicalValue } from './browser-safe-hash.mjs';
 import { readAtlasAuthoredTimeKnowledgeIntent, readAtlasAuthoredTimeKnowledgeRecords, appendAtlasAuthoredTimeKnowledgeRecord, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from './atlas-authored-time-knowledge-v1.mjs';
 import { emitCoreDomainEventsForCommandResult } from './domainEvents.mjs';
@@ -2006,7 +2008,9 @@ export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId,
   if (revisionPasses) atlas = { ...atlas, revisionPasses };
   if (authoredAlternatives) atlas = { ...atlas, authoredAlternatives };
   if (!isPlainObject(atlas) || (!Object.hasOwn(atlas, 'continuityFactLedgers')
-    && !Object.hasOwn(atlas, 'sceneTemporalAnchors'))) return decisionMemory ? { ...atlas, authoredDecisionMemory: decisionMemory } : atlas;
+    && !Object.hasOwn(atlas, 'sceneTemporalAnchors') && !Object.hasOwn(atlas, 'objectCustody'))) {
+    return decisionMemory ? { ...atlas, authoredDecisionMemory: decisionMemory } : atlas;
+  }
   const reject = reason => { throw typedError('E_PROJECT_ARCHIVE_COPY_AUTHOR_SCOPE_INVALID', 'project.archive.copy', reason); };
   if (!sourceProjectId || !projectId || sourceProjectId === projectId
     || atlas.schemaVersion !== ATLAS_AUTHOR_SCHEMA_VERSION
@@ -2047,6 +2051,10 @@ export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId,
       const copied = { ...base, projectId, evidenceAnchor: { ...anchor, projectId } };
       next.continuityFactLedgers[kind][id] = { ...copied, sourceHash: hashCanonicalValue(copied) };
     }
+  }
+  if (Object.hasOwn(atlas, 'objectCustody')) {
+    try { next.objectCustody = copyObjectCustody(atlas, next, sourceProjectId, projectId); }
+    catch (error) { reject(error.message); }
   }
   if (Object.hasOwn(atlas, 'authoredTimeKnowledge')) {
     const recordsByFactId = {};
@@ -2109,8 +2117,11 @@ function applyAtlasAssociationRecord(state, payload) {
 }
 
 function applyAtlasContinuityFactRecord(state, payload) {
-  let timeKnowledge;
-  try { timeKnowledge = readAtlasAuthoredTimeKnowledgeIntent(payload); }
+  let timeKnowledge, custodyIntent;
+  try {
+    timeKnowledge = readAtlasAuthoredTimeKnowledgeIntent(payload);
+    custodyIntent = readObjectCustodyIntent(payload);
+  }
   catch (error) { return fail(state, error.code, 'atlas.continuityFact.record', error.message); }
   const projectId = trimString(payload?.projectId);
   const ledgerKind = normalizeAtlasContinuityLedgerKind(payload?.ledgerKind);
@@ -2250,13 +2261,17 @@ function applyAtlasContinuityFactRecord(state, payload) {
     updatedByCommandSeq: commandSeq,
   };
   const factSourceHash = hashCanonicalValue(factBase);
-  let authoredTimeKnowledge;
+  let authoredTimeKnowledge, objectCustody;
   try {
+    if (custodyIntent || ledgerKind === 'object' && Object.hasOwn(atlas, 'objectCustody')) {
+      objectCustody = saveObjectCustody(project, projectId, { ...factBase, sourceHash: factSourceHash }, custodyIntent, expectedFactHash, isGraphemeBoundaryAligned);
+    }
     if (timeKnowledge) authoredTimeKnowledge = appendAtlasAuthoredTimeKnowledgeRecord(timeRecords, factId, factSourceHash, timeKnowledge);
   } catch (error) { return fail(state, error.code, 'atlas.continuityFact.record', error.message); }
   const next = cloneJson(state);
   const nextProject = next.data.projects[projectId];
   const nextAtlas = ensureAtlasAuthorData(nextProject);
+  if (objectCustody) nextAtlas.objectCustody = objectCustody;
   if (authoredTimeKnowledge) nextAtlas.authoredTimeKnowledge = authoredTimeKnowledge;
   nextAtlas.continuityFactLedgers = normalizeAtlasContinuityFactLedgers(nextAtlas.continuityFactLedgers);
   nextAtlas.continuityFactLedgers[ledgerKind][factId] = {
@@ -4256,9 +4271,9 @@ function applyTextEdit(state, payload) {
 }
 
 function rawAuthoredTimeStateFailure(state) {
-  try { assertAtlasAuthoredTimeKnowledgeCoreState(state); assertAtlasAuthoredDecisionCoreState(state); assertReaderDisclosureCoreState(state); assertRevisionPassCoreState(state); assertAuthoredAlternativeCoreState(state); return null; }
+  try { assertAtlasAuthoredTimeKnowledgeCoreState(state); assertAtlasAuthoredDecisionCoreState(state); assertReaderDisclosureCoreState(state); assertRevisionPassCoreState(state); assertAuthoredAlternativeCoreState(state); assertObjectCustodyState(state); return null; }
   catch (error) {
-    if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR].includes(error?.code)) throw error;
+    if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, OBJECT_CUSTODY_ERROR].includes(error?.code)) throw error;
     // fail() hashes state; an invalid raw state must never enter that path.
     return { ok: false, state, stateHash: '', events: [], error: typedError(error.code, 'core.state', error.message) };
   }

@@ -1,3 +1,4 @@
+import { assertObjectCustodyState } from './atlas-object-custody-v1.mjs';
 import { assertAuthoredAlternativeCoreState, AUTHORED_ALTERNATIVE_COMMAND, AUTHORED_ALTERNATIVE_ERROR, validateAuthoredAlternativeIntent } from './atlas-authored-alternative-v1.mjs';
 import { assertRevisionPassCoreState, REVISION_PASS_COMMAND, REVISION_PASS_ERROR, validateRevisionPassIntent } from './writer-revision-pass-v1.mjs';
 import { hashCanonicalValue } from './browser-safe-hash.mjs';
@@ -154,6 +155,7 @@ export function assertAtlasBookAuthoringCoreState(state) {
   assertReaderDisclosureCoreState(state);
   assertRevisionPassCoreState(state);
   assertAuthoredAlternativeCoreState(state);
+  assertObjectCustodyState(state);
 }
 
 export function preserveReaderDisclosuresForCopy(atlas, sourceProjectId, projectId) {
