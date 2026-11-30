@@ -23782,6 +23782,7 @@ function renderAtlasLanguageAnalysis() {
   view.section.setAttribute('aria-busy', busy ? 'true' : 'false');
   view.section.dataset.atlasLanguageAnalysis = state.state;
   const messages = {
+    E_ATLAS_LANGUAGE_RESOURCE_UNAVAILABLE: 'Ресурсы локального разбора недоступны.',
     E_ATLAS_LANGUAGE_AUTHORED_TAG_REQUIRED: 'Укажите язык сцены в Atlas.',
     E_ATLAS_LANGUAGE_UNSUPPORTED: 'Для этого языка разбор пока недоступен.',
     E_ATLAS_LANGUAGE_MIXED_SOURCE_UNAVAILABLE: 'Разбор сцены с несколькими языками пока недоступен.',
