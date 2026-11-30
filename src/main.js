@@ -135,6 +135,7 @@ const {
   normalizeSessionSelectionRange,
   readSessionContinuityV1,
 } = require('./core/session-continuity-v1.cjs');
+const SESSION_SELECTION_WITNESS_SETTINGS_KEY = 'sessionSelectionWitnessV1';
 const {
   bindMinimumInterchangeRuntime,
 } = require('./core/minimum-interchange-v1.cjs');
@@ -23297,7 +23298,10 @@ async function openProjectDocumentFile(filePath, options = {}) {
     ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
     : await getProjectDocumentIdentityPayload(filePath);
   assertCurrent(filePath);
-  const selectionRange = clampSelectionRangeForContent(options.selectionRange, fileResult.content);
+  const rememberedSelection = await readRememberedSessionSelection(
+    options.continuitySettings, filePath, fileResult.content, projectBinding,
+  );
+  const selectionRange = rememberedSelection?.range;
   const editorPayload = await attachProjectIdToEditorPayload({
     content: fileResult.content, title: context.title, ...documentIdentity,
     projectId: options.projectId || documentIdentity.projectId || projectBinding?.projectId || '',
@@ -23321,6 +23325,10 @@ async function openProjectDocumentFile(filePath, options = {}) {
   if (typeof options.beforeEditorPublication === 'function') {
     const commitPublication = await options.beforeEditorPublication();
     commitPublication();
+  }
+  if (rememberedSelection && (editorPayload.documentId !== rememberedSelection.documentId
+    || editorPayload.projectId !== rememberedSelection.projectId || !rememberedSelection.isCurrent())) {
+    delete editorPayload.selectionRange;
   }
   sendEditorText(editorPayload);
   setDirtyState(false);
@@ -23609,18 +23617,12 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   }
   setActiveProjectNameFromRoot(binding.projectRoot);
   const settings = await loadSettings();
-  const continuity = readSessionContinuityV1(settings);
   const target = await resolveProjectContinueTarget(projectBindingForOpen, settings);
   if (!target.filePath) return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError('E_PROJECT_EMPTY', 'PROJECT_EMPTY'));
-  const selectionRange = target.source === 'last-active'
-    && continuity.ok
-    && continuity.record?.projectId === binding.projectId
-    ? continuity.record.selectionRange
-    : null;
   let opened;
   try {
     opened = await openProjectDocumentFile(target.filePath, {
-      selectionRange,
+      continuitySettings: target.source === 'last-active' ? settings : null,
       statusText: target.source === 'last-active' ? 'Проект открыт' : 'Проект открыт с первой сцены',
       projectId: binding.projectId,
       projectBinding: projectBindingForOpen,
@@ -27113,6 +27115,77 @@ async function saveSettings(settings, options = {}) {
   }
 }
 
+function readSessionSelectionWitness(settings, record) {
+  const witness = settings?.[SESSION_SELECTION_WITNESS_SETTINGS_KEY];
+  if (!record || !isPlainObjectValue(witness) || Object.keys(witness).length !== 4
+    || witness.contextDigest !== computeHash(JSON.stringify(record))
+    || typeof witness.documentId !== 'string' || !/^tree-node-[a-f0-9]{32}$/u.test(witness.documentId)
+    || ![witness.transactionId, witness.sceneDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value))) {
+    return null;
+  }
+  return witness;
+}
+
+function sameSessionSceneVersion(witness, current) {
+  return Boolean(witness && current && witness.documentId === current.documentId
+    && witness.transactionId === current.transactionId && witness.sceneDigest === current.sceneDigest);
+}
+
+async function readSessionSceneVersion(filePath, binding) {
+  try {
+    const key = toProjectTreeBindingKey(binding.projectRoot, filePath);
+    const sceneNode = Object.entries(binding.manifest.treeIdentity?.nodes || {}).find(([, node]) => node.present !== false
+      && node.bindingKey === key && ['scene', 'chapter-file'].includes(node.kind));
+    if (!sceneNode) return null;
+    const { commitPathFor } = require('./core/project-transaction-v1.cjs');
+    const sources = [filePath, commitPathFor(filePath)].map(sourcePath => ({
+      sourcePath, identity: recoveryPhysicalIdentity(sourcePath),
+    }));
+    if (sources.some(source => !source.identity.exists)) return null;
+    const authority = await getMainProjectManifestAuthority();
+    const commit = await readVerifiedProjectTransaction({
+      scenePath: filePath,
+      manifestPath: binding.manifestPath,
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId: binding.projectId }),
+    });
+    const isCurrent = () => {
+      try {
+        return sources.every(({ sourcePath, identity }) => recoveryPhysicalIdentity(sourcePath).key === identity.key);
+      } catch {
+        return false;
+      }
+    };
+    if (!isCurrent()) return null;
+    return { documentId: sceneNode[0], transactionId: commit.transactionId, sceneDigest: commit.sceneDigest, isCurrent };
+  } catch {
+    return null;
+  }
+}
+
+async function readRememberedSessionSelection(settings, filePath, content, projectBinding = null) {
+  const record = readSessionContinuityV1(settings).record;
+  const witness = readSessionSelectionWitness(settings, record);
+  if (!witness || witness.sceneDigest !== computeHash(content)) return null;
+
+  try {
+    const binding = projectBinding || await resolveProjectBindingForFile(filePath);
+    if (!binding || binding.projectId !== record.projectId
+      || getProjectRelativeFilePath(filePath, binding.manifestPath).split(path.sep).join('/') !== record.documentRelativePath) {
+      return null;
+    }
+    const current = await readSessionSceneVersion(filePath, binding);
+    if (!sameSessionSceneVersion(witness, current)) return null;
+    return {
+      projectId: record.projectId,
+      documentId: current.documentId,
+      range: clampSelectionRangeForContent(record.selectionRange, content),
+      isCurrent: current.isCurrent,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Сохранение последнего открытого файла
 async function saveLastFile(options = {}) {
   try {
@@ -27131,12 +27204,19 @@ async function saveLastFile(options = {}) {
       if (!relativePath) throw new Error('E_SESSION_CONTINUITY_DOCUMENT_PATH');
       const previousContinuity = readSessionContinuityV1(settings);
       const previousRecord = previousContinuity.ok ? previousContinuity.record : null;
-      const preserveSelectionOnPathRebind = options.preserveSelectionOnPathRebind === true;
-      const committedSelectionRange = selectionRange
-        || (previousRecord?.projectId === projectId
-          && (previousRecord.documentRelativePath === relativePath || preserveSelectionOnPathRebind)
-          ? previousRecord.selectionRange
-          : { start: 0, end: 0 });
+      const previousTargetMatches = previousRecord?.projectId === projectId
+        && (previousRecord.documentRelativePath === relativePath || options.preserveSelectionOnPathRebind === true);
+      const committedSelectionRange = selectionRange || (previousTargetMatches ? previousRecord.selectionRange : { start: 0, end: 0 });
+      const carriesPreviousRange = previousTargetMatches
+        && committedSelectionRange.start === previousRecord.selectionRange.start
+        && committedSelectionRange.end === previousRecord.selectionRange.end;
+      const previousWitness = carriesPreviousRange ? readSessionSelectionWitness(settings, previousRecord) : null;
+      const capture = options.selectionCapture;
+      const hasCapturedRange = selectionRange && capture?.projectId === projectId;
+      const version = hasCapturedRange || previousWitness ? await readSessionSceneVersion(filePath, projectBinding) : null;
+      const witnessedCapture = hasCapturedRange && capture.isCurrent() && sameSessionSceneVersion(capture, version);
+      // A path rebind may carry a position only if it still resolves to the same verified scene transaction.
+      const witnessedReuse = sameSessionSceneVersion(previousWitness, version);
       const continuityRecord = commitSessionContinuityV1(
         settings[SESSION_CONTINUITY_SETTINGS_KEY],
         {
@@ -27146,6 +27226,16 @@ async function saveLastFile(options = {}) {
         },
       );
       settings[SESSION_CONTINUITY_SETTINGS_KEY] = continuityRecord;
+      if (witnessedCapture || witnessedReuse) {
+        settings[SESSION_SELECTION_WITNESS_SETTINGS_KEY] = {
+          contextDigest: computeHash(JSON.stringify(continuityRecord)),
+          documentId: version.documentId,
+          transactionId: version.transactionId,
+          sceneDigest: version.sceneDigest,
+        };
+      } else {
+        delete settings[SESSION_SELECTION_WITNESS_SETTINGS_KEY];
+      }
       settings.projectId = projectId;
       settings.projectManifestPath = projectBinding.manifestPath;
       // Compatibility mirrors are write-only for older builds. V1 is authoritative.
@@ -27156,6 +27246,7 @@ async function saveLastFile(options = {}) {
       await touchProjectLibraryIndexForBinding(projectBinding);
     } else {
       delete settings[SESSION_CONTINUITY_SETTINGS_KEY];
+      delete settings[SESSION_SELECTION_WITNESS_SETTINGS_KEY];
       delete settings.projectId;
       delete settings.projectManifestPath;
       delete settings.lastProjectId;
@@ -36234,7 +36325,6 @@ async function openLastFile(ownerWindow = mainWindow, isCurrent = () => Boolean(
   if (settingsSource) sources.push(settingsSource);
   const settings = sourceBinding ? sourceBinding.settings : recoverySettings(settingsSource);
   if (!isCurrent()) return 'stale';
-  const continuity = readSessionContinuityV1(settings);
   const lastFilePath = sourceBinding ? sourceBinding.source.filePath : await resolveLastOpenedFilePath(settings);
   if (!isCurrent()) return 'stale';
   if (!lastFilePath) return noFile();
@@ -36261,10 +36351,8 @@ async function openLastFile(ownerWindow = mainWindow, isCurrent = () => Boolean(
   if (!isCurrent()) return 'stale';
     if (fileResult.success) {
       if (fileResult.content !== capturedContent) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-      const selectionRange = clampSelectionRangeForContent(
-        continuity.ok ? continuity.record?.selectionRange || null : null,
-        fileResult.content,
-      );
+      const rememberedSelection = await readRememberedSessionSelection(settings, lastFilePath, capturedContent);
+      const selectionRange = rememberedSelection?.range;
       if (!sourceBinding) {
       const continuityCommit = await saveLastFile({ filePath: lastFilePath, selectionRange, beforeWrite: () => {
         if (!isCurrent()) throw Error('E_EDITOR_STARTUP_WINDOW_STALE');
@@ -36293,6 +36381,10 @@ async function openLastFile(ownerWindow = mainWindow, isCurrent = () => Boolean(
         selectionRange,
       }, lastFilePath);
       if (!isCurrent()) return 'stale';
+      if (rememberedSelection && (publication.documentId !== rememberedSelection.documentId
+        || publication.projectId !== rememberedSelection.projectId || !rememberedSelection.isCurrent())) {
+        delete publication.selectionRange;
+      }
       currentFilePath = lastFilePath;
       sendEditorText(publication);
       setDirtyState(false);
@@ -39820,7 +39912,17 @@ async function handleSave() {
       }
       if (currentLifecycleSubjectId() !== saveSubjectId) return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
       lastAutosaveHash = contentHash;
-      await saveLastFile({ selectionRange: snapshot.selectionRange });
+      const selectionCapture = saveResult.projectTransaction === true && saveResult.revision === snapshot.generation
+        && saveResult.sceneDigest === contentHash
+        ? {
+            projectId: snapshot.projectId,
+            documentId: snapshot.documentId,
+            transactionId: saveResult.transactionId,
+            sceneDigest: contentHash,
+            isCurrent: () => isCurrentSaveTarget() && lastSignaledEditGeneration <= snapshot.generation,
+          }
+        : null;
+      await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture });
       const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation);
       if (saveAck.kind === SAVE_ACK_KINDS.SAVED) updateStatus(saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
         ? `Сохранено. История Pulse: не удалось подтвердить запись; возможна частичная запись (${saveResult.pulseHistoryOutcome.code}).` : 'Сохранено');
