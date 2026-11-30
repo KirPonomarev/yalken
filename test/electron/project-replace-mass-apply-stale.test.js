@@ -5,6 +5,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const openMain = require('../support/atlas-reader-main.cjs');
 
@@ -78,7 +79,7 @@ async function fixture(t) {
     return send(channel, message);
   };
   return {
-    host, first, second, before, sends,
+    host, first, second, before, sends, projectId, results: found.results,
     other: file => file === first ? second : first,
     async apply() { return (await invoke('edit.replaceMassApply', applyPayload)).value; },
     applyWith(options) { return host.main.handleReplaceMassApplyCommand(applyPayload, options); },
@@ -276,4 +277,61 @@ test('a completed batch does not replace a newer active draft or emit a false cl
   assert.equal(coldRead(f.second), 'delta second delta');
   assert.equal(f.host.editor.content, newerDraft);
   assertNoPublication(f.sends);
+});
+
+test('the renderer reports a partial mass replacement from the registered command bridge', async t => {
+  const f = await fixture(t);
+  const renderer = fs.readFileSync(path.resolve(__dirname, '../../src/renderer/editor.js'), 'utf8');
+  const messages = [];
+  let changed;
+  let applied;
+  const EXTRA_COMMAND_IDS = {
+    EDIT_REPLACE_MASS_PREVIEW: 'cmd.project.edit.replaceMassPreview',
+    EDIT_REPLACE_MASS_APPLY: 'cmd.project.edit.replaceMassApply',
+  };
+  const sandbox = vm.createContext({
+    COMMAND_BUS_ROUTE: 'command.bus', EXTRA_COMMAND_IDS,
+    projectSearchState: { results: f.results }, currentProjectId: f.projectId,
+    leftSearchInput: null,
+    async refreshProjectSearchResults() {},
+    updateStatusText: message => messages.push(message),
+    window: {
+      prompt: () => 'delta', confirm: () => true,
+      electronAPI: { async invokeUiCommandBridge({ commandId, payload }) {
+        const reply = await f.host.invoke('ui:command-bridge', commandId, structuredClone(payload));
+        if (commandId === EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY) applied = reply;
+        return reply;
+      } },
+    },
+  });
+  for (const [start, end] of [
+    ['async function invokePreloadUiCommandBridge(', 'async function invokeWorkspaceQueryBridge('],
+    ['function getReplaceableProjectSearchResults(', 'function applyLeftTab('],
+  ]) {
+    const from = renderer.indexOf(start);
+    const to = renderer.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    vm.runInContext(renderer.slice(from, to), sandbox);
+  }
+
+  const rename = fs.promises.rename;
+  fs.promises.rename = async (from, to) => {
+    await rename(from, to);
+    if (!changed && f.before.has(to)) {
+      changed = to;
+      fs.appendFileSync(to, newerEdit);
+      fs.appendFileSync(f.other(to), newerEdit);
+    }
+  };
+  try {
+    await sandbox.replaceVisibleProjectSearchResults();
+  } finally {
+    fs.promises.rename = rename;
+  }
+  assert.ok(changed, 'the registered apply did not reach a scene rename');
+  assert.equal(applied?.ok, false, JSON.stringify(applied));
+  assert.equal(applied.value?.code, 'E_REPLACE_MASS_APPLY_PARTIAL', JSON.stringify(applied));
+  assert.deepEqual(messages, ['Массовая замена завершилась частично. Проверьте затронутые сцены.']);
+  assert.ok(coldRead(changed).endsWith(newerEdit));
+  assert.ok(coldRead(f.other(changed)).endsWith(newerEdit));
 });
