@@ -288,6 +288,12 @@ async function restoreAlongsideDirtyDraft(root, host, donor) {
   assert.deepEqual(snapshot(currentRoot), authored);
 }
 
+function isStagedLocationRead(host, file, flags) {
+  return typeof file === 'string' && path.basename(file) === locationName
+    && file.startsWith(host.library + path.sep)
+    && flags === (fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+}
+
 async function preserveForeignJournal(root, host) {
   const requestId = 'replace-journal-before-publication';
   await importPreview(host, root, requestId);
@@ -296,9 +302,7 @@ async function preserveForeignJournal(root, host) {
   let foreignBytes;
   fs.promises.open = async (file, flags, ...args) => {
     const handle = await open(file, flags, ...args);
-    if (!foreignBytes && path.basename(file) === locationName
-      && file.startsWith(host.library + path.sep)
-      && (flags === (fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)))) {
+    if (!foreignBytes && isStagedLocationRead(host, file, flags)) {
       // The bound location is read only when the completed staging tree is synced.
       const journal = json(journalPath);
       assert.equal(journal.phase, 'importing-to-temp');
@@ -316,6 +320,53 @@ async function preserveForeignJournal(root, host) {
     assert.deepEqual(fs.readFileSync(journalPath), foreignBytes);
   } finally {
     fs.promises.open = open;
+  }
+}
+
+async function refuseEditDuringFinalJournalRead(root, host) {
+  const projectName = 'Trusted draft owner';
+  const current = await host.success('cmd.project.lifecycle.create', { projectName });
+  await host.save('Existing committed text.');
+  const currentRoot = path.join(host.library, projectName);
+  const authored = snapshot(currentRoot);
+  const settings = settingsBytes(host);
+  const requestId = 'draft-edit-during-final-journal-read';
+  await importPreview(host, root, requestId);
+  const journalPath = path.join(host.library, '.project-lifecycle-journal.v1.json');
+  const { open, readFile } = fs.promises;
+  let stagingSynced = false;
+  let publicationJournalReads = 0;
+  const generation = host.host.editor.generation + 1;
+  fs.promises.open = async (file, flags, ...args) => {
+    const handle = await open(file, flags, ...args);
+    if (isStagedLocationRead(host, file, flags)) stagingSynced = true;
+    return handle;
+  };
+  fs.promises.readFile = async (file, ...args) => {
+    const bytes = await readFile(file, ...args);
+    // The first read is in the outer publication gate, the second in the
+    // native publisher's final assertCurrent before it launches rename.
+    if (stagingSynced && file === journalPath && ++publicationJournalReads === 2) {
+      host.host.editor = { ...host.host.editor, content: 'Latest unsaved draft.', generation };
+      const dirty = await host.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+      assert.equal(dirty.ok, true, JSON.stringify(dirty));
+    }
+    return bytes;
+  };
+  try {
+    const result = await host.command('cmd.project.importFullArchiveV1', restoreIntent(requestId));
+    assert.ok(publicationJournalReads >= 2, 'expected the native publication journal read');
+    assert.equal(result.value?.error?.code, 'E_PROJECT_ARCHIVE_LIBRARY_RESTORE_PREVIEW_STALE', JSON.stringify(result));
+    assert.equal(result.value?.error?.details?.publication?.namePublished, false);
+    assert.deepEqual(fs.readdirSync(host.library), [projectName]);
+    assert.deepEqual(snapshot(currentRoot), authored);
+    assert.deepEqual(settingsBytes(host), settings);
+    assert.equal(host.host.editor.projectId, current.projectId);
+    assert.equal(host.host.editor.content, 'Latest unsaved draft.');
+    assert.equal(host.host.editor.generation, generation);
+  } finally {
+    fs.promises.open = open;
+    fs.promises.readFile = readFile;
   }
 }
 
@@ -393,6 +444,7 @@ if (process.argv[2] === '--restore-library-phase') {
     if (phase === 'original-profile') return restoreInOriginalProfile(root, await openHost(donor.profileRoot), donor);
     if (phase === 'dirty-draft') return restoreAlongsideDirtyDraft(root, await openHost(), donor);
     if (phase === 'foreign-journal') return preserveForeignJournal(root, await openHost());
+    if (phase === 'final-journal-edit') return refuseEditDuringFinalJournalRead(root, await openHost());
     return restoreInFreshProfile(root, await openHost(), donor);
   }
   run().then(() => process.stdout.write('', () => process.exit(0)), error => {
@@ -411,7 +463,7 @@ if (process.argv[2] === '--restore-library-phase') {
       }
       fs.rmSync(root, { recursive: true, force: true });
     });
-    for (const phase of ['donor', 'empty-recipient', 'cold-copy', 'dirty-draft', 'foreign-journal', 'original-profile']) {
+    for (const phase of ['donor', 'empty-recipient', 'cold-copy', 'dirty-draft', 'foreign-journal', 'final-journal-edit', 'original-profile']) {
       const result = spawnSync(process.execPath, [__filename, '--restore-library-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });

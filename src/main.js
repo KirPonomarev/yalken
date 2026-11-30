@@ -33478,6 +33478,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     if (ownedLibraryJournal && !sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedLibraryJournal)) {
       throw projectArchiveImportJournalStale();
     }
+    if (libraryPreview && !isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
     const access = evaluateWriterLocalCommandAccess({ profile: getWriterLocalRuntimeProfile(), commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
       productCommandRecord: getProductCommandRecord(IMPORT_PROJECT_ARCHIVE_COMMAND_ID) });
     if (!access.allowed || context.root !== getProjectRootPath() || context.owner !== activeStage10ApplicationBootstrap
