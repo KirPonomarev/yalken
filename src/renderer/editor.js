@@ -13284,7 +13284,7 @@ function hideManualMapPlanWorkspace() {
   mainContent?.classList.remove('main-content--manual-map');
 }
 
-async function runNotesMutation(commandId, payload, successStatus) {
+async function runNotesMutation(commandId, payload, successStatus, onFailure) {
   notesMutationPending++;
   try {
   const requestProjectId = currentProjectId, requestSelectedId = notesWorkspaceState.selectedId;
@@ -13293,6 +13293,7 @@ async function runNotesMutation(commandId, payload, successStatus) {
   const notesResult = getNotesCommandResult(result);
   if (!notesResult) {
     setNotesWorkspaceStatus('Не сохранено');
+    onFailure?.(result?.error);
     return null;
   }
   if (notesResult.note && typeof notesResult.note.id === 'string' && requestSelectedId === notesWorkspaceState.selectedId) {
@@ -13351,24 +13352,41 @@ async function attachSelectedNoteToActiveScene() {
 async function convertSelectedNoteToScene() {
   const note = getSelectedNotesWorkspaceNote();
   if (!note || note.deleted) return;
+  const projectId = currentProjectId;
+  const noteId = note.id;
+  const isCurrent = () => {
+    const selected = getSelectedNotesWorkspaceNote();
+    return currentProjectId === projectId && selected?.id === noteId && !selected.deleted;
+  };
   const title = notesDetailTitle?.value.trim() || note.title || 'Новая сцена';
   const preview = await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_CONVERT_SCENE, {
-    projectId: currentProjectId,
-    noteId: note.id,
+    projectId,
+    noteId,
     title,
   }, 'Готово к созданию сцены');
-  if (!preview || preview.preview !== true) return;
+  if (preview?.preview !== true || !preview.previewBinding || !isCurrent()) return;
   if (!window.confirm('Создать сцену из выбранной заметки? Заметка останется во входящих.')) {
     setNotesWorkspaceStatus('Создание отменено');
     return;
   }
+  if (!isCurrent()) return;
+  let failure;
   await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_CONVERT_SCENE, {
-    projectId: currentProjectId,
-    noteId: note.id,
+    projectId,
+    noteId,
     title,
     confirmed: true,
-  }, 'Сцена создана');
+    previewBinding: preview.previewBinding,
+  }, 'Сцена создана', error => { failure = error; });
+  if (!isCurrent()) return;
+  if (failure?.code === 'E_NOTES_CONVERT_PREVIEW_STALE') {
+    setNotesWorkspaceStatus('Заметка изменилась. Повторите предпросмотр.');
+    return;
+  }
   await loadTree();
+  if (isCurrent() && failure?.details?.sceneCreated === true) {
+    setNotesWorkspaceStatus('Сцена создана, но связь с заметкой не сохранена.');
+  }
 }
 
 function renderOutlineList() {
