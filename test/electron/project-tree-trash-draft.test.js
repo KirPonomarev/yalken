@@ -270,14 +270,23 @@ test('A completed Trash rename retains a fresh draft and registered Save As writ
   assert.notEqual(fixture.host.editor.documentId, fixture.leftId);
 });
 
-test('Trash still moves a clean active scene and clears the old editor selection', async t => {
+test('Clean Trash clears the old selection without a later unscoped status publication', async t => {
   const fixture = await openTrashCase(t);
   await saveInitial(fixture);
+  const publications = [];
+  const send = fixture.host.window.webContents.send.bind(fixture.host.window.webContents);
+  fixture.host.window.webContents.send = (channel, payload) => {
+    publications.push({ channel, payload });
+    send(channel, payload);
+  };
   const result = await fixture.remove(fixture.leftId);
   assert.equal(result.ok, true, JSON.stringify(result));
   assertMovedBytes(fixture);
   assert.equal(fixture.host.editor.documentId, '');
   assert.equal(fixture.host.editor.content, '');
+  const clear = publications.findIndex(({ channel, payload }) => channel === 'editor:set-text' && payload?.treeTrashClear);
+  assert.ok(clear >= 0);
+  assert.equal(publications.slice(clear + 1).some(({ channel }) => channel === 'status-update'), false);
 });
 
 

@@ -39343,7 +39343,6 @@ async function handleUiDeleteNodeCommand(payload) {
           expectedGeneration: detached.generation,
         },
       });
-      updateStatus('Готово');
     }
   }
   return {
