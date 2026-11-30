@@ -762,14 +762,14 @@ async function importReviewedArchive(h, archive, mode, requestId, openAfterImpor
     openAfterImport, projectName: copyName });
 }
 
-async function rejectMixedReviewedArchives(root, h, donor) {
+async function rejectMixedReviewedArchives(root, h, donor, hasNotes = true) {
   const documentsBefore = fs.readdirSync(h.library);
   const profile = path.join(h.root, 'userData');
   const profileBefore = fs.readdirSync(profile);
   const markerName = reviewScene + suffix;
   const replaceJson = (name, changes) => book => JSON.stringify({ ...json(path.join(book, name)), ...changes });
   const incompatible = 'E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED';
-  const variants = [
+  const variants = hasNotes ? [
     ['missing-comments', reviewComments, () => null, incompatible],
     ['missing-notes', reviewNotes, () => null, incompatible],
     ['missing-both-annotations', reviewComments, book => {
@@ -788,6 +788,13 @@ async function rejectMixedReviewedArchives(root, h, donor) {
     ['aliased-notes', 'Notes.craftsman.json', book => fs.readFileSync(path.join(book, reviewNotes)), incompatible],
     ['aliased-history', archiveHistoryName(donor.hashes[markerName]).toUpperCase(), () => 'Independent attachment',
       'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION'],
+  ] : [
+    ['missing-comments', reviewComments, () => null, incompatible],
+    ['missing-marker', markerName, () => null, incompatible],
+    ['foreign-comments', reviewComments, replaceJson(reviewComments, { projectId: 'foreign-project' }), incompatible],
+    ['aliased-notes-file', 'Notes.craftsman.json', () => '{}', incompatible],
+    ['aliased-notes-directory', 'NOTES.CRAFTSMAN.JSON', () => undefined, incompatible],
+    ['pending-scene', pendingName, book => fs.readFileSync(path.join(book, markerName)), incompatible],
   ];
   const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
   const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
@@ -804,7 +811,8 @@ async function rejectMixedReviewedArchives(root, h, donor) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       const bytes = replacement(clone);
       if (id === 'aliased-notes') fs.unlinkSync(path.join(clone, reviewNotes));
-      if (bytes === null) fs.unlinkSync(target);
+      if (bytes === undefined) fs.mkdirSync(target);
+      else if (bytes === null) fs.unlinkSync(target);
       else fs.writeFileSync(target, bytes);
       const archive = archiveAt(root, id);
       fs.writeFileSync(archive, (await buildProjectArchiveBuffer(clone)).buffer);
@@ -918,46 +926,32 @@ async function restoreReviewedDonor(root, donor) {
   console.log(JSON.stringify({ sameIdRestoreReviewedBytes: reviewHashes(book) }));
 }
 
-async function copyCommentOnlyArchive(h, donor) {
-  const wire = await importReviewedArchive(h, donor.archive, 'copy', 'comment-only-copy', true);
-  assert.equal(wire.ok, true, JSON.stringify(wire));
-  const { projectId, documentId, sourceProjectId, opened, publication } = wire.value;
-  assert.equal(opened, true);
-  assert.equal(documentId, donor.documentId);
-  assert.equal(sourceProjectId, donor.projectId);
-  assert.notEqual(projectId, sourceProjectId);
-  assert.equal(publication.readbackVerified, true);
-  const book = projectById(h.library, projectId);
-  const physical = reviewHashes(book, false);
-  assert.equal(fs.existsSync(path.join(book, reviewNotes)), false);
-  for (const name of [reviewScene, reviewComments, reviewScene + suffix]) {
-    assert.equal(physical[name], donor.hashes[name]);
-  }
-  assert.equal(fs.existsSync(path.join(book, archiveHistoryName(donor.hashes[reviewScene + suffix]))), false);
-  console.log(JSON.stringify({ commentOnlyCopy: 'PUBLISHED', sourceProjectId, projectId, documentId }));
-}
-
 async function runReviewedArchive(root, phase) {
-  if (phase === 'review-docx-donor' || phase === 'review-docx-comment-only-donor') {
-    return createReviewedArchive(root, await openHost('', true), phase === 'review-docx-donor');
+  const hasNotes = !phase.startsWith('review-docx-comment-only-');
+  const step = phase.slice((hasNotes ? 'review-docx-' : 'review-docx-comment-only-').length);
+  if (step === 'donor') {
+    return createReviewedArchive(root, await openHost('', true), hasNotes);
   }
   const donor = json(reviewStateAt(root, 'donor'));
-  if (phase === 'review-docx-restore') return restoreReviewedDonor(root, donor);
+  if (step === 'restore') return restoreReviewedDonor(root, donor);
   const unchanged = inputGuard(donor, donor.archive);
-  if (phase === 'review-docx-comment-only-copy') {
-    await copyCommentOnlyArchive(await openHost(), donor);
-  } else if (phase === 'review-docx-unsupported') {
-    await rejectMixedReviewedArchives(root, await openHost(), donor);
-  } else if (phase === 'review-docx-staging-drift') {
+  if (step === 'unsupported') {
+    await rejectMixedReviewedArchives(root, await openHost(), donor, hasNotes);
+  } else if (step === 'staging-drift') {
     await refuseChangedReviewedStaging(await openHost(), donor);
-  } else if (phase === 'review-docx-source-drift') {
+  } else if (step === 'source-drift') {
     await refuseChangedReviewedSource(root, await openHost(), donor);
-  } else if (phase === 'review-docx-copy') {
+  } else if (step === 'copy') {
     const h = await openHost();
-    const wire = await importReviewedArchive(h, donor.archive, 'copy', phase, true);
+    const wire = await importReviewedArchive(h, donor.archive, 'copy', phase, hasNotes);
     assert.equal(wire.ok, true, JSON.stringify(wire));
-    assert.equal(wire.value?.opened, true, JSON.stringify(wire));
-    assert.equal(wire.value?.documentId, donor.documentId);
+    if (hasNotes) {
+      assert.equal(wire.value?.opened, true, JSON.stringify(wire));
+      assert.equal(wire.value?.documentId, donor.documentId);
+    } else {
+      assert.notEqual(wire.value?.opened, true);
+      assert.equal(wire.value?.publication?.phase, 'PUBLISHED', JSON.stringify(wire));
+    }
     assert.equal(wire.value?.publication?.readbackVerified, true, JSON.stringify(wire));
     const { projectId, sourceProjectId } = wire.value;
     assert.equal(sourceProjectId, donor.projectId);
@@ -972,8 +966,9 @@ async function runReviewedArchive(root, phase) {
     assert.notEqual(process.pid, copy.pid);
     const h = await openHost(copy.root);
     await openReviewedScene(h, copy);
-    const views = await readReviewedScene(h, copy);
+    const views = await readReviewedScene(h, copy, hasNotes);
     assert.deepEqual(views, { ...donor.views, canUndo: false, canRedo: false });
+    if (!hasNotes) assert.equal(fs.existsSync(path.join(copy.book, reviewNotes)), false);
     assert.equal(readProvenance(copy.book, donor, copy.projectId), copy.provenance);
     assert.equal(readAnchor(h.root), copy.anchor);
     const scenePath = path.join(copy.book, reviewScene), manifestPath = manifestAt(copy.book);
@@ -981,9 +976,9 @@ async function runReviewedArchive(root, phase) {
     assert.equal(sha(fs.readFileSync(path.join(copy.book, archiveHistoryName(donor.hashes[reviewScene + suffix])))),
       donor.hashes[reviewScene + suffix]);
     assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
-    if (phase === 'review-docx-cold') {
+    if (step === 'cold') {
       assert.equal(fs.existsSync(markerPath), false);
-      const unchangedMembers = [reviewScene, reviewNotes, reviewComments];
+      const unchangedMembers = [reviewScene, reviewComments, ...(hasNotes ? [reviewNotes] : [])];
       const unchangedHashes = unchangedMembers.map(name => sha(fs.readFileSync(path.join(copy.book, name))));
       await saveReviewedScene(h);
       const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
@@ -993,17 +988,25 @@ async function runReviewedArchive(root, phase) {
       assert.equal(receipt.sceneDigest, sha(fs.readFileSync(scenePath)));
       assert.equal(receipt.manifestDigest, sha(fs.readFileSync(manifestPath)));
       assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
-      assert.deepEqual(await readReviewedScene(h, copy), views);
-      const hashes = reviewHashes(copy.book);
+      assert.deepEqual(await readReviewedScene(h, copy, hasNotes), views);
+      if (!hasNotes) {
+        assert.equal(receipt.schemaVersion, 'yalken.project-transaction.commit.v4');
+        assert.equal(receipt.commentState.mode, 'SAFE_ANCHOR_REBASE_V1');
+        assert.equal(receipt.commentState.afterDigest, sha(fs.readFileSync(path.join(copy.book, reviewComments))));
+        assert.equal(Object.hasOwn(receipt, 'noteState'), false);
+        assert.equal(fs.existsSync(path.join(copy.book, reviewNotes)), false);
+      }
+      const hashes = reviewHashes(copy.book, hasNotes);
       assert.deepEqual(unchangedMembers.map(name => hashes[name]), unchangedHashes);
       console.log(JSON.stringify({ donorProjectId: donor.projectId, projectId: copy.projectId, documentId: copy.documentId,
         copyPid: copy.pid, savePid: process.pid, recipientTransactionId: receipt.transactionId,
-        donorTransactionId: donor.transactionId, hashes, current: sha(views.current), original: sha(views.original) }));
+        donorTransactionId: donor.transactionId, threadCount: views.threads.length,
+        hashes, current: sha(views.current), original: sha(views.original) }));
       fs.writeFileSync(reviewStateAt(root, 'save'), JSON.stringify({ pid: process.pid, hashes }));
     } else {
       const saved = json(reviewStateAt(root, 'save'));
       assert.notEqual(process.pid, saved.pid);
-      assert.deepEqual(reviewHashes(copy.book), saved.hashes);
+      assert.deepEqual(reviewHashes(copy.book, hasNotes), saved.hashes);
       console.log(JSON.stringify({ secondOpenPid: process.pid, savedPid: saved.pid, unchanged: saved.hashes }));
     }
   }
@@ -1057,11 +1060,12 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('Comment-only DOCX Full Archive Copy keeps Review and can Save in a new book',
+    ['review-docx-comment-only-donor', 'review-docx-comment-only-copy', 'review-docx-comment-only-cold',
+      'review-docx-comment-only-second', 'review-docx-comment-only-unsupported']);
   archiveTest('Reviewed DOCX Full Archive Copy keeps authoring in the new book and can Save',
     ['review-docx-donor', 'review-docx-copy', 'review-docx-cold', 'review-docx-second',
       'review-docx-unsupported', 'review-docx-staging-drift', 'review-docx-source-drift', 'review-docx-restore']);
-  archiveTest('Comment-only DOCX Full Archive Copy keeps its existing publication path',
-    ['review-docx-comment-only-donor', 'review-docx-comment-only-copy']);
   archiveTest('Full Archive Copy keeps donor history and saves the copied scene after cold Open',
     ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']);
   archiveTest('Full Archive Copy retires only verified ordinary Rename history before cold Navigator and Save',

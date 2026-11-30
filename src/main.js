@@ -25994,18 +25994,16 @@ function archiveHasCopyLocalReview({ entries, directories }) {
     if (!entry || entry.buffer.length > maxBytes) return null;
     try { return JSON.parse(decoder.decode(entry.buffer)); } catch { return null; }
   };
-  if (notes) {
-    const comments = entries.find(entry => pathKey(entry.relativePath) === commentsName);
-    const { COMMENT_CAPACITY } = require('./core/word-comment-body-v1.cjs');
-    const local = inspect(comments, COMMENT_CAPACITY.stateBytes);
-    if (Array.isArray(local?.threads)
-      && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY')) return true;
-  }
+  const comments = entries.find(entry => pathKey(entry.relativePath) === commentsName);
+  const local = comments && inspect(comments, require('./core/word-comment-body-v1.cjs').COMMENT_CAPACITY.stateBytes);
+  const hasLocalComments = Array.isArray(local?.threads)
+    && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY');
+  if (notes && hasLocalComments) return true;
 
-  // When a sidecar is missing, look only at the receipt of the single live
-  // registered scene. Comment-only imports legitimately have no note points.
+  // Look only at the single registered scene. Recognize a local v1 review
+  // when one of its receipt or comment files is missing so the planner can refuse it.
   const suffix = '.wp201-commit.json';
-  if (!entries.some(entry => pathKey(entry.relativePath).endsWith(suffix))) return false;
+  if (!hasLocalComments && !entries.some(entry => pathKey(entry.relativePath).endsWith(suffix))) return false;
   const manifest = inspect(entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME), ARCHIVE_COPY_REVIEW_SCENE_BYTES);
   const nodes = manifest?.treeIdentity?.nodes;
   if (!isPlainObjectValue(nodes)) return false;
@@ -26015,15 +26013,18 @@ function archiveHasCopyLocalReview({ entries, directories }) {
   const sceneName = scenes[0].bindingKey.slice('file:'.length);
   const marker = entries.find(entry => pathKey(entry.relativePath) === pathKey(sceneName + suffix));
   const record = inspect(marker, ARCHIVE_COPY_REVIEW_MARKER_BYTES);
-  if (record?.schemaVersion !== 'yalken.project-transaction.commit.v4'
-    || record.commentState?.mode !== 'SAFE_ANCHOR_REBASE_V1') return false;
-  if (notes) return true;
+  const hasSafeReceipt = record?.schemaVersion === 'yalken.project-transaction.commit.v4'
+    && record.commentState?.mode === 'SAFE_ANCHOR_REBASE_V1';
+  if (notes) return hasSafeReceipt;
+  if (!hasSafeReceipt && !hasLocalComments) return false;
   const scene = entries.find(entry => entry.relativePath === sceneName);
   if (!scene || scene.buffer.length > ARCHIVE_COPY_REVIEW_SCENE_BYTES) return false;
   try {
     const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
     const parsed = parseObservablePayload(decoder.decode(scene.buffer));
-    return !parsed.issue && (pendingTextRevisions.noteProjection(parsed.doc)?.length || 0) > 0;
+    if (parsed.issue) return false;
+    if (parsed.doc?.attrs?.[pendingTextRevisions.KEY]?.schemaVersion === 1) return true;
+    return hasSafeReceipt && (pendingTextRevisions.noteProjection(parsed.doc)?.length || 0) > 0;
   } catch {
     return false;
   }
@@ -26060,7 +26061,7 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     const notes = byPath.get(notesName), comments = byPath.get(commentsName);
     const { COMMENT_CAPACITY, serializeCommentState } = require('./core/word-comment-body-v1.cjs');
     own(donor && donor.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES && receipt.buffer.length <= ARCHIVE_COPY_REVIEW_MARKER_BYTES
-      && notes && notes.buffer.length <= 4 * manuscriptNoteModel.LIMITS.bytes
+      && (notes ? notes.buffer.length <= 4 * manuscriptNoteModel.LIMITS.bytes : !reserved.has(notesName))
       && comments && comments.buffer.length <= COMMENT_CAPACITY.stateBytes);
     const manifest = parse(donor);
     const manifestFields = ['createdAtUtc', 'lastCommandId', 'projectId', 'projectName', 'schemaVersion', 'treeIdentity', 'proDataInvalidation'];
@@ -26091,22 +26092,32 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     own(verified.schemaVersion === 'yalken.project-transaction.commit.v4'
       && verified.commentState?.mode === 'SAFE_ANCHOR_REBASE_V1'
       && verified.manifestDigest === donor.sha256 && verified.commentState.afterDigest === comments.sha256);
+    if (!notes) {
+      const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+      own(![journalPathFor(donor.relativePath), treeCommitPathFor(donor.relativePath), buildTransactionIntentPath(sceneName)]
+        .some(name => reserved.has(pathKey(name)))
+        && Object.keys(verified).sort().join(',') === 'commentState,manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
+        && Object.keys(verified.commentState).sort().join(',') === 'afterDigest,beforeDigest,mode'
+        && receipt.buffer.equals(Buffer.from(`${JSON.stringify(verified)}\n`)));
+    }
 
     const text = decode(scene.buffer);
     const envelope = require('./core/document-content-envelope-v1.cjs');
     const parsed = envelope.parseObservablePayload(text);
     own(!parsed.issue && parsed.doc && !parsed.hasMetaBlock && !parsed.hasCardsBlock);
     const ledger = pendingTextRevisions.readLedger(parsed.doc);
-    own(ledger?.schemaVersion === 3 && ledger.roundUndo.length === 0 && ledger.roundRedo.length === 0
-      && ledger.returnReceipts.length === 0 && parsed.doc.attrs?.wordUserBookmarks == null);
+    own(parsed.doc.attrs?.wordUserBookmarks == null && (notes
+      ? ledger?.schemaVersion === 3 && ledger.roundUndo.length === 0 && ledger.roundRedo.length === 0
+        && ledger.returnReceipts.length === 0
+      : ledger?.schemaVersion === 1));
 
     const commentModel = require('./core/word-comment-authoring-v1.cjs');
     const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');
-    const commentState = commentModel.readState(decode(comments.buffer), sourceProjectId);
-    const noteState = manuscriptNoteModel.validateManuscriptDocument(parse(notes), sourceProjectId);
+    const sourceComments = decode(comments.buffer);
+    const commentState = commentModel.readState(sourceComments, sourceProjectId);
+    if (!notes) own(comments.buffer.equals(Buffer.from(serializeCommentState(commentState))));
     own(Object.keys(commentState).sort().join(',') === 'events,projectId,revision,schemaVersion,threads'
       && commentState.events.length === 0 && commentState.threads.length > 0);
-    own(Object.keys(noteState).sort().join(',') === 'notes,projectId,schemaVersion');
     const paragraphs = commentSceneParagraphs(text);
     for (const thread of commentState.threads) {
       own(Object.keys(thread).sort().join(',') === 'anchor,messages,rootCommentId,sceneId,status,threadId'
@@ -26123,16 +26134,24 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
       if (thread.anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: parsed.doc, anchor: thread.anchor });
     }
     const points = pendingTextRevisions.noteProjection(parsed.doc);
-    const current = manuscriptNoteModel.sceneText(text);
-    const currentDigest = computeHash(current);
-    own(points?.length > 0 && points.length === noteState.notes.length);
-    for (const note of noteState.notes) {
-      const reference = note.manuscript?.reference;
-      const point = points.find(row => row.noteId === note.id);
-      own(note.deleted === false && note.manuscript?.kind === 'footnote' && point && reference.sceneId === sceneName
-        && note.attachment?.scope === 'manuscript' && Object.keys(note.attachment).length === 1
-        && reference.sourceTextSha256 === currentDigest && reference.offsetUtf16 === point.globalOffsetUtf16
-        && manuscriptNoteModel.boundary(current, reference.offsetUtf16));
+    let noteState = null;
+    if (notes) {
+      noteState = manuscriptNoteModel.validateManuscriptDocument(parse(notes), sourceProjectId);
+      own(Object.keys(noteState).sort().join(',') === 'notes,projectId,schemaVersion');
+      const current = manuscriptNoteModel.sceneText(text);
+      const currentDigest = computeHash(current);
+      own(points?.length > 0 && points.length === noteState.notes.length);
+      for (const note of noteState.notes) {
+        const reference = note.manuscript?.reference;
+        const point = points.find(row => row.noteId === note.id);
+        own(note.deleted === false && note.manuscript?.kind === 'footnote' && point && reference.sceneId === sceneName
+          && note.attachment?.scope === 'manuscript' && Object.keys(note.attachment).length === 1
+          && reference.sourceTextSha256 === currentDigest && reference.offsetUtf16 === point.globalOffsetUtf16
+          && manuscriptNoteModel.boundary(current, reference.offsetUtf16));
+      }
+    } else {
+      // The checked v1 ledger permits only text and hard breaks in its source.
+      own(points === null);
     }
 
     const nextDoc = pendingTextRevisions.bindLedger({ ...ledger, undo: [], redo: [] });
@@ -26149,11 +26168,13 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     const nextComments = { ...commentState, projectId };
     const commentText = serializeCommentState(nextComments);
     own(sameValue(commentModel.readState(commentText, projectId), { ...commentState, projectId }));
-    const nextNotes = { ...noteState, projectId };
-    const noteText = JSON.stringify(nextNotes, null, 2) + '\n';
-    own(sameValue(manuscriptNoteModel.validateManuscriptDocument(JSON.parse(noteText), projectId), nextNotes));
-
-    const replacements = new Map([[scene, nextScene], [comments, commentText], [notes, noteText]]);
+    const replacements = new Map([[scene, nextScene], [comments, commentText]]);
+    if (notes) {
+      const nextNotes = { ...noteState, projectId };
+      const noteText = JSON.stringify(nextNotes, null, 2) + '\n';
+      own(sameValue(manuscriptNoteModel.validateManuscriptDocument(JSON.parse(noteText), projectId), nextNotes));
+      replacements.set(notes, noteText);
+    }
     return { ...archivePayload, entries: entries.map(entry => {
       if (entry === receipt) return { ...entry, relativePath: inherited, archivePath: 'project/' + inherited };
       if (!replacements.has(entry)) return entry;
