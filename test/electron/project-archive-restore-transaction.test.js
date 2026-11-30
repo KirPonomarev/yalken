@@ -17,6 +17,10 @@ const afterText = 'Лена сохранила маршрут 🧭.\nОткры�
 const manifestName = 'project.craftsman.json';
 const locationName = '.yalken-location.v1.json';
 const commitSuffix = '.wp201-commit.json';
+const attachments = {
+  'materials/Заметки/Справка.wp201-commit.json': 'Обычное вложение, не JSON 🔖.',
+  'materials/Заметки/История.txt.wp201-commit.json': '{"title":"Обычное вложение без парного документа"}',
+};
 const manifestAt = book => path.join(book, manifestName);
 const archiveAt = (root, name) => path.join(root, name + '.zip');
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -91,6 +95,7 @@ async function createArchives(root, host) {
   const { nodeId } = await host.success('cmd.project.tree.createNode', {
     projectId, parentNodeId: category.nodeId, kind: 'folder', name: emptyName,
   });
+  for (const [name, content] of Object.entries(attachments)) fs.writeFileSync(path.join(host.book, name), content);
   await exportArchive(host, root, 'no-marker');
   await host.save(beforeText);
   const roster = snapshot(host.book);
@@ -110,9 +115,12 @@ async function createArchives(root, host) {
   assert.equal(marker.manifestDigest, roster[manifestName]);
   await exportArchive(host, root, 'unbound');
   assert.deepEqual(snapshot(host.book), roster);
-  // ZIP checksums remain valid. Only the transaction's claimed path differs.
+  // Build the negative inputs separately so unrelated files cannot cause their rejection.
+  for (const name of Object.keys(attachments)) fs.unlinkSync(path.join(host.book, name));
   fs.writeFileSync(markerFile, JSON.stringify({ ...marker, scenePath: path.join(host.book, 'other.txt') }));
   await exportArchive(host, root, 'wrong-member');
+  fs.writeFileSync(markerFile, JSON.stringify({ ...marker, sceneDigest: '0'.repeat(64) }));
+  await exportArchive(host, root, 'wrong-digest');
   fs.writeFileSync(markerFile, markerBytes);
   const otherScene = 'roman/Imported/02 Синтетика.txt';
   const otherFile = path.join(host.book, otherScene);
@@ -124,6 +132,7 @@ async function createArchives(root, host) {
   await exportArchive(host, root, 'conflicting-roots');
   fs.unlinkSync(otherFile + commitSuffix);
   fs.unlinkSync(otherFile);
+  for (const [name, content] of Object.entries(attachments)) fs.writeFileSync(path.join(host.book, name), content);
   assert.deepEqual(snapshot(host.book), roster);
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
     projectId, documentId, directoryId: nodeId, scene, folder, roster, book: host.book,
@@ -149,7 +158,7 @@ async function restore(root, name, host) {
   assert.equal(preview.archiveManifest.archiveSha256, archiveDigest);
   assert.equal(fs.existsSync(host.book), false);
   const confirmed = { ...request, confirmed: true, openAfterImport: true };
-  if (name === 'wrong-member' || name === 'conflicting-roots') {
+  if (['wrong-member', 'wrong-digest', 'conflicting-roots'].includes(name)) {
     const rejected = await host.command('cmd.project.importFullArchiveV1', confirmed);
     assert.equal(rejected.value?.error?.code, 'E_PROJECT_ARCHIVE_RESTORE_LOCATION_INVALID', JSON.stringify(rejected));
     assert.equal(rejected.value.error.details.publication.namePublished, false);
@@ -166,6 +175,9 @@ async function restore(root, name, host) {
   assert.deepEqual(fs.readdirSync(path.join(host.book, donor.folder)), []);
   const directory = (await host.materials()).flatMap(node => node.children).find(node => node.label === emptyName);
   assert.equal(directory.nodeId, donor.directoryId);
+  for (const [name, content] of Object.entries(attachments)) {
+    assert.equal(fs.readFileSync(path.join(host.book, name), 'utf8'), content);
+  }
   if (name === 'no-marker') {
     assert.equal(fs.existsSync(path.join(host.book, locationName)), false);
     await host.save(afterText);
@@ -203,7 +215,7 @@ if (process.argv[2] === '--archive-restore-phase') {
   }, t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-restore-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    for (const phase of ['donor', 'unbound', 'already-bound', 'no-marker', 'wrong-member', 'conflicting-roots']) {
+    for (const phase of ['donor', 'unbound', 'already-bound', 'no-marker', 'wrong-member', 'wrong-digest', 'conflicting-roots']) {
       const result = spawnSync(process.execPath, [__filename, '--archive-restore-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });

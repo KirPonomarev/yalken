@@ -24542,27 +24542,30 @@ function summarizeProjectArchivePayload(payload) {
 }
 
 function inferArchiveRestoreManifestPath(entries) {
-  const paths = new Set(entries.map(entry => entry.relativePath));
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
   const suffix = '.wp201-commit.json';
   const invalid = () => projectLocationFailure('E_PROJECT_ARCHIVE_RESTORE_LOCATION_INVALID');
   let logicalManifestPath = null;
   for (const entry of entries) {
     if (!entry.relativePath.endsWith(suffix)) continue;
+    const scenePath = entry.relativePath.slice(0, -suffix.length);
+    const scene = byPath.get(scenePath);
+    if (!scene || path.extname(scenePath).toLowerCase() !== '.txt') continue;
     let record;
     try {
       record = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.buffer));
     } catch {
       throw invalid();
     }
-    const scene = entry.relativePath.slice(0, -suffix.length);
-    if (!paths.has(scene) || !isPlainObjectValue(record)
+    if (!isPlainObjectValue(record)
       || typeof record.schemaVersion !== 'string' || !/^yalken\.project-transaction\.commit\.v[1-7]$/u.test(record.schemaVersion)
       || !Number.isSafeInteger(record.revision) || record.revision < 0
       || ![record.transactionId, record.sceneDigest, record.manifestDigest].every(digest => typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest))
       || typeof record.manifestPath !== 'string' || record.manifestPath.includes('\0') || !path.isAbsolute(record.manifestPath)
       || path.resolve(record.manifestPath) !== record.manifestPath || path.basename(record.manifestPath) !== PROJECT_MANIFEST_FILENAME
       || path.dirname(record.manifestPath) === path.parse(record.manifestPath).root
-      || record.scenePath !== path.join(path.dirname(record.manifestPath), scene)
+      || record.scenePath !== path.join(path.dirname(record.manifestPath), scenePath)
+      || record.sceneDigest !== scene.sha256
       || logicalManifestPath !== null && logicalManifestPath !== record.manifestPath) {
       throw invalid();
     }
