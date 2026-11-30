@@ -33119,6 +33119,19 @@ async function collectFullManuscriptDocxReviewExportCandidates(folderPath, bindi
 let pendingSelectedScenesTxtExport = null;
 let selectedScenesTxtExportQueryGeneration = 0;
 
+async function buildCanonicalRomanExportSceneIndex(manifest) {
+  const identity = await loadProjectTreeIdentityModule();
+  const registry = identity.normalizeProjectTreeIdentity(manifest.treeIdentity);
+  if (!registry.ok) throw Error(registry.error.code);
+  return {
+    byBinding: new Map(Object.entries(registry.value.nodes).map(([nodeId, record]) => [record.bindingKey, { ...record, nodeId }])),
+    reserved: identity.readProjectTreeTrashReservations(registry.value),
+    reservationKey: identity.projectTreeTrashReservationKey,
+    boundPaths: new Set(Object.values(registry.value.nodes).filter(record => record.bindingKey.startsWith('file:'))
+      .map(record => identity.projectTreeTrashReservationKey(record.bindingKey.slice('file:'.length)))),
+  };
+}
+
 async function buildSelectedScenesTxtExportScope() {
   const projectName = currentProjectName;
   if (typeof projectName !== 'string' || !projectName.trim()) throw Error('TXT_PROJECT_REQUIRED');
@@ -33171,16 +33184,7 @@ async function buildSelectedScenesTxtExportScope() {
       return JSON.stringify([treeRevision, receipt?.transactionId, receipt?.packetDigest]);
     };
     const treeStamp = await readTreeStamp();
-    const identity = await loadProjectTreeIdentityModule();
-    const registry = identity.normalizeProjectTreeIdentity(manifest.treeIdentity);
-    if (!registry.ok) throw Error(registry.error.code);
-    const canonicalScenes = {
-      byBinding: new Map(Object.entries(registry.value.nodes).map(([nodeId, record]) => [record.bindingKey, { ...record, nodeId }])),
-      reserved: identity.readProjectTreeTrashReservations(registry.value),
-      reservationKey: identity.projectTreeTrashReservationKey,
-      boundPaths: new Set(Object.values(registry.value.nodes).filter(record => record.bindingKey.startsWith('file:'))
-        .map(record => identity.projectTreeTrashReservationKey(record.bindingKey.slice('file:'.length)))),
-    };
+    const canonicalScenes = await buildCanonicalRomanExportSceneIndex(manifest);
     const scope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true, canonicalScenes);
     const roster = candidates => JSON.stringify(candidates.map(candidate => [candidate.sceneId, candidate.nodeId, candidate.path]));
     const capturedRoster = roster(scope.sceneCandidates);
@@ -33736,17 +33740,21 @@ async function readCanonicalPdfExportSource() {
     assertContext();
     const rootIdentity = await fs.lstat(projectRoot, { bigint: true });
     if (!rootIdentity.isDirectory() || rootIdentity.isSymbolicLink()) throw stale();
+    const physicalRoot = await fs.realpath(projectRoot);
     const sameVersion = (a, b) => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'nlink'].every(key => a[key] === b[key]);
     const cohort = [];
     const readSource = async sourcePath => {
       assertContext();
       if (!isAllowedFilePath(sourcePath)) throw stale();
       const before = await fs.lstat(sourcePath, { bigint: true });
-      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) throw stale();
+      const physicalPath = await fs.realpath(sourcePath);
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n
+        || !isPathInside(physicalRoot, physicalPath)) throw stale();
       const bytes = await fs.readFile(sourcePath);
-      if (!sameVersion(before, await fs.lstat(sourcePath, { bigint: true }))) throw stale();
+      if (!sameVersion(before, await fs.lstat(sourcePath, { bigint: true }))
+        || physicalPath !== await fs.realpath(sourcePath)) throw stale();
       assertContext();
-      return { path: sourcePath, bytes, identity: before };
+      return { path: sourcePath, physicalPath, bytes, identity: before };
     };
     const manifestSource = await readSource(manifestPath);
     cohort.push(manifestSource);
@@ -33754,7 +33762,13 @@ async function readCanonicalPdfExportSource() {
     if (!isPlainObjectValue(manifest) || manifest.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
       || !normalizeStableProjectId(manifest.projectId)) throw Error('PDF_PROJECT_MANIFEST_INVALID_OR_READ_ONLY');
     const manifestRecord = { manifest };
-    const scope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true);
+    const readTreeStamp = async () => {
+      const { treeRevision, receipt } = await readVerifiedProjectTreeMutation({ manifestPath, projectId: manifest.projectId });
+      return JSON.stringify([treeRevision, receipt?.transactionId, receipt?.packetDigest]);
+    };
+    const treeStamp = await readTreeStamp();
+    const canonicalScenes = await buildCanonicalRomanExportSceneIndex(manifest);
+    const scope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true, canonicalScenes);
     assertContext();
     const bookProfile = await readPdfExportBookProfile(manifest);
     assertContext();
@@ -33804,12 +33818,15 @@ async function readCanonicalPdfExportSource() {
     const assertCapture = async () => {
       assertContext();
       const root = await fs.lstat(projectRoot, { bigint: true });
-      if (!root.isDirectory() || root.isSymbolicLink() || root.dev !== rootIdentity.dev || root.ino !== rootIdentity.ino) throw stale();
+      if (!root.isDirectory() || root.isSymbolicLink() || root.dev !== rootIdentity.dev || root.ino !== rootIdentity.ino
+        || physicalRoot !== await fs.realpath(projectRoot)) throw stale();
       for (const source of cohort) {
         const current = await readSource(source.path);
-        if (!sameVersion(current.identity, source.identity) || !current.bytes.equals(source.bytes)) throw stale();
+        if (!sameVersion(current.identity, source.identity) || current.physicalPath !== source.physicalPath
+          || !current.bytes.equals(source.bytes)) throw stale();
       }
-      const currentScope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true);
+      if (await readTreeStamp() !== treeStamp) throw stale();
+      const currentScope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true, canonicalScenes);
       if (roster(currentScope.sceneCandidates) !== capturedRoster) throw stale();
       assertContext();
     };
