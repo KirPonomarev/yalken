@@ -15779,13 +15779,12 @@ function renderManualMapToolbar(parent, state, runtime, options = {}) {
       groupId: manualMapText(selectedGroup?.id),
       label: selectedGroup?.label || 'Group',
       colorTag: selectedGroup?.colorTag || 'neutral',
-      nodeIds: selectedGroup?.nodeIds || [],
     },
     fields: [
       { name: 'label', label: 'Group label', type: 'text', value: selectedGroup?.label || 'Group' },
       { name: 'colorTag', label: 'Color tag', type: 'text', value: selectedGroup?.colorTag || 'neutral' },
     ],
-    impactPreview: `Updates selected group ${manualMapText(selectedGroup?.id)}. Group membership is preserved from the selected group only.`,
+    impactPreview: `Updates the label and color of group ${manualMapText(selectedGroup?.id)}. Current group membership stays the same.`,
   }), () => ({
     disabled: !selectedGroup,
     reason: 'Select a grouped node',
