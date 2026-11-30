@@ -21894,6 +21894,11 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
   try {
     writeResult = await queueDiskOperation(async () => {
       await requireCurrentSource();
+      if (await markdownIo.readTransactionIntent(resolvedNode.nodePath)) {
+        const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
+        throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+      }
+      requireEditorOwner();
       let transactionId = '';
       let refusedBeforeRename = false;
       try {

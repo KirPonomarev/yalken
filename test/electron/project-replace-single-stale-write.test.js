@@ -129,6 +129,37 @@ test('a newer scene before the disk queue refuses replacement before recovery st
   assertNoPublication(sends);
 });
 
+test('an existing unresolved or corrupt recovery intent is preserved without starting a replacement write', async t => {
+  const { host, scenePath, payload, query, sends } = await fixture(t);
+  const markdown = await import('../../src/io/markdown/index.mjs');
+  const intentPath = markdown.buildTransactionIntentPath(scenePath);
+  const unresolved = JSON.stringify({
+    schemaVersion: 'markdown-transaction-intent.v1', transactionId: 'existing-transaction',
+    targetPath: scenePath, state: 'SNAPSHOT_CREATED', nextTextHash: digest(newer),
+  });
+  for (const intentBytes of [unresolved, '{incomplete-intent']) {
+    fs.writeFileSync(intentPath, intentBytes);
+    assert.equal((await query('alpha')).results[0]?.id, payload.searchResultId);
+    let written = 0;
+    const result = await host.main.handleReplaceSingleSafeCommand(payload, {
+      async loadMarkdownIoModule() {
+        return {
+          ...markdown,
+          writeMarkdownWithTransactionRecovery(...args) {
+            written += 1;
+            return markdown.writeMarkdownWithTransactionRecovery(...args);
+          },
+        };
+      },
+    });
+    assertRefused(result, 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING');
+    assert.equal(written, 0);
+    assert.equal(fs.readFileSync(intentPath, 'utf8'), intentBytes);
+    assert.equal(fs.readFileSync(scenePath, 'utf8'), original);
+    assertNoPublication(sends);
+  }
+});
+
 test('a scene changed after staging aborts before rename and remains readable with its snapshot', async t => {
   const { host, scenePath, payload, sends } = await fixture(t);
   const markdown = await import('../../src/io/markdown/index.mjs');
