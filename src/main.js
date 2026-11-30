@@ -25414,22 +25414,47 @@ function makeArchiveReceiptReadPort(files, directories, manifestPath) {
   };
 }
 
-async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sourceProjectId, treeReceipt, receipts,
-  manifestPath, decode }) {
+function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64) {
+  const before = JSON.parse(plan.beforeManifestText).treeIdentity?.nodes || {};
+  const after = JSON.parse(plan.manifestText).treeIdentity?.nodes || {};
+  const binds = (node, kind, relativePath) => node?.kind === kind && node.present !== false
+    && node.bindingKey === 'file:' + relativePath;
+  if (!binds(before[nodeId], 'scene', from) || !binds(after[nodeId], 'scene', to)) return false;
+  const fromParent = path.posix.dirname(from), toParent = path.posix.dirname(to);
+  const liveChapter = relativePath => Object.keys(before).find(id =>
+    binds(before[id], 'chapter-folder', relativePath) && binds(after[id], 'chapter-folder', relativePath));
+  const sourceChapter = liveChapter(fromParent), targetChapter = liveChapter(toParent);
+  if (!sourceChapter || !targetChapter || sourceChapter === targetChapter) return false;
+  const scene = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(sceneBase64, 'base64'));
+  const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
+  const parsed = parseObservablePayload(scene);
+  return parsed.version === 1 && !parsed.issue && !parsed.hasMetaBlock && !parsed.hasCardsBlock;
+}
+
+async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, sourceProjectId, treeReceipt, receipts,
+  manifestPath, decode, pathKey }) {
   if (receipts.length !== 1 || byPath.has(locationPathFor(PROJECT_MANIFEST_FILENAME))) return null;
   const receipt = decode(treeReceipt.buffer);
-  if (receipt?.projectId !== sourceProjectId || receipt.kind !== 'rename'
+  const firstMove = receipt?.kind === 'move' && receipt.treeRevision === 1;
+  if (receipt?.projectId !== sourceProjectId || (receipt.kind !== 'rename' && !firstMove)
     || !Number.isSafeInteger(receipt.treeRevision) || receipt.treeRevision < 1
     || !/^[a-f0-9]{64}$/u.test(receipt.transactionId)) return null;
   const receiptKeys = Object.keys(receipt).sort();
   if (receiptKeys.join(',') !== 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision'
     || !treeReceipt.buffer.equals(Buffer.from(JSON.stringify(receipt, receiptKeys) + '\n'))) return null;
+  if (firstMove) {
+    // The verifier reads literal archive names, while Darwin can resolve aliases
+    // at these active annotation paths after staging.
+    const annotationPaths = new Set(['notes.craftsman.json', '.yalken/word-review/non-text-return-state.v1.json']);
+    const isAnnotation = name => annotationPaths.has(pathKey(name));
+    if ([...byPath.keys()].some(isAnnotation) || directories.some(entry => isAnnotation(entry.relativePath))) return null;
+  }
 
   const root = path.dirname(manifestPath);
   const packetPath = id => path.relative(root, recoveryPacketPathFor(manifestPath, id));
   const latestPath = packetPath(receipt.transactionId);
   const recoveryPrefix = path.dirname(latestPath) + '/';
-  const inRecovery = name => name.normalize('NFC').toLowerCase().startsWith(recoveryPrefix);
+  const inRecovery = name => pathKey(name).startsWith(recoveryPrefix);
   const remainingPackets = new Map([...byPath].filter(([name]) => inRecovery(name)));
   const packetEntry = remainingPackets.get(latestPath);
   if (remainingPackets.size !== receipt.treeRevision || directories.some(entry => inRecovery(entry.relativePath))) return null;
@@ -25484,17 +25509,18 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
       : await verifyArchivedProjectRenamePacket({ bytes: member.buffer, manifestPath, projectId: sourceProjectId, transactionId });
     const plan = packet.plan;
     if (Object.keys(packet).sort().join(',') !== 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId'
-      || plan.kind !== 'rename' || plan.expectedTreeRevision !== revision - 1
+      || plan.kind !== receipt.kind || plan.expectedTreeRevision !== revision - 1
       || plan.affectedScenes.length !== 1 || plan.pathBindings.length !== 1
       || plan.input.manifestPath !== manifestPath || plan.input.commentsText !== null || plan.input.notesText !== null) return null;
 
     const binding = plan.pathBindings[0];
     const { fromRelativePath: from, toRelativePath: to } = binding;
     const affected = plan.affectedScenes[0];
+    const crossesChapters = path.posix.dirname(from) !== path.posix.dirname(to);
     nodeId ??= binding.nodeId;
     if (binding.copy !== false || !nodeId || binding.nodeId !== nodeId || binding.newNodeId !== nodeId
       || affected.copy !== false || affected.from !== from || affected.to !== to
-      || to !== current.path || !from.startsWith('roman/') || path.posix.dirname(from) !== path.posix.dirname(to)
+      || to !== current.path || !from.startsWith('roman/') || crossesChapters !== firstMove
       || path.extname(to).toLowerCase() !== '.txt') return null;
 
     const afterScene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === to);
@@ -25514,6 +25540,8 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
     const beforeScene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === from);
     const beforeMarker = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === commitPathFor(from));
     if (typeof beforeScene?.beforeBase64 !== 'string' || typeof beforeMarker?.beforeBase64 !== 'string') return null;
+    if (firstMove && (beforeScene.beforeBase64 !== afterScene.afterBase64
+      || !isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, beforeScene.beforeBase64))) return null;
 
     // A later Rename may have a new backup checkpoint. The next link must
     // match the scene, manifest and marker; its own backup cohort is regenerated.
@@ -25569,8 +25597,8 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
     const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
     const decode = buffer => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
     if (treeReceipt) {
-      inherited = await verifyArchiveCopyOrdinaryRename({
-        byPath, directories, donor, sourceProjectId, treeReceipt, receipts, manifestPath: logicalManifestPath, decode,
+      inherited = await verifyArchiveCopyTreeHistory({
+        byPath, directories, donor, sourceProjectId, treeReceipt, receipts, manifestPath: logicalManifestPath, decode, pathKey,
       });
       if (!inherited) return archivePayload;
     } else {
