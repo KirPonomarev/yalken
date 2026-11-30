@@ -8763,7 +8763,7 @@ function chooseProjectArchiveImportMode(preview, attempt, isCurrent) {
     const canCopy = preview.copyAvailable === true;
     describe(summarizeProjectArchiveImportPreview(preview));
     if (canRestore) {
-      describe('Восстановление сохраняет ID книги. При восстановлении в другом профиле повторное открытие может быть недоступно.');
+      describe('Восстановление добавляет книгу в библиотеку с прежним ID. В другом профиле открытие может быть недоступно.');
     } else if (preview.collision === true) {
       describe('В библиотеке уже есть книга с таким ID.');
     }
@@ -8802,7 +8802,7 @@ function chooseProjectArchiveImportMode(preview, attempt, isCurrent) {
       return element;
     };
     const cancel = button('Отмена', null);
-    if (canRestore) button('Восстановить', 'restore');
+    if (canRestore) button('Восстановить в библиотеку', 'restore');
     if (canCopy) button('Создать копию', 'copy');
     dialog.append(title, description, actions);
     dialog.addEventListener('keydown', event => event.stopPropagation());
@@ -8849,12 +8849,18 @@ async function handleProjectArchiveImportUiPath(focusTarget) {
     updateStatusText('Importing project archive');
     const importBridgeResult = await invokePreloadUiCommandBridge(
       COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1,
-      { confirmed: true, requestId, mode, openAfterImport: true },
+      {
+        confirmed: true,
+        requestId,
+        mode,
+        openAfterImport: mode === 'copy',
+        ...(mode === 'restore' ? { restoreToLibrary: true } : {}),
+      },
     );
     const importValue = getProjectArchiveImportBridgeValue(importBridgeResult);
     if (importValue.imported === true) {
       const importedMode = typeof importValue.mode === 'string' ? importValue.mode : mode;
-      updateStatusText(`Project archive imported: ${importedMode}`);
+      updateStatusText(importedMode === 'restore' ? 'Книга восстановлена в библиотеку' : `Project archive imported: ${importedMode}`);
       await refreshProjectLibraryModal();
       return;
     }

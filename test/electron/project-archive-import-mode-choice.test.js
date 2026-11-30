@@ -10,7 +10,7 @@ const vm = require('node:vm');
 const editor = readFileSync(join(__dirname, '../../src/renderer/editor.js'), 'utf8');
 const commandId = 'cmd.project.importFullArchiveV1';
 const cancelLabel = 'Отмена';
-const restoreLabel = 'Восстановить';
+const restoreLabel = 'Восстановить в библиотеку';
 const copyLabel = 'Создать копию';
 
 function editorSection(start, end) {
@@ -110,6 +110,7 @@ for (const [label, mode] of [[restoreLabel, 'restore'], [copyLabel, 'copy']]) {
     assert.deepEqual(d.labels, [cancelLabel, restoreLabel, copyLabel]);
     const description = d.dialog.children.find(child => child.id === d.dialog.attributes['aria-describedby']);
     assert.ok(description.children.some(child => child.textContent.includes('<Synthetic Archive>')));
+    assert.ok(description.children.some(child => /в библиотеку/.test(child.textContent)));
     assert.ok(description.children.some(child => /другом профиле/.test(child.textContent)));
     assert.ok(description.children.some(child => /новый ID/.test(child.textContent)));
     d.click(label);
@@ -117,7 +118,13 @@ for (const [label, mode] of [[restoreLabel, 'restore'], [copyLabel, 'copy']]) {
     await d.done;
     assert.deepEqual(h.calls, [
       { id: commandId, payload: { requestId: h.calls[0].payload.requestId } },
-      { id: commandId, payload: { requestId: h.calls[0].payload.requestId, confirmed: true, mode, openAfterImport: true } },
+      { id: commandId, payload: {
+        requestId: h.calls[0].payload.requestId,
+        confirmed: true,
+        mode,
+        openAfterImport: mode === 'copy',
+        ...(mode === 'restore' ? { restoreToLibrary: true } : {}),
+      } },
     ]);
     assert.equal(h.refreshes(), 1);
     assert.equal(h.document.activeElement, h.trigger);
