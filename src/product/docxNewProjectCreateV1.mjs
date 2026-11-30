@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { prepareDocxNewProjectSteps } from '../core/docx-new-project-v1.mjs';
 import { prepareMarkdownNewProjectSteps } from '../core/markdown-new-project-v1.mjs';
+import { prepareTxtNewProjectSteps } from '../core/txt-new-project-v1.mjs';
 import { sha256Hex } from '../core/browser-safe-hash.mjs';
 
 const same = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
@@ -21,12 +22,17 @@ export async function createDocxNewProject({ plan, identity, parentDirectoryPath
     assertPublication, ownership, initialDirectories }, prepareDocxNewProjectSteps, 'DOCX_NEW_PROJECT', 'DOCX fresh project publication');
 }
 
-// The two real import formats share the same owned persistence path. Neither
-// wrapper accepts a caller-supplied preparation function or publication model.
+// Each import wrapper supplies its own fixed preparation model.
 export async function createMarkdownNewProject({ source, identity, parentDirectoryPath, transactionAuthority,
   assertPublication, ownership, initialDirectories = [] }) {
   return createPreparedNewProject({ source, identity, parentDirectoryPath, transactionAuthority,
     assertPublication, ownership, initialDirectories }, prepareMarkdownNewProjectSteps, 'MARKDOWN_NEW_PROJECT', 'Markdown fresh project publication');
+}
+
+export async function createTxtNewProject({ source, identity, parentDirectoryPath, transactionAuthority,
+  assertPublication, ownership, initialDirectories = [] }) {
+  return createPreparedNewProject({ source, identity, parentDirectoryPath, transactionAuthority,
+    assertPublication, ownership, initialDirectories }, prepareTxtNewProjectSteps, 'TXT_NEW_PROJECT', 'TXT fresh project publication');
 }
 
 async function createPreparedNewProject({ plan, source, identity, parentDirectoryPath, transactionAuthority,

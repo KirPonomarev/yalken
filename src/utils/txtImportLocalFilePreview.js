@@ -516,7 +516,7 @@ async function createTxtImportLocalFilePreview(input = {}, options = {}) {
     byteLength: fileBytes.length,
     hasUtf8Bom: decoded.value.hasUtf8Bom,
   });
-  rememberTxtImportPreviewPlanAdmission(previewPlan);
+  if (options.admitScenePlan !== false) rememberTxtImportPreviewPlanAdmission(previewPlan);
 
   const sourceSummary = {
     sourceName: previewPlan.source.sourceName,

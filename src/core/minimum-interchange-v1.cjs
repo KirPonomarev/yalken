@@ -209,10 +209,13 @@ function validateMinimumInterchangeOwnership(ownership = MINIMUM_INTERCHANGE_OWN
   };
 }
 
-// V1 remains the strict compatibility contract. V2 names the one permitted
-// derived archive-output exception; it never changes canonical project writes
-// or the atomic export requirement of TXT, Markdown and DOCX.
+// V1 remains the strict compatibility contract. V2 declares the current
+// TXT destinations and the derived archive-output exception.
 const MINIMUM_INTERCHANGE_SCHEMA_VERSION_V2 = 'yalken.minimum-interchange-ownership.v2';
+const TXT_IMPORT_TARGETS = deepFreeze([
+  { target: 'current-project-scene', commandId: 'cmd.project.txt.importSafeCreate' },
+  { target: 'new-project', commandId: 'cmd.project.lifecycle.create', referenceField: 'txtImportPreviewRef' },
+]);
 const PROJECT_ARCHIVE_OUTPUT_POLICY = deepFreeze({
   schemaVersion: 'yalken.project-archive-output-profiles.v1',
   scope: 'EXTERNAL_DERIVED_ARCHIVE_FILE_ONLY',
@@ -240,6 +243,9 @@ const MINIMUM_INTERCHANGE_OWNERSHIP_V2 = deepFreeze({
   ...MINIMUM_INTERCHANGE_OWNERSHIP_V1,
   schemaVersion: MINIMUM_INTERCHANGE_SCHEMA_VERSION_V2,
   formats: MINIMUM_INTERCHANGE_OWNERSHIP_V1.formats.map(format => {
+    if (format.formatId === 'TXT') return {
+      ...format, importMutation: 'CREATE_NEW_PROJECT_OR_SCENE', importTargets: TXT_IMPORT_TARGETS,
+    };
     if (format.formatId !== 'PROJECT_ARCHIVE') return format;
     const { atomicExportRequired, ...archive } = format;
     return { ...archive, defaultAtomicExportRequired: true, outputPolicy: PROJECT_ARCHIVE_OUTPUT_POLICY };
@@ -256,6 +262,12 @@ function validateMinimumInterchangeOwnershipV2(ownership = MINIMUM_INTERCHANGE_O
   if (!ownership || ownership.schemaVersion !== MINIMUM_INTERCHANGE_SCHEMA_VERSION_V2 || !Array.isArray(ownership.formats)) {
     return invalid('E_MINIMUM_INTERCHANGE_SCHEMA_INVALID');
   }
+  const txt = ownership.formats.find(format => format?.formatId === 'TXT');
+  if (!txt || txt.importMutation !== 'CREATE_NEW_PROJECT_OR_SCENE'
+    || policyJson(txt.importTargets) !== policyJson(TXT_IMPORT_TARGETS)
+    || ownership.formats.some(format => format?.formatId !== 'TXT' && Object.hasOwn(format || {}, 'importTargets'))) {
+    return invalid('E_MINIMUM_INTERCHANGE_TXT_IMPORT_TARGETS_INVALID');
+  }
   const archive = ownership.formats.find(format => format?.formatId === 'PROJECT_ARCHIVE');
   if (!archive || Object.hasOwn(archive, 'atomicExportRequired') || archive.defaultAtomicExportRequired !== true
     || policyJson(archive.outputPolicy) !== policyJson(PROJECT_ARCHIVE_OUTPUT_POLICY)) {
@@ -265,12 +277,20 @@ function validateMinimumInterchangeOwnershipV2(ownership = MINIMUM_INTERCHANGE_O
     && (Object.hasOwn(format || {}, 'outputPolicy') || Object.hasOwn(format || {}, 'defaultAtomicExportRequired')))) {
     return invalid('E_MINIMUM_INTERCHANGE_FORMAT_POLICY_INVALID');
   }
-  // Reuse all V1 command/locality/import/atomic checks, with only the explicit
-  // archive policy represented as its strict atomic default for that validator.
   const compatible = { ...ownership, schemaVersion: MINIMUM_INTERCHANGE_SCHEMA_VERSION,
-    formats: ownership.formats.map(format => format === archive ? { ...format, atomicExportRequired: true } : format) };
+    formats: ownership.formats.map(format => {
+      if (format === txt) return { ...format, importMutation: 'CREATE_NEW_PROJECT_ONLY' };
+      return format === archive ? { ...format, atomicExportRequired: true } : format;
+    }) };
   const verdict = validateMinimumInterchangeOwnership(compatible, runtime);
-  return verdict.ok ? { ...verdict, schemaVersion: MINIMUM_INTERCHANGE_SCHEMA_VERSION_V2 } : verdict;
+  if (!verdict.ok) return verdict;
+  const create = TXT_IMPORT_TARGETS[1].commandId;
+  const bridgeIds = new Set(runtime.bridgeCommandIds instanceof Set || Array.isArray(runtime.bridgeCommandIds)
+    ? runtime.bridgeCommandIds : []);
+  if (!bridgeIds.has(create) || typeof runtime.menuCommandHandlers?.[create] !== 'function') {
+    return invalid('E_MINIMUM_INTERCHANGE_TXT_PROJECT_CREATE_BINDING_MISSING', { commandId: create });
+  }
+  return { ...verdict, schemaVersion: MINIMUM_INTERCHANGE_SCHEMA_VERSION_V2 };
 }
 
 function selectProjectArchiveOutputProfile(input = {}) {
