@@ -14860,6 +14860,7 @@ function normalizeManualMapWorkbench(result = {}) {
     projectId: typeof source.projectId === 'string' ? source.projectId : '',
     mapId: typeof source.mapId === 'string' ? source.mapId : '',
     mapRows: Array.isArray(source.mapRows) ? source.mapRows.filter(reviewSurfaceIsPlainObject) : [],
+    nodeEditRevisions: reviewSurfaceIsPlainObject(source.nodeEditRevisions) ? source.nodeEditRevisions : {},
     graph: {
       schemaVersion: typeof graph.schemaVersion === 'string' ? graph.schemaVersion : 'derived.manualMap.graph.v1',
       projectId: typeof graph.projectId === 'string' ? graph.projectId : '',
@@ -14891,6 +14892,14 @@ function normalizeManualMapWorkbench(result = {}) {
       listRowCount: Number.isInteger(summary.listRowCount) ? Math.max(0, summary.listRowCount) : 0,
       workbenchHash: typeof summary.workbenchHash === 'string' ? summary.workbenchHash : '',
     },
+  };
+}
+
+function manualMapNodeEditIntent(state, nodeId) {
+  const revisions = state.nodeEditRevisions;
+  return {
+    schemaVersion: 'manualMap.nodeEditIntent.v1',
+    expectedNodeRevision: revisions && Object.hasOwn(revisions, nodeId) ? revisions[nodeId] : '',
   };
 }
 
@@ -15418,6 +15427,18 @@ async function applyManualMapCommandDraft() {
     renderManualMapWorkbenchState();
     return;
   }
+  const nodeEditIntent = payload.nodeEditIntent;
+  if (commandId === 'manualMap.node.update' && (nodeEditIntent?.schemaVersion !== 'manualMap.nodeEditIntent.v1'
+    || typeof nodeEditIntent.expectedNodeRevision !== 'string'
+    || !/^sha256:[a-f0-9]{64}$/u.test(nodeEditIntent.expectedNodeRevision))) {
+    manualMapCommandDraft = {
+      ...draft,
+      state: 'failed',
+      result: { status: 'NOT_APPLIED', reason: 'E_MANUAL_MAP_NODE_EDIT_INTENT_INVALID', mutationDispatched: false },
+    };
+    renderManualMapWorkbenchState();
+    return;
+  }
   if ((draft.risk === 'destructive' || draft.risk === 'structural') && draft.confirmChecked !== true) {
     manualMapCommandDraft = {
       ...draft,
@@ -15654,6 +15675,7 @@ function renderManualMapToolbar(parent, state, runtime, options = {}) {
       mapId,
       nodeId: selectedNodeId,
       label: selectedNode?.label || 'Node',
+      nodeEditIntent: manualMapNodeEditIntent(state, selectedNodeId),
     },
     fields: [
       { name: 'label', label: 'Node label', type: 'text', value: selectedNode?.label || 'Node' },
@@ -18999,7 +19021,10 @@ function handleManualMapWorkbenchPointerDown(event) {
   if (!node) return;
   const position = manualMapNodePosition(node);
   manualMapDragState = {
+    projectId: currentProjectId,
+    mapId: manualMapWorkbenchState.mapId,
     nodeId,
+    nodeEditIntent: manualMapNodeEditIntent(manualMapWorkbenchState, nodeId),
     startClientX: event.clientX,
     startClientY: event.clientY,
     startX: position.x,
@@ -19020,7 +19045,8 @@ function handleManualMapWorkbenchPointerUp(event) {
   const dy = (event.clientY - drag.startClientY) / drag.zoom;
   if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
   const state = normalizeManualMapWorkbench(manualMapWorkbenchState);
-  if (!state.mapId || manualMapLayoutMode === MANUAL_MAP_LAYOUT_MODES.HIERARCHY) return;
+  if (!state.mapId || state.mapId !== drag.mapId || currentProjectId !== drag.projectId
+    || manualMapLayoutMode === MANUAL_MAP_LAYOUT_MODES.HIERARCHY) return;
   const nextPosition = {
     x: Math.round(drag.startX + dx),
     y: Math.round(drag.startY + dy),
@@ -19032,9 +19058,10 @@ function handleManualMapWorkbenchPointerUp(event) {
     targetId: drag.nodeId,
     risk: 'semantic',
     payload: {
-      mapId: state.mapId,
+      mapId: drag.mapId,
       nodeId: drag.nodeId,
       position: nextPosition,
+      nodeEditIntent: drag.nodeEditIntent,
     },
     impactPreview: `Moves selected node ${drag.nodeId} to ${nextPosition.x}, ${nextPosition.y}. ViewState remains transient; only node position is written after Apply.`,
   });
