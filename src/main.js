@@ -33620,7 +33620,11 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       publication = await lease.publish(async () => {
         await assertCurrent(); await lease.assertOwned();
         return publishDirectory({ tempRoot: path.join(parent, path.basename(tempRoot)), targetRoot: path.join(parent, path.basename(targetRoot)),
-          parentIdentity, stagingIdentity: ownership.identity, assertCurrent });
+          parentIdentity, stagingIdentity: ownership.identity, assertCurrent,
+          ...(libraryPreview ? { assertBeforeSpawn: () => {
+            if (!isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
+          } } : {}),
+        });
       });
       const publishedJournal = {
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,

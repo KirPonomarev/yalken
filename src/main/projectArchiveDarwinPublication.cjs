@@ -22,7 +22,7 @@ function defaultHelperPath({ isPackaged = process.versions.electron && process.t
 // Only trusted Main/test code constructs this port. No IPC or environment
 // payload selects a binary, command, flags or arbitrary process interface.
 function createDarwinPublisher({ helperPath = defaultHelperPath(), platform = process.platform } = {}, regularFile = false, capabilityOnly = false) {
-  return async ({ tempRoot, targetRoot, parentIdentity, stagingIdentity, assertCurrent = async () => {} }) => {
+  return async ({ tempRoot, targetRoot, parentIdentity, stagingIdentity, assertCurrent = async () => {}, assertBeforeSpawn }) => {
     if (platform !== 'darwin') throw fail('E_PROJECT_ARCHIVE_DIRECTORY_PRIMITIVE_UNAVAILABLE');
     const parent = path.dirname(targetRoot);
     if (!path.isAbsolute(helperPath) || !path.isAbsolute(parent) || !capabilityOnly && (path.dirname(tempRoot) !== parent
@@ -42,6 +42,7 @@ function createDarwinPublisher({ helperPath = defaultHelperPath(), platform = pr
       ...[parentIdentity.dev, parentIdentity.ino, stagingIdentity.dev, stagingIdentity.ino].map(String)];
     if (regularFile && !capabilityOnly) args.unshift('--regular-file');
     let output = '', diagnosticBytes = 0, processError = null;
+    assertBeforeSpawn?.();
     const exit = await new Promise(resolve => {
       let child;
       try { child = spawn(helperPath, args, { shell: false, windowsHide: true, stdio: ['ignore','pipe','pipe'],

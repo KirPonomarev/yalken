@@ -323,19 +323,22 @@ async function preserveForeignJournal(root, host) {
   }
 }
 
-async function refuseEditDuringFinalJournalRead(root, host) {
+async function refuseEditDuringPublicationRead(root, host, boundary) {
   const projectName = 'Trusted draft owner';
   const current = await host.success('cmd.project.lifecycle.create', { projectName });
   await host.save('Existing committed text.');
   const currentRoot = path.join(host.library, projectName);
   const authored = snapshot(currentRoot);
   const settings = settingsBytes(host);
-  const requestId = 'draft-edit-during-final-journal-read';
+  const requestId = 'draft-edit-before-' + boundary;
   await importPreview(host, root, requestId);
   const journalPath = path.join(host.library, '.project-lifecycle-journal.v1.json');
+  const { defaultHelperPath } = require('../../src/main/projectArchiveDarwinPublication.cjs');
+  const helperPath = defaultHelperPath();
   const { open, readFile } = fs.promises;
   let stagingSynced = false;
   let publicationJournalReads = 0;
+  let editDuringRead = false;
   const generation = host.host.editor.generation + 1;
   fs.promises.open = async (file, flags, ...args) => {
     const handle = await open(file, flags, ...args);
@@ -346,7 +349,11 @@ async function refuseEditDuringFinalJournalRead(root, host) {
     const bytes = await readFile(file, ...args);
     // The first read is in the outer publication gate, the second in the
     // native publisher's final assertCurrent before it launches rename.
-    if (stagingSynced && file === journalPath && ++publicationJournalReads === 2) {
+    const heldRead = boundary === 'helper'
+      ? file === helperPath
+      : stagingSynced && file === journalPath && ++publicationJournalReads === 2;
+    if (heldRead && !editDuringRead) {
+      editDuringRead = true;
       host.host.editor = { ...host.host.editor, content: 'Latest unsaved draft.', generation };
       const dirty = await host.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
       assert.equal(dirty.ok, true, JSON.stringify(dirty));
@@ -355,7 +362,7 @@ async function refuseEditDuringFinalJournalRead(root, host) {
   };
   try {
     const result = await host.command('cmd.project.importFullArchiveV1', restoreIntent(requestId));
-    assert.ok(publicationJournalReads >= 2, 'expected the native publication journal read');
+    assert.ok(editDuringRead, 'expected an editor change during read before ' + boundary);
     assert.equal(result.value?.error?.code, 'E_PROJECT_ARCHIVE_LIBRARY_RESTORE_PREVIEW_STALE', JSON.stringify(result));
     assert.equal(result.value?.error?.details?.publication?.namePublished, false);
     assert.deepEqual(fs.readdirSync(host.library), [projectName]);
@@ -444,7 +451,8 @@ if (process.argv[2] === '--restore-library-phase') {
     if (phase === 'original-profile') return restoreInOriginalProfile(root, await openHost(donor.profileRoot), donor);
     if (phase === 'dirty-draft') return restoreAlongsideDirtyDraft(root, await openHost(), donor);
     if (phase === 'foreign-journal') return preserveForeignJournal(root, await openHost());
-    if (phase === 'final-journal-edit') return refuseEditDuringFinalJournalRead(root, await openHost());
+    if (phase === 'final-journal-edit') return refuseEditDuringPublicationRead(root, await openHost(), 'journal');
+    if (phase === 'native-handoff-edit') return refuseEditDuringPublicationRead(root, await openHost(), 'helper');
     return restoreInFreshProfile(root, await openHost(), donor);
   }
   run().then(() => process.stdout.write('', () => process.exit(0)), error => {
@@ -463,7 +471,8 @@ if (process.argv[2] === '--restore-library-phase') {
       }
       fs.rmSync(root, { recursive: true, force: true });
     });
-    for (const phase of ['donor', 'empty-recipient', 'cold-copy', 'dirty-draft', 'foreign-journal', 'final-journal-edit', 'original-profile']) {
+    for (const phase of ['donor', 'empty-recipient', 'cold-copy', 'dirty-draft', 'foreign-journal',
+      'final-journal-edit', 'native-handoff-edit', 'original-profile']) {
       const result = spawnSync(process.execPath, [__filename, '--restore-library-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });
