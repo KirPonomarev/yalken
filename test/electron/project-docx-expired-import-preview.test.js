@@ -80,12 +80,14 @@ async function setup(t, mockCreateFailures = []) {
     moduleAt('registry.mjs'), moduleAt('runCommand.mjs'), moduleAt('commandBusGuard.mjs'), moduleAt('projectCommands.mjs'),
   ]);
   const registry = createCommandRegistry();
+  const bridgeRequests = [];
   const createRequests = [];
   let lastMainCreate;
   let lastImport;
   registerProjectCommands(registry, {
     electronAPI: {
       async invokeUiCommandBridge({ commandId, payload }) {
+        bridgeRequests.push({ commandId, action: payload.action });
         const accepting = commandId === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_CREATE && payload.action === 'create';
         if (accepting) createRequests.push(payload);
         if (accepting && mockCreateFailures.length > 0) return mockCreateFailures.shift();
@@ -100,6 +102,8 @@ async function setup(t, mockCreateFailures = []) {
   const messages = [];
   const context = vm.createContext({
     crypto: { randomUUID }, COMMAND_IDS, EXTRA_COMMAND_IDS, currentProjectId: originalProjectId,
+    editor: null, isTiptapMode: true, currentDocumentId: host.editor.documentId,
+    currentTreeContentPublicationId: '', currentMode: 'write', currentLeftTab: 'project', currentRightTab: 'inspector',
     pendingDocxImportAttempt: null, pendingDocxImportPreviewValue: null, pendingDocxImportPreviewPlan: null,
     docxImportPreviewModal: {}, docxImportPreviewMessage: {}, docxImportPreviewLoss: null,
     docxImportPreviewConfirmButtons: [button],
@@ -116,10 +120,10 @@ async function setup(t, mockCreateFailures = []) {
     },
   });
   vm.runInContext(sourceBetween('function getDocxImportPreviewPlanFromValue(', 'function normalizeDocxImportCreatedSceneIds('), context);
-  vm.runInContext(sourceBetween('function invalidateDocxImportAttempt(', 'function summarizeTxtImportPreview('), context);
+  vm.runInContext(sourceBetween('function closeDocxImportPreviewModal(', 'function summarizeTxtImportPreview('), context);
 
   return {
-    context, button, messages, createRequests, host, library, originalProjectId,
+    context, button, messages, bridgeRequests, createRequests, host, library, originalProjectId,
     expire() { clockOffset = 10 * 60 * 1000 + 1; },
     get picks() { return picks; },
     get lastMainCreate() { return lastMainCreate; },
@@ -131,6 +135,182 @@ async function setup(t, mockCreateFailures = []) {
     },
   };
 }
+
+test('DOCX ready Cancel returns the next key to the same dirty draft', async t => {
+  const fixture = await setup(t);
+  const { context, host, originalProjectId, bridgeRequests, createRequests } = fixture;
+  const { Schema } = require('@tiptap/pm/model');
+  const { EditorState, TextSelection } = require('@tiptap/pm/state');
+  const schema = new Schema({ nodes: {
+    doc: { content: 'paragraph+' }, paragraph: { content: 'text*' }, text: {},
+  } });
+  const draft = 'Черновик 🪶 на берегу.';
+  let state = EditorState.create({ doc: schema.node('doc', null, [schema.node('paragraph', null, schema.text(draft))]) });
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4, 9)));
+  const original = state;
+  const documentId = host.editor.documentId;
+  assert.match(documentId, /^tree-node-[a-f0-9]{32}$/u);
+  const subject = await host.main.resolveProjectTreeNodeIdentity(documentId, originalProjectId);
+  assert.equal(subject.nodeId, documentId);
+  const saved = fs.readFileSync(subject.nodePath);
+  const dirty = async generation => {
+    host.editor = { ...host.editor, generation, content: state.doc.textContent, plainText: state.doc.textContent };
+    const sent = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+  };
+  await dirty(1);
+
+  // Follow the Search Escape test's focus and default-input model. A hidden
+  // control relinquishes focus and only a key targeting the editor edits PM.
+  let active, appFocused = true;
+  class Element extends EventTarget {
+    constructor(tagName, parent = null) {
+      super();
+      this.tagName = tagName;
+      this.parent = parent;
+      this.isConnected = true;
+    }
+    get hidden() { return this.isHidden === true; }
+    set hidden(value) {
+      this.isHidden = value;
+      if (value) this.onHide?.();
+    }
+    getClientRects() {
+      return this.isConnected && !this.hidden && (!this.parent || this.parent.getClientRects().length) ? [{}] : [];
+    }
+    contains(node) {
+      return node === this || !!node?.parent && this.contains(node.parent);
+    }
+    focus() { if (this.getClientRects().length) active = this; }
+  }
+  const body = new Element('BODY');
+  const panel = new Element('DIV', body);
+  panel.classList = { contains: name => name === 'active' };
+  const editor = new Element('DIV', panel);
+  editor.isContentEditable = true;
+  const modal = new Element('DIV', body), otherModal = new Element('DIALOG', body);
+  const cancel = new Element('BUTTON', modal), backdrop = new Element('DIV', modal);
+  const outside = new Element('BUTTON', body);
+  modal.hidden = otherModal.hidden = true;
+  const openModals = () => [modal, otherModal].filter(node => !node.hidden);
+  const document = {
+    body, hasFocus: () => appFocused,
+    get activeElement() {
+      if (active && !active.getClientRects().length) active = body;
+      return active;
+    },
+    querySelector: () => openModals()[0] || null,
+    querySelectorAll: openModals,
+  };
+  const focusCalls = [];
+  const view = {
+    dom: editor, editable: true, get state() { return state; },
+    focus() { focusCalls.push(editor); editor.focus(); },
+  };
+  const primary = { view, get isEditable() { return view.editable; }, isDestroyed: false };
+  Object.assign(context, {
+    document, HTMLElement: Element, HTMLButtonElement: Element, editor, editorPanel: panel,
+    mainContent: { classList: { contains: name => name === 'main-content--editor' } },
+    primaryTiptapEditor: primary, currentDocumentKind: 'scene', localDirty: true, localEditGeneration: 1,
+    flowModeState: { active: false }, legacyCompositionActive: false, fullEnvironmentComposing: false,
+    isLinkDialogOpen: () => false, activeNumberingDialog: null,
+    docxImportPreviewModal: modal, docxImportPreviewCancelButtons: [backdrop, cancel],
+  });
+  vm.runInContext([
+    sourceBetween('function openSimpleModal(', 'function filterCommandPaletteEntries('),
+    sourceBetween('function focusEditorSurface(', 'function normalizeProjectId('),
+    sourceBetween('docxImportPreviewCancelButtons.forEach(', 'docxImportPreviewConfirmButtons.forEach('),
+  ].join('\n'), context);
+  editor.focus();
+  await context.openDocxImportPreviewFlow();
+  assert.equal(context.pendingDocxImportAttempt.phase, 'ready');
+  assert.equal(context.pendingDocxImportPreviewValue.newProjectPreview.ok, true);
+  assert.equal(fixture.picks, 1);
+  assert.deepEqual(bridgeRequests, [
+    { commandId: 'cmd.project.docx.previewLocalFile', action: undefined },
+    { commandId: 'cmd.project.docx.previewImportPlan', action: undefined },
+    { commandId: 'cmd.project.lifecycle.create', action: 'preview' },
+  ]);
+  const ready = Object.fromEntries([
+    'pendingDocxImportAttempt', 'pendingDocxImportPreviewValue', 'pendingDocxImportPreviewPlan',
+  ].map(name => [name, context[name]]));
+  const click = (button = cancel, detail = 0) => {
+    const event = new Event('click');
+    Object.defineProperty(event, 'detail', { value: detail });
+    button.dispatchEvent(event);
+  };
+  cancel.focus();
+  click();
+  assert.equal(modal.hidden, true);
+  assert.equal(context.pendingDocxImportAttempt, null);
+  assert.equal(state, original);
+  const focusAfterClick = document.activeElement;
+  let typing;
+  editor.addEventListener('keydown', event => {
+    state = state.apply(state.tr.insertText(event.key));
+    typing = dirty(2);
+  });
+  const keydown = new Event('keydown');
+  Object.defineProperty(keydown, 'key', { value: 'Ж' });
+  document.activeElement.dispatchEvent(keydown);
+  await typing;
+  fixture.assertNoWrites();
+  assert.deepEqual(fs.readFileSync(subject.nodePath), saved);
+  assert.equal(createRequests.length, 0);
+  assert.equal(bridgeRequests.length, 3);
+  assert.equal(host.editor.documentId, documentId);
+  t.diagnostic(JSON.stringify({
+    projectId: originalProjectId, documentId, preview: 'ready', focus: focusAfterClick.tagName,
+    editorFocusCalls: focusCalls.length, selection: [original.selection.from, original.selection.to],
+    nextKeyEdited: state !== original, savedSceneSha256: digest(saved),
+  }));
+  assert.equal(focusAfterClick, editor, 'explicit ready Cancel must restore the same editor');
+  assert.equal(state.doc.textContent, draft.slice(0, 3) + 'Ж' + draft.slice(8));
+  assert.equal(state.selection.from, 5);
+  assert.deepEqual(focusCalls, [editor]);
+
+  const cases = [
+    ['new document', () => { context.currentDocumentId = 'new-document'; }],
+    ['new publication', () => { context.currentTreeContentPublicationId = 'new-publication'; }],
+    ['remounted same document', () => { state = EditorState.create({ doc: schema.nodeFromJSON(original.doc.toJSON()) }); }],
+    ['read-only', () => { view.editable = false; }],
+    ['tab changes', () => { context.currentLeftTab = 'outline'; }],
+    ['another modal', () => { otherModal.hidden = false; }],
+    ['focus outside', () => outside.focus()],
+    ['focus moves while hiding', () => { modal.onHide = () => outside.focus(); }],
+    ['application not focused', () => { appFocused = false; }],
+    ['Flow', () => { context.flowModeState.active = true; }],
+    ['composition', () => { context.fullEnvironmentComposing = true; }],
+    ['backdrop', () => body.focus(), backdrop, 1],
+    ['body without pointer ownership', () => body.focus()],
+  ];
+  for (const [name, disturb, button, detail] of cases) {
+    Object.assign(context, ready, {
+      currentDocumentId: documentId, currentTreeContentPublicationId: '', currentLeftTab: 'project',
+      fullEnvironmentComposing: false,
+    });
+    state = original;
+    context.flowModeState.active = false;
+    appFocused = view.editable = true;
+    focusCalls.length = 0;
+    otherModal.hidden = true;
+    modal.onHide = null;
+    modal.hidden = false;
+    cancel.focus();
+    disturb();
+    click(button, detail);
+    assert.equal(modal.hidden, true, name);
+    assert.equal(context.pendingDocxImportAttempt, null, name);
+    assert.equal(focusCalls.length, 0, name);
+  }
+  Object.assign(context, ready);
+  modal.hidden = false;
+  body.focus();
+  click(cancel, 1);
+  assert.deepEqual(focusCalls, [editor], 'visible pointer Cancel owns the body-focus fallback');
+  assert.equal(bridgeRequests.length, 3);
+  fixture.assertNoWrites();
+});
 
 test('expired DOCX preview reselects the source instead of retrying the same import', async t => {
   const fixture = await setup(t);
