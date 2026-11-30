@@ -92,6 +92,7 @@ const {
 const {
   commitProjectTransaction,
   readPendingProjectTransactionBinding,
+  readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation,
   readVerifiedProjectDocxNovelCohort,
   readVerifiedNovelAnnotationLineage,
@@ -21519,12 +21520,13 @@ async function handleHistoryRestoreApplyCommand(payload = {}) {
     contentHashBefore: rebuilt.previewPlan.currentHash,
     contentHashAfter,
     preRestoreSnapshotCreated: writeResult?.snapshotCreated === true,
-    undoAvailable: Boolean(writeResult?.snapshotPath),
+    undoAvailable: Boolean(writeResult?.snapshotPath && writeResult.transactionId),
   };
   lastHistoryRestoreReceipt = {
     receipt,
     filePath: target.filePath,
     preRestoreSnapshotPath: typeof writeResult?.snapshotPath === 'string' ? writeResult.snapshotPath : '',
+    transactionId: writeResult.transactionId,
   };
   await syncHistoryRestoreEditorFromMainState(target.filePath, 'Восстановлено', writeResult.publication);
   return {
@@ -21553,7 +21555,7 @@ async function handleHistoryRestoreUndoCommand(payload = {}) {
   if (target.filePath !== applied.filePath) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_STALE_TARGET', 'HISTORY_RESTORE_UNDO_STALE_TARGET');
   }
-  if (!preRestoreSnapshotPath) {
+  if (!preRestoreSnapshotPath || !applied.transactionId) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_SNAPSHOT_MISSING', 'HISTORY_RESTORE_UNDO_SNAPSHOT_MISSING');
   }
   let undoText = '';
@@ -21652,12 +21654,24 @@ async function commitHistoryRestoreSnapshot({
   const stats = await fs.lstat(snapshotPath);
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) throw Error('HISTORY_RESTORE_SNAPSHOT_INVALID');
 
+  const authority = applied ? await getMainProjectManifestAuthority() : null;
   const beforeScenePublish = async () => {
     const currentTarget = await resolveHistoryRestoreSceneTarget({ projectId, nodeId });
     const [currentRaw, snapshotRaw] = await Promise.all([fs.readFile(filePath, 'utf8'), fs.readFile(snapshotPath, 'utf8')]);
     checkAuthoring();
     if (!currentTarget.ok || currentTarget.filePath !== filePath || currentTarget.resolvedNode.manifestRaw !== manifestRaw
       || currentRaw !== currentText || snapshotRaw !== snapshotText) throw historyRestoreRejection(staleReason);
+    if (applied) {
+      const commit = await readVerifiedProjectTransaction({
+        scenePath: filePath,
+        manifestPath: resolvedNode.manifestPath,
+        verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
+      });
+      checkAuthoring();
+      if (commit.transactionId !== applied.transactionId || commit.sceneDigest !== expectedCurrentHash) {
+        throw historyRestoreRejection(staleReason);
+      }
+    }
   };
   await beforeScenePublish();
   const receipt = await commitWriterProjectSnapshot(filePath, snapshotText, revision, bookProfile,
@@ -21665,6 +21679,7 @@ async function commitHistoryRestoreSnapshot({
       beforeScenePublish, ...(plan ? { userBookmarkPlan: plan, userBookmarkCapturedContent: currentText } : {}) });
   if (!receipt.success) throw Object.assign(Error(receipt.error || 'HISTORY_RESTORE_WRITE_FAILED'), { code: receipt.code });
   return {
+    transactionId: receipt.transactionId,
     snapshotCreated: Boolean(receipt.userBookmarkHistorySnapshot?.snapshotCreated),
     snapshotPath: receipt.userBookmarkHistorySnapshot?.snapshotPath || '',
     publication: { authoring, commandId, savedContent: snapshotText },

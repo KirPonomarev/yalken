@@ -170,6 +170,22 @@ test('Restore commits the archived scene and allows a subsequent Save that makes
   assertActiveEditor(f, newer);
 });
 
+test('Undo refuses a newer saved transaction even when the restored bytes are saved again', async t => {
+  const f = await fixture(t);
+  const receipt = await applyArchived(f);
+  const restored = JSON.parse(assertCommit(f.file, archived, 2).marker);
+  await f.save(newer);
+  assertCommit(f.file, newer, 3);
+  await f.save(archived);
+  const savedAgain = JSON.parse(assertCommit(f.file, archived, 4).marker);
+  assert.equal(savedAgain.sceneDigest, restored.sceneDigest);
+  assert.notEqual(savedAgain.transactionId, restored.transactionId);
+  const saved = f.snapshot();
+
+  assertRefused(await f.undo(receipt), 'HISTORY_RESTORE_UNDO_STALE_TARGET', f, saved);
+  assertActiveEditor(f, archived);
+});
+
 test('Undo commits the pre-restore scene and the next ordinary Save still works', async t => {
   const f = await fixture(t);
   const before = assertCommit(f.file, working, 2);
@@ -260,4 +276,15 @@ test('Restore and Undo can target an inactive scene without publishing into the 
   await f.save(newer);
   assertCommit(f.file, newer, 3);
   assert.deepEqual(fs.readFileSync(f.siblingFile), Buffer.from(siblingWorking));
+
+  const again = await f.apply(await f.preview(f.sibling, snapshotId));
+  assert.equal(again.applied, true, JSON.stringify(again));
+  await f.save('Another saved revision of the active scene.');
+  const editorAfterSave = structuredClone(f.host.editor);
+  const publicationsAfterSave = [...f.publications];
+  const undoAfterSiblingSave = await f.undo(again.receipt);
+  assert.equal(undoAfterSiblingSave.undone, true, JSON.stringify(undoAfterSiblingSave));
+  assertCommit(f.siblingFile, siblingWorking, 4);
+  assert.deepEqual(f.host.editor, editorAfterSave);
+  assert.deepEqual(f.publications, publicationsAfterSave);
 });
