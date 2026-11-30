@@ -123,15 +123,19 @@ async function coldReadback(profileRoot) {
   const witness = JSON.parse(fs.readFileSync(path.join(profileRoot, 'scene-conflict-witness.json'), 'utf8'));
   const journalPath = journalPathFor(witness.manifestPath);
   const journal = fs.readFileSync(journalPath);
+  const publishedManifest = Buffer.from(JSON.parse(journal).after.manifestBase64, 'base64');
+  assert.deepEqual(fs.readFileSync(witness.manifestPath), publishedManifest);
   await assert.rejects(recoverProjectTransaction({
     ...witness, publishManifest: () => assert.fail('divergent recovery must not publish'),
   }), { code: 'E_PROJECT_TRANSACTION_RECOVERY_DIVERGENCE', phase: 'RECOVER' });
+  assert.deepEqual(fs.readFileSync(witness.manifestPath), publishedManifest);
   const host = await openMain({ after() {}, diagnostic() {} }, profileRoot);
   const opened = requireOutcome(await command(host, 'cmd.project.lifecycle.open', { projectId: witness.projectId }), 'opened');
   assert.equal(opened.projectId, witness.projectId);
   assert.equal(opened.documentId, witness.documentId);
   assert.equal(host.editor.content, newer);
   assert.deepEqual(fs.readFileSync(witness.scenePath), Buffer.from(newer));
+  assert.deepEqual(fs.readFileSync(witness.manifestPath), publishedManifest);
   assert.deepEqual(fs.readFileSync(journalPath), journal);
 }
 
@@ -192,11 +196,51 @@ if (process.argv[2] === 'cold-readback') {
     const journal = JSON.parse(journalBytes);
     assert.deepEqual(Buffer.from(journal.before.sceneBase64, 'base64'), Buffer.from(baseline));
     assert.deepEqual(Buffer.from(journal.after.sceneBase64, 'base64'), Buffer.from(draft));
+    const publishedManifest = Buffer.from(journal.after.manifestBase64, 'base64');
+    assert.deepEqual(fs.readFileSync(book.manifestPath), publishedManifest);
     const { projectId, documentId, manifestPath, scenePath } = book;
     fs.writeFileSync(path.join(book.host.root, 'scene-conflict-witness.json'),
       JSON.stringify({ projectId, documentId, manifestPath, scenePath }));
     execFileSync(process.execPath, [__filename, 'cold-readback', book.host.root], { timeout: 10000, encoding: 'utf8' });
+    assert.deepEqual(fs.readFileSync(book.manifestPath), publishedManifest);
     assert.deepEqual(fs.readFileSync(journalPath), journalBytes);
+  });
+
+  test('unbound scene publication keeps filesystem adapter methods on their original receiver', async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'save-adapter-receiver-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const projectId = 'synthetic-save-adapter';
+    const manifestPath = path.join(root, 'project.craftsman.json');
+    const scenePath = path.join(root, 'scene.txt');
+    const manifestText = JSON.stringify({ projectId, schemaVersion: 1 });
+    fs.writeFileSync(manifestPath, manifestText);
+    fs.writeFileSync(scenePath, baseline);
+
+    const receiverCalls = [];
+    const adapter = Object.create(fsp);
+    const method = (name, implementation) => ({ value(...args) {
+      assert.equal(this, adapter, `${name} receiver`);
+      receiverCalls.push(name);
+      return implementation(...args);
+    } });
+    Object.defineProperties(adapter, {
+      open: method('open', (...args) => fsp.open(...args)),
+      readFile: method('readFile', (...args) => fsp.readFile(...args)),
+      rename: method('rename', (...args) => fsp.rename(...args)),
+      syncDirectory: method('syncDirectory', async directory => {
+        const handle = await fsp.open(directory, 'r');
+        try { await handle.sync(); } finally { await handle.close(); }
+      }),
+    });
+    const receipt = await commitProjectTransaction({
+      projectId, manifestPath, scenePath, fsAdapter: adapter,
+      manifestContent: manifestText, expectedManifestContent: manifestText,
+      sceneContent: draft, expectedSceneContent: baseline, revision: 1,
+      publishManifest: () => assert.fail('unchanged manifest must not be written'),
+    });
+    assert.equal(receipt.success, true);
+    assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(draft));
+    assert.deepEqual(new Set(receiverCalls), new Set(['open', 'readFile', 'rename', 'syncDirectory']));
   });
 
   test('a relocated scene is compared after physical rename path checks', async t => {

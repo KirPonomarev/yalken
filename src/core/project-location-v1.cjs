@@ -154,10 +154,16 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
         fsAdapter: replace ? binding.guardPhysicalReplace(replace) : location.physicalAdapter });
     }
     if (!replace) return operation(options);
-    const adapter = options.fsAdapter;
-    return operation({ ...options, fsAdapter: {
-      ...adapter, rename: (from, to, ...args) => replace(adapter, from, to, ...args),
-    } });
+    const adapter = options.fsAdapter || defaultFsAdapter;
+    const fsAdapter = {
+      open: (...args) => adapter.open(...args),
+      readFile: (...args) => adapter.readFile(...args),
+      rename: (from, to, ...args) => replace(adapter, from, to, ...args),
+    };
+    if (typeof adapter.syncDirectory === 'function') {
+      fsAdapter.syncDirectory = (...args) => adapter.syncDirectory(...args);
+    }
+    return operation({ ...options, fsAdapter });
   }
 
   function physicalRecord(record, location) {
