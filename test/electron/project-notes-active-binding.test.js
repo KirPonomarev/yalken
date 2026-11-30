@@ -122,26 +122,14 @@ test('A Notes request whose source read is held cannot finish after a real proje
   assert.deepEqual(recoveryBytes(f.activeFile),activeRecovery);
 });
 
-test('A newer Notes file appearing during staging is not overwritten', async t => {
-  const f = await fixture(t);
-  await f.ok('cmd.project.lifecycle.open',{projectId:f.prior.projectId});
-  const newer = JSON.parse(f.oldBytes);
-  newer.notes.find(note=>note.id===f.priorNote.id).body = 'Newer external bytes';
-  const newerBytes = Buffer.from(JSON.stringify(newer, null, 2) + '\n');
-  const isPrimaryTemp = file => typeof file === 'string' && path.dirname(file) === path.dirname(f.oldFile)
+function observePrimaryStaging(t, notesPath, onStage) {
+  const isPrimaryTemp = file => typeof file === 'string' && path.dirname(file) === path.dirname(notesPath)
     && path.basename(file).startsWith('notes.craftsman.json.') && file.endsWith('.tmp');
   const write = fs.promises.writeFile;
   const open = fs.promises.open;
-  let replaced = false;
-  const writeNewerAtStage = file => {
-    if (!replaced && isPrimaryTemp(file)) {
-      replaced = true;
-      fs.writeFileSync(f.oldFile,newerBytes);
-    }
-  };
   t.mock.method(fs.promises,'writeFile',async function(file,...args) {
     const result = await write.call(this,file,...args);
-    writeNewerAtStage(file);
+    if (isPrimaryTemp(file)) onStage();
     return result;
   });
   t.mock.method(fs.promises,'open',async function(file,...args) {
@@ -150,11 +138,27 @@ test('A newer Notes file appearing during staging is not overwritten', async t =
       const writeHandle = handle.writeFile.bind(handle);
       handle.writeFile = async (...args) => {
         const result = await writeHandle(...args);
-        writeNewerAtStage(file);
+        onStage();
         return result;
       };
     }
     return handle;
+  });
+  return isPrimaryTemp;
+}
+
+test('A newer Notes file appearing during staging is not overwritten', async t => {
+  const f = await fixture(t);
+  await f.ok('cmd.project.lifecycle.open',{projectId:f.prior.projectId});
+  const newer = JSON.parse(f.oldBytes);
+  newer.notes.find(note=>note.id===f.priorNote.id).body = 'Newer external bytes';
+  const newerBytes = Buffer.from(JSON.stringify(newer, null, 2) + '\n');
+  let replaced = false;
+  const isPrimaryTemp = observePrimaryStaging(t,f.oldFile,() => {
+    if (!replaced) {
+      replaced = true;
+      fs.writeFileSync(f.oldFile,newerBytes);
+    }
   });
   const update = await f.call('cmd.project.notes.update',{
     projectId:f.prior.projectId,noteId:f.priorNote.id,body:'Old pending mutation'
@@ -166,4 +170,37 @@ test('A newer Notes file appearing during staging is not overwritten', async t =
   assert.equal(update.value?.code,'E_NOTES_REVISION_STALE');
   assert.deepEqual(onDisk,newerBytes);
   assert.equal(fs.readdirSync(path.dirname(f.oldFile)).some(name=>isPrimaryTemp(path.join(path.dirname(f.oldFile),name))),false);
+});
+
+test('An edit between the two final preimage reads is not overwritten', async t => {
+  const f = await fixture(t);
+  await f.ok('cmd.project.lifecycle.open',{projectId:f.prior.projectId});
+  const manifest = path.join(path.dirname(f.oldFile),'project.craftsman.json');
+  const newer = JSON.parse(f.oldBytes);
+  newer.notes.find(note=>note.id===f.priorNote.id).body = 'Newer while manifest read is held';
+  const newerBytes = Buffer.from(JSON.stringify(newer,null,2) + '\n');
+  let staged = false;
+  let replaced = false;
+  const notesRead = Promise.withResolvers();
+  observePrimaryStaging(t,f.oldFile,() => { staged = true; });
+  const read = fs.promises.readFile;
+  t.mock.method(fs.promises,'readFile',async function(file,...args) {
+    const actual = await read.call(this,file,...args);
+    if (!staged || replaced) return actual;
+    if (file === f.oldFile) notesRead.resolve();
+    if (file === manifest) {
+      await notesRead.promise;
+      replaced = true;
+      fs.writeFileSync(f.oldFile,newerBytes);
+    }
+    return actual;
+  });
+  const update = await f.call('cmd.project.notes.update',{
+    projectId:f.prior.projectId,noteId:f.priorNote.id,body:'Earlier proposed update'
+  });
+  assert.equal(replaced,true);
+  const onDisk = fs.readFileSync(f.oldFile);
+  t.diagnostic(JSON.stringify({code:update.value?.code,newer:sha(newerBytes),onDisk:sha(onDisk)}));
+  assert.equal(update.value?.code,'E_NOTES_REVISION_STALE',JSON.stringify(update));
+  assert.deepEqual(onDisk,newerBytes);
 });

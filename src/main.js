@@ -17891,7 +17891,8 @@ async function writeNotesOrSettingsThroughAtomicGateway({
             let refusal;
             const fsAdapter = { ...fs, rename: async (from, to) => {
               try {
-                await beforeNotesPublish();
+                const assertPublish = await beforeNotesPublish();
+                assertPublish();
               } catch (error) {
                 refusal = error;
                 throw error;
@@ -18206,6 +18207,7 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
     if (!context.isCurrent()) throw Object.assign(Error('NOTES_PROJECT_STALE'), { code: 'E_NOTES_PROJECT_STALE' });
     userBookmarkCapability(commandId);
   };
+  const staleRevision = () => Object.assign(Error('NOTES_REVISION_STALE'), { code: 'E_NOTES_REVISION_STALE' });
   try {
     return await queueDiskOperation(async () => {
       guard();
@@ -18227,15 +18229,42 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
         ]);
         guard();
         if (manifestRaw !== context.manifestRaw || !latest.ok || latest.current.sourceText !== current.current.sourceText) {
-          throw Object.assign(Error('NOTES_REVISION_STALE'), { code: 'E_NOTES_REVISION_STALE' });
+          throw staleRevision();
         }
+      };
+      const beforePublish = async () => {
+        let manifestSource, notesSource;
+        try {
+          [manifestSource, notesSource] = await Promise.all([
+            readRecoverySnapshot(context.manifestPath, guard),
+            readRecoverySnapshot(current.current.notesPath, guard),
+          ]);
+        } catch {
+          guard();
+          throw staleRevision();
+        }
+        const expectedNotes = current.current.sourceExists ? Buffer.from(current.current.sourceText, 'utf8') : null;
+        if (!manifestSource.raw?.equals(Buffer.from(context.manifestRaw, 'utf8'))
+          || (expectedNotes === null ? notesSource.raw !== null : !notesSource.raw?.equals(expectedNotes))) {
+          throw staleRevision();
+        }
+        return () => {
+          guard();
+          try {
+            assertRecoverySnapshot(manifestSource);
+            assertRecoverySnapshot(notesSource);
+          } catch {
+            throw staleRevision();
+          }
+          guard();
+        };
       };
       await beforeEffects();
       const written = await writeProjectNotesDocument(context, current.current, result.document, commandId, {
         ...options,
         inDiskOperation: true,
         beforeNotesRecoveryWrite: beforeEffects,
-        beforeNotesPublish: beforeEffects,
+        beforeNotesPublish: beforePublish,
         beforeWrite: async () => {
           if (typeof options.beforeWrite === 'function') await options.beforeWrite();
           await beforeEffects();
