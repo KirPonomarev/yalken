@@ -191,7 +191,7 @@ export function buildAtlasLocalGraphFromTemporalContinuity({ temporal, limits = 
   };
 }
 
-export function deriveAtlasLocalGraph(input = {}) {
+export function deriveAtlasLocalGraph(input = {}, readMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   if (!projectId) {
@@ -227,7 +227,7 @@ export function deriveAtlasLocalGraph(input = {}) {
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!temporalResult.ok) {
         throw createDerivedError(
           temporalResult.error?.code || 'E_ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE',

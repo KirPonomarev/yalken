@@ -4,6 +4,7 @@ import { deriveIdeaProjection } from '../idea/deriveIdeaProjection.mjs';
 import { deriveMeaningProjection } from '../meaning/deriveMeaningProjection.mjs';
 import { derivePlotProjection } from '../plot/derivePlotProjection.mjs';
 import { deriveCrossProjectionImpactPreview } from '../projections/deriveCrossProjectionImpactPreview.mjs';
+import { deriveAtlasMentionIndex } from './deriveAtlasMentionIndex.mjs';
 import { deriveAtlasLocalGraph } from './deriveAtlasLocalGraph.mjs';
 import { deriveAtlasTemporalContinuity } from './deriveAtlasTemporalContinuity.mjs';
 import {
@@ -376,11 +377,22 @@ function buildGlobalCompositeGraph({ coreState, projectId, capabilitySnapshot, m
     );
   }
 
-  const temporalResult = deriveAtlasTemporalContinuity({ coreState, params: { projectId }, capabilitySnapshot });
+  let mentionIndex;
+  // Child views normalize their own snapshots. Reuse only the same project's derived input.
+  const readMentionIndex = (sourceProjectId, sourceMeta) => {
+    if (sourceProjectId !== projectId || sourceMeta.coreStateHash !== meta.coreStateHash
+      || sourceMeta.capabilityHash !== meta.capabilityHash) return undefined;
+    mentionIndex ??= deriveAtlasMentionIndex({ coreState, params: { projectId }, capabilitySnapshot });
+    return mentionIndex;
+  };
+
+  const temporalResult = deriveAtlasTemporalContinuity({ coreState, params: { projectId }, capabilitySnapshot }, readMentionIndex);
   if (!temporalResult.ok) sourceUnavailable('atlas.temporalContinuity', temporalResult);
-  const localGraphResult = deriveAtlasLocalGraph({ coreState, params: { projectId, limits: params.limits }, capabilitySnapshot });
+  const localGraphResult = deriveAtlasLocalGraph({
+    coreState, params: { projectId, limits: params.limits }, capabilitySnapshot,
+  }, readMentionIndex);
   if (!localGraphResult.ok) sourceUnavailable('atlas.localGraph', localGraphResult);
-  const plotResult = derivePlotProjection({ coreState, params: { projectId }, capabilitySnapshot });
+  const plotResult = derivePlotProjection({ coreState, params: { projectId }, capabilitySnapshot }, readMentionIndex);
   if (!plotResult.ok) sourceUnavailable('plot.projection', plotResult);
   const ideaResult = deriveIdeaProjection({ coreState, params: { projectId }, capabilitySnapshot });
   if (!ideaResult.ok) sourceUnavailable('idea.projection', ideaResult);
@@ -390,7 +402,7 @@ function buildGlobalCompositeGraph({ coreState, projectId, capabilitySnapshot, m
     coreState,
     params: { projectId, expectedCoreStateHash: meta.coreStateHash },
     capabilitySnapshot,
-  });
+  }, readMentionIndex);
   if (!crossResult.ok) sourceUnavailable('crossProjection.impactPreview', crossResult);
 
   const sourceRefs = [
