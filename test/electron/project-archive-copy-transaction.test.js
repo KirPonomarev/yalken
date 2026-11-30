@@ -416,12 +416,17 @@ async function createMoveArchive(root, h, multiple = false) {
     const foreign = JSON.stringify({ ...json(path.join(book, receipt)), projectId: 'foreign-project' });
     for (const [phase, member, replacement] of [
       ['move-missing', packet, null], ['move-foreign', receipt, foreign], ['move-pending-alias', pendingAlias, '{"pending":true}'],
+      ['move-notes-alias', 'Notes.craftsman.json', '{"retained":"notes 🧭"}'],
+      ['move-comments-alias', '.yalken/WORD-REVIEW/non-text-return-state.v1.json', '{"retained":"comments 🧭"}'],
     ]) {
       const clone = path.join(root, phase);
       fs.cpSync(book, clone, { recursive: true });
       const target = path.join(clone, member);
       if (replacement === null) fs.unlinkSync(target);
-      else fs.writeFileSync(target, replacement);
+      else {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, replacement);
+      }
       variants[phase] = { ...records, [member]: replacement === null ? null : sha(replacement) };
       fs.writeFileSync(archiveAt(root, phase), (await buildProjectArchiveBuffer(clone)).buffer);
       fs.rmSync(clone, { recursive: true, force: true });
@@ -612,7 +617,8 @@ if (process.argv[2] === '--archive-copy-phase') {
   archiveTest('Full Archive Copy preserves the whole donor roster after two changed Saves between Renames',
     ['rename-two-saves-donor', 'rename-saved-twice']);
   archiveTest('Full Archive Copy opens and saves a scene after its first verified cross-chapter Move',
-    ['move-donor', 'move', 'move-cold', 'move-restore', 'move-missing', 'move-foreign', 'move-pending-alias']);
+    ['move-donor', 'move', 'move-cold', 'move-restore', 'move-missing', 'move-foreign', 'move-pending-alias',
+      'move-notes-alias', 'move-comments-alias']);
   archiveTest('Full Archive Copy keeps the whole donor roster for a Move with multiple bindings',
     ['move-multi-donor', 'move-multi']);
   test('Archive Save bridge rejects a stock marker for an unrelated manifest change', async t => {

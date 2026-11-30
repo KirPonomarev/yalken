@@ -25192,7 +25192,7 @@ function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64)
 }
 
 async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, sourceProjectId, treeReceipt, receipts,
-  manifestPath, decode }) {
+  manifestPath, decode, pathKey }) {
   if (receipts.length !== 1 || byPath.has(locationPathFor(PROJECT_MANIFEST_FILENAME))) return null;
   const receipt = decode(treeReceipt.buffer);
   const firstMove = receipt?.kind === 'move' && receipt.treeRevision === 1;
@@ -25202,12 +25202,19 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
   const receiptKeys = Object.keys(receipt).sort();
   if (receiptKeys.join(',') !== 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision'
     || !treeReceipt.buffer.equals(Buffer.from(JSON.stringify(receipt, receiptKeys) + '\n'))) return null;
+  if (firstMove) {
+    // The verifier reads literal archive names, while Darwin can resolve aliases
+    // at these active annotation paths after staging.
+    const annotationPaths = new Set(['notes.craftsman.json', '.yalken/word-review/non-text-return-state.v1.json']);
+    const isAnnotation = name => annotationPaths.has(pathKey(name));
+    if ([...byPath.keys()].some(isAnnotation) || directories.some(entry => isAnnotation(entry.relativePath))) return null;
+  }
 
   const root = path.dirname(manifestPath);
   const packetPath = id => path.relative(root, recoveryPacketPathFor(manifestPath, id));
   const latestPath = packetPath(receipt.transactionId);
   const recoveryPrefix = path.dirname(latestPath) + '/';
-  const inRecovery = name => name.normalize('NFC').toLowerCase().startsWith(recoveryPrefix);
+  const inRecovery = name => pathKey(name).startsWith(recoveryPrefix);
   const remainingPackets = new Map([...byPath].filter(([name]) => inRecovery(name)));
   const packetEntry = remainingPackets.get(latestPath);
   if (remainingPackets.size !== receipt.treeRevision || directories.some(entry => inRecovery(entry.relativePath))) return null;
@@ -25351,7 +25358,7 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
     const decode = buffer => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
     if (treeReceipt) {
       inherited = await verifyArchiveCopyTreeHistory({
-        byPath, directories, donor, sourceProjectId, treeReceipt, receipts, manifestPath: logicalManifestPath, decode,
+        byPath, directories, donor, sourceProjectId, treeReceipt, receipts, manifestPath: logicalManifestPath, decode, pathKey,
       });
       if (!inherited) return archivePayload;
     } else {
