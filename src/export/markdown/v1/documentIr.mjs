@@ -64,13 +64,24 @@ function deriveNodeText(node) {
   return parts.join('');
 }
 
-function escapeInlineLiteral(value) {
-  let out = '';
-  for (const character of String(value ?? '')) {
-    if (INLINE_CONTROL_CHARACTERS.has(character)) out += '\\';
-    out += character;
-  }
-  return out;
+function escapeInlineLiteral(value, { hasOpeningBefore = false, hasClosingAfter = false } = {}) {
+  const lines = String(value ?? '').split('\n');
+  return lines.map((line, index) => {
+    const opening = line.indexOf('<');
+    const firstOpening = index === 0 && hasOpeningBefore ? -1 : opening < 0 ? line.length : opening;
+    const lastClosing = index === lines.length - 1 && hasClosingAfter ? line.length : line.lastIndexOf('>');
+    let out = '';
+    for (let offset = 0; offset < line.length; offset += 1) {
+      const character = line[offset];
+      if (
+        INLINE_CONTROL_CHARACTERS.has(character)
+        || (character === '<' && offset < lastClosing)
+        || (character === '>' && offset > firstOpening)
+      ) out += '\\';
+      out += character;
+    }
+    return out;
+  }).join('\n');
 }
 
 function longestBacktickRun(value) {
@@ -99,7 +110,7 @@ function escapeLinkTarget(value) {
     .replaceAll(')', '\\)');
 }
 
-function serializeTextNode(node, path, report) {
+function serializeTextNode(node, path, report, angleContext) {
   const sourceText = typeof node?.text === 'string' ? node.text : String(node?.text ?? '');
   let rawText = normalizeMarkdownInput(sourceText);
   const marks = Array.isArray(node?.marks) ? node.marks.filter(isPlainObject) : [];
@@ -142,7 +153,7 @@ function serializeTextNode(node, path, report) {
     return serializeInlineCode(rawText);
   }
 
-  let rendered = escapeInlineLiteral(rawText);
+  let rendered = escapeInlineLiteral(rawText, angleContext);
   const bold = markTypes.has('bold') || markTypes.has('strong');
   const italic = markTypes.has('italic') || markTypes.has('em');
   if (bold && italic) rendered = `***${rendered}***`;
@@ -167,9 +178,30 @@ function serializeTextNode(node, path, report) {
   return rendered;
 }
 
+function inlineAngleContexts(nodes, hardBreakMode) {
+  const contexts = nodes.map(() => ({ hasOpeningBefore: false, hasClosingAfter: false }));
+  const text = nodes.map(node => node?.type === 'text'
+    && !(Array.isArray(node.marks) && node.marks.some(mark => mark?.type === 'code'))
+    ? String(node.text ?? '') : '');
+  let hasOpening = false;
+  for (let index = 0; index < nodes.length; index += 1) {
+    if (nodes[index]?.type === 'hardBreak' && hardBreakMode === 'markdown') hasOpening = false;
+    contexts[index].hasOpeningBefore = hasOpening;
+    hasOpening ||= text[index].includes('<');
+  }
+  let hasClosing = false;
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    if (nodes[index]?.type === 'hardBreak' && hardBreakMode === 'markdown') hasClosing = false;
+    contexts[index].hasClosingAfter = hasClosing;
+    hasClosing ||= text[index].includes('>');
+  }
+  return contexts;
+}
+
 function serializeInlineContent(content, path, report, options = {}) {
   const nodes = Array.isArray(content) ? content : [];
   const hardBreakMode = options.hardBreakMode === 'space' ? 'space' : 'markdown';
+  const angleContexts = inlineAngleContexts(nodes, hardBreakMode);
   return nodes.map((node, index) => {
     const inlinePath = `${path}.inline:${index + 1}`;
     if (!node || typeof node !== 'object') {
@@ -182,7 +214,7 @@ function serializeInlineContent(content, path, report, options = {}) {
       );
       return '';
     }
-    if (node.type === 'text') return serializeTextNode(node, inlinePath, report);
+    if (node.type === 'text') return serializeTextNode(node, inlinePath, report, angleContexts[index]);
     if (node.type === 'hardBreak') {
       if (hardBreakMode === 'space') {
         appendDocumentLoss(
@@ -362,11 +394,28 @@ function findClosingToken(text, token, startIndex) {
   return -1;
 }
 
-function decodeEscapedInlineLiteral(value) {
+// Matching a pair leaves a previously accepted, isolated \< literal unchanged.
+export function pairedAngleOpeners(text) {
+  const openers = new Map();
+  const pending = [];
+  for (const match of text.matchAll(/\\([\\<>])|[>\n]/gu)) {
+    if (match[1] === '<') {
+      pending.push(match.index);
+    } else if (match[1] === '>') {
+      for (const offset of pending) openers.set(offset, match.index);
+      pending.length = 0;
+    } else if (match[1] === undefined) {
+      pending.length = 0;
+    }
+  }
+  return openers;
+}
+
+function decodeEscapedInlineLiteral(value, angleOpeners, offset = 0) {
   const text = String(value ?? '');
   let out = '';
   for (let index = 0; index < text.length; index += 1) {
-    if (text[index] === '\\' && index + 1 < text.length && '\\`*{}[]()#+-.!_>'.includes(text[index + 1])) {
+    if (text[index] === '\\' && index + 1 < text.length && ('\\`*{}[]()#+-.!_>'.includes(text[index + 1]) || angleOpeners?.has(offset + index))) {
       out += text[index + 1];
       index += 1;
       continue;
@@ -376,7 +425,7 @@ function decodeEscapedInlineLiteral(value) {
   return out;
 }
 
-function findUnescapedSequence(text, token, startIndex) {
+export function findUnescapedSequence(text, token, startIndex) {
   let searchIndex = startIndex;
   while (searchIndex < text.length) {
     const index = text.indexOf(token, searchIndex);
@@ -406,8 +455,9 @@ function appendInlineNode(nodes, node) {
   nodes.push(node);
 }
 
-function parseInlineMarkdownV1(value) {
+function parseInlineMarkdownV1(value, angleOpeners, offset = 0) {
   const text = normalizeMarkdownInput(value);
+  angleOpeners ??= pairedAngleOpeners(text);
   const nodes = [];
   let index = 0;
   let plain = '';
@@ -420,7 +470,7 @@ function parseInlineMarkdownV1(value) {
     const character = text[index];
     if (character === '\\' && index + 1 < text.length) {
       const escaped = text[index + 1];
-      if ('\\`*{}[]()#+-.!_>'.includes(escaped)) {
+      if ('\\`*{}[]()#+-.!_>'.includes(escaped) || angleOpeners.has(offset + index)) {
         plain += escaped;
         index += 2;
         continue;
@@ -440,7 +490,7 @@ function parseInlineMarkdownV1(value) {
         flushPlain();
         appendInlineNode(nodes, {
           type: 'text',
-          text: decodeEscapedInlineLiteral(text.slice(index + 3, end)),
+          text: decodeEscapedInlineLiteral(text.slice(index + 3, end), angleOpeners, offset + index + 3),
           marks: [{ type: 'bold' }, { type: 'italic' }],
         });
         index = end + 3;
@@ -454,7 +504,7 @@ function parseInlineMarkdownV1(value) {
         flushPlain();
         appendInlineNode(nodes, {
           type: 'text',
-          text: decodeEscapedInlineLiteral(text.slice(index + 2, end)),
+          text: decodeEscapedInlineLiteral(text.slice(index + 2, end), angleOpeners, offset + index + 2),
           marks: [{ type: 'bold' }],
         });
         index = end + 2;
@@ -467,7 +517,7 @@ function parseInlineMarkdownV1(value) {
         flushPlain();
         appendInlineNode(nodes, {
           type: 'text',
-          text: decodeEscapedInlineLiteral(text.slice(index + 1, end)),
+          text: decodeEscapedInlineLiteral(text.slice(index + 1, end), angleOpeners, offset + index + 1),
           marks: [{ type: 'italic' }],
         });
         index = end + 1;
@@ -498,7 +548,7 @@ function parseInlineMarkdownV1(value) {
         const href = decodeEscapedInlineLiteral(text.slice(labelEnd + 2, targetEnd));
         if (isSafeLinkTarget(href)) {
           flushPlain();
-          const labelNodes = parseInlineMarkdownV1(label);
+          const labelNodes = parseInlineMarkdownV1(label, angleOpeners, offset + index + 1);
           for (const labelNode of labelNodes) {
             if (labelNode?.type === 'text') {
               appendInlineNode(nodes, {
