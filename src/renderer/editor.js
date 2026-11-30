@@ -11405,6 +11405,7 @@ async function loadTree() {
         invalidateAtlasPublications();
         invalidateDocxImportAttempt();
         currentProjectId = nextProjectId;
+        invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
         expandedNodesByTab = new Map();
         navigatorSelectionState = createNavigatorSelectionState(currentProjectId);
@@ -18141,6 +18142,19 @@ function invalidateAtlasSelectedKnowledge() {
   if (atlasSelectedKnowledgeStatus) atlasSelectedKnowledgeStatus.textContent = 'Author statements UNKNOWN · temporal knowledge UNKNOWN. Refresh the selected scene and Subject.';
 }
 
+function invalidateAtlasSemanticDiffForProjectChange() {
+  const projection = atlasContinuityLedgerState.wseRevisionTimeObject;
+  if (!projection?.views?.semanticDiff) return;
+  atlasContinuityLedgerState.wseRevisionTimeObject = {
+    ...projection,
+    views: { ...projection.views, semanticDiff: null },
+  };
+  if (currentRightTab === 'atlas' && currentAtlasSurface === 'continuity'
+    && atlasContinuityLedgerExplicitOpen && atlasContinuityRevisionView === 'semanticDiff') {
+    renderAtlasContinuityLedgerState();
+  }
+}
+
 function isAtlasSelectedKnowledgeCurrent(projection, sourceRevision) {
   return projection && !localDirty && projection.projectId === currentProjectId
     && ['scene', 'chapter-file'].includes(currentDocumentKind) && projection.sceneId === currentDocumentId
@@ -21901,6 +21915,9 @@ function appendAtlasWseThreadsExplanation(parent, source) {
 
 function appendAtlasWseRevisionTimeObject(parent, source) {
   let presentation = normalizeWseRevisionTimeObjectPresentation(source, atlasContinuityRevisionView);
+  if (presentation.viewId === 'semanticDiff' && source?.projectId !== currentProjectId) {
+    presentation = normalizeWseRevisionTimeObjectPresentation({}, presentation.viewId);
+  }
   const authored = atlasContinuityLedgerState.authoredTimeKnowledge;
   const current = isAtlasSelectedKnowledgeCurrent(authored, atlasContinuityLedgerState.summary?.invalidationKey)
     && localEditGeneration === lastAckedGeneration && authored.wseProjectionDigest === source?.projectionDigest;
@@ -29869,6 +29886,7 @@ if (window.electronAPI) {
       if (nextProjectId !== currentProjectId) {
         invalidateDocxImportAttempt();
         currentProjectId = nextProjectId;
+        invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
         expandedNodesByTab = new Map();
         navigatorSelectionState = createNavigatorSelectionState(currentProjectId);
