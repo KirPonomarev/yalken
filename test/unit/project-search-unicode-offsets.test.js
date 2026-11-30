@@ -48,6 +48,21 @@ test('contextual lowercase width changes map back to the original combining sequ
       });
       assert.deepEqual(ranges(await search(text, 'alpha')), [[3, 8, 'alpha']]);
       assert.deepEqual(ranges(await search(text, query)), [[0, 2, text.slice(0, 2)]]);
+
+      const accented = locale === 'lt' ? 'I\u0301 alpha' : 'I\u0307\u0301 alpha';
+      const accent = accented.indexOf('\u0301');
+      assert.deepEqual(ranges(await search(accented, '\u0301')), [[accent, accent + 1, '\u0301']]);
+      if (locale === 'tr') {
+        assert.deepEqual(ranges(await search('I\u0323\u0307', 'i\u0323')), [[0, 3, 'I\u0323\u0307']]);
+        assert.deepEqual(ranges(await search('I\u0323\u0307', '\u0323')), [[1, 2, '\u0323']]);
+        assert.deepEqual(ranges(await search('I\u0307\u0307', '\u0307')), [[2, 3, '\u0307']]);
+      } else {
+        assert.deepEqual(ranges(await search('I\u0307', '\u0307')), [[0, 1, 'I'], [1, 2, '\u0307']]);
+        const prepended = '\u0600I\u0301';
+        assert.deepEqual(ranges(await search(prepended, '\u0600')), [[0, 1, '\u0600']]);
+        assert.deepEqual(ranges(await search(prepended, 'i')), [[1, 2, 'I']]);
+        assert.deepEqual(ranges(await search(prepended, '\u0301')), [[2, 3, '\u0301']]);
+      }
     });
   }
 });
