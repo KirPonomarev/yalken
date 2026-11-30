@@ -99,6 +99,88 @@ function wholeWordMatches(text, from, to) {
   return !isWordChar(text[from - 1]) && !isWordChar(text[to]);
 }
 
+function remapFoldedMatches(text, foldedLength, matches) {
+  const starts = new Uint32Array(foldedLength);
+  const ends = new Uint32Array(foldedLength);
+  let foldedOffset = 0;
+
+  function setSpan(from, to, foldedFrom, foldedTo) {
+    starts.fill(from, foldedFrom, foldedTo);
+    ends.fill(to, foldedFrom, foldedTo);
+  }
+
+  function mapCharacters(characters, from) {
+    for (const character of characters) {
+      const to = from + character.length;
+      const nextOffset = foldedOffset + character.toLocaleLowerCase().length;
+      setSpan(from, to, foldedOffset, nextOffset);
+      foldedOffset = nextOffset;
+      from = to;
+    }
+  }
+
+  function mapContextualSegment(segment, index, folded, widthChange) {
+    const dotAbove = '\u0307';
+    let sourceEnd = segment.length;
+    let targetEnd = folded.length;
+    let removedDotEnd = 0;
+
+    // Align from the end to preserve original spans when casing inserts or
+    // removes a dot above next to another dot. Other characters keep their spans.
+    for (const character of Array.from(segment).reverse()) {
+      const from = sourceEnd - character.length;
+      const lower = character.toLocaleLowerCase();
+      let targetWidth = lower.length;
+      if (!folded.endsWith(lower, targetEnd)) {
+        if (widthChange < 0 && character === dotAbove) {
+          removedDotEnd = sourceEnd;
+          widthChange += 1;
+          sourceEnd = from;
+          continue;
+        }
+        if (widthChange > 0 && folded[targetEnd - 1] === dotAbove && folded.endsWith(lower, targetEnd - 1)) {
+          targetWidth += 1;
+          widthChange -= 1;
+        }
+      }
+      // Turkish and Azerbaijani lowercase consume the dot together with I.
+      const consumesDot = removedDotEnd > 0 && character === 'I';
+      const to = consumesDot ? removedDotEnd : sourceEnd;
+      const targetFrom = targetEnd - targetWidth;
+      setSpan(index + from, index + to, foldedOffset + targetFrom, foldedOffset + targetEnd);
+      if (consumesDot) removedDotEnd = 0;
+      sourceEnd = from;
+      targetEnd = targetFrom;
+    }
+    foldedOffset += folded.length;
+  }
+
+  mapCharacters(text, 0);
+  if (foldedOffset !== foldedLength) {
+    foldedOffset = 0;
+    for (const { segment, index } of new Intl.Segmenter().segment(text)) {
+      const start = foldedOffset;
+      const folded = segment.toLocaleLowerCase();
+      mapCharacters(segment, index);
+      const widthChange = start + folded.length - foldedOffset;
+      if (widthChange !== 0) {
+        foldedOffset = start;
+        mapContextualSegment(segment, index, folded, widthChange);
+      }
+    }
+  }
+
+  return matches.map(({ from, to }) => {
+    let sourceFrom = starts[from];
+    let sourceTo = ends[from];
+    for (let offset = from + 1; offset < to; offset += 1) {
+      sourceFrom = Math.min(sourceFrom, starts[offset]);
+      sourceTo = Math.max(sourceTo, ends[offset]);
+    }
+    return { from: sourceFrom, to: sourceTo };
+  });
+}
+
 function findMatches(text, query, options) {
   if (!query) return [];
   const haystack = options.caseSensitive ? text : text.toLocaleLowerCase();
@@ -115,7 +197,10 @@ function findMatches(text, query, options) {
     cursor = Math.max(to, index + 1);
     if (matches.length >= PROJECT_SEARCH_MAX_RESULTS) break;
   }
-  return matches;
+  // Match against the whole folded string to retain contextual casing.
+  return matches.length && haystack.length !== text.length
+    ? remapFoldedMatches(text, haystack.length, matches)
+    : matches;
 }
 
 function collapseWhitespace(text) {
