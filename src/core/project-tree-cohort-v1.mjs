@@ -1012,8 +1012,9 @@ function hasExactTrashFields(value, fields) {
 }
 
 function planSceneTrash(input) {
+  const continuedMarkerFormat = input?.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V2';
   need(hasExactTrashFields(input, 'beforeManifestText,expectedTreeRevision,inventory,manifestPath,now,operationId,projectId,schemaVersion,source')
-    && input.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V1'
+    && (input.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V1' || continuedMarkerFormat)
     && typeof input.projectId === 'string' && input.projectId.length > 0 && input.projectId.length <= 128
     && typeof input.operationId === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.operationId)
     && typeof input.manifestPath === 'string' && path.isAbsolute(input.manifestPath)
@@ -1049,12 +1050,17 @@ function planSceneTrash(input) {
   need(scene?.role === 'scene' && marker?.role === 'sceneCommit', 'E_TREE_TRASH_SOURCE');
   const physicalScene = path.join(path.dirname(input.manifestPath), relative);
   const record = JSON.parse(text(marker.contentBase64));
+  const currentManifestDigest = sha(input.beforeManifestText);
+  // V2 retains the old marker as data. It does not prove a live manifest continuation or admit a write.
   need(hasExactTrashFields(record, 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId')
     && record.schemaVersion === 'yalken.project-transaction.commit.v1'
     && record.manifestPath === input.manifestPath && record.scenePath === physicalScene
     && typeof record.transactionId === 'string' && /^[a-f0-9]{64}$/u.test(record.transactionId)
     && record.sceneDigest === sha(text(scene.contentBase64))
-    && record.manifestDigest === sha(input.beforeManifestText)
+    && (continuedMarkerFormat
+      ? typeof record.manifestDigest === 'string' && /^[a-f0-9]{64}$/u.test(record.manifestDigest)
+        && record.manifestDigest !== currentManifestDigest
+      : record.manifestDigest === currentManifestDigest)
     && Number.isSafeInteger(record.revision) && record.revision >= 0, 'E_TREE_TRASH_MARKER');
   const backupDirectory = `backups/${sha(physicalScene)}`;
   const metadataPath = backupDirectory + '/meta.json';
