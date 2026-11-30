@@ -32932,7 +32932,7 @@ async function collectFullManuscriptDocxReviewExportCandidates(folderPath, bindi
 let pendingSelectedScenesTxtExport = null;
 let selectedScenesTxtExportQueryGeneration = 0;
 
-async function buildSelectedScenesTxtExportScope({ allScenes = false } = {}) {
+async function buildSelectedScenesTxtExportScope() {
   const projectName = currentProjectName;
   if (typeof projectName !== 'string' || !projectName.trim()) throw Error('TXT_PROJECT_REQUIRED');
   const projectRoot = getProjectRootPath(projectName), manifestPath = getProjectManifestPath(projectName);
@@ -32983,20 +32983,17 @@ async function buildSelectedScenesTxtExportScope({ allScenes = false } = {}) {
       const { treeRevision, receipt } = await readVerifiedProjectTreeMutation({ manifestPath, projectId: manifest.projectId });
       return JSON.stringify([treeRevision, receipt?.transactionId, receipt?.packetDigest]);
     };
-    const treeStamp = allScenes ? await readTreeStamp() : null;
-    let canonicalScenes;
-    if (allScenes) {
-      const identity = await loadProjectTreeIdentityModule();
-      const registry = identity.normalizeProjectTreeIdentity(manifest.treeIdentity);
-      if (!registry.ok) throw Error(registry.error.code);
-      canonicalScenes = {
-        byBinding: new Map(Object.entries(registry.value.nodes).map(([nodeId, record]) => [record.bindingKey, { ...record, nodeId }])),
-        reserved: identity.readProjectTreeTrashReservations(registry.value),
-        reservationKey: identity.projectTreeTrashReservationKey,
-        boundPaths: new Set(Object.values(registry.value.nodes).filter(record => record.bindingKey.startsWith('file:'))
-          .map(record => identity.projectTreeTrashReservationKey(record.bindingKey.slice('file:'.length)))),
-      };
-    }
+    const treeStamp = await readTreeStamp();
+    const identity = await loadProjectTreeIdentityModule();
+    const registry = identity.normalizeProjectTreeIdentity(manifest.treeIdentity);
+    if (!registry.ok) throw Error(registry.error.code);
+    const canonicalScenes = {
+      byBinding: new Map(Object.entries(registry.value.nodes).map(([nodeId, record]) => [record.bindingKey, { ...record, nodeId }])),
+      reserved: identity.readProjectTreeTrashReservations(registry.value),
+      reservationKey: identity.projectTreeTrashReservationKey,
+      boundPaths: new Set(Object.values(registry.value.nodes).filter(record => record.bindingKey.startsWith('file:'))
+        .map(record => identity.projectTreeTrashReservationKey(record.bindingKey.slice('file:'.length)))),
+    };
     const scope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true, canonicalScenes);
     const roster = candidates => JSON.stringify(candidates.map(candidate => [candidate.sceneId, candidate.nodeId, candidate.path]));
     const capturedRoster = roster(scope.sceneCandidates);
@@ -33010,7 +33007,7 @@ async function buildSelectedScenesTxtExportScope({ allScenes = false } = {}) {
         if (!sameVersion(current.identity, source.identity) || current.physicalPath !== source.physicalPath
           || !current.bytes.equals(source.bytes)) throw stale();
       }
-      if (allScenes && await readTreeStamp() !== treeStamp) throw stale();
+      if (await readTreeStamp() !== treeStamp) throw stale();
       const currentScope = await buildSelectedScenesTxtExportScopeForProject(projectName, manifestRecord, true, canonicalScenes);
       if (roster(currentScope.sceneCandidates) !== capturedRoster) throw stale();
       assertContext(commandId);
@@ -33101,8 +33098,7 @@ async function publishScenesTxtExport(outPath, content, scope, commandId, valida
   return authority.withProjectLease(scope.projectId, async lease => {
     await scope.assertCapture(commandId);
     await lease.assertOwned();
-    const ownedStaging = commandId === EXPORT_ALL_SCENES_TXT_COMMAND_ID;
-    await writeBufferAtomic(outPath, Buffer.from(content, 'utf8'), { ownedStaging,
+    await writeBufferAtomic(outPath, Buffer.from(content, 'utf8'), { ownedStaging: true,
       assertCurrent: stage => {
         scope.assertContext(commandId);
         scope.assertTargetCurrent(outPath, stage);
@@ -33149,12 +33145,13 @@ async function buildSelectedScenesTxtExportScopeForProject(projectName, manifest
     );
   }
 
-  const currentDocumentContext = typeof currentFilePath === 'string' && currentFilePath.trim()
-    ? getDocumentContextFromPath(currentFilePath)
-    : null;
-  const defaultSceneId = currentDocumentContext && currentDocumentContext.kind === 'scene'
-    ? getProjectRelativeFilePath(currentFilePath, manifestPath)
-    : '';
+  let defaultSceneId = '';
+  if (canonicalScenes) {
+    defaultSceneId = sceneCandidates.find(candidate => candidate.path === currentFilePath)?.sceneId || '';
+  } else if (typeof currentFilePath === 'string' && currentFilePath.trim()
+    && getDocumentContextFromPath(currentFilePath)?.kind === 'scene') {
+    defaultSceneId = getProjectRelativeFilePath(currentFilePath, manifestPath);
+  }
 
   return {
     projectId: manifest && typeof manifest.projectId === 'string' ? manifest.projectId : '',
@@ -34342,7 +34339,7 @@ async function handleExportAllScenesTxt(payloadRaw = {}) {
 
   let scope;
   try {
-    scope = await buildSelectedScenesTxtExportScope({ allScenes: true });
+    scope = await buildSelectedScenesTxtExportScope();
     scope.assertContext(EXPORT_ALL_SCENES_TXT_COMMAND_ID);
   } catch (error) {
     return makeTypedAllScenesTxtExportError(
