@@ -22417,6 +22417,11 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       if (!savedSnapshot.raw?.equals(scene.raw)) throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_FAILED');
     }
 
+    const assertSnapshotCurrent = () => {
+      try { assertRecoverySnapshot(savedSnapshot); }
+      catch { throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_STALE'); }
+    };
+
     let publishedJournal = false, publishedScene = false, publishedNotes = false, retiredJournal = false;
     let ownedJournal, ownedMarker, renameRefusal;
     const readStaged = file => {
@@ -22432,6 +22437,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     const assertForward = () => {
       assertCurrent();
       assertPublished(journalPath, ownedJournal);
+      assertSnapshotCurrent();
       assertAbsentIntent(markdownIntent);
       assertComments();
       if (publishedScene) {
@@ -22453,7 +22459,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           if (to === journalPath) {
             ownedJournal = readStaged(from);
             assertBeforeJournal();
-            assertRecoverySnapshot(savedSnapshot);
+            assertSnapshotCurrent();
           } else {
             if (to === marker.filePath) ownedMarker = readStaged(from);
             assertForward();
@@ -22498,7 +22504,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         try {
           await lease.assertOwned();
           assertCurrent();
-          assertRecoverySnapshot(savedSnapshot);
+          assertSnapshotCurrent();
           if (retained.every(file => file === snapshotPath || recoveryPhysicalIdentity(file).key === historyPins.get(file))) {
             for (const file of expired) {
               if (recoveryPhysicalIdentity(file).key === historyPins.get(file)) fsSync.unlinkSync(file);
@@ -22509,7 +22515,8 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           logDevError('replace single safe: history retention', error);
         }
       }
-      return { snapshotCreated: true, snapshotPath, transactionId: result.transactionId };
+      assertSnapshotCurrent();
+      return { snapshotCreated: true, snapshotPath, transactionId: result.transactionId, assertSnapshotCurrent };
     } catch (error) {
       const failure = error.code === 'E_SAVE_ATOMIC_PUBLISH' && renameRefusal ? renameRefusal : error;
       if (publishedJournal) {
@@ -22598,6 +22605,9 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     );
   }
 
+  const uncertainSnapshot = causeCode => makeReplaceSingleSafeError(
+    'E_REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN', 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN', { causeCode },
+  );
   const contentHashAfter = computeHash(nextText);
   if (resolvedNode.nodePath === currentFilePath && editorOwnerIsCurrent()) {
     try {
@@ -22609,6 +22619,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         metaEnabled: false,
       }, resolvedNode.nodePath);
       const currentContent = await fs.readFile(resolvedNode.nodePath, 'utf8');
+      writeResult.assertSnapshotCurrent?.();
       if (editorOwnerIsCurrent() && resolvedNode.nodePath === currentFilePath
         && editorPayload.projectId === resolvedNode.projectId && currentContent === nextText) {
         lastAutosaveHash = contentHashAfter;
@@ -22617,9 +22628,13 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         setDirtyState(false);
       }
     } catch (error) {
+      if (error.code === 'E_REPLACE_SINGLE_SAFE_SNAPSHOT_STALE') return uncertainSnapshot(error.code);
       logDevError('replace single safe: editor publication', error);
     }
   }
+
+  try { writeResult.assertSnapshotCurrent?.(); }
+  catch (error) { return uncertainSnapshot(error.code); }
 
   return {
     ok: true,

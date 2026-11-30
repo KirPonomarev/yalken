@@ -399,6 +399,7 @@ async function annotatedFixture(t) {
         return wire;
       },
       updateStatusText: status => feedback.push(status),
+      refreshProjectSearchResults: term => query('query.projectSearch', { projectId, query: term }), leftSearchInput: { value: term },
     });
     require('node:vm').runInContext(editorSource.slice(start, end), context);
     await context.replaceProjectSearchResult(result.id);
@@ -791,3 +792,69 @@ test('legacy Single Replace preserves a late valid WP201 journal for the footnot
   assert.equal(await markdown.readTransactionIntent(f.siblingPath), null);
   assertNoPublication(f.sends);
 });
+
+for (const phase of ['final Notes', 'journal retirement', 'editor publication']) {
+  test(`Single Replace never claims a replaced History snapshot at ${phase}`, async t => {
+    const f = await annotatedFixture(t);
+    const before = f.snapshot();
+    const markdown = await import('../../src/io/markdown/index.mjs');
+    const fsp = require('node:fs/promises'), { open, unlink, readFile } = fsp;
+    const newer = 'Independent replacement of that History item.';
+    let removed = false, replaced;
+    const replaceBackup = async () => {
+      [replaced] = await markdown.listRecoverySnapshots(f.scenePath);
+      assert.equal(fs.readFileSync(replaced, 'utf8'), annotatedText);
+      fs.renameSync(replaced, `${replaced}.retained`);
+      fs.writeFileSync(replaced, newer, { flag: 'wx' });
+    };
+    fsp.unlink = async target => {
+      await unlink(target);
+      if (target === f.journalPath) removed = true;
+    };
+    fsp.open = async (file, flags, ...args) => {
+      const handle = await open(file, flags, ...args);
+      const notesTemp = phase === 'final Notes' && flags === 'wx' && typeof file === 'string' && file.startsWith(`${f.notesPath}.p2-`);
+      const journalParent = phase === 'journal retirement' && removed && flags === 'r' && file === path.dirname(f.journalPath);
+      if (!replaced && (notesTemp || journalParent)) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          await replaceBackup();
+        };
+      }
+      return handle;
+    };
+    fsp.readFile = async (file, ...args) => {
+      const bytes = await readFile(file, ...args);
+      if (!replaced && phase === 'editor publication' && removed && file === f.scenePath) await replaceBackup();
+      return bytes;
+    };
+    let result;
+    try { result = await f.replace(undefined, undefined, true); }
+    finally {
+      fsp.open = open;
+      fsp.unlink = unlink;
+      fsp.readFile = readFile;
+    }
+    assert.ok(replaced, JSON.stringify(result));
+    assert.equal(fs.readFileSync(replaced, 'utf8'), newer);
+    assert.equal(fs.readFileSync(`${replaced}.retained`, 'utf8'), annotatedText);
+    assertRefused(result, phase === 'final Notes'
+      ? 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED' : 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN');
+    assert.equal(result.details.causeCode, 'E_REPLACE_SINGLE_SAFE_SNAPSHOT_STALE');
+    const after = f.snapshot();
+    assert.equal(after.scenePath, annotatedReplacement);
+    assert.equal(after.manifestPath, before.manifestPath);
+    assert.equal(after.siblingPath, before.siblingPath);
+    if (phase === 'final Notes') {
+      assert.equal(after.notesPath, before.notesPath);
+      assert.equal(after.markerPath, before.markerPath);
+      assert.equal(JSON.parse(after.journalPath).noteState.beforeText, before.notesPath);
+    } else {
+      assert.equal(after.journalPath, null);
+      assert.equal(f.readNote().manuscript.reference.sourceTextSha256, digest(annotatedReplacement));
+      assert.equal(JSON.parse(after.markerPath).sceneDigest, digest(annotatedReplacement));
+    }
+    assertNoPublication(f.sends);
+  });
+}
