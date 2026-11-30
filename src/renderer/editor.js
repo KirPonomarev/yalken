@@ -13833,9 +13833,22 @@ async function replaceProjectSearchResult(resultId) {
     return;
   }
   const reason = value?.reason || bridgeResult?.reason || 'REPLACE_SINGLE_SAFE_FAILED';
-  updateStatusText(reason === 'REPLACE_SINGLE_SAFE_AMBIGUOUS_MATCH'
-    ? 'Замена заблокирована: найдено несколько таких фрагментов'
-    : 'Замена заблокирована: результат устарел или небезопасен');
+  switch (reason) {
+    case 'NOTE_REFERENCE_EDIT_CONFLICT':
+      updateStatusText('Замена затрагивает фрагмент, к которому привязана сноска.');
+      break;
+    case 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED':
+      updateStatusText('Замена прервана. Попробуйте открыть сцену снова, чтобы проверить её состояние.');
+      break;
+    case 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN':
+      updateStatusText('Результат замены нужно проверить. Попробуйте открыть сцену снова.');
+      break;
+    case 'REPLACE_SINGLE_SAFE_AMBIGUOUS_MATCH':
+      updateStatusText('Замена заблокирована: найдено несколько таких фрагментов');
+      break;
+    default:
+      updateStatusText('Замена заблокирована: результат устарел или небезопасен');
+  }
 }
 
 function getReplaceableProjectSearchResults() {

@@ -1166,6 +1166,7 @@ async function commitProjectTransaction({
   revalidate,
   afterTreeFilesPublish,
   assertRetryCurrent,
+  freshNoteRebase = false,
   fsAdapter = fsp,
   [OWNED_LOCATION_ADMISSION]: locationAdmission,
 }) {
@@ -1214,6 +1215,11 @@ async function commitProjectTransaction({
     before: { scene: expectedSceneContent, manifest: expectedManifestContent },
     after: { scene: sceneContent, manifest: manifestContent },
   });
+  if (freshNoteRebase && (noteState?.mode !== NOTE_REBASE_MODE || commentState || resources.length
+    || mediaUpdate || expectedSceneContent === null || expectedManifestContent !== manifestContent
+    || typeof assertRetryCurrent !== 'function')) {
+    throw new ProjectTransactionError('E_PROJECT_TRANSACTION_NOTE_STATE', TRANSACTION_PHASES.ADMIT);
+  }
   if (mediaUpdate) validateMediaUpdateResources(resources, { scenePath, manifestPath, before: expectedSceneContent, after: sceneContent, noteState });
   if (noteState && resources.some(entry => entry.path === noteStatePath(manifestPath))) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_NOTE_STATE', TRANSACTION_PHASES.ADMIT);
@@ -1340,6 +1346,11 @@ async function commitProjectTransaction({
     fsAdapter,
   });
   if (priorCommitState.status === 'CORRUPT') {
+    // Single Replace has not published a journal yet. Leave diagnostics and
+    // recovery to the normal recovery entry, without creating a replacement packet.
+    if (freshNoteRebase) {
+      throw new ProjectTransactionError('E_PROJECT_COMMIT_CORRUPT', TRANSACTION_PHASES.ADMIT, priorCommitState.reason);
+    }
     await failCorruptCommit({
       manifestPath,
       journal: { ...journal, before, after, resources, commentState, noteState },

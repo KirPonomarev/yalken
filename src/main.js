@@ -22165,13 +22165,19 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
   const sessionId = commentAuthoringSessionId;
   const generation = lastSignaledEditGeneration;
   const editorOwnerIsCurrent = () => mainWindow === ownerWindow
+    && !ownerWindow?.isDestroyed() && !projectArchiveOpenCapture && !isWindowClosing && !isQuitting
     && captureDocxImportPreviewContext() === projectContext && currentLifecycleSubjectId() === subjectId
     && commentAuthoringSessionId === sessionId && lastSignaledEditGeneration === generation
     && !isDirty && !autoSaveInProgress;
 
   let resolvedNode;
   try {
-    resolvedNode = await resolveProjectTreeNodeIdentity(normalized.value.nodeId, normalized.value.projectId);
+    const manifestPath = getProjectManifestPath();
+    const { raw, manifest, sourceSchemaVersion } = await readProjectManifestRawAtPath(manifestPath);
+    if (sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) throw recoveryFailure('E_REPLACE_SINGLE_SAFE_PROJECT_READ_ONLY');
+    resolvedNode = await resolveProjectTreeNodeIdentity(normalized.value.nodeId, normalized.value.projectId, {
+      manifestPath, manifest, manifestRaw: raw,
+    });
   } catch (error) {
     return makeReplaceSingleSafeError(
       error && typeof error.code === 'string' ? error.code : 'E_REPLACE_SINGLE_SAFE_SOURCE_UNRESOLVED',
@@ -22283,17 +22289,17 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
   function requireEditorOwner() {
     const reason = isDirty || autoSaveInProgress ? 'REPLACE_SINGLE_SAFE_DIRTY_EDITOR_BLOCKED'
       : !editorOwnerIsCurrent() ? 'REPLACE_SINGLE_SAFE_STALE_EDITOR' : '';
-    if (reason) throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+    if (reason) throw replacementError(reason);
+    const record = getProductCommandRecord(REPLACE_SINGLE_SAFE_COMMAND_ID);
+    if (!evaluateWriterLocalCommandAccess({ profile: getWriterLocalRuntimeProfile(), commandId: REPLACE_SINGLE_SAFE_COMMAND_ID,
+      productCommandRecord: record }).allowed
+      || !decideCommandEntitlement(REPLACE_SINGLE_SAFE_COMMAND_ID, getProductEntitlementTier()).available) {
+      throw replacementError('REPLACE_SINGLE_SAFE_CAPABILITY_DENIED');
+    }
   }
 
-  async function requireCurrentTarget() {
-    requireEditorOwner();
-    const target = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, resolvedNode.projectId);
-    requireEditorOwner();
-    if (target.nodePath !== resolvedNode.nodePath || target.kind !== resolvedNode.kind) {
-      const reason = 'REPLACE_SINGLE_SAFE_STALE_TARGET';
-      throw Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
-    }
+  function replacementError(reason, code = `E_${reason}`) {
+    return Object.assign(new Error(reason), { code, reason });
   }
 
   function staleSource() {
@@ -22301,64 +22307,304 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     return Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
   }
 
+  const { projectId, projectRoot, manifestPath, manifestRaw, nodePath } = resolvedNode;
+  const notesPath = path.join(projectRoot, 'notes.craftsman.json');
+  const journalPath = journalPathFor(manifestPath);
+  const pendingError = () => replacementError('REPLACE_SINGLE_SAFE_RECOVERY_PENDING');
+
+  function captureAbsentIntent(filePath) {
+    let physical;
+    try { physical = recoveryPhysicalIdentity(filePath); } catch { throw pendingError(); }
+    if (physical.exists) throw pendingError();
+    return { filePath, identity: physical.key, raw: null };
+  }
+
+  function assertAbsentIntent(intent) {
+    try { assertRecoverySnapshot(intent); } catch { throw pendingError(); }
+  }
+
+  async function commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal }) {
+    const markdownIntent = captureAbsentIntent(markdownIo.buildTransactionIntentPath(nodePath));
+    const marker = await readRecoverySnapshot(commitPathFor(nodePath), assertCurrent);
+    const comments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState({ projectRoot, projectId });
+    const commentPath = path.join(projectRoot, '.yalken', 'word-review', 'non-text-return-state.v1.json');
+    const comment = comments.text === null ? null : await readRecoverySnapshot(commentPath, assertCurrent);
+    if (comment && recoveryText(comment.raw) !== comments.text) throw replacementError('REPLACE_SINGLE_SAFE_COMMENTS_STALE');
+    const commentPlan = planCommentAnchorSave({
+      beforeText: comments.text, projectId, sceneId: getProjectRelativeFilePath(nodePath, manifestPath),
+      beforeContent: sourceText, afterContent: nextText,
+    });
+    if (commentPlan && commentPlan.beforeText !== commentPlan.afterText) {
+      throw replacementError('REPLACE_SINGLE_SAFE_COMMENT_REBASE_REQUIRED');
+    }
+    const assertComments = () => {
+      if (comment) assertRecoverySnapshot(comment);
+      else if (fsSync.lstatSync(commentPath, { throwIfNoEntry: false })) {
+        throw replacementError('REPLACE_SINGLE_SAFE_COMMENTS_STALE');
+      }
+    };
+    const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId });
+    const assertBeforeJournal = () => {
+      assertCurrent();
+      assertNotes();
+      assertComments();
+      assertRecoverySnapshot(scene);
+      assertRecoverySnapshot(marker);
+      assertAbsentIntent(journal);
+      assertAbsentIntent(markdownIntent);
+    };
+    await lease.assertOwned();
+    assertBeforeJournal();
+    const snapshots = await markdownIo.listRecoverySnapshots(nodePath);
+    const historyLimit = 20;
+    const historyPins = new Map();
+    if (snapshots.length >= historyLimit) {
+      for (const file of snapshots) {
+        try {
+          const physical = recoveryPhysicalIdentity(file);
+          if (physical.exists) historyPins.set(file, physical.key);
+        } catch { /* An unverified history entry is never deleted. */ }
+      }
+    }
+    let snapshotPath = snapshots[0];
+    let savedSnapshot = null;
+    if (snapshotPath) {
+      const stat = await fs.lstat(snapshotPath);
+      if (stat.isFile() && stat.nlink === 1 && stat.size === scene.raw.length) {
+        const previous = await readRecoverySnapshot(snapshotPath, assertBeforeJournal);
+        if (previous.raw?.equals(scene.raw)) {
+          await syncRecoverySnapshot(previous, assertBeforeJournal);
+          savedSnapshot = previous;
+        }
+      }
+    }
+    if (!savedSnapshot) {
+      const stamp = Math.max(Number(options.now ? options.now() : Date.now()),
+        snapshotPath ? Number(snapshotPath.slice(-13)) + 1 : 0);
+      if (!Number.isSafeInteger(stamp) || stamp < 0 || stamp > 9999999999999) {
+        throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_FAILED');
+      }
+      snapshotPath = path.join(path.dirname(nodePath), `.${path.basename(nodePath)}.bak.${String(stamp).padStart(13, '0')}`);
+
+      // Preserve the exact preimage without replacing an occupied snapshot or
+      // pruning existing history before the replacement has committed.
+      let snapshotRefusal;
+      try {
+        await durableSaveTransaction({
+          filePath: snapshotPath, content: scene.raw, revision: generation,
+          fsAdapter: { ...fs, async rename(from, to) {
+            try {
+              await lease.assertOwned();
+              assertBeforeJournal();
+              if (!recoveryPhysicalIdentity(from).exists || !fsSync.readFileSync(from).equals(scene.raw)) {
+                throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_FAILED');
+              }
+            } catch (error) {
+              snapshotRefusal = error;
+              throw error;
+            }
+            await fs.link(from, to);
+            await fs.unlink(from);
+          } },
+        });
+      } catch (error) {
+        throw snapshotRefusal || replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_FAILED');
+      }
+      savedSnapshot = await readRecoverySnapshot(snapshotPath, assertBeforeJournal);
+      if (!savedSnapshot.raw?.equals(scene.raw)) throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_FAILED');
+    }
+
+    const assertSnapshotCurrent = () => {
+      try { assertRecoverySnapshot(savedSnapshot); }
+      catch { throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_STALE'); }
+    };
+
+    let publishedJournal = false, publishedScene = false, publishedNotes = false, retiredJournal = false;
+    let ownedJournal, ownedMarker, renameRefusal;
+    const readStaged = file => {
+      const stat = fsSync.lstatSync(file, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) throw pendingError();
+      return { dev: stat.dev, ino: stat.ino, raw: fsSync.readFileSync(file) };
+    };
+    const assertPublished = (file, staged) => {
+      const stat = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!staged || !stat?.isFile() || stat.nlink !== 1n || stat.dev !== staged.dev || stat.ino !== staged.ino
+        || !fsSync.readFileSync(file).equals(staged.raw)) throw pendingError();
+    };
+    const assertForward = () => {
+      assertCurrent();
+      assertPublished(journalPath, ownedJournal);
+      assertSnapshotCurrent();
+      assertAbsentIntent(markdownIntent);
+      assertComments();
+      if (publishedScene) {
+        if (!recoveryPhysicalIdentity(nodePath).exists || fsSync.readFileSync(nodePath, 'utf8') !== nextText) {
+          throw staleSource();
+        }
+      } else assertRecoverySnapshot(scene);
+      if (publishedNotes) {
+        if (!recoveryPhysicalIdentity(notesPath).exists || fsSync.readFileSync(notesPath, 'utf8') !== noteState.afterText) {
+          throw replacementError('REPLACE_SINGLE_SAFE_NOTES_STALE');
+        }
+      } else assertNotes();
+    };
+    const fsAdapter = {
+      ...fs,
+      async rename(from, to, ...args) {
+        try {
+          await lease.assertOwned();
+          if (to === journalPath) {
+            ownedJournal = readStaged(from);
+            assertBeforeJournal();
+            assertSnapshotCurrent();
+          } else {
+            if (to === marker.filePath) ownedMarker = readStaged(from);
+            assertForward();
+            assertRecoverySnapshot(marker);
+          }
+        } catch (error) {
+          renameRefusal = error;
+          throw error;
+        }
+        await fs.rename(from, to, ...args);
+        if (to === journalPath) publishedJournal = true;
+        if (to === nodePath) publishedScene = true;
+        if (to === notesPath) publishedNotes = true;
+      },
+      async unlink(target) {
+        if (target !== journalPath) return fs.unlink(target);
+        await lease.assertOwned();
+        assertForward();
+        assertPublished(marker.filePath, ownedMarker);
+        await fs.unlink(target);
+        retiredJournal = true;
+      },
+    };
+
+    try {
+      const result = await commitProjectTransaction({
+        scenePath: nodePath, sceneContent: nextText, expectedSceneContent: sourceText,
+        manifestPath, manifestContent: manifestRaw, expectedManifestContent: manifestRaw,
+        revision: generation, noteState, freshNoteRebase: true, fsAdapter, verifyManifestContinuation,
+        async assertRetryCurrent() {
+          await lease.assertOwned();
+          return publishedJournal ? assertForward : assertBeforeJournal;
+        },
+        publishManifest({ manifestPath: targetPath, expectedText, nextText: content }) {
+          return authority.commitManifestText({ projectId, lease, targetPath, expectedText, nextText: content });
+        },
+      });
+      if (historyPins.size) {
+        const history = [snapshotPath, ...snapshots.filter(file => file !== snapshotPath)];
+        const retained = history.slice(0, historyLimit);
+        const expired = history.slice(historyLimit);
+        try {
+          await lease.assertOwned();
+          assertCurrent();
+          assertSnapshotCurrent();
+          if (retained.every(file => file === snapshotPath || recoveryPhysicalIdentity(file).key === historyPins.get(file))) {
+            for (const file of expired) {
+              if (recoveryPhysicalIdentity(file).key === historyPins.get(file)) fsSync.unlinkSync(file);
+            }
+          }
+        } catch (error) {
+          // Age-out is best effort. The already verified WP201 receipt remains valid.
+          logDevError('replace single safe: history retention', error);
+        }
+      }
+      assertSnapshotCurrent();
+      return { snapshotCreated: true, snapshotPath, transactionId: result.transactionId, assertSnapshotCurrent };
+    } catch (error) {
+      const failure = error.code === 'E_SAVE_ATOMIC_PUBLISH' && renameRefusal ? renameRefusal : error;
+      if (publishedJournal) {
+        const reason = retiredJournal ? 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN' : 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED';
+        throw Object.assign(replacementError(reason), { causeCode: failure.code });
+      }
+      throw failure;
+    }
+  }
+
   let writeResult;
   try {
     writeResult = await queueDiskOperation(async () => {
-      await requireCurrentTarget();
-      if (await markdownIo.readTransactionIntent(resolvedNode.nodePath)) {
-        const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
-        throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
-      }
-      const current = await fs.readFile(resolvedNode.nodePath, 'utf8');
       requireEditorOwner();
-      if (current !== sourceText) throw staleSource();
-      let transactionId = '';
-      let refusedBeforeRename = false;
-      const ownsStagedIntent = intent => Boolean(transactionId) && intent?.corrupt === false
-        && intent.transactionId === transactionId && intent.targetPath === resolvedNode.nodePath
-        && intent.state === 'SNAPSHOT_CREATED';
-      try {
-        return await markdownIo.writeMarkdownWithTransactionRecovery(resolvedNode.nodePath, nextText, {
-          maxSnapshots: 20,
-          ...(typeof options.now === 'function' ? { now: options.now } : {}),
-          afterStage(event) {
-            if (event.stage === 'SNAPSHOT_CREATED') transactionId = event.transactionId;
-          },
-          async beforeRename() {
-            try {
-              await requireCurrentTarget();
-              const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
-              requireEditorOwner();
-              // Leave no awaited work between the source check and returning to the rename.
-              const stat = fsSync.statSync(resolvedNode.nodePath);
-              if (!stat.isFile() || stat.size !== Buffer.byteLength(sourceText, 'utf8')
-                || fsSync.readFileSync(resolvedNode.nodePath, 'utf8') !== sourceText) throw staleSource();
-              if (!ownsStagedIntent(intent)) {
-                const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
-                throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
-              }
-            } catch (error) {
-              refusedBeforeRename = true;
-              throw error;
-            }
-          },
-        });
-      } catch (error) {
-        if (refusedBeforeRename && transactionId) {
-          const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
-          if (ownsStagedIntent(intent)) await markdownIo.clearTransactionIntent(resolvedNode.nodePath);
+      const authority = await getMainProjectManifestAuthority();
+      return authority.withProjectLease(projectId, lease => lease.publish(async () => {
+        const manifest = await readRecoverySnapshot(manifestPath, requireEditorOwner);
+        if (recoveryText(manifest.raw) !== manifestRaw) {
+          throw replacementError('REPLACE_SINGLE_SAFE_STALE_TARGET', 'E_REPLACE_SINGLE_SAFE_STALE');
         }
-        throw error;
-      }
+        const assertCurrent = () => {
+          requireEditorOwner();
+          assertRecoverySnapshot(manifest);
+        };
+        const journal = captureAbsentIntent(journalPath);
+        if (await markdownIo.readTransactionIntent(nodePath)) throw pendingError();
+        const scene = await readRecoverySnapshot(nodePath, assertCurrent);
+        if (recoveryText(scene.raw) !== sourceText) throw staleSource();
+        const notes = await readRecoverySnapshot(notesPath, assertCurrent);
+        const assertNotes = () => {
+          try { assertRecoverySnapshot(notes); }
+          catch { throw replacementError('REPLACE_SINGLE_SAFE_NOTES_STALE'); }
+        };
+        const noteState = manuscriptNoteModel.planManuscriptNoteAnchorSave({
+          beforeText: notes.raw === null ? null : recoveryText(notes.raw), projectId,
+          sceneId: getProjectRelativeFilePath(nodePath, manifestPath), beforeContent: sourceText, afterContent: nextText,
+        });
+        if (noteState) {
+          return commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal });
+        }
+        assertCurrent();
+        assertNotes();
+        assertAbsentIntent(journal);
+
+        let transactionId = '';
+        let refusedBeforeRename = false;
+        const ownsStagedIntent = intent => Boolean(transactionId) && intent?.corrupt === false
+          && intent.transactionId === transactionId && intent.targetPath === nodePath && intent.state === 'SNAPSHOT_CREATED';
+        try {
+          return await markdownIo.writeMarkdownWithTransactionRecovery(nodePath, nextText, {
+            maxSnapshots: 20,
+            ...(typeof options.now === 'function' ? { now: options.now } : {}),
+            afterStage(event) {
+              if (event.stage === 'SNAPSHOT_CREATED') transactionId = event.transactionId;
+            },
+            async beforeRename() {
+              try {
+                await lease.assertOwned();
+                const intent = await markdownIo.readTransactionIntent(nodePath);
+                assertCurrent();
+                assertNotes();
+                try { assertRecoverySnapshot(scene); } catch { throw staleSource(); }
+                assertAbsentIntent(journal);
+                if (!ownsStagedIntent(intent)) throw pendingError();
+              } catch (error) {
+                refusedBeforeRename = true;
+                throw error;
+              }
+            },
+          });
+        } catch (error) {
+          if (refusedBeforeRename && transactionId) {
+            const intent = await markdownIo.readTransactionIntent(nodePath);
+            if (ownsStagedIntent(intent)) await markdownIo.clearTransactionIntent(nodePath);
+          }
+          throw error;
+        }
+      }));
     }, 'replace single safe');
   } catch (error) {
     return makeReplaceSingleSafeError(
       error && typeof error.code === 'string' ? error.code : 'E_REPLACE_SINGLE_SAFE_WRITE_FAILED',
-      error && typeof error.reason === 'string' ? error.reason : 'REPLACE_SINGLE_SAFE_WRITE_FAILED',
-      { message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN' },
+      error?.reason || (error?.code === 'NOTE_REFERENCE_EDIT_CONFLICT' ? error.code : 'REPLACE_SINGLE_SAFE_WRITE_FAILED'),
+      { message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN',
+        ...(error?.causeCode ? { causeCode: error.causeCode } : {}) },
     );
   }
 
+  const uncertainSnapshot = causeCode => makeReplaceSingleSafeError(
+    'E_REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN', 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN', { causeCode },
+  );
   const contentHashAfter = computeHash(nextText);
   if (resolvedNode.nodePath === currentFilePath && editorOwnerIsCurrent()) {
     try {
@@ -22370,6 +22616,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         metaEnabled: false,
       }, resolvedNode.nodePath);
       const currentContent = await fs.readFile(resolvedNode.nodePath, 'utf8');
+      writeResult.assertSnapshotCurrent?.();
       if (editorOwnerIsCurrent() && resolvedNode.nodePath === currentFilePath
         && editorPayload.projectId === resolvedNode.projectId && currentContent === nextText) {
         lastAutosaveHash = contentHashAfter;
@@ -22378,9 +22625,13 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         setDirtyState(false);
       }
     } catch (error) {
+      if (error.code === 'E_REPLACE_SINGLE_SAFE_SNAPSHOT_STALE') return uncertainSnapshot(error.code);
       logDevError('replace single safe: editor publication', error);
     }
   }
+
+  try { writeResult.assertSnapshotCurrent?.(); }
+  catch (error) { return uncertainSnapshot(error.code); }
 
   return {
     ok: true,
