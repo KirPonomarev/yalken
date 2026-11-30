@@ -1,0 +1,261 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash, webcrypto } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const editorSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/editor.js'), 'utf8');
+const projectId = 'synthetic-book';
+const sceneText = { first: 'alpha beta alpha', second: 'Next alpha scene' };
+
+function sourceBetween(start, end) {
+  const first = editorSource.indexOf(start);
+  const last = editorSource.indexOf(end, first);
+  assert.ok(first >= 0 && last > first, start);
+  return editorSource.slice(first, last);
+}
+
+async function createHarness() {
+  const { buildProjectSearchReadModel } = await import('../../src/derived/projectSearchReadModel.mjs');
+  const { sha256Hex } = await import('../../src/core/browser-safe-hash.mjs');
+  const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
+  const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
+  const { runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const { registerProjectCommands, EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const projection = buildProjectSearchReadModel({
+    projectId,
+    options: { query: 'alpha' },
+    sources: Object.entries(sceneText).map(([nodeId, text]) => ({
+      nodeId, text, kind: 'scene', field: 'body', contentHash: createHash('sha256').update(text).digest('hex'),
+    })),
+  });
+  const frames = [];
+  const effects = [];
+  const opening = [];
+  const commandTargets = [];
+  const digests = [];
+  const registry = createCommandRegistry();
+  registerProjectCommands(registry, {
+    electronAPI: {
+      invokeUiCommandBridge({ commandId, payload }) {
+        assert.equal(commandId, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
+        commandTargets.push({ projectId: payload.projectId, nodeId: payload.nodeId });
+        return new Promise(resolve => opening.push({ nodeId: payload.nodeId, resolve }));
+      },
+    },
+  });
+  const runCommand = createCommandRunner(registry, {
+    capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' },
+  });
+  let liveText = sceneText.first;
+  const sandbox = vm.createContext({
+    projectSearchState: { sequence: 0 },
+    pendingProjectSearchJump: null,
+    currentProjectId: projectId,
+    currentDocumentId: 'first',
+    currentDocumentKind: 'scene',
+    currentRightTab: '',
+    atlasPublicationEpoch: 0,
+    localEditGeneration: 0,
+    activeDocumentRevealRequested: false,
+    metaEnabled: false,
+    EXTRA_COMMAND_IDS,
+    sha256Hex,
+    TextEncoder,
+    crypto: { subtle: { digest(algorithm, bytes) {
+      const digest = webcrypto.subtle.digest(algorithm, bytes);
+      digests.push(digest);
+      return digest;
+    } } },
+    getEffectiveDocumentId: node => node.nodeId,
+    getEffectiveDocumentKind: node => node.kind,
+    normalizeProjectId: value => typeof value === 'string' ? value.trim() : '',
+    invalidateAtlasPublications() { sandbox.atlasPublicationEpoch += 1; },
+    async dispatchUiCommand(id, payload) {
+      return runCommandThroughBus(runCommand, id, { ...payload, editorMode: 'tiptap' }, { route: 'command.bus' });
+    },
+    requestAnimationFrame: callback => frames.push(callback),
+    getPlainText: () => liveText,
+    focusEditorSurface: () => effects.push('focus'),
+    setSelectionRange: (from, to) => effects.push({ from, to, text: liveText.slice(from, to) }),
+    updateMetaVisibility() {},
+    updateInspectorSnapshot() {},
+    refreshMetadataInspector() {},
+    applyLeftTab() {},
+    updateStatusText() {},
+  });
+  vm.runInContext(sourceBetween('async function openDocumentNode(', 'function captureNodeNameTarget('), sandbox);
+  vm.runInContext(sourceBetween('function normalizeProjectSearchReadModel(', 'function setProjectSearchStatus('), sandbox);
+  vm.runInContext(sourceBetween('function getProjectSearchResultById(', 'async function replaceProjectSearchResult('), sandbox);
+  sandbox.projectSearchState = sandbox.normalizeProjectSearchReadModel(projection);
+  const applyPublication = new vm.Script(sourceBetween(
+    '    applyPendingProjectSearchJump(', '    if (previousProjectId !== currentProjectId)',
+  ));
+
+  function click(nodeId, matchIndex) {
+    const result = projection.results.filter(item => item.source.nodeId === nodeId)[matchIndex];
+    assert.ok(result);
+    return sandbox.activateProjectSearchResult(result.id);
+  }
+
+  return {
+    effects,
+    commandTargets,
+    click,
+    async start(nodeId, matchIndex = 0) {
+      const completed = click(nodeId, matchIndex);
+      await new Promise(resolve => setImmediate(resolve));
+      const request = opening.shift();
+      assert.equal(request?.nodeId, nodeId);
+      return { completed, reply: (answer = { ok: true, documentId: nodeId }) => request.resolve(answer) };
+    },
+    publish(nodeId, content = sceneText[nodeId], bookId = projectId, text = content) {
+      sandbox.currentProjectId = bookId;
+      sandbox.currentDocumentId = nodeId;
+      sandbox.invalidateAtlasPublications();
+      liveText = text;
+      Object.assign(sandbox, { hasProjectId: true, projectId: bookId, documentId: nodeId, content });
+      applyPublication.runInContext(sandbox);
+    },
+    publishWithoutIdentity(content) {
+      sandbox.invalidateAtlasPublications();
+      liveText = content;
+      Object.assign(sandbox, { hasProjectId: false, projectId: '', documentId: '', content });
+      applyPublication.runInContext(sandbox);
+    },
+    edit(text) {
+      liveText = text;
+      sandbox.localEditGeneration += 1;
+    },
+    async flushDigests() { await Promise.allSettled(digests.splice(0)); },
+    async paint() {
+      await this.flushDigests();
+      for (const frame of frames.splice(0)) frame();
+    },
+  };
+}
+
+test('search locate focuses the exact match in the current scene or a newly opened scene', async () => {
+  const h = await createHarness();
+  for (const [nodeId, from, to] of [['first', 0, 5], ['second', 5, 10]]) {
+    const opening = await h.start(nodeId);
+    if (nodeId === 'first') h.publish(nodeId);
+    opening.reply();
+    await opening.completed;
+    if (nodeId === 'second') h.publish(nodeId);
+    await h.paint();
+    assert.deepEqual(h.effects.splice(0), ['focus', { from, to, text: 'alpha' }]);
+  }
+});
+
+test('search locate refuses a revised scene even when the original range still spells the query', async () => {
+  const h = await createHarness();
+  const opening = await h.start('first');
+  h.publish('first', 'alpha revised beta alpha');
+  opening.reply();
+  await opening.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, []);
+});
+
+test('search locate does not focus or select after an edit or document switch before the frame', async () => {
+  for (const interrupt of [
+    h => h.edit('New alpha beta alpha'),
+    h => h.publish('second'),
+    h => h.publish('first', sceneText.first, 'another-book'),
+  ]) {
+    const h = await createHarness();
+    const opening = await h.start('first');
+    h.publish('first');
+    opening.reply();
+    await opening.completed;
+    await h.flushDigests();
+    interrupt(h);
+    await h.paint();
+    assert.deepEqual(h.effects, []);
+  }
+});
+
+test('search locate checks the live editor text even when the raw scene revision matches', async () => {
+  for (const liveText of ['wrong beta alpha', 'a']) {
+    const h = await createHarness();
+    const opening = await h.start('first');
+    h.publish('first', sceneText.first, projectId, liveText);
+    opening.reply();
+    await opening.completed;
+    await h.paint();
+    assert.deepEqual(h.effects, []);
+  }
+});
+
+test('a result from a different project cannot dispatch an open in the active project', async () => {
+  const h = await createHarness();
+  h.publish('first', sceneText.first, 'another-book');
+  const click = h.click('first', 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.commandTargets, []);
+  await click;
+});
+
+test('leaving and returning to the target cannot revive the jump while its old reply is pending', async () => {
+  for (const navigateAway of [h => h.publish('first', sceneText.first, 'another-book'), h => h.publish('second')]) {
+    const h = await createHarness();
+    const opening = await h.start('first');
+    h.publish('first');
+    navigateAway(h);
+    h.publish('first');
+    opening.reply();
+    await opening.completed;
+    await h.paint();
+    assert.deepEqual(h.effects, []);
+  }
+});
+
+test('an editor publication without explicit project and document identity cannot authorize a search jump', async () => {
+  const h = await createHarness();
+  const opening = await h.start('first');
+  h.publishWithoutIdentity(sceneText.first);
+  opening.reply();
+  await opening.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, []);
+});
+
+test('a cancelled open cannot select and an old failed reply cannot clear a later search jump', async () => {
+  const h = await createHarness();
+  const cancelled = await h.start('first');
+  h.publish('first');
+  cancelled.reply({ ok: false, cancelled: true });
+  await cancelled.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, []);
+
+  const older = await h.start('first');
+  const newer = await h.start('second');
+  older.reply({ ok: false, cancelled: true });
+  await older.completed;
+  h.publish('second');
+  newer.reply();
+  await newer.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+});
+
+test('a later click supersedes an already queued selection in the same scene', async () => {
+  const h = await createHarness();
+  const first = await h.start('first');
+  h.publish('first');
+  first.reply();
+  await first.completed;
+  await h.flushDigests();
+
+  const latest = await h.start('first', 1);
+  h.publish('first');
+  latest.reply();
+  await latest.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, ['focus', { from: 11, to: 16, text: 'alpha' }]);
+});
