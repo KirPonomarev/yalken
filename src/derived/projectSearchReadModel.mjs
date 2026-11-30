@@ -99,6 +99,45 @@ function wholeWordMatches(text, from, to) {
   return !isWordChar(text[from - 1]) && !isWordChar(text[to]);
 }
 
+function remapFoldedMatches(text, foldedLength, matches) {
+  const starts = new Uint32Array(foldedLength);
+  const ends = new Uint32Array(foldedLength);
+  let foldedOffset = 0;
+
+  function mapSpan(from, to, width) {
+    const nextOffset = foldedOffset + width;
+    starts.fill(from, foldedOffset, nextOffset);
+    ends.fill(to, foldedOffset, nextOffset);
+    foldedOffset = nextOffset;
+  }
+
+  function mapCharacters(characters, from) {
+    for (const character of characters) {
+      const to = from + character.length;
+      mapSpan(from, to, character.toLocaleLowerCase().length);
+      from = to;
+    }
+  }
+
+  mapCharacters(text, 0);
+  if (foldedOffset !== foldedLength) {
+    // Locale rules can add or remove a mark based on its neighbors. An
+    // inseparable case conversion maps to the original grapheme's span.
+    foldedOffset = 0;
+    for (const { segment, index } of new Intl.Segmenter().segment(text)) {
+      const before = foldedOffset;
+      mapCharacters(segment, index);
+      const width = segment.toLocaleLowerCase().length;
+      if (foldedOffset !== before + width) {
+        foldedOffset = before;
+        mapSpan(index, index + segment.length, width);
+      }
+    }
+  }
+
+  return matches.map(({ from, to }) => ({ from: starts[from], to: ends[to - 1] }));
+}
+
 function findMatches(text, query, options) {
   if (!query) return [];
   const haystack = options.caseSensitive ? text : text.toLocaleLowerCase();
@@ -115,7 +154,10 @@ function findMatches(text, query, options) {
     cursor = Math.max(to, index + 1);
     if (matches.length >= PROJECT_SEARCH_MAX_RESULTS) break;
   }
-  return matches;
+  // Match against the whole folded string to retain contextual casing.
+  return matches.length && haystack.length !== text.length
+    ? remapFoldedMatches(text, haystack.length, matches)
+    : matches;
 }
 
 function collapseWhitespace(text) {
