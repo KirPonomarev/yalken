@@ -22175,6 +22175,7 @@ function composeReplaceMassNextText(sceneRecord, operations, replacementText) {
 }
 
 async function buildReplaceMassPlan(normalized) {
+  const segmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
   const nodeRecords = new Map();
   const duplicateRanges = new Set();
   const projectIds = new Set();
@@ -22220,6 +22221,7 @@ async function buildReplaceMassPlan(normalized) {
         sourceText,
         contentHashBefore: computeHash(sourceText),
         visibleText: parsed.visibleText,
+        graphemes: segmenter.segment(parsed.visibleText),
         envelopeModule: parsed.envelopeModule,
         parsedEnvelope: parsed.parsedEnvelope,
         operations: [],
@@ -22238,6 +22240,16 @@ async function buildReplaceMassPlan(normalized) {
       return makeReplaceMassError(
         'E_REPLACE_MASS_STALE',
         'REPLACE_MASS_STALE_RANGE',
+        { nodeId: resolvedNode.nodeId, searchResultId: result.searchResultId },
+      );
+    }
+    const startsOnBoundary = sceneRecord.graphemes.containing(result.from)?.index === result.from;
+    const endsOnBoundary = result.to === sceneRecord.visibleText.length
+      || sceneRecord.graphemes.containing(result.to)?.index === result.to;
+    if (!startsOnBoundary || !endsOnBoundary) {
+      return makeReplaceMassError(
+        'E_REPLACE_MASS_GRAPHEME_BOUNDARY',
+        'REPLACE_MASS_GRAPHEME_BOUNDARY',
         { nodeId: resolvedNode.nodeId, searchResultId: result.searchResultId },
       );
     }
