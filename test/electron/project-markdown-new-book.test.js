@@ -8,6 +8,8 @@ const path = require('node:path');
 const test = require('node:test');
 const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
+const { journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
+  require('../../src/core/project-transaction-v1.cjs');
 
 const input = '## Cafe\u0301 🧭\n\nМаршрут **שלום**.\n';
 const requestId = 'markdown-existing-project-regression';
@@ -26,7 +28,7 @@ function snapshot(root) {
   });
 }
 
-async function fixture(t) {
+async function openMarkdownHost(t) {
   const originalRequire = Module.prototype.require;
   let host;
   let dialog;
@@ -60,6 +62,11 @@ async function fixture(t) {
     await command('cmd.project.save', {});
   }
 
+  return { host, dialog, call, command, save };
+}
+
+async function fixture(t) {
+  const { host, dialog, call, command, save } = await openMarkdownHost(t);
   const library = path.join(host.documents, 'craftsman');
   await command('cmd.project.lifecycle.create', { projectName: 'Synthetic Markdown Neighbor' });
   await save('Соседний текст 🪶');
@@ -97,6 +104,147 @@ async function expectNoLegacyWrite(t, h, effect, op) {
     code: 'MDV1_SECURITY_VIOLATION', op, reason: 'markdown_existing_project_create_not_allowed',
   });
 }
+
+test('Markdown exports the saved scene after it moves across chapters and reopens by stable identity', async t => {
+  const h = await openMarkdownHost(t);
+  const { host, dialog } = h;
+  const external = path.join(host.root, 'external');
+  fs.mkdirSync(external);
+  const source = path.join(external, 'incoming.md');
+  fs.writeFileSync(source, input, { flag: 'wx' });
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] });
+  const acks = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function(channel, value) {
+    if (channel === 'set-dirty' && value?.ack) acks.push(value.ack);
+    return send.call(this, channel, value);
+  };
+
+  const requestId = 'import-markdown-to-move';
+  const preview = await h.command(previewCommand, { requestId });
+  assert.equal(preview.previewResult.writeEffects, false);
+  assert.equal(preview.lossReport.count, 0);
+  const created = await h.command('cmd.project.lifecycle.create', {
+    requestId, markdownImportPreviewRef: preview.previewId, action: 'create',
+  });
+  assert.equal(created.created, true);
+  const { projectId } = created;
+  const { documentId } = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(host.editor.documentId, documentId);
+  assert.equal(host.editor.projectId, projectId);
+  const book = path.join(host.documents, 'craftsman', 'Markdown-' + projectId);
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  function binding(id, kind) {
+    const node = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).treeIdentity.nodes[id];
+    assert.equal(node.kind, kind);
+    assert.equal(node.present, true);
+    assert.ok(node.bindingKey.startsWith('file:'), node.bindingKey);
+    return path.join(book, node.bindingKey.slice('file:'.length));
+  }
+  async function tree() {
+    const projection = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+    assert.equal(projection.ok, true, JSON.stringify(projection));
+    assert.equal(projection.projectId, projectId);
+    return projection;
+  }
+
+  const beforePath = binding(documentId, 'scene');
+  const initial = await tree();
+  const roman = initial.root.children.find(node => node.kind === 'roman-root');
+  const imported = roman.children.find(node => node.children?.some(scene => scene.nodeId === documentId));
+  assert.ok(imported);
+  assert.equal(path.dirname(beforePath), binding(imported.nodeId, 'chapter-folder'));
+  const { nodeId: chapterId } = await h.command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Другой берег',
+  });
+  const { nodeId: siblingId } = await h.command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: imported.nodeId, kind: 'scene', name: 'Сцена на месте',
+  });
+  const siblingBefore = fs.readFileSync(binding(siblingId, 'scene'));
+  assert.equal(host.editor.documentId, documentId);
+  const { doc } = parseObservablePayload(fs.readFileSync(beforePath, 'utf8'));
+  const added = 'Перенесённая сцена сохранена 🪶';
+  const edited = { ...doc, content: [...doc.content, {
+    type: 'paragraph', content: [{ type: 'text', text: added }],
+  }] };
+  const draft = composeObservablePayload({ doc: edited });
+  await h.save(draft, edited);
+  assert.deepEqual(acks.map(ack => [ack.kind, ack.savedGeneration]), [['SAVED', host.editor.generation]]);
+  const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath: beforePath });
+  const saved = fs.readFileSync(beforePath);
+  assert.equal(receipt.sceneDigest, sha256(saved));
+  assert.equal(saved.toString('utf8'), draft);
+
+  const expectedTreeRevision = (await tree()).treeRevision;
+  const moved = await h.command('cmd.project.tree.moveNode', {
+    projectId, nodeId: documentId, targetParentNodeId: chapterId, targetIndex: 0, expectedTreeRevision,
+  });
+  assert.equal(moved.nodeId, documentId);
+  assert.equal(moved.treeRevision, expectedTreeRevision + 1);
+  const movedPath = binding(documentId, 'scene');
+  assert.equal(path.dirname(movedPath), binding(chapterId, 'chapter-folder'));
+  assert.notEqual(path.dirname(movedPath), path.dirname(beforePath));
+  assert.equal(fs.existsSync(beforePath), false);
+  assert.deepEqual(fs.readFileSync(movedPath), saved);
+  assert.deepEqual(fs.readFileSync(binding(siblingId, 'scene')), siblingBefore);
+  const terminal = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.equal(terminal.treeRevision, moved.treeRevision);
+  assert.equal(terminal.receipt.kind, 'move');
+
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId });
+  t.diagnostic(JSON.stringify({ documentId: opened.documentId, source: opened.continuationSource }));
+  assert.equal(opened.projectId, projectId);
+  assert.equal(opened.documentId, documentId);
+  assert.equal(host.editor.projectId, projectId);
+  assert.equal(host.editor.documentId, documentId);
+  assert.equal(host.editor.content, saved.toString('utf8'));
+  const beforeExport = snapshot(book);
+  const output = path.join(external, 'moved-selected.md');
+  const exportCommand = 'cmd.project.markdown.exportLocalFile';
+  const expectedDefault = movedPath.slice(0, -path.extname(movedPath).length) + '.md';
+  const ackCount = acks.length;
+  const defaultPaths = [];
+  dialog.showSaveDialog = async (_window, options) => {
+    defaultPaths.push(options.defaultPath);
+    return { canceled: false, filePath: output };
+  };
+  const wire = await h.call(exportCommand, { requestId: 'export-moved-scene' });
+  const exported = wire.value;
+  t.diagnostic(JSON.stringify({ export: wire, picks: defaultPaths.length, partial: fs.existsSync(output) }));
+  assert.deepEqual(snapshot(book), beforeExport);
+  if (!wire.ok) {
+    assert.deepEqual(defaultPaths, []);
+    assert.equal(fs.existsSync(output), false);
+  }
+  assert.equal(wire.ok, true, JSON.stringify(wire));
+  assert.equal(exported.exported, true);
+  assert.equal(exported.canonicalSavedSceneSource, true);
+  assert.equal(exported.lossReport.count, 0);
+  const bytes = fs.readFileSync(output);
+  assert.equal(exported.bytesWritten, bytes.length);
+  assert.deepEqual(bytes, Buffer.from(input + '\n' + added + '\n', 'utf8'));
+  assert.deepEqual(defaultPaths, [expectedDefault]);
+
+  const staleOutput = path.join(external, 'stale-moved-scene.md');
+  let held;
+  dialog.showSaveDialog = async (_window, options) => {
+    defaultPaths.push(options.defaultPath);
+    // Stand in for a tree mutation that has started after the source capture.
+    fs.writeFileSync(journalPathFor(manifestPath), '{}', { flag: 'wx' });
+    held = snapshot(book);
+    return { canceled: false, filePath: staleOutput };
+  };
+  const stale = await h.call(exportCommand, { requestId: 'export-with-new-tree-journal' });
+  assert.equal(stale.ok, false, JSON.stringify(stale));
+  assert.equal(stale.value?.error?.reason, 'markdown_context_stale');
+  assert.deepEqual(defaultPaths, [expectedDefault, expectedDefault]);
+  assert.equal(fs.existsSync(staleOutput), false);
+  assert.deepEqual(snapshot(book), held);
+  assert.deepEqual(fs.readFileSync(output), bytes);
+  assert.equal(fs.readFileSync(source, 'utf8'), input);
+  assert.equal(acks.length, ackCount);
+  assert.equal(host.editor.documentId, documentId);
+});
 
 for (const [route, invoke] of [
   ['command bridge', (h, payload) => h.call(importCommand, payload)],
