@@ -13795,6 +13795,10 @@ async function replaceVisibleProjectSearchResults() {
     await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
     return;
   }
+  if (applyBridgeResult?.value?.code === 'E_REPLACE_MASS_APPLY_PARTIAL') {
+    updateStatusText('Массовая замена завершилась частично. Проверьте затронутые сцены.');
+    return;
+  }
   updateStatusText('Массовая замена отклонена или откатана');
 }
 

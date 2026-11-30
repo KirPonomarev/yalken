@@ -22327,57 +22327,105 @@ async function handleReplaceMassPreviewCommand(payload = {}) {
   };
 }
 
-async function refreshOpenEditorAfterReplaceMass(sceneRecord) {
-  if (!sceneRecord || sceneRecord.nodePath !== currentFilePath) return;
-  lastAutosaveHash = sceneRecord.contentHashAfter || computeHash(sceneRecord.nextText || sceneRecord.sourceText || '');
-  backupHashes.set(sceneRecord.nodePath, lastAutosaveHash);
-  sendEditorText(await attachProjectIdToEditorPayload({
-    content: sceneRecord.nextText || sceneRecord.sourceText || '',
-    title: getDocumentContextFromPath(sceneRecord.nodePath).title,
-    documentId: sceneRecord.nodeId,
-    kind: sceneRecord.kind,
-    metaEnabled: false,
-  }, sceneRecord.nodePath));
-  setDirtyState(false);
+function replaceMassEffectError(code, reason, sceneRecord) {
+  return Object.assign(new Error(reason), { code, reason, ...(sceneRecord ? { details: { nodeId: sceneRecord.nodeId } } : {}) });
 }
 
-async function rollbackReplaceMassWrites(appliedWrites, options = {}) {
+function verifyReplaceMassSceneBytes(sceneRecord, expectedText) {
+  const stat = fsSync.statSync(sceneRecord.nodePath);
+  if (!stat.isFile() || stat.size !== Buffer.byteLength(expectedText, 'utf8')
+    || fsSync.readFileSync(sceneRecord.nodePath, 'utf8') !== expectedText) {
+    throw replaceMassEffectError('E_REPLACE_MASS_STALE', 'REPLACE_MASS_STALE_SOURCE_HASH', sceneRecord);
+  }
+}
+
+function ownsReplaceMassIntent(intent, sceneRecord, transaction) {
+  return Boolean(transaction?.transactionId) && intent?.corrupt === false
+    && intent.transactionId === transaction.transactionId && intent.targetPath === sceneRecord.nodePath
+    && intent.nextTextHash === sceneRecord.contentHashAfter;
+}
+
+async function refreshOpenEditorAfterReplaceMass(sceneRecord, content, ownerIsCurrent) {
+  if (sceneRecord.nodePath !== currentFilePath || !ownerIsCurrent()) return;
+  try {
+    const editorPayload = await attachProjectIdToEditorPayload({
+      content, title: getDocumentContextFromPath(sceneRecord.nodePath).title,
+      documentId: sceneRecord.nodeId, kind: sceneRecord.kind, metaEnabled: false,
+    }, sceneRecord.nodePath);
+    const current = await fs.readFile(sceneRecord.nodePath, 'utf8');
+    if (!ownerIsCurrent() || sceneRecord.nodePath !== currentFilePath
+      || editorPayload.projectId !== sceneRecord.projectId || current !== content) return;
+    lastAutosaveHash = computeHash(content);
+    backupHashes.set(sceneRecord.nodePath, lastAutosaveHash);
+    sendEditorText(editorPayload);
+    setDirtyState(false);
+  } catch (error) {
+    logDevError('replace mass: editor publication', error);
+  }
+}
+
+async function rollbackReplaceMassWrites(appliedWrites, { markdownIo, requireOwner, requireTarget, ownerIsCurrent, afterRollback }) {
   const rollbackResults = [];
-  for (const applied of [...appliedWrites].reverse()) {
-    const snapshotPath = typeof applied.writeResult?.snapshotPath === 'string' ? applied.writeResult.snapshotPath : '';
+  for (const { sceneRecord, writeResult } of [...appliedWrites].reverse()) {
+    const snapshotPath = typeof writeResult?.snapshotPath === 'string' ? writeResult.snapshotPath : '';
+    const entry = { nodeId: sceneRecord.nodeId, snapshotPath };
     if (!snapshotPath) {
-      rollbackResults.push({ nodeId: applied.sceneRecord.nodeId, ok: false, reason: 'SNAPSHOT_MISSING' });
+      rollbackResults.push({ ...entry, ok: false, reason: 'SNAPSHOT_MISSING' });
       continue;
     }
+    let durableRestoration = false;
     try {
+      requireOwner();
       const snapshotText = await fs.readFile(snapshotPath, 'utf8');
-      await fileManager.writeFileAtomic(applied.sceneRecord.nodePath, snapshotText);
-      rollbackResults.push({
-        nodeId: applied.sceneRecord.nodeId,
-        ok: true,
-        snapshotPath,
-        contentHashAfterRollback: computeHash(snapshotText),
+      if (computeHash(snapshotText) !== sceneRecord.contentHashBefore) {
+        throw replaceMassEffectError('E_REPLACE_MASS_STALE_SNAPSHOT', 'REPLACE_MASS_STALE_SNAPSHOT', sceneRecord);
+      }
+      const requireOwnResult = async () => {
+        await requireTarget(sceneRecord);
+        const intent = await markdownIo.readTransactionIntent(sceneRecord.nodePath);
+        if (intent && (!ownsReplaceMassIntent(intent, sceneRecord, writeResult)
+          || !['SNAPSHOT_CREATED', 'WRITE_COMMITTED'].includes(intent.state))) {
+          throw replaceMassEffectError('E_REPLACE_MASS_RECOVERY_PENDING', 'REPLACE_MASS_RECOVERY_PENDING', sceneRecord);
+        }
+        requireOwner();
+        verifyReplaceMassSceneBytes(sceneRecord, sceneRecord.nextText);
+      };
+      await requireOwnResult();
+      const restored = await markdownIo.atomicWriteFile(sceneRecord.nodePath, snapshotText, {
+        beforeRename: requireOwnResult,
+        afterRename: () => { durableRestoration = true; },
       });
-      applied.sceneRecord.nextText = snapshotText;
-      applied.sceneRecord.contentHashAfter = computeHash(snapshotText);
-      await refreshOpenEditorAfterReplaceMass(applied.sceneRecord);
+      if (restored?.ok !== 1 && restored?.ok !== true) {
+        throw replaceMassEffectError('E_REPLACE_MASS_ROLLBACK_WRITE_FAILED', 'REPLACE_MASS_ROLLBACK_WRITE_FAILED', sceneRecord);
+      }
+      const intent = await markdownIo.readTransactionIntent(sceneRecord.nodePath);
+      if (intent) {
+        if (!ownsReplaceMassIntent(intent, sceneRecord, writeResult)
+          || !['SNAPSHOT_CREATED', 'WRITE_COMMITTED'].includes(intent.state)) {
+          throw replaceMassEffectError('E_REPLACE_MASS_RECOVERY_PENDING', 'REPLACE_MASS_RECOVERY_PENDING', sceneRecord);
+        }
+        await markdownIo.clearTransactionIntent(sceneRecord.nodePath);
+      }
+      const current = await fs.readFile(sceneRecord.nodePath, 'utf8');
+      if (current !== snapshotText) {
+        throw replaceMassEffectError('E_REPLACE_MASS_STALE', 'REPLACE_MASS_STALE_SOURCE_HASH', sceneRecord);
+      }
+      rollbackResults.push({ ...entry, ok: true, contentHashAfterRollback: sceneRecord.contentHashBefore });
+      await refreshOpenEditorAfterReplaceMass(sceneRecord, snapshotText, ownerIsCurrent);
     } catch (error) {
-      rollbackResults.push({
-        nodeId: applied.sceneRecord.nodeId,
-        ok: false,
-        snapshotPath,
-        reason: error && typeof error.code === 'string' ? error.code : 'ROLLBACK_WRITE_FAILED',
-      });
+      rollbackResults.push({ ...entry, ok: false, reason: error?.code || 'ROLLBACK_WRITE_FAILED', durableRestoration });
     }
   }
-  if (typeof options.afterRollback === 'function') {
-    await options.afterRollback(rollbackResults);
-  }
+  if (typeof afterRollback === 'function') await afterRollback(rollbackResults);
   return rollbackResults;
 }
 
-async function revalidateReplaceMassSceneRecords(sceneRecords) {
+async function revalidateReplaceMassSceneRecords(sceneRecords, { markdownIo, requireOwner, requireTarget }) {
   for (const sceneRecord of sceneRecords) {
+    await requireTarget(sceneRecord);
+    if (await markdownIo.readTransactionIntent(sceneRecord.nodePath)) {
+      throw replaceMassEffectError('E_REPLACE_MASS_RECOVERY_PENDING', 'REPLACE_MASS_RECOVERY_PENDING', sceneRecord);
+    }
     let sourceText = '';
     try {
       sourceText = await fs.readFile(sceneRecord.nodePath, 'utf8');
@@ -22388,17 +22436,12 @@ async function revalidateReplaceMassSceneRecords(sceneRecords) {
       readError.details = { nodeId: sceneRecord.nodeId };
       throw readError;
     }
-    const observedHash = computeHash(sourceText);
-    if (observedHash !== sceneRecord.contentHashBefore) {
-      const staleError = new Error('REPLACE_MASS_STALE_SOURCE_HASH');
-      staleError.code = 'E_REPLACE_MASS_STALE';
-      staleError.reason = 'REPLACE_MASS_STALE_SOURCE_HASH';
-      staleError.details = {
-        nodeId: sceneRecord.nodeId,
-        expectedHash: sceneRecord.contentHashBefore,
-        observedHash,
-      };
-      throw staleError;
+    requireOwner();
+    if (sourceText !== sceneRecord.sourceText) {
+      const error = replaceMassEffectError('E_REPLACE_MASS_STALE', 'REPLACE_MASS_STALE_SOURCE_HASH', sceneRecord);
+      error.details.expectedHash = sceneRecord.contentHashBefore;
+      error.details.observedHash = computeHash(sourceText);
+      throw error;
     }
   }
 }
@@ -22416,6 +22459,30 @@ async function handleReplaceMassApplyCommand(payload = {}, options = {}) {
       { isDirty: Boolean(isDirty), autoSaveInProgress: Boolean(autoSaveInProgress) },
     );
   }
+  const ownerWindow = mainWindow;
+  const projectContext = captureDocxImportPreviewContext();
+  const subjectId = currentLifecycleSubjectId();
+  const sessionId = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration;
+  const ownerIsCurrent = () => mainWindow === ownerWindow
+    && captureDocxImportPreviewContext() === projectContext && currentLifecycleSubjectId() === subjectId
+    && commentAuthoringSessionId === sessionId && lastSignaledEditGeneration === generation
+    && !isDirty && !autoSaveInProgress;
+  function requireOwner() {
+    if (isDirty || autoSaveInProgress) {
+      throw replaceMassEffectError('E_REPLACE_MASS_DIRTY_EDITOR_BLOCKED', 'REPLACE_MASS_DIRTY_EDITOR_BLOCKED');
+    }
+    if (!ownerIsCurrent()) throw replaceMassEffectError('E_REPLACE_MASS_STALE', 'REPLACE_MASS_STALE_EDITOR');
+  }
+  async function requireTarget(sceneRecord) {
+    requireOwner();
+    const target = await resolveProjectTreeNodeIdentity(sceneRecord.nodeId, sceneRecord.projectId);
+    requireOwner();
+    if (target.nodePath !== sceneRecord.nodePath || target.kind !== sceneRecord.kind) {
+      throw replaceMassEffectError('E_REPLACE_MASS_STALE', 'REPLACE_MASS_STALE_TARGET', sceneRecord);
+    }
+  }
+
   const planned = await buildReplaceMassPlan(normalized.value);
   if (!planned.ok) return planned;
   const previewPlan = normalized.value.previewPlan;
@@ -22446,47 +22513,99 @@ async function handleReplaceMassApplyCommand(payload = {}, options = {}) {
     return makeReplaceMassError('E_REPLACE_MASS_WRITE_UNAVAILABLE', 'REPLACE_MASS_WRITE_UNAVAILABLE');
   }
 
+  const effects = { markdownIo, requireOwner, requireTarget, ownerIsCurrent, afterRollback: options.afterRollback };
   const appliedWrites = [];
+  let failure;
+  let rollback = [];
+  let unconfirmedScene;
   try {
     await queueDiskOperation(async () => {
       const orderedScenes = [...planned.sceneRecords].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
-      await revalidateReplaceMassSceneRecords(orderedScenes);
-      for (const sceneRecord of orderedScenes) {
-        const writeResult = await markdownIo.writeMarkdownWithTransactionRecovery(sceneRecord.nodePath, sceneRecord.nextText, {
-          maxSnapshots: 20,
-          ...(typeof options.now === 'function' ? { now: options.now } : {}),
-        });
-        appliedWrites.push({ sceneRecord, writeResult });
-        if (typeof options.afterSceneWrite === 'function') {
-          await options.afterSceneWrite({ sceneRecord, writeResult, appliedCount: appliedWrites.length });
+      try {
+        await revalidateReplaceMassSceneRecords(orderedScenes, effects);
+        for (const sceneRecord of orderedScenes) {
+          await revalidateReplaceMassSceneRecords([sceneRecord], effects);
+          let transaction;
+          let durablyApplied = false;
+          let renameAdmitted = false;
+          let refusedBeforeRename = false;
+          let writeResult;
+          try {
+            writeResult = await markdownIo.writeMarkdownWithTransactionRecovery(sceneRecord.nodePath, sceneRecord.nextText, {
+              maxSnapshots: 20,
+              ...(typeof options.now === 'function' ? { now: options.now } : {}),
+              afterStage(event) {
+                if (event.stage === 'INTENT_CREATED' || event.stage === 'SNAPSHOT_CREATED') transaction = event;
+              },
+              async beforeRename() {
+                try {
+                  await requireTarget(sceneRecord);
+                  const intent = await markdownIo.readTransactionIntent(sceneRecord.nodePath);
+                  requireOwner();
+                  verifyReplaceMassSceneBytes(sceneRecord, sceneRecord.sourceText);
+                  if (!ownsReplaceMassIntent(intent, sceneRecord, transaction) || intent.state !== 'SNAPSHOT_CREATED') {
+                    throw replaceMassEffectError('E_REPLACE_MASS_RECOVERY_PENDING', 'REPLACE_MASS_RECOVERY_PENDING', sceneRecord);
+                  }
+                  renameAdmitted = true;
+                } catch (error) {
+                  refusedBeforeRename = true;
+                  throw error;
+                }
+              },
+              afterRename: () => { durablyApplied = true; },
+            });
+          } catch (error) {
+            if (durablyApplied) {
+              appliedWrites.push({ sceneRecord, writeResult: transaction });
+            } else if (transaction && refusedBeforeRename) {
+              try {
+                const intent = await markdownIo.readTransactionIntent(sceneRecord.nodePath);
+                if (ownsReplaceMassIntent(intent, sceneRecord, transaction) && intent.state === 'SNAPSHOT_CREATED') {
+                  await markdownIo.clearTransactionIntent(sceneRecord.nodePath);
+                }
+              } catch {
+                unconfirmedScene = { nodeId: sceneRecord.nodeId, reason: 'RECOVERY_CLEANUP_FAILED' };
+              }
+            } else if (transaction) {
+              unconfirmedScene = {
+                nodeId: sceneRecord.nodeId, reason: renameAdmitted ? 'DURABILITY_UNCONFIRMED' : 'RECOVERY_PENDING',
+              };
+            }
+            throw error;
+          }
+          appliedWrites.push({ sceneRecord, writeResult });
+          if (typeof options.afterSceneWrite === 'function') {
+            await options.afterSceneWrite({ sceneRecord, writeResult, appliedCount: appliedWrites.length });
+          }
         }
+      } catch (error) {
+        failure = error;
+        rollback = await rollbackReplaceMassWrites(appliedWrites, effects);
       }
     }, 'replace mass apply');
   } catch (error) {
-    if (appliedWrites.length === 0 && (error?.code === 'E_REPLACE_MASS_STALE' || error?.reason === 'REPLACE_MASS_READ_FAILED')) {
+    failure ||= error;
+  }
+  if (failure) {
+    if (appliedWrites.length === 0 && !unconfirmedScene) {
       return makeReplaceMassError(
-        error && typeof error.code === 'string' ? error.code : 'E_REPLACE_MASS_PRE_WRITE_BLOCKED',
-        error && typeof error.reason === 'string' ? error.reason : 'REPLACE_MASS_PRE_WRITE_BLOCKED',
-        isPlainObjectValue(error?.details) ? error.details : {},
+        failure.code || 'E_REPLACE_MASS_PRE_WRITE_BLOCKED',
+        failure.reason || 'REPLACE_MASS_PRE_WRITE_BLOCKED',
+        failure.details,
       );
     }
-    const rollback = await queueDiskOperation(
-      () => rollbackReplaceMassWrites(appliedWrites, options),
-      'replace mass rollback after failed apply',
-    );
-    return makeReplaceMassError(
-      'E_REPLACE_MASS_APPLY_ROLLED_BACK',
-      'REPLACE_MASS_APPLY_ROLLED_BACK',
-      {
-        message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN',
-        appliedBeforeFailure: appliedWrites.length,
-        rollback,
-      },
-    );
+    const fullyRolledBack = !unconfirmedScene && rollback.length === appliedWrites.length && rollback.every(entry => entry.ok);
+    const reason = fullyRolledBack ? 'REPLACE_MASS_APPLY_ROLLED_BACK' : 'REPLACE_MASS_APPLY_PARTIAL';
+    return makeReplaceMassError(`E_${reason}`, reason, {
+      message: failure.message || 'UNKNOWN',
+      appliedBeforeFailure: appliedWrites.length,
+      rollback,
+      ...(unconfirmedScene ? { unconfirmedScene } : {}),
+    });
   }
 
   for (const sceneRecord of planned.sceneRecords) {
-    await refreshOpenEditorAfterReplaceMass(sceneRecord);
+    await refreshOpenEditorAfterReplaceMass(sceneRecord, sceneRecord.nextText, ownerIsCurrent);
   }
   const receiptId = `replace-mass-receipt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const receipt = {
