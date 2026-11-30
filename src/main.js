@@ -92,6 +92,7 @@ const {
 const {
   commitProjectTransaction,
   readPendingProjectTransactionBinding,
+  readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation,
   readVerifiedProjectDocxNovelCohort,
   readVerifiedNovelAnnotationLineage,
@@ -21404,10 +21405,39 @@ async function handleHistoryRestorePreviewCommand(payload = {}) {
   return buildHistoryRestorePreviewPlan(payload);
 }
 
-async function syncHistoryRestoreEditorFromMainState(filePath, statusText, expectedGeneration = null, publication = null) {
-  const stale = () => expectedGeneration !== null && (isDirty || autoSaveInProgress || lastSignaledEditGeneration > expectedGeneration
-    || (publication && (publication.subjectId !== currentLifecycleSubjectId()
-      || publication.sessionId !== commentAuthoringSessionId || publication.filePath !== currentFilePath)));
+function captureHistoryRestoreAuthoring() {
+  return {
+    window: mainWindow,
+    filePath: currentFilePath,
+    subjectId: currentLifecycleSubjectId(),
+    sessionId: commentAuthoringSessionId,
+    generation: lastSignaledEditGeneration,
+  };
+}
+
+function sameHistoryRestoreAuthoring(authoring) {
+  return authoring.window === mainWindow && authoring.filePath === currentFilePath
+    && authoring.subjectId === currentLifecycleSubjectId() && authoring.sessionId === commentAuthoringSessionId
+    && authoring.generation === lastSignaledEditGeneration;
+}
+
+function historyRestoreRejection(reason) {
+  return Object.assign(new Error(reason), { code: `E_${reason}` });
+}
+
+function historyRestoreWriteError(error, fallback) {
+  const code = typeof error?.code === 'string' ? error.code : `E_${fallback}`;
+  const knownRejection = [
+    'E_HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED',
+    'E_HISTORY_RESTORE_STALE_TARGET',
+    'E_HISTORY_RESTORE_UNDO_STALE_TARGET',
+    'E_HISTORY_RESTORE_UNDO_RECEIPT_NOT_FOUND',
+  ].includes(code);
+  return makeHistoryRestoreError(code, knownRejection ? code.slice(2) : fallback);
+}
+
+async function syncHistoryRestoreEditorFromMainState(filePath, statusText, publication) {
+  const stale = () => isDirty || autoSaveInProgress || !sameHistoryRestoreAuthoring(publication.authoring);
   if (stale()) return { ok: false, reason: 'HISTORY_RESTORE_EDITOR_STALE' };
   if (filePath !== currentFilePath || !mainWindow || !mainWindow.webContents || mainWindow.webContents.isDestroyed()) {
     return { ok: false, skipped: true };
@@ -21418,12 +21448,10 @@ async function syncHistoryRestoreEditorFromMainState(filePath, statusText, expec
   const editorPayload = await attachProjectIdToEditorPayload({
     content, title: context.title, ...documentIdentity, kind: context.kind, metaEnabled: context.metaEnabled,
   }, filePath);
-  const currentRaw = publication ? await fs.readFile(filePath, 'utf8') : content;
-  if (publication) {
-    try { userBookmarkCapability(HISTORY_RESTORE_APPLY_COMMAND_ID); }
-    catch { return { ok: false, reason: 'HISTORY_RESTORE_EDITOR_STALE' }; }
-  }
-  if (stale() || filePath !== currentFilePath || (publication && content !== publication.savedContent)) {
+  const currentRaw = await fs.readFile(filePath, 'utf8');
+  try { userBookmarkCapability(publication.commandId); }
+  catch { return { ok: false, reason: 'HISTORY_RESTORE_EDITOR_STALE' }; }
+  if (stale() || filePath !== currentFilePath || content !== publication.savedContent) {
     return { ok: false, reason: 'HISTORY_RESTORE_EDITOR_STALE' };
   }
   if (currentRaw !== content) return { ok: false, reason: 'HISTORY_RESTORE_EDITOR_STALE' };
@@ -21451,6 +21479,7 @@ async function handleHistoryRestoreApplyCommand(payload = {}) {
     });
   }
 
+  const authoring = captureHistoryRestoreAuthoring();
   const rebuilt = await buildHistoryRestorePreviewPlan({
     projectId: safePayload.previewPlan.projectId,
     nodeId: safePayload.previewPlan.nodeId,
@@ -21465,39 +21494,22 @@ async function handleHistoryRestoreApplyCommand(payload = {}) {
   if (!target.ok) return target.error;
   const snapshot = await readHistoryRestoreSnapshotById(target.filePath, rebuilt.previewPlan.snapshotId);
   if (!snapshot.ok) return snapshot.error;
-  const markdownIo = await loadMarkdownIoModule();
+  if (computeHash(snapshot.snapshotText) !== rebuilt.previewPlan.snapshotHash) {
+    return makeHistoryRestoreError('E_HISTORY_RESTORE_STALE_TARGET', 'HISTORY_RESTORE_STALE_TARGET');
+  }
 
   let writeResult;
   try {
-    writeResult = await queueDiskOperation(async () => {
-      if (isDirty || autoSaveInProgress) {
-        const error = new Error('HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED');
-        error.code = 'E_HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED';
-        throw error;
-      }
-      const currentText = await fs.readFile(target.filePath, 'utf8');
-      if (computeHash(currentText) !== rebuilt.previewPlan.currentHash) {
-        const error = new Error('HISTORY_RESTORE_STALE_TARGET');
-        error.code = 'E_HISTORY_RESTORE_STALE_TARGET';
-        throw error;
-      }
-      const bookmarkResult = await publishUserBookmarkHistorySnapshot(target.filePath, currentText, snapshot.snapshotText,
-        snapshot.snapshotPath, () => resolveHistoryRestoreSceneTarget(rebuilt.previewPlan));
-      if (bookmarkResult) return bookmarkResult;
-      return markdownIo.writeMarkdownWithTransactionRecovery(target.filePath, snapshot.snapshotText, {
-        maxSnapshots: 20,
-        safetyMode: 'strict',
-      });
-    }, 'history restore apply');
+    writeResult = await queueDiskOperation(() => commitHistoryRestoreSnapshot({
+      target,
+      authoring,
+      snapshotPath: snapshot.snapshotPath,
+      snapshotText: snapshot.snapshotText,
+      expectedCurrentHash: rebuilt.previewPlan.currentHash,
+      commandId: HISTORY_RESTORE_APPLY_COMMAND_ID,
+    }), 'history restore apply');
   } catch (error) {
-    return makeHistoryRestoreError(
-      error && typeof error.code === 'string' ? error.code : 'E_HISTORY_RESTORE_WRITE_FAILED',
-      error && error.code === 'E_HISTORY_RESTORE_STALE_TARGET'
-        ? 'HISTORY_RESTORE_STALE_TARGET'
-        : (error && error.code === 'E_HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED'
-          ? 'HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED'
-          : 'HISTORY_RESTORE_WRITE_FAILED'),
-    );
+    return historyRestoreWriteError(error, 'HISTORY_RESTORE_WRITE_FAILED');
   }
 
   const contentHashAfter = computeHash(snapshot.snapshotText);
@@ -21513,15 +21525,15 @@ async function handleHistoryRestoreApplyCommand(payload = {}) {
     contentHashBefore: rebuilt.previewPlan.currentHash,
     contentHashAfter,
     preRestoreSnapshotCreated: writeResult?.snapshotCreated === true,
-    undoAvailable: Boolean(writeResult?.snapshotPath),
+    undoAvailable: Boolean(writeResult?.snapshotPath && writeResult.transactionId),
   };
   lastHistoryRestoreReceipt = {
     receipt,
     filePath: target.filePath,
     preRestoreSnapshotPath: typeof writeResult?.snapshotPath === 'string' ? writeResult.snapshotPath : '',
+    transactionId: writeResult.transactionId,
   };
-  await syncHistoryRestoreEditorFromMainState(target.filePath, 'Восстановлено', writeResult?.receipt?.revision ?? null,
-    writeResult?.receipt?.historyPublication || writeResult?.receipt?.bookmarkPublication || null);
+  await syncHistoryRestoreEditorFromMainState(target.filePath, 'Восстановлено', writeResult.publication);
   return {
     ok: true,
     applied: true,
@@ -21534,56 +21546,55 @@ async function handleHistoryRestoreUndoCommand(payload = {}) {
   if (!safePayload.receiptId) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_RECEIPT_REQUIRED', 'HISTORY_RESTORE_UNDO_RECEIPT_REQUIRED');
   }
-  if (!lastHistoryRestoreReceipt || lastHistoryRestoreReceipt.receipt.receiptId !== safePayload.receiptId) {
+  const applied = lastHistoryRestoreReceipt;
+  if (!applied || applied.receipt.receiptId !== safePayload.receiptId) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_RECEIPT_NOT_FOUND', 'HISTORY_RESTORE_UNDO_RECEIPT_NOT_FOUND');
   }
   if (isDirty || autoSaveInProgress) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED', 'HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED');
   }
-  const receipt = lastHistoryRestoreReceipt.receipt;
+  const authoring = captureHistoryRestoreAuthoring();
+  const { receipt, preRestoreSnapshotPath } = applied;
   const target = await resolveHistoryRestoreSceneTarget(receipt);
   if (!target.ok) return target.error;
-  if (!lastHistoryRestoreReceipt.preRestoreSnapshotPath) {
+  if (target.filePath !== applied.filePath) {
+    return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_STALE_TARGET', 'HISTORY_RESTORE_UNDO_STALE_TARGET');
+  }
+  if (!preRestoreSnapshotPath || !applied.transactionId) {
     return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_SNAPSHOT_MISSING', 'HISTORY_RESTORE_UNDO_SNAPSHOT_MISSING');
   }
   let undoText = '';
   try {
-    undoText = await fs.readFile(lastHistoryRestoreReceipt.preRestoreSnapshotPath, 'utf8');
+    undoText = await fs.readFile(preRestoreSnapshotPath, 'utf8');
   } catch (error) {
     return makeHistoryRestoreError(
       error && typeof error.code === 'string' ? error.code : 'E_HISTORY_RESTORE_UNDO_SNAPSHOT_READ_FAILED',
       'HISTORY_RESTORE_UNDO_SNAPSHOT_READ_FAILED',
     );
   }
-  const markdownIo = await loadMarkdownIoModule();
-  let undoWriteResult;
+  if (computeHash(undoText) !== receipt.contentHashBefore) {
+    return makeHistoryRestoreError('E_HISTORY_RESTORE_UNDO_STALE_TARGET', 'HISTORY_RESTORE_UNDO_STALE_TARGET');
+  }
+
+  let writeResult;
   try {
-    await queueDiskOperation(async () => {
-      const currentText = await fs.readFile(target.filePath, 'utf8');
-      if (computeHash(currentText) !== receipt.contentHashAfter) {
-        const error = new Error('HISTORY_RESTORE_UNDO_STALE_TARGET');
-        error.code = 'E_HISTORY_RESTORE_UNDO_STALE_TARGET';
-        throw error;
-      }
-      const bookmarkResult = await publishUserBookmarkHistorySnapshot(target.filePath, currentText, undoText,
-        lastHistoryRestoreReceipt.preRestoreSnapshotPath, () => resolveHistoryRestoreSceneTarget(receipt));
-      if (bookmarkResult) { undoWriteResult = bookmarkResult; return bookmarkResult; }
-      return markdownIo.writeMarkdownWithTransactionRecovery(target.filePath, undoText, {
-        maxSnapshots: 20,
-        safetyMode: 'strict',
+    writeResult = await queueDiskOperation(async () => {
+      const result = await commitHistoryRestoreSnapshot({
+        target,
+        authoring,
+        snapshotPath: preRestoreSnapshotPath,
+        snapshotText: undoText,
+        expectedCurrentHash: receipt.contentHashAfter,
+        commandId: HISTORY_RESTORE_UNDO_COMMAND_ID,
+        applied,
       });
+      if (lastHistoryRestoreReceipt === applied) lastHistoryRestoreReceipt = null;
+      return result;
     }, 'history restore undo');
   } catch (error) {
-    return makeHistoryRestoreError(
-      error && typeof error.code === 'string' ? error.code : 'E_HISTORY_RESTORE_UNDO_WRITE_FAILED',
-      error && error.code === 'E_HISTORY_RESTORE_UNDO_STALE_TARGET'
-        ? 'HISTORY_RESTORE_UNDO_STALE_TARGET'
-        : 'HISTORY_RESTORE_UNDO_WRITE_FAILED',
-    );
+    return historyRestoreWriteError(error, 'HISTORY_RESTORE_UNDO_WRITE_FAILED');
   }
-  lastHistoryRestoreReceipt = null;
-  await syncHistoryRestoreEditorFromMainState(target.filePath, 'Восстановление отменено', undoWriteResult?.receipt?.revision ?? null,
-    undoWriteResult?.receipt?.historyPublication || undoWriteResult?.receipt?.bookmarkPublication || null);
+  await syncHistoryRestoreEditorFromMainState(target.filePath, 'Восстановление отменено', writeResult.publication);
   return {
     ok: true,
     undone: true,
@@ -21597,50 +21608,87 @@ async function handleHistoryRestoreUndoCommand(payload = {}) {
   };
 }
 
-async function publishUserBookmarkHistorySnapshot(filePath, currentText, snapshotText, snapshotPath, resolveTarget) {
+async function commitHistoryRestoreSnapshot({
+  target, authoring, snapshotPath, snapshotText, expectedCurrentHash, commandId, applied = null,
+}) {
+  const { filePath, resolvedNode } = target;
+  const { projectId, nodeId, manifest, manifestRaw } = resolvedNode;
+  const staleReason = applied ? 'HISTORY_RESTORE_UNDO_STALE_TARGET' : 'HISTORY_RESTORE_STALE_TARGET';
+  const checkAuthoring = () => {
+    userBookmarkCapability(commandId);
+    if (isDirty || autoSaveInProgress) throw historyRestoreRejection('HISTORY_RESTORE_DIRTY_EDITOR_BLOCKED');
+    if (!sameHistoryRestoreAuthoring(authoring)) throw historyRestoreRejection(staleReason);
+    if (applied && lastHistoryRestoreReceipt !== applied) {
+      throw historyRestoreRejection('HISTORY_RESTORE_UNDO_RECEIPT_NOT_FOUND');
+    }
+  };
+
+  checkAuthoring();
+  const currentText = await fs.readFile(filePath, 'utf8');
+  if (computeHash(currentText) !== expectedCurrentHash) throw historyRestoreRejection(staleReason);
   const envelope = await loadDocumentContentEnvelopeModule();
   const before = envelope.parseObservablePayload(currentText), restored = envelope.parseObservablePayload(snapshotText);
   if (before.issue || restored.issue) throw Error('HISTORY_RESTORE_DOCUMENT_INVALID');
   const beforeDoc = before.doc || envelope.buildParagraphDocumentFromText(before.text);
   const snapshotDoc = restored.doc || envelope.buildParagraphDocumentFromText(restored.text);
   const hasBookmarks = Boolean(userBookmarkModel.readRegistry(beforeDoc) || userBookmarkModel.readRegistry(snapshotDoc));
+  let annotated = hasBookmarks;
   if (!hasBookmarks) {
-    const target = await resolveTarget();
-    if (!target.ok || target.filePath !== filePath || !target.resolvedNode?.projectId || !target.resolvedNode?.projectRoot)
-      throw Error('HISTORY_RESTORE_STALE_TARGET');
     const storage = await loadNotesStorageModule();
-    const notes = await storage.readNotesStorage({ projectId: target.resolvedNode.projectId, projectRoot: target.resolvedNode.projectRoot });
+    const notes = await storage.readNotesStorage({ projectId, projectRoot: resolvedNode.projectRoot });
     if (!notes.ok) throw Error('NOTE_STORAGE_CORRUPT');
-    const document = notes.sourceExists ? manuscriptNoteModel.validateManuscriptDocument(JSON.parse(notes.sourceText), target.resolvedNode.projectId) : null;
-    const sceneId = path.relative(target.resolvedNode.projectRoot, filePath).split(path.sep).join('/');
-    if (!document?.notes.some(note => !note.deleted && note.manuscript?.reference.sceneId === sceneId)) return null;
+    const document = notes.sourceExists ? manuscriptNoteModel.validateManuscriptDocument(JSON.parse(notes.sourceText), projectId) : null;
+    const sceneId = path.relative(resolvedNode.projectRoot, filePath).split(path.sep).join('/');
+    annotated = Boolean(document?.notes.some(note => !note.deleted && note.manuscript?.reference.sceneId === sceneId));
   }
+
+  let revision = authoring.generation;
+  let bookProfile = manifest.bookProfile;
   const plan = hasBookmarks ? userBookmarkModel.planHistoryRestore({ beforeDoc, snapshotDoc }) : null;
-  const subjectId = currentLifecycleSubjectId(), sessionId = commentAuthoringSessionId;
-  const snapshot = await requestEditorSnapshot(), live = envelope.parseObservablePayload(snapshot.content);
-  const nonText = await loadRtkNonTextReturnModule();
-  if (live.issue || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending
-    || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 0
-    || !nonText.commentSceneSnapshotsEqual(manuscriptNoteModel.noteSceneSchemaDefaults(live.doc || live.text), manuscriptNoteModel.noteSceneSchemaDefaults(beforeDoc))) throw Error('HISTORY_RESTORE_EDITOR_STALE');
+  if (annotated) {
+    if (authoring.filePath !== filePath) throw historyRestoreRejection(staleReason);
+    const snapshot = await requestEditorSnapshot(), live = envelope.parseObservablePayload(snapshot.content);
+    const nonText = await loadRtkNonTextReturnModule();
+    if (live.issue || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending
+      || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < authoring.generation
+      || !nonText.commentSceneSnapshotsEqual(manuscriptNoteModel.noteSceneSchemaDefaults(live.doc || live.text),
+        manuscriptNoteModel.noteSceneSchemaDefaults(beforeDoc))) throw Error('HISTORY_RESTORE_EDITOR_STALE');
+    revision = snapshot.generation;
+    bookProfile = snapshot.bookProfile;
+  }
   const stats = await fs.lstat(snapshotPath);
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) throw Error('HISTORY_RESTORE_SNAPSHOT_INVALID');
+
+  const authority = applied ? await getMainProjectManifestAuthority() : null;
   const beforeScenePublish = async () => {
-    const currentTarget = await resolveTarget();
+    const currentTarget = await resolveHistoryRestoreSceneTarget({ projectId, nodeId });
     const [currentRaw, snapshotRaw] = await Promise.all([fs.readFile(filePath, 'utf8'), fs.readFile(snapshotPath, 'utf8')]);
-    userBookmarkCapability(HISTORY_RESTORE_APPLY_COMMAND_ID);
-    if (!currentTarget.ok || currentTarget.filePath !== filePath || currentFilePath !== filePath
-      || currentLifecycleSubjectId() !== subjectId || commentAuthoringSessionId !== sessionId
-      || isDirty || autoSaveInProgress || lastSignaledEditGeneration > snapshot.generation
-      || currentRaw !== currentText || snapshotRaw !== snapshotText) throw Error('HISTORY_RESTORE_STALE_TARGET');
+    checkAuthoring();
+    if (!currentTarget.ok || currentTarget.filePath !== filePath || currentTarget.resolvedNode.manifestRaw !== manifestRaw
+      || currentRaw !== currentText || snapshotRaw !== snapshotText) throw historyRestoreRejection(staleReason);
+    if (applied) {
+      const commit = await readVerifiedProjectTransaction({
+        scenePath: filePath,
+        manifestPath: resolvedNode.manifestPath,
+        verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
+      });
+      checkAuthoring();
+      if (commit.transactionId !== applied.transactionId || commit.sceneDigest !== expectedCurrentHash) {
+        throw historyRestoreRejection(staleReason);
+      }
+    }
   };
   await beforeScenePublish();
-  const receipt = await commitWriterProjectSnapshot(filePath, snapshotText, snapshot.generation, snapshot.bookProfile,
-    'validated annotated scene history restore', { expectedSceneContent: currentText, historyRestore: true,
+  const receipt = await commitWriterProjectSnapshot(filePath, snapshotText, revision, bookProfile,
+    'validated scene history restore', { expectedSceneContent: currentText, historyRestore: true,
       beforeScenePublish, ...(plan ? { userBookmarkPlan: plan, userBookmarkCapturedContent: currentText } : {}) });
   if (!receipt.success) throw Object.assign(Error(receipt.error || 'HISTORY_RESTORE_WRITE_FAILED'), { code: receipt.code });
-  return { snapshotCreated: Boolean(receipt.userBookmarkHistorySnapshot?.snapshotCreated),
+  return {
+    transactionId: receipt.transactionId,
+    snapshotCreated: Boolean(receipt.userBookmarkHistorySnapshot?.snapshotCreated),
     snapshotPath: receipt.userBookmarkHistorySnapshot?.snapshotPath || '',
-    receipt: { ...receipt, historyPublication: { filePath, subjectId, sessionId, generation: snapshot.generation, savedContent: snapshotText } } };
+    publication: { authoring, commandId, savedContent: snapshotText },
+  };
 }
 
 function makeReplaceSingleSafeError(code, reason, details = {}) {
@@ -24544,6 +24592,40 @@ function summarizeProjectArchivePayload(payload) {
     entryCount: Number.isSafeInteger(payload?.entryCount) ? payload.entryCount : 0,
     archiveSha256: typeof payload?.archiveSha256 === 'string' ? payload.archiveSha256 : '',
   };
+}
+
+function inferArchiveRestoreManifestPath(entries) {
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const suffix = '.wp201-commit.json';
+  const invalid = () => projectLocationFailure('E_PROJECT_ARCHIVE_RESTORE_LOCATION_INVALID');
+  let logicalManifestPath = null;
+  for (const entry of entries) {
+    if (!entry.relativePath.endsWith(suffix)) continue;
+    const scenePath = entry.relativePath.slice(0, -suffix.length);
+    const scene = byPath.get(scenePath);
+    if (!scene || path.extname(scenePath).toLowerCase() !== '.txt') continue;
+    let record;
+    try {
+      record = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.buffer));
+    } catch {
+      throw invalid();
+    }
+    if (!isPlainObjectValue(record)
+      || typeof record.schemaVersion !== 'string' || !/^yalken\.project-transaction\.commit\.v[1-7]$/u.test(record.schemaVersion)
+      || !Number.isSafeInteger(record.revision) || record.revision < 0
+      || ![record.transactionId, record.sceneDigest, record.manifestDigest].every(digest => typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest))
+      || typeof record.manifestPath !== 'string' || record.manifestPath.includes('\0') || !path.isAbsolute(record.manifestPath)
+      || path.resolve(record.manifestPath) !== record.manifestPath || path.basename(record.manifestPath) !== PROJECT_MANIFEST_FILENAME
+      || path.dirname(record.manifestPath) === path.parse(record.manifestPath).root
+      || record.scenePath !== path.join(path.dirname(record.manifestPath), scenePath)
+      || record.sceneDigest !== scene.sha256
+      || logicalManifestPath !== null && logicalManifestPath !== record.manifestPath) {
+      throw invalid();
+    }
+    logicalManifestPath = record.manifestPath;
+  }
+  // This path names the namespace in the archived receipts. It is never read.
+  return logicalManifestPath;
 }
 
 async function writeProjectArchivePayloadToTempRoot(archivePayload, tempRoot, ownership) {
@@ -33158,7 +33240,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         operationLabel: 'import project archive entries',
         executeWrite: () => writeProjectArchivePayloadToTempRoot(archivePayload, tempRoot, ownership),
       });
-      // Original raw bytes are checked before the allowed copy identity rebind.
+      // Check original archive bytes before changing the restored location or copy identity.
       await verifyProjectArchiveImportStaging(archivePayload, tempRoot, ownership);
       const tempManifestPath = joinPathSegmentsWithinRoot(tempRoot, [PROJECT_MANIFEST_FILENAME], {
         resolveSymlinks: false,
@@ -33170,7 +33252,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       let nextManifest = sourceManifest;
       let stagedArchivePayload = archivePayload;
-      const routingEntry = archivePayload.entries.find(entry => entry.relativePath === path.basename(locationPathFor(tempManifestPath)));
+      const stagingLocationPath = locationPathFor(tempManifestPath);
+      const locationName = path.basename(stagingLocationPath);
+      const routingEntry = archivePayload.entries.find(entry => entry.relativePath === locationName);
       if (mode === 'copy') {
         nextManifest = {
           ...sourceManifest,
@@ -33205,20 +33289,33 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         });
         ownership.files.set(PROJECT_MANIFEST_FILENAME, { identity: await fs.lstat(tempManifestPath, { bigint: true }),
           buffer: Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, 'utf8') });
-      } else if (routingEntry) {
-        // Restore retains identity and history, while explicitly rebinding only
-        // its current location. The archive remains the exact original evidence.
-        const current = await readLocationRecord(tempManifestPath);
-        if (!current || !routingEntry.buffer.equals(Buffer.from(current.text, 'utf8'))) throw projectLocationFailure('E_PROJECT_LOCATION_CAS');
-        const record = validateLocationRecord(current.value, current.value.physicalManifestPath, archiveProjectId);
-        if (path.basename(record.physicalManifestPath) !== PROJECT_MANIFEST_FILENAME) throw projectLocationFailure('E_PROJECT_LOCATION_INVALID');
-        const next = createLocationRecord({ manifestPath: record.logicalManifestPath }, archiveProjectId, path.join(targetRoot, PROJECT_MANIFEST_FILENAME));
-        const nextText = `${JSON.stringify(next, null, 2)}\n`, buffer = Buffer.from(nextText, 'utf8');
-        await assertCurrent();
-        await publishProjectLocationText(tempRoot, current.text, nextText, lease);
-        await assertCurrent();
-        ownership.files.set(routingEntry.relativePath, { identity: await fs.lstat(locationPathFor(tempManifestPath), { bigint: true }), buffer });
-        stagedArchivePayload = { ...archivePayload, entries: archivePayload.entries.map(entry => entry === routingEntry ? { ...entry, buffer } : entry) };
+      } else {
+        let current = null;
+        let logicalManifestPath;
+        if (routingEntry) {
+          current = await readLocationRecord(tempManifestPath);
+          if (!current || !routingEntry.buffer.equals(Buffer.from(current.text, 'utf8'))) throw projectLocationFailure('E_PROJECT_LOCATION_CAS');
+          const record = validateLocationRecord(current.value, current.value.physicalManifestPath, archiveProjectId);
+          if (path.basename(record.physicalManifestPath) !== PROJECT_MANIFEST_FILENAME) throw projectLocationFailure('E_PROJECT_LOCATION_INVALID');
+          logicalManifestPath = record.logicalManifestPath;
+        } else {
+          logicalManifestPath = inferArchiveRestoreManifestPath(archivePayload.entries);
+        }
+        const targetManifestPath = path.join(targetRoot, PROJECT_MANIFEST_FILENAME);
+        if (logicalManifestPath && (current || logicalManifestPath !== targetManifestPath)) {
+          const next = createLocationRecord({ manifestPath: logicalManifestPath }, archiveProjectId, targetManifestPath);
+          const nextText = `${JSON.stringify(next, null, 2)}\n`;
+          const buffer = Buffer.from(nextText, 'utf8');
+          await assertCurrent();
+          await publishProjectLocationText(tempRoot, current?.text ?? null, nextText, lease);
+          ownership.files.set(locationName, { identity: await fs.lstat(stagingLocationPath, { bigint: true }), buffer });
+          await assertCurrent();
+          const restoredLocation = { relativePath: locationName, buffer };
+          const entries = routingEntry
+            ? archivePayload.entries.map(entry => entry === routingEntry ? { ...entry, buffer } : entry)
+            : [...archivePayload.entries, restoredLocation];
+          stagedArchivePayload = { ...archivePayload, entries };
+        }
       }
       const expectedManifest = mode === 'copy' ? Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, 'utf8')
         : archivePayload.entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME).buffer;
@@ -33263,7 +33360,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       const published = await collectProjectArchiveSourceEntries(targetRoot);
       await verifyProjectArchiveDirectoryRoster(published, archivePayload.directories, ownership, tempRoot, targetRoot);
-      if (published.files.length !== archivePayload.entries.length) throw Error('PROJECT_ARCHIVE_IMPORT_ROSTER_MISMATCH');
+      if (published.files.length !== stagedArchivePayload.entries.length) throw Error('PROJECT_ARCHIVE_IMPORT_ROSTER_MISMATCH');
       for (const entry of stagedArchivePayload.entries) {
         const actual = published.files.find(row => row.relativePath === entry.relativePath);
         if (!actual || !actual.buffer.equals(entry.relativePath === PROJECT_MANIFEST_FILENAME ? expectedManifest : entry.buffer)) {
