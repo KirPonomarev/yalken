@@ -296,11 +296,66 @@ async function importedDeletedCommentExport() {
   return { bridge, pending, comments, hash, projectId, sceneId, doc, state, noteState, paragraphs, blocks, project, bind, deps };
 }
 
+test('docx min builder: the three anchor refusals have fixed non-enumerable diagnostic IDs', async () => {
+  const h = await importedDeletedCommentExport();
+  const notes = require('../../src/export/docx/docxReviewPacketNotes.js');
+
+  const ambiguous = structuredClone(h.state);
+  const anchor = ambiguous.threads[2].anchor;
+  const repeatedBlocks = structuredClone(h.blocks);
+  const repeatedBlock = repeatedBlocks[anchor.sceneParagraphIndex];
+  repeatedBlock.text += ` ${anchor.selectedText}`;
+  anchor.blockTextSha256 = h.hash(repeatedBlock.text);
+  delete anchor.startUtf16;
+
+  const split = structuredClone(h.state);
+  Object.assign(split.threads[0].anchor, { kind: 'point', affinity: 'right', selectedText: '',
+    selectedTextSha256: h.hash(''), startUtf16: 11 });
+
+  const noteId = 'selection-cross-paragraph';
+  const start = h.paragraphs[0].length - 1;
+  const end = h.paragraphs[0].length + 2;
+  const noteState = { ...h.noteState, notes: [{
+    id: noteId, scope: 'selection', title: 'Выделение', body: 'Два абзаца',
+    attachment: { sceneId: h.sceneId, anchor: { kind: 'text-range', start, end,
+      quoteHash: h.hash(h.paragraphs.join('\n').slice(start, end)) } },
+  }] };
+
+  const stale = structuredClone(h.state);
+  stale.threads[0].anchor.blockTextSha256 = '0'.repeat(64);
+
+  const cases = [
+    ['DOCX_COMMENT_ANCHOR_AMBIGUOUS', 'YD1-106fb58c929b3d178deec06452b3dd02',
+      () => h.comments.buildCanonicalCommentExport(ambiguous, repeatedBlocks, h.projectId, { sceneId: h.sceneId })],
+    ['DOCX_COMMENT_ANCHOR_UTF16_BOUNDARY', 'YD1-a60a4656b9cd6e3de5407ba0807873ea',
+      () => h.project(split)],
+    ['DOCX_NOTE_ANCHOR_UNSUPPORTED_OR_STALE', 'YD1-f0138ba8a81e9d88dc55b0b87cdad80f',
+      () => notes.buildCanonicalNotesExport(noteState, [{ noteId, kind: 'footnote' }], h.blocks, h.projectId)],
+    ['DOCX_COMMENT_ANCHOR_STALE', undefined, () => h.project(stale)],
+  ];
+  const descriptors = cases.map(([message, , run]) => {
+    let descriptor;
+    assert.throws(run, (error) => {
+      assert.equal(Object.getPrototypeOf(error), Error.prototype);
+      assert.equal(error.message, message);
+      assert.equal(error.code, undefined);
+      assert.deepEqual(Object.keys(error), []);
+      assert.equal(JSON.stringify(error), '{}');
+      descriptor = Object.getOwnPropertyDescriptor(error, 'diagnosticId');
+      return true;
+    });
+    return descriptor;
+  });
+  assert.deepEqual(descriptors, cases.map(([, value]) => value === undefined
+    ? undefined : { value, enumerable: false, configurable: false, writable: false }));
+});
+
 test('docx min builder: imported deleted-text comment exports its union range and returns to the exact Current point', async () => {
   const h = await importedDeletedCommentExport();
   const before = JSON.stringify([h.doc, h.state, h.noteState]);
   const commentExport = h.bind(h.project());
   const buffer = buildDocxMinBuffer({ doc: h.doc, bookProfile: { formatId: 'A4' } }, { ...h.deps, commentExport });
+  assert.equal(buffer.includes('YD1-'), false);
   const xml = readStoredZipEntry(buffer, 'word/document.xml');
   const start = xml.indexOf('<w:commentRangeStart w:id="2"');
   const deleted = xml.indexOf('УДАЛЕНИЕ🧭');

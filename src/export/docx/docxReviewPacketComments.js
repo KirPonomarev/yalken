@@ -96,10 +96,16 @@ function exactCommentAnchor(thread, blocks) {
   const start = Number.isSafeInteger(anchor.startUtf16) ? anchor.startUtf16 : block.text.indexOf(selectedText);
   const end = start + selectedText.length;
   demand(start >= 0 && block.text.slice(start, end) === selectedText, 'DOCX_COMMENT_ANCHOR_STALE');
-  if (!Number.isSafeInteger(anchor.startUtf16)) {
-    demand(block.text.indexOf(selectedText, start + 1) < 0, 'DOCX_COMMENT_ANCHOR_AMBIGUOUS');
+  if (!Number.isSafeInteger(anchor.startUtf16) && block.text.indexOf(selectedText, start + 1) >= 0) {
+    throw Object.defineProperty(new Error('DOCX_COMMENT_ANCHOR_AMBIGUOUS'), 'diagnosticId', {
+      value: 'YD1-106fb58c929b3d178deec06452b3dd02',
+    });
   }
-  demand(isUtf16Boundary(block.text, start) && isUtf16Boundary(block.text, end), 'DOCX_COMMENT_ANCHOR_UTF16_BOUNDARY');
+  if (!isUtf16Boundary(block.text, start) || !isUtf16Boundary(block.text, end)) {
+    throw Object.defineProperty(new Error('DOCX_COMMENT_ANCHOR_UTF16_BOUNDARY'), 'diagnosticId', {
+      value: 'YD1-a60a4656b9cd6e3de5407ba0807873ea',
+    });
+  }
   return { ...(anchor.kind === 'point' ? {kind: 'point', affinity: 'right'} : {}), blockId: block.blockId, sceneId: block.sceneId, documentParagraphIndex: block.documentParagraphIndex,
     startUtf16: start, endUtf16: end, selectedText, ...(anchor.pendingUnionLocator?{pendingUnionLocator:anchor.pendingUnionLocator}:{}) };
 }
