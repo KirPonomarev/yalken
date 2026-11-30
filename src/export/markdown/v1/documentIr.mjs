@@ -92,7 +92,11 @@ function longestBacktickRun(value) {
 function serializeInlineCode(value) {
   const raw = String(value ?? '');
   const fence = '`'.repeat(Math.max(1, longestBacktickRun(raw) + 1));
-  const padded = /^\s|\s$|^`|`$/u.test(raw) ? ` ${raw} ` : raw;
+  let trailingStart = raw.length;
+  while (raw[trailingStart - 1] === '\\') trailingStart -= 1;
+  // An odd run would escape the closing delimiter during import.
+  const needsPadding = (raw.length - trailingStart) % 2 === 1 || /^\s|\s$|^`|`$/u.test(raw);
+  const padded = needsPadding ? ` ${raw} ` : raw;
   return `${fence}${padded}${fence}`;
 }
 

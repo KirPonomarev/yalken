@@ -41,6 +41,34 @@ test('author inline code roundtrips exact text and code marks through the scene 
   assert.deepEqual(importDocument(format, exported.markdown), source);
 });
 
+test('inline code pads odd trailing backslashes without changing the text or mark', async t => {
+  const format = await markdown;
+  const slash = '\\';
+  const cases = [
+    ['one trailing backslash', 'notes' + slash, ' notes' + slash + ' '],
+    ['three trailing backslashes', 'notes' + slash.repeat(3), ' notes' + slash.repeat(3) + ' '],
+    ['five trailing backslashes', 'notes' + slash.repeat(5), ' notes' + slash.repeat(5) + ' '],
+    ['backslash alone', slash, ' ' + slash + ' '],
+    ['even trailing backslashes', 'notes' + slash.repeat(2), 'notes' + slash.repeat(2)],
+    ['interior backslash', 'notes' + slash + 'book', 'notes' + slash + 'book'],
+    ['existing leading space', ' notes' + slash, '  notes' + slash + ' '],
+    ['existing trailing space', 'notes' + slash + ' ', ' notes' + slash + '  '],
+    ['existing edge backtick', 'notes' + tick, ' notes' + tick + ' ', tick.repeat(2)],
+    ['interior backtick and trailing backslash', 'notes' + tick + slash, ' notes' + tick + slash + ' ', tick.repeat(2)],
+    ['angle brackets and trailing backslash', '<chapter>' + slash, ' <chapter>' + slash + ' '],
+  ];
+
+  for (const [name, value, encoded, delimiter = tick] of cases) {
+    await t.test(name, () => {
+      const source = doc(paragraph(text('Use '), text(value, codeMark), text(' here.')));
+      const artifact = format.serializeMarkdownV1WithLossReport(format.documentToMarkdownSceneV1(source));
+      assert.equal(artifact.lossReport.count, 0);
+      assert.deepEqual(importDocument(format, artifact.markdown), source);
+      assert.equal(artifact.markdown, 'Use ' + span(encoded, delimiter) + ' here.\n');
+    });
+  }
+});
+
 test('a same-line code span remains code in a wrapped paragraph and a safe link label', async () => {
   const format = await markdown;
   const opened = span('<chapter>');
