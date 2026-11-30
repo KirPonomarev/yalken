@@ -25982,6 +25982,101 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
 
 // Match the saved-scene budget used by comment anchor verification. A v4
 // marker has only fixed identity/digest metadata and two local path strings.
+// The terminal donor Split is verifiable, but the preceding rich Save is
+// outside the Copy history verifier. Recognize this cohort only to refuse Copy.
+async function archiveCopyHasUnsupportedSplitHistory({ entries, directories }, projectId) {
+  const members = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const receiptPath = treeCommitPathFor(PROJECT_MANIFEST_FILENAME);
+  const receiptMember = members.get(receiptPath);
+  if (!receiptMember || receiptMember.buffer.length > 4096) return false;
+
+  try {
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    const decode = buffer => JSON.parse(utf8.decode(buffer));
+    const receipt = decode(receiptMember.buffer);
+    if (receipt?.kind !== 'split' || receipt.treeRevision !== 2 || receipt.projectId !== projectId) return false;
+
+    const pathKey = name => name.normalize('NFC').toLowerCase();
+    const annotations = ['notes.craftsman.json', '.yalken/word-review/non-text-return-state.v1.json'];
+    const reserved = new Set([...annotations, journalPathFor(PROJECT_MANIFEST_FILENAME), locationPathFor(PROJECT_MANIFEST_FILENAME)]);
+    const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+    for (const name of members.keys()) {
+      if (path.extname(name).toLowerCase() === '.txt') reserved.add(pathKey(buildTransactionIntentPath(name)));
+    }
+    const names = [...members.keys(), ...directories.map(entry => entry.relativePath)];
+    if (names.some(name => reserved.has(pathKey(name)))) return false;
+    const manifestPath = inferArchiveRestoreManifestPath(entries);
+    if (!manifestPath) return false;
+
+    const root = path.dirname(manifestPath);
+    const fsAdapter = makeArchiveReceiptReadPort(members, directories, manifestPath);
+    const verified = await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter });
+    if (verified.lastMutation?.canUndo !== true) return false;
+    const { plan, entries: effects } = verified.retainedPacket;
+    const [source] = plan.pathBindings;
+    if (plan.pathBindings.length !== 1 || source.copy || source.nodeId !== source.newNodeId
+      || source.fromRelativePath !== source.toRelativePath || plan.createdNodeIds?.length !== 1) return false;
+
+    const sourcePath = source.toRelativePath;
+    const sourceMarkerPath = commitPathFor(sourcePath);
+    const markerEffects = effects.filter(entry => entry.role === 'sceneCommit');
+    const expectedMarkers = markerEffects.map(entry => entry.relativePath).sort();
+    const archivedMarkers = names.filter(name => pathKey(name).endsWith('.txt.wp201-commit.json')).sort();
+    if (markerEffects.length !== 3 || JSON.stringify(archivedMarkers) !== JSON.stringify(expectedMarkers)) return false;
+    const plainMarkerKeys = 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId';
+    for (const marker of markerEffects) {
+      const scenePath = path.join(root, marker.relativePath.slice(0, -'.wp201-commit.json'.length));
+      const record = await readVerifiedProjectTransaction({ manifestPath, scenePath, fsAdapter });
+      if (record.schemaVersion !== 'yalken.project-transaction.commit.v7' || record.transactionId !== receipt.transactionId
+        || Object.keys(record).sort().join(',') !== plainMarkerKeys) return false;
+    }
+
+    const sourceMarker = markerEffects.find(entry => entry.relativePath === sourceMarkerPath);
+    const neighborMarker = markerEffects.find(entry => entry !== sourceMarker && entry.beforeBase64);
+    const createdMarker = markerEffects.find(entry => entry.beforeBase64 === null);
+    if (!sourceMarker?.beforeBase64 || !neighborMarker || !createdMarker) return false;
+    const sourceBefore = effects.find(entry => entry.role === 'scene' && entry.relativePath === sourcePath)?.beforeBase64;
+    if (!sourceBefore) return false;
+    const saved = decode(Buffer.from(sourceMarker.beforeBase64, 'base64'));
+    const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
+    const richSave = parseObservablePayload(utf8.decode(Buffer.from(sourceBefore, 'base64')));
+    if (richSave.version !== 2 || richSave.issue || !richSave.hasMetaBlock || richSave.hasCardsBlock
+      || saved?.schemaVersion !== COMMIT_SCHEMA_VERSION || Object.keys(saved).sort().join(',') !== plainMarkerKeys
+      || saved.scenePath !== path.join(root, sourcePath) || saved.manifestPath !== manifestPath
+      || saved.sceneDigest !== computeHash(Buffer.from(sourceBefore, 'base64'))
+      || saved.manifestDigest !== computeHash(plan.beforeManifestText)) return false;
+
+    // The unchanged scene carries the preceding Move's marker across the Save.
+    const neighbor = decode(Buffer.from(neighborMarker.beforeBase64, 'base64'));
+    if (neighbor?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+      || Object.keys(neighbor).sort().join(',') !== plainMarkerKeys
+      || !/^[a-f0-9]{64}$/u.test(neighbor.transactionId) || neighbor.transactionId === receipt.transactionId) return false;
+    const terminalPath = path.relative(root, recoveryPacketPathFor(manifestPath, receipt.transactionId));
+    const predecessorPath = path.relative(root, recoveryPacketPathFor(manifestPath, neighbor.transactionId));
+    const recoveryPrefix = path.dirname(terminalPath) + '/';
+    const recoveryMembers = names.filter(name => pathKey(name).startsWith(recoveryPrefix)).sort();
+    if (JSON.stringify(recoveryMembers) !== JSON.stringify([predecessorPath, terminalPath].sort())) return false;
+    const prior = decode(members.get(predecessorPath).buffer);
+    if (prior?.schemaVersion !== 'yalken.project-transaction.journal.v7'
+      || prior.projectId !== projectId || prior.transactionId !== neighbor.transactionId || prior.manifestPath !== manifestPath
+      || prior.plan?.kind !== 'move' || prior.plan.expectedTreeRevision !== 0 || prior.plan.pathBindings?.length !== 1
+      || prior.plan.manifestText === plan.beforeManifestText
+      || neighbor.manifestDigest !== computeHash(prior.plan.manifestText)) return false;
+    const model = await loadProjectTreeCohortModule();
+    model.validateProjectTreeCohort(prior.plan);
+    const [move] = prior.plan.pathBindings;
+    const moved = prior.entries.find(entry => entry.role === 'scene' && entry.relativePath === sourcePath);
+    return move.copy === false && move.nodeId === source.nodeId && move.newNodeId === source.nodeId
+      && move.toRelativePath === sourcePath && typeof moved?.afterBase64 === 'string' && moved.afterBase64 !== sourceBefore
+      && isArchiveCopyPlainCrossChapterMove(prior.plan, source.nodeId, move.fromRelativePath, sourcePath, moved.afterBase64)
+      && prior.entries.some(entry => entry.role === 'sceneCommit' && entry.relativePath === neighborMarker.relativePath
+        && entry.afterBase64 === neighborMarker.beforeBase64);
+  } catch {
+    // Unrecognized cohorts retain the established import behavior.
+    return false;
+  }
+}
+
 const ARCHIVE_COPY_REVIEW_SCENE_BYTES = 32 * 1024 * 1024;
 const ARCHIVE_COPY_REVIEW_MARKER_BYTES = 64 * 1024;
 
@@ -35103,6 +35198,15 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   }
   const existingBinding = await findProjectBindingByProjectId(archiveProjectId);
   const collision = Boolean(existingBinding && existingBinding.projectRoot);
+  const copyAvailable = !((payload.confirmed !== true || mode === 'copy' || collision)
+    && await archiveCopyHasUnsupportedSplitHistory(archivePayload, archiveProjectId));
+  if (payload.confirmed === true && mode === 'copy' && !copyAvailable) {
+    return makeTypedProjectArchiveImportError(
+      'E_PROJECT_ARCHIVE_COPY_SPLIT_HISTORY_UNSUPPORTED',
+      'project_archive_copy_split_history_unsupported',
+      { projectId: archiveProjectId, copyAvailable, restoreAvailable: !collision },
+    );
+  }
   if (payload.confirmed !== true) {
     pendingProjectArchiveImportPreview = {
       requestId: payload.requestId,
@@ -35123,7 +35227,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       archiveManifest: archiveSummary,
       collision,
       restoreAvailable: !collision,
-      copyAvailable: true,
+      copyAvailable,
       authority: {
         pathsExposed: false,
         networkRequired: false,
@@ -35138,7 +35242,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       {
         projectId: archiveProjectId,
         restorePreservesProjectId: true,
-        copyAvailable: true,
+        copyAvailable,
       },
     );
   }

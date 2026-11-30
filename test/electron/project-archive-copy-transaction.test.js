@@ -79,9 +79,9 @@ async function openHost(coldRoot = '', settleEditor = false) {
     assert.equal(result.ok, true, JSON.stringify({ id, result }));
     return result.value;
   }
-  async function save(content) {
+  async function save(content, plainText = content) {
     const generation = host.editor.generation + 1;
-    host.editor = { ...host.editor, content, plainText: content, generation };
+    host.editor = { ...host.editor, content, plainText, generation };
     const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
     assert.equal(dirty.ok, true, JSON.stringify(dirty));
     return command('cmd.project.save', {});
@@ -390,7 +390,7 @@ async function createRenameArchives(root, h, renameCount, { savesBetween = 0, te
   }));
 }
 
-async function createMoveArchive(root, h, multiple = false) {
+async function createMoveArchive(root, h, multiple = false, splitAfterRichSave = false) {
   const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
   const book = path.join(h.library, donorName), manifest = manifestAt(book);
   const readTree = () => h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
@@ -406,6 +406,17 @@ async function createMoveArchive(root, h, multiple = false) {
   if (multiple) await h.command('cmd.project.tree.createNode', {
     projectId, parentNodeId: source.nodeId, kind: 'scene', name: 'Соседняя сцена',
   });
+  if (splitAfterRichSave) {
+    const neighbor = await h.command('cmd.project.tree.createNode', {
+      projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Соседняя глава',
+    });
+    const scene = await h.command('cmd.project.tree.createNode', {
+      projectId, parentNodeId: neighbor.nodeId, kind: 'scene', name: 'Соседняя сцена',
+    });
+    await h.command('cmd.project.document.open', { projectId, nodeId: scene.nodeId });
+    await h.save('Соседняя рукопись 🪶.');
+    await h.command('cmd.project.document.open', { projectId, nodeId: documentId });
+  }
   await h.save(beforeText);
   const saved = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, oldPath) });
   assert.equal(saved.schemaVersion, 'yalken.project-transaction.commit.v1');
@@ -427,6 +438,10 @@ async function createMoveArchive(root, h, multiple = false) {
   assert.equal(tree.lastMutation.canUndo, true);
   const { plan, entries } = tree.retainedPacket;
   assert.equal(plan.pathBindings.length > 1, multiple);
+  if (splitAfterRichSave) {
+    await exportSplitAfterMove(root, h, { projectId, documentId, book, manifest, scene, move: tree });
+    return;
+  }
   const receipt = path.basename(treeCommitPathFor(manifest));
   const packet = path.relative(book, recoveryPacketPathFor(manifest, tree.receipt.transactionId));
   const commits = entries.filter(entry => entry.role === 'sceneCommit' && entry.afterBase64 !== null).map(entry => entry.relativePath);
@@ -465,6 +480,89 @@ async function createMoveArchive(root, h, multiple = false) {
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
     projectId, documentId, book, scene, sceneText: beforeText, records, archiveName, variants,
   }));
+}
+
+async function exportSplitAfterMove(root, h, { projectId, documentId, book, manifest, scene, move }) {
+  const { buildParagraphDocumentFromText, composeObservablePayload } =
+    require('../../src/core/document-content-envelope-v1.cjs');
+  const left = 'Лена перенесла карту к маяку 🧭.';
+  const right = 'Вторая строка ё.';
+  const text = left + '\n' + right;
+  const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(text), metaEnabled: true });
+  assert.equal(h.host.editor.documentId, documentId);
+  await h.save(content, text);
+  const changed = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, scene) });
+  assert.equal(changed.schemaVersion, 'yalken.project-transaction.commit.v1');
+  assert.equal(changed.sceneDigest, sha(content));
+  h.host.editor = { ...h.host.editor, selectionRange: { start: left.length + 1, end: left.length + 1 },
+    rootSplitBoundary: { boundaryRootIndex: 1, position: left.length + 3 } };
+  const split = await h.command('cmd.project.tree.splitScene', {
+    projectId, nodeId: documentId, expectedDocumentId: documentId, expectedTreeRevision: 1,
+    expectedGeneration: h.host.editor.generation, expectedTreeContentPublicationId: h.host.editor.treeContentPublicationId || '',
+    boundaryRootIndex: 1, name: 'Правая часть',
+  });
+  assert.equal(split.treeRevision, 2);
+  const terminal = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
+  assert.equal(terminal.lastMutation.canUndo, true);
+  assert.equal(terminal.receipt.kind, 'split');
+  assert.deepEqual(terminal.retainedPacket.plan.pathBindings.map(binding => binding.nodeId), [documentId]);
+  assert.equal(terminal.retainedPacket.plan.createdNodeIds.length, 1);
+  const markers = terminal.retainedPacket.entries.filter(entry => entry.role === 'sceneCommit' && entry.afterBase64 !== null);
+  assert.equal(markers.length, 3);
+  assert.equal(JSON.parse(Buffer.from(markers.find(entry => entry.relativePath === scene + suffix).beforeBase64, 'base64')).transactionId,
+    changed.transactionId);
+  const retained = [treeCommitPathFor(manifest),
+    recoveryPacketPathFor(manifest, move.receipt.transactionId),
+    recoveryPacketPathFor(manifest, terminal.receipt.transactionId),
+    ...markers.map(entry => path.join(book, entry.relativePath))];
+  const records = Object.fromEntries(retained.map(file => [path.relative(book, file), sha(fs.readFileSync(file))]));
+  const filePath = archiveAt(root, 'split');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+  const result = await h.command('cmd.project.exportFullArchiveV1', { requestId: 'split', confirmed: true });
+  assert.equal(result.archiveSha256, sha(fs.readFileSync(filePath)));
+  fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({ projectId, book, records, archiveSha: result.archiveSha256 }));
+}
+
+function archiveFixtureRoster(directory) {
+  return Object.fromEntries(fs.readdirSync(directory, { recursive: true }).sort().map(relative => {
+    const file = path.join(directory, relative);
+    return [relative, fs.statSync(file).isDirectory() ? 'directory' : sha(fs.readFileSync(file))];
+  }));
+}
+
+async function checkUnsupportedSplitCopy(root, h, donor, restore) {
+  const filePath = archiveAt(root, 'split');
+  const unchanged = inputGuard(donor, filePath);
+  const before = archiveFixtureRoster(h.root);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
+  const requestId = 'split';
+  const preview = await h.command('cmd.project.importFullArchiveV1', { requestId });
+  assert.equal(preview.archiveManifest.projectId, donor.projectId);
+  const previewRoster = archiveFixtureRoster(h.root);
+  assert.deepEqual(previewRoster, before);
+  const reply = await h.call('cmd.project.importFullArchiveV1', {
+    requestId, confirmed: true, mode: restore ? 'restore' : 'copy', openAfterImport: false,
+    ...(restore ? { restoreToLibrary: true } : {}),
+  });
+  unchanged();
+  assert.equal(sha(fs.readFileSync(filePath)), donor.archiveSha);
+  assert.equal(preview.copyAvailable, false, JSON.stringify({ previewCopyAvailable: preview.copyAvailable,
+    confirmedCopyPublished: reply.value?.imported, confirmedCopyError: reply.value?.error?.code }));
+  assert.equal(preview.restoreAvailable, true);
+  if (restore) {
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(reply.value?.projectId, donor.projectId);
+    assert.equal(reply.value?.opened, false);
+    const restored = path.join(h.library, reply.value.projectName);
+    const verified = await readVerifiedProjectTreeMutation({ manifestPath: manifestAt(restored), projectId: donor.projectId });
+    assert.equal(verified.receipt.kind, 'split');
+    assert.equal(verified.treeRevision, 2);
+    for (const [file, digest] of Object.entries(donor.records)) assert.equal(sha(fs.readFileSync(path.join(restored, file))), digest);
+    return;
+  }
+  assert.equal(reply.ok, false, JSON.stringify(reply));
+  assert.equal(reply.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SPLIT_HISTORY_UNSUPPORTED');
+  assert.deepEqual(archiveFixtureRoster(h.root), before);
 }
 
 async function copyTreeHistoryArchive(root, phase, h, donor) {
@@ -1097,7 +1195,7 @@ if (process.argv[2] === '--archive-copy-phase') {
     if (phase.startsWith('review-docx-')) return runReviewedArchive(root, phase);
     const coldTreeHistory = ['rename-cold', 'move-cold', 'terminal-cold'].includes(phase);
     const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
-    const h = await openHost(copy?.root, coldTreeHistory);
+    const h = await openHost(copy?.root, coldTreeHistory || phase === 'split-donor');
     if (phase === 'donor') return createArchives(root, h);
     if (phase === 'rename-donor') return createRenameArchives(root, h, 1);
     if (phase === 'rename-twice-donor') return createRenameArchives(root, h, 2);
@@ -1106,8 +1204,11 @@ if (process.argv[2] === '--archive-copy-phase') {
     if (phase === 'rename-two-saves-donor') return createRenameArchives(root, h, 2, { savesBetween: 2 });
     if (phase === 'terminal-donor') return createRenameArchives(root, h, 1, { terminalSaves: 1 });
     if (phase === 'terminal-two-saves-donor') return createRenameArchives(root, h, 1, { terminalSaves: 2 });
-    if (phase === 'move-donor' || phase === 'move-multi-donor') return createMoveArchive(root, h, phase === 'move-multi-donor');
+    if (phase === 'move-donor' || phase === 'move-multi-donor' || phase === 'split-donor') {
+      return createMoveArchive(root, h, phase === 'move-multi-donor', phase === 'split-donor');
+    }
     const donor = json(path.join(root, 'donor.json'));
+    if (phase === 'split-refusal' || phase === 'split-restore') return checkUnsupportedSplitCopy(root, h, donor, phase === 'split-restore');
     if (coldTreeHistory) return coldTreeHistorySave(root, h, donor, copy);
     if (['rename', 'move', 'terminal'].some(prefix => phase.startsWith(prefix))) {
       return copyTreeHistoryArchive(root, phase, h, donor);
@@ -1158,6 +1259,8 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['rename-bridge-donor', 'rename', 'rename-cold']);
   archiveTest('Full Archive Copy preserves the whole donor roster after two changed Saves between Renames',
     ['rename-two-saves-donor', 'rename-saved-twice']);
+  archiveTest('Full Archive Copy refuses a verified Move and rich Save followed by Split before publication',
+    ['split-donor', 'split-refusal', 'split-restore']);
   archiveTest('Full Archive Copy opens and saves a scene after its first verified cross-chapter Move',
     ['move-donor', 'move', 'move-cold', 'move-restore', 'move-missing', 'move-foreign', 'move-pending-alias',
       'move-notes-alias', 'move-comments-alias']);
