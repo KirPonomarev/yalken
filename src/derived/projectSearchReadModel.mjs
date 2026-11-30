@@ -5,6 +5,8 @@ export const PROJECT_SEARCH_MAX_QUERY_LENGTH = 256;
 export const PROJECT_SEARCH_MAX_RESULTS = 100;
 export const PROJECT_SEARCH_MAX_PREVIEW_CONTEXT = 56;
 
+const previewSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
+
 const VALID_SCOPES = new Set([
   'project',
   'manuscript',
@@ -206,9 +208,17 @@ function collapseWhitespace(text) {
   return String(text || '').replace(/\s+/gu, ' ').trim();
 }
 
-function buildPreview(text, match) {
-  const from = Math.max(0, match.from - PROJECT_SEARCH_MAX_PREVIEW_CONTEXT);
-  const to = Math.min(text.length, match.to + PROJECT_SEARCH_MAX_PREVIEW_CONTEXT);
+function buildPreview(text, match, graphemes) {
+  let from = Math.max(0, match.from - PROJECT_SEARCH_MAX_PREVIEW_CONTEXT);
+  let to = Math.min(text.length, match.to + PROJECT_SEARCH_MAX_PREVIEW_CONTEXT);
+  if (from > 0) {
+    const { index, segment } = graphemes.containing(from);
+    if (index < from) from = Math.min(match.from, index + segment.length);
+  }
+  if (to < text.length) {
+    const { index } = graphemes.containing(to);
+    if (index < to) to = Math.max(match.to, index);
+  }
   const prefix = from > 0 ? '...' : '';
   const suffix = to < text.length ? '...' : '';
   const before = text.slice(from, match.from);
@@ -222,7 +232,7 @@ function buildPreview(text, match) {
   };
 }
 
-function resultFromMatch(projectId, source, match, index) {
+function resultFromMatch(projectId, source, match, index, graphemes) {
   const sourcePayload = {
     type: source.type,
     sourceId: source.sourceId,
@@ -240,7 +250,7 @@ function resultFromMatch(projectId, source, match, index) {
     source: sourcePayload,
     title: source.title,
     kind: source.kind || source.type,
-    preview: buildPreview(source.text, match),
+    preview: buildPreview(source.text, match, graphemes),
     score: Math.max(1, 1000 - index),
   };
 }
@@ -284,8 +294,13 @@ export function buildProjectSearchReadModel(input = {}) {
     scannedSources += 1;
     if (!searchSource.text) continue;
     const matches = findMatches(searchSource.text, options.query, options);
+    let graphemes;
     for (const match of matches) {
-      results.push(resultFromMatch(projectId, searchSource, match, results.length));
+      if (!graphemes && (match.from > PROJECT_SEARCH_MAX_PREVIEW_CONTEXT
+        || match.to + PROJECT_SEARCH_MAX_PREVIEW_CONTEXT < searchSource.text.length)) {
+        graphemes = previewSegmenter.segment(searchSource.text);
+      }
+      results.push(resultFromMatch(projectId, searchSource, match, results.length, graphemes));
       if (results.length >= options.limit) {
         return {
           ok: true,
