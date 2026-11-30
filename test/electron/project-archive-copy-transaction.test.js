@@ -360,11 +360,84 @@ async function createRenameArchives(root, h, renameCount, savesBetween = 0) {
   }));
 }
 
-async function copyRenameArchive(root, phase, h, donor) {
-  const restore = phase === 'rename-restore';
+async function createMoveArchive(root, h, multiple = false) {
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
+  const book = path.join(h.library, donorName), manifest = manifestAt(book);
+  const readTree = () => h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const relative = id => json(manifest).treeIdentity.nodes[id].bindingKey.slice('file:'.length);
+  const initial = await readTree();
+  assert.equal(initial.ok, true);
+  const roman = initial.root.children.find(node => node.kind === 'roman-root');
+  const source = roman.children.find(node => node.children?.some(child => child.nodeId === documentId));
+  const oldPath = relative(documentId);
+  const { nodeId: destination } = await h.command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Другой берег',
+  });
+  if (multiple) await h.command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: source.nodeId, kind: 'scene', name: 'Соседняя сцена',
+  });
+  await h.save(beforeText);
+  const saved = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, oldPath) });
+  assert.equal(saved.schemaVersion, 'yalken.project-transaction.commit.v1');
+  const before = await readTree();
+  assert.equal(before.ok, true);
+  assert.equal(before.treeRevision, 0);
+  const move = await h.command('cmd.project.tree.moveNode', {
+    projectId, nodeId: documentId, targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: before.treeRevision,
+  });
+  assert.equal(move.nodeId, documentId);
+  assert.equal(move.treeRevision, 1);
+  const scene = relative(documentId);
+  assert.notEqual(path.dirname(oldPath), path.dirname(scene));
+  assert.equal(path.dirname(scene), relative(destination));
+  assert.equal(fs.existsSync(path.join(book, oldPath)), false);
+  assert.equal(sha(fs.readFileSync(path.join(book, scene))), saved.sceneDigest);
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
+  assert.equal(tree.receipt.kind, 'move');
+  assert.equal(tree.lastMutation.canUndo, true);
+  const { plan, entries } = tree.retainedPacket;
+  assert.equal(plan.pathBindings.length > 1, multiple);
+  const receipt = path.basename(treeCommitPathFor(manifest));
+  const packet = path.relative(book, recoveryPacketPathFor(manifest, tree.receipt.transactionId));
+  const commits = entries.filter(entry => entry.role === 'sceneCommit' && entry.afterBase64 !== null).map(entry => entry.relativePath);
+  const records = Object.fromEntries([receipt, packet, ...commits].map(file => [file, sha(fs.readFileSync(path.join(book, file)))]));
+  if (!multiple) assert.equal(Object.keys(records).length, 3);
+  const archiveName = 'move';
+  const filePath = archiveAt(root, archiveName);
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+  const exported = await h.command('cmd.project.exportFullArchiveV1', { requestId: archiveName, confirmed: true });
+  const archive = fs.readFileSync(filePath);
+  assert.equal(exported.publication.writeHandleClosed, true);
+  assert.equal(exported.archiveSha256, sha(archive));
+  assert.equal(archive.readUInt32LE(archive.length - 22), 0x06054b50);
+
+  const variants = {};
+  if (!multiple) {
+    const foreign = JSON.stringify({ ...json(path.join(book, receipt)), projectId: 'foreign-project' });
+    for (const [phase, member, replacement] of [
+      ['move-missing', packet, null], ['move-foreign', receipt, foreign], ['move-pending-alias', pendingAlias, '{"pending":true}'],
+    ]) {
+      const clone = path.join(root, phase);
+      fs.cpSync(book, clone, { recursive: true });
+      const target = path.join(clone, member);
+      if (replacement === null) fs.unlinkSync(target);
+      else fs.writeFileSync(target, replacement);
+      variants[phase] = { ...records, [member]: replacement === null ? null : sha(replacement) };
+      fs.writeFileSync(archiveAt(root, phase), (await buildProjectArchiveBuffer(clone)).buffer);
+      fs.rmSync(clone, { recursive: true, force: true });
+    }
+  }
+  fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
+    projectId, documentId, book, scene, sceneText: beforeText, records, archiveName, variants,
+  }));
+}
+
+async function copyTreeHistoryArchive(root, phase, h, donor) {
+  const restore = phase === 'rename-restore' || phase === 'move-restore';
   const savedTwice = phase === 'rename-saved-twice';
-  const sameArchive = phase === 'rename' || restore || savedTwice;
-  const filePath = archiveAt(root, sameArchive ? 'rename' : phase), unchanged = inputGuard(donor, filePath);
+  const supported = phase === 'rename' || phase === 'move';
+  const sameArchive = supported || restore || savedTwice || phase === 'move-multi';
+  const filePath = archiveAt(root, sameArchive ? donor.archiveName || 'rename' : phase), unchanged = inputGuard(donor, filePath);
   assert.deepEqual(fs.readdirSync(h.library), []);
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
   const request = { requestId: phase, mode: restore ? 'restore' : 'copy' };
@@ -390,8 +463,18 @@ async function copyRenameArchive(root, phase, h, donor) {
       assert.equal(sha(fs.readFileSync(path.join(book, file))), hash);
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
     }
-    assert.equal((await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId })).treeRevision, 1);
-  } else if (phase !== 'rename') {
+    const restored = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
+    assert.equal(restored.treeRevision, 1);
+    assert.equal(restored.receipt.kind, donor.archiveName || 'rename');
+  } else if (donor.archiveName === 'move' && !supported) {
+    for (const [file, hash] of Object.entries(donor.variants[phase] || donor.records)) {
+      const filePath = path.join(book, file);
+      if (hash === null) assert.equal(fs.existsSync(filePath), false);
+      else assert.equal(sha(fs.readFileSync(filePath)), hash);
+    }
+    assert.equal(fs.readdirSync(book).some(name => name.startsWith('.yalken-wp201.inherited-')), false);
+    assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), donor.sceneText);
+  } else if (!supported) {
     for (const [file, hash] of Object.entries(donor.records)) {
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
       if (file === donor.predecessor && ['rename-chain-missing', 'rename-chain-detached'].includes(phase)) {
@@ -428,8 +511,8 @@ async function copyRenameArchive(root, phase, h, donor) {
   unchanged();
 }
 
-async function coldRenameSave(root, h, donor, copy) {
-  const unchanged = inputGuard(donor, archiveAt(root, 'rename'));
+async function coldTreeHistorySave(root, h, donor, copy) {
+  const unchanged = inputGuard(donor, archiveAt(root, donor.archiveName || 'rename'));
   assert.notEqual(process.pid, copy.pid);
   const { projectId } = copy, nodeId = donor.documentId, manifestPath = manifestAt(copy.book);
   const scenePath = path.join(copy.book, donor.scene);
@@ -478,17 +561,19 @@ async function coldRenameSave(root, h, donor, copy) {
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
-    const copy = ['cold-save', 'rename-cold'].includes(phase) ? json(path.join(root, 'copy.json')) : null;
-    const h = await openHost(copy?.root, phase === 'rename-cold');
+    const coldTreeHistory = phase === 'rename-cold' || phase === 'move-cold';
+    const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
+    const h = await openHost(copy?.root, coldTreeHistory);
     if (phase === 'donor') return createArchives(root, h);
     if (phase === 'rename-donor') return createRenameArchives(root, h, 1);
     if (phase === 'rename-twice-donor') return createRenameArchives(root, h, 2);
     if (phase === 'rename-thrice-donor') return createRenameArchives(root, h, 3);
     if (phase === 'rename-bridge-donor') return createRenameArchives(root, h, 2, 1);
     if (phase === 'rename-two-saves-donor') return createRenameArchives(root, h, 2, 2);
+    if (phase === 'move-donor' || phase === 'move-multi-donor') return createMoveArchive(root, h, phase === 'move-multi-donor');
     const donor = json(path.join(root, 'donor.json'));
-    if (phase === 'rename-cold') return coldRenameSave(root, h, donor, copy);
-    if (phase.startsWith('rename')) return copyRenameArchive(root, phase, h, donor);
+    if (coldTreeHistory) return coldTreeHistorySave(root, h, donor, copy);
+    if (phase.startsWith('rename') || phase.startsWith('move')) return copyTreeHistoryArchive(root, phase, h, donor);
     if (copy) return coldSave(root, h, donor, copy);
     return copyArchive(root, phase, h, donor);
   }
@@ -526,6 +611,10 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['rename-bridge-donor', 'rename', 'rename-cold']);
   archiveTest('Full Archive Copy preserves the whole donor roster after two changed Saves between Renames',
     ['rename-two-saves-donor', 'rename-saved-twice']);
+  archiveTest('Full Archive Copy opens and saves a scene after its first verified cross-chapter Move',
+    ['move-donor', 'move', 'move-cold', 'move-restore', 'move-missing', 'move-foreign', 'move-pending-alias']);
+  archiveTest('Full Archive Copy keeps the whole donor roster for a Move with multiple bindings',
+    ['move-multi-donor', 'move-multi']);
   test('Archive Save bridge rejects a stock marker for an unrelated manifest change', async t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-save-proof-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
