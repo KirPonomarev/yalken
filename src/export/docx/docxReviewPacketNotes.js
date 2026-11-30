@@ -87,7 +87,9 @@ function resolveNoteAnchor(note, blocks) {
     }
     start = end + 1;
   }
-  throw new Error('DOCX_NOTE_ANCHOR_UNSUPPORTED_OR_STALE');
+  throw Object.defineProperty(new Error('DOCX_NOTE_ANCHOR_UNSUPPORTED_OR_STALE'), 'diagnosticId', {
+    value: 'YD1-f0138ba8a81e9d88dc55b0b87cdad80f',
+  });
 }
 
 function buildCanonicalNotesExport(document, selectionsRaw, blocks, projectId, options = {}) {
