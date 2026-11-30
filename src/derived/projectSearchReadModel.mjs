@@ -91,12 +91,11 @@ function normalizeSearchSource(source = {}, index = 0) {
   };
 }
 
-function isWordChar(character) {
-  return /[\p{L}\p{N}_]/u.test(character || '');
-}
-
 function wholeWordMatches(text, from, to) {
-  return !isWordChar(text[from - 1]) && !isWordChar(text[to]);
+  // A neighboring code point can occupy two UTF-16 units.
+  const before = text.slice(Math.max(0, from - 2), from);
+  const after = text.slice(to, to + 2);
+  return !/[\p{L}\p{M}\p{N}_]$/u.test(before) && !/^[\p{L}\p{M}\p{N}_]/u.test(after);
 }
 
 function remapFoldedMatches(text, foldedLength, matches) {

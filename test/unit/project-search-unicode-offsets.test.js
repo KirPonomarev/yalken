@@ -27,6 +27,27 @@ test('whole-word search keeps the original range across astral characters and ex
   assert.deepEqual(ranges(await search('İ 𐐀', '𐐨')), [[2, 4, '𐐀']]);
 });
 
+test('whole-word search treats attached combining marks as part of the word', async () => {
+  const text = 'cafe\u0301';
+  assert.deepEqual(ranges(await search(text, 'cafe', { wholeWord: true })), []);
+  assert.deepEqual(ranges(await search(text, text, { wholeWord: true })), [[0, 5, text]]);
+  assert.deepEqual(ranges(await search(text, 'cafe')), [[0, 4, 'cafe']]);
+});
+
+test('whole-word search checks supplementary letters on both sides of a hit', async () => {
+  const text = '𐐀alpha alpha𐐀';
+  assert.deepEqual(ranges(await search(text, 'alpha', { wholeWord: true })), []);
+  assert.deepEqual(ranges(await search(text, 'alpha')), [[2, 7, 'alpha'], [8, 13, 'alpha']]);
+});
+
+test('whole-word search keeps ASCII word characters and accepts emoji and line separators', async () => {
+  const options = { wholeWord: true };
+  assert.deepEqual(ranges(await search('alpha_ _alpha alpha2 2alpha', 'alpha', options)), []);
+  assert.deepEqual(ranges(await search('alpha beta', 'alpha', options)), [[0, 5, 'alpha']]);
+  assert.deepEqual(ranges(await search('beta\nalpha', 'alpha', options)), [[5, 10, 'alpha']]);
+  assert.deepEqual(ranges(await search('alpha\n😀ALPHA😀', 'alpha', options)), [[0, 5, 'alpha'], [8, 13, 'ALPHA']]);
+});
+
 test('ASCII, case-sensitive, and contextual lowercase matching keep their existing behavior', async () => {
   assert.deepEqual(ranges(await search('Alpha alpha', 'alpha', { limit: 1 })), [[0, 5, 'Alpha']]);
   assert.deepEqual(ranges(await search('İ Alpha alpha', 'alpha', { caseSensitive: true })), [[8, 13, 'alpha']]);
