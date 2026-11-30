@@ -10,7 +10,8 @@ const Module = require('node:module');
 const test = require('node:test');
 const openMain = require('../support/atlas-reader-main.cjs');
 const {
-  readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, recoveryPacketPathFor, treeCommitPathFor,
+  commitProjectTransaction, readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, recoveryPacketPathFor,
+  treeCommitPathFor, verifyArchivedPlainProjectSave,
 } = require('../../src/core/project-transaction-v1.cjs');
 const { buildProjectArchiveBuffer } = require('../../src/export/archive/projectArchiveExportHandler.js');
 
@@ -268,7 +269,7 @@ const mixedAliasDocument = 'materials/Other.txt';
 const mixedAliasReceipt = 'materials/Other.txt.WP201-COMMIT.JSON';
 const pendingAlias = pendingName.toUpperCase();
 
-async function createRenameArchives(root, h, renameCount, saveBetween = false) {
+async function createRenameArchives(root, h, renameCount, savesBetween = 0) {
   const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
   await h.save(beforeText);
   const book = path.join(h.library, donorName), manifest = manifestAt(book);
@@ -289,13 +290,19 @@ async function createRenameArchives(root, h, renameCount, saveBetween = false) {
     assert.notEqual(next, scene);
     assert.equal(fs.existsSync(path.join(book, scene)), false);
     scene = next;
-    if (saveBetween && treeRevision === 0) {
+    if (savesBetween && treeRevision === 0) {
+      if (savesBetween === 2) {
+        const intermediate = beforeText + ' Маршрут начинался у маяка.';
+        await h.save(intermediate);
+        assert.equal(fs.readFileSync(path.join(book, scene), 'utf8'), intermediate);
+      }
       await h.save(afterText);
       assert.equal(json(path.join(book, scene + suffix)).schemaVersion, 'yalken.project-transaction.commit.v1');
     }
   }
   if (renameCount === 3) assert.equal(scene, original);
-  assert.equal(fs.readFileSync(path.join(book, scene), 'utf8'), saveBetween ? afterText : beforeText);
+  const sceneText = savesBetween ? afterText : beforeText;
+  assert.equal(fs.readFileSync(path.join(book, scene), 'utf8'), sceneText);
   const tree = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
   assert.equal(tree.receipt.kind, 'rename');
   assert.equal(tree.treeRevision, renameCount);
@@ -349,14 +356,14 @@ async function createRenameArchives(root, h, renameCount, saveBetween = false) {
     fs.rmSync(clone, { recursive: true, force: true });
   }
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
-    projectId, documentId, book, scene, records, predecessor, packetDir,
+    projectId, documentId, book, scene, sceneText, records, predecessor, packetDir,
   }));
 }
 
 async function copyRenameArchive(root, phase, h, donor) {
   const restore = phase === 'rename-restore';
-  const savedBetween = phase === 'rename-saved-between';
-  const sameArchive = phase === 'rename' || restore || savedBetween;
+  const savedTwice = phase === 'rename-saved-twice';
+  const sameArchive = phase === 'rename' || restore || savedTwice;
   const filePath = archiveAt(root, sameArchive ? 'rename' : phase), unchanged = inputGuard(donor, filePath);
   assert.deepEqual(fs.readdirSync(h.library), []);
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
@@ -395,11 +402,11 @@ async function copyRenameArchive(root, phase, h, donor) {
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(sha(bytes)))), false);
       if (phase === 'rename-chain-corrupt' && file === donor.predecessor) {
         assert.equal(JSON.parse(bytes).revision, 99);
-      } else if (savedBetween) {
+      } else if (savedTwice) {
         assert.equal(sha(bytes), hash);
       }
     }
-    if (savedBetween) assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), afterText);
+    if (savedTwice) assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), donor.sceneText);
     if (phase === 'rename-chain-detached') {
       assert.equal(fs.readFileSync(path.join(book, donor.packetDir, 'wp201-' + 'f'.repeat(64) + '.json'), 'utf8'), '{}');
     }
@@ -413,7 +420,7 @@ async function copyRenameArchive(root, phase, h, donor) {
   } else {
     assert.notEqual(projectId, donor.projectId);
     assert.equal(json(manifest).copiedFromProjectId, donor.projectId);
-    assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), beforeText);
+    assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), donor.sceneText);
     fs.writeFileSync(path.join(root, 'copy.json'), JSON.stringify({
       pid: process.pid, root: h.root, projectId, book, provenance: readProvenance(book, donor, projectId),
     }));
@@ -431,17 +438,18 @@ async function coldRenameSave(root, h, donor, copy) {
   const navigator = await h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
   const document = await h.command('cmd.project.document.open', { projectId, nodeId });
   assert.equal(document.documentId, nodeId);
-  assert.equal(h.host.editor.content, beforeText);
+  assert.equal(h.host.editor.content, donor.sceneText);
   // Record both failure surfaces on the baseline. An ordinary direct command
   // only follows the stable ID already opened by the recipient lifecycle.
-  const save = await h.save(afterText).catch(error => ({ error: error.message }));
+  const nextText = donor.sceneText === afterText ? afterText + ' И отметила поворот.' : afterText;
+  const save = await h.save(nextText).catch(error => ({ error: error.message }));
   assert.equal(navigator.ok, true, JSON.stringify({ navigator, save }));
   assert.equal(save.ok, true, JSON.stringify(save));
   assert.equal(navigator.projectId, projectId);
   assert.equal(navigator.treeRevision, 0);
   assert.equal(navigator.lastMutation, null);
   assert.ok(sceneById(navigator.root, nodeId));
-  assert.equal(fs.readFileSync(scenePath, 'utf8'), afterText);
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), nextText);
   const firstSave = await readVerifiedProjectTransaction({ manifestPath, scenePath });
   assert.equal(firstSave.schemaVersion, 'yalken.project-transaction.commit.v1');
   assert.equal(firstSave.scenePath, scenePath);
@@ -476,7 +484,8 @@ if (process.argv[2] === '--archive-copy-phase') {
     if (phase === 'rename-donor') return createRenameArchives(root, h, 1);
     if (phase === 'rename-twice-donor') return createRenameArchives(root, h, 2);
     if (phase === 'rename-thrice-donor') return createRenameArchives(root, h, 3);
-    if (phase === 'rename-saved-between-donor') return createRenameArchives(root, h, 2, true);
+    if (phase === 'rename-bridge-donor') return createRenameArchives(root, h, 2, 1);
+    if (phase === 'rename-two-saves-donor') return createRenameArchives(root, h, 2, 2);
     const donor = json(path.join(root, 'donor.json'));
     if (phase === 'rename-cold') return coldRenameSave(root, h, donor, copy);
     if (phase.startsWith('rename')) return copyRenameArchive(root, phase, h, donor);
@@ -513,6 +522,37 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['rename-twice-donor', 'rename', 'rename-cold']);
   archiveTest('Full Archive Copy verifies a full Rename chain that returns to its starting path',
     ['rename-thrice-donor', 'rename', 'rename-cold', 'rename-chain-missing', 'rename-chain-detached', 'rename-chain-corrupt']);
-  archiveTest('Full Archive Copy preserves the whole donor roster after a Save between Renames',
-    ['rename-saved-between-donor', 'rename-saved-between']);
+  archiveTest('Full Archive Copy opens and saves a scene with one verified plain Save bridge',
+    ['rename-bridge-donor', 'rename', 'rename-cold']);
+  archiveTest('Full Archive Copy preserves the whole donor roster after two changed Saves between Renames',
+    ['rename-two-saves-donor', 'rename-saved-twice']);
+  test('Archive Save bridge rejects a stock marker for an unrelated manifest change', async t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-save-proof-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const relative = 'roman/Bridge.txt', projectId = 'project-archive-save-proof';
+    const scenePath = path.join(root, relative), manifestPath = manifestAt(root);
+    const beforeManifest = { schemaVersion: 1, projectId, projectName: 'Synthetic source' };
+    const { applyFreeEditProDataInvalidation } = await import('../../src/core/proRoundtripPreservation.mjs');
+    const projected = applyFreeEditProDataInvalidation(beforeManifest,
+      { changedSceneIds: [relative], deletedSceneIds: [], nowIso: '2026-01-01T00:00:00.000Z' });
+    const before = JSON.stringify(beforeManifest, null, 2);
+    const after = JSON.stringify({ ...projected.manifest, projectName: 'Unrelated change' }, null, 2);
+    fs.mkdirSync(path.dirname(scenePath));
+    fs.writeFileSync(scenePath, beforeText);
+    fs.writeFileSync(manifestPath, before);
+    const save = await commitProjectTransaction({ manifestPath, scenePath, sceneContent: afterText,
+      expectedSceneContent: beforeText, manifestContent: after, expectedManifestContent: before, revision: 9,
+      publishManifest: async ({ manifestPath: target, expectedText, nextText }) => {
+        assert.equal(target, manifestPath);
+        assert.equal(fs.readFileSync(target, 'utf8'), expectedText);
+        fs.writeFileSync(target, nextText);
+      } });
+    const record = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    assert.equal(record.transactionId, save.transactionId);
+    await assert.rejects(verifyArchivedPlainProjectSave({ manifestPath, scenePath, projectId,
+      marker: fs.readFileSync(scenePath + suffix),
+      before: { manifest: Buffer.from(before), scene: Buffer.from(beforeText) },
+      after: { manifest: Buffer.from(after), scene: Buffer.from(afterText) } }),
+    { code: 'E_TREE_COHORT_ARCHIVE_SAVE_BRIDGE' });
+  });
 }

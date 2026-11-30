@@ -99,6 +99,7 @@ const {
   readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation,
   verifyArchivedProjectRenamePacket,
+  verifyArchivedPlainProjectSave,
   readVerifiedProjectDocxNovelCohort,
   readVerifiedNovelAnnotationLineage,
   recoverProjectTransaction,
@@ -24977,7 +24978,8 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
     return name !== liveReceipt.relativePath && folded.startsWith('roman/') && folded.endsWith('.wp201-commit.json');
   })) return null;
   const liveRecord = decode(liveReceipt.buffer);
-  if (typeof liveRecord?.scenePath !== 'string' || liveRecord.transactionId !== receipt.transactionId) return null;
+  if (liveRecord?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+    || typeof liveRecord.scenePath !== 'string' || liveRecord.transactionId !== receipt.transactionId) return null;
   const scenePath = path.relative(root, liveRecord.scenePath);
   const liveScene = byPath.get(scenePath);
   if (!liveScene || liveReceipt.relativePath !== commitPathFor(scenePath)) return null;
@@ -24992,11 +24994,25 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
   let current = { path: scenePath, manifest: donor.buffer, scene: liveScene.buffer,
     marker: liveReceipt.buffer, record: liveRecord };
   let nodeId;
+  let usedSaveBridge = false;
   for (let revision = receipt.treeRevision; revision > 0; revision--) {
-    const transactionId = current.record?.transactionId;
-    if (current.record?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+    const saveBridge = current.record?.schemaVersion === COMMIT_SCHEMA_VERSION;
+    if ((!saveBridge && current.record?.schemaVersion !== 'yalken.project-transaction.commit.v7')
       || Object.keys(current.record).sort().join(',') !== plainKeys
-      || !/^[a-f0-9]{64}$/u.test(transactionId)) return null;
+      || !/^[a-f0-9]{64}$/u.test(current.record.transactionId)) return null;
+    let transactionId = current.record.transactionId;
+    if (saveBridge) {
+      if (usedSaveBridge) return null;
+      transactionId = null;
+      for (const [name, member] of remainingPackets) {
+        const candidate = decode(member.buffer);
+        if (candidate?.plan?.expectedTreeRevision !== revision - 1) continue;
+        if (transactionId || typeof candidate.transactionId !== 'string' || !/^[a-f0-9]{64}$/u.test(candidate.transactionId)
+          || packetPath(candidate.transactionId) !== name) return null;
+        transactionId = candidate.transactionId;
+      }
+      if (!transactionId) return null;
+    }
     const name = packetPath(transactionId);
     const member = remainingPackets.get(name);
     if (!member) return null;
@@ -25006,8 +25022,7 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
     if (Object.keys(packet).sort().join(',') !== 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId'
       || plan.kind !== 'rename' || plan.expectedTreeRevision !== revision - 1
       || plan.affectedScenes.length !== 1 || plan.pathBindings.length !== 1
-      || plan.input.manifestPath !== manifestPath || plan.input.commentsText !== null || plan.input.notesText !== null
-      || !current.manifest.equals(Buffer.from(plan.manifestText))) return null;
+      || plan.input.manifestPath !== manifestPath || plan.input.commentsText !== null || plan.input.notesText !== null) return null;
 
     const binding = plan.pathBindings[0];
     const { fromRelativePath: from, toRelativePath: to } = binding;
@@ -25020,7 +25035,17 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
 
     const afterScene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === to);
     const afterMarker = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === commitPathFor(to));
-    if (afterScene?.afterBase64 !== current.scene.toString('base64')
+    const afterManifest = Buffer.from(plan.manifestText);
+    if (saveBridge) {
+      if (typeof afterScene?.afterBase64 !== 'string' || typeof afterMarker?.afterBase64 !== 'string') return null;
+      const renameRecord = decode(Buffer.from(afterMarker.afterBase64, 'base64'));
+      if (renameRecord?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+        || Object.keys(renameRecord).sort().join(',') !== plainKeys) return null;
+      await verifyArchivedPlainProjectSave({ manifestPath, scenePath: path.join(root, to), projectId: sourceProjectId,
+        marker: current.marker, before: { manifest: afterManifest, scene: Buffer.from(afterScene.afterBase64, 'base64') },
+        after: { manifest: current.manifest, scene: current.scene } });
+      usedSaveBridge = true;
+    } else if (!current.manifest.equals(afterManifest) || afterScene?.afterBase64 !== current.scene.toString('base64')
       || afterMarker?.afterBase64 !== current.marker.toString('base64')) return null;
     const beforeScene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === from);
     const beforeMarker = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === commitPathFor(from));

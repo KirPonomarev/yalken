@@ -2506,6 +2506,44 @@ async function verifyArchivedProjectRenamePacket({ bytes, manifestPath, projectI
   return verified;
 }
 
+// Classify bytes already held by Archive Copy. This never opens the logical paths.
+async function verifyArchivedPlainProjectSave({ manifestPath, scenePath, projectId, marker, before, after }) {
+  const code = 'E_TREE_COHORT_ARCHIVE_SAVE_BRIDGE';
+  assertPathPair(scenePath, manifestPath);
+  const relative = path.relative(path.dirname(manifestPath), scenePath).split(path.sep).join('/');
+  treeNeed(path.isAbsolute(manifestPath) && path.isAbsolute(scenePath)
+    && relative.startsWith('roman/') && path.extname(relative).toLowerCase() === '.txt', code);
+  const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  function text(bytes) {
+    treeNeed(Buffer.isBuffer(bytes) && bytes.length <= MAX_ARTIFACT_BYTES, code);
+    const raw = utf8.decode(bytes);
+    treeNeed(bytes.equals(Buffer.from(raw)), code);
+    return raw;
+  }
+  const beforeText = { scene: text(before.scene), manifest: text(before.manifest) };
+  const afterText = { scene: text(after.scene), manifest: text(after.manifest) };
+  const markerText = text(marker), record = JSON.parse(markerText);
+  treeNeed(record?.schemaVersion === COMMIT_SCHEMA_VERSION && Number.isSafeInteger(record.revision)
+    && record.revision >= 0 && beforeText.scene !== afterText.scene, code);
+  const transactionId = transactionIdFor({ scenePath, manifestPath, revision: record.revision, before: beforeText, after: afterText });
+  const expected = { schemaVersion: COMMIT_SCHEMA_VERSION, transactionId, revision: record.revision, scenePath, manifestPath,
+    sceneDigest: sha256hex(afterText.scene), manifestDigest: sha256hex(afterText.manifest) };
+  treeNeed(markerText === JSON.stringify(expected) + '\n', code);
+
+  const { parseObservablePayload } = require('./document-content-envelope-v1.cjs');
+  for (const scene of [beforeText.scene, afterText.scene]) {
+    const parsed = parseObservablePayload(scene);
+    treeNeed(parsed.version === 1 && !parsed.issue && !parsed.hasMetaBlock && !parsed.hasCardsBlock, code);
+  }
+  const beforeManifest = JSON.parse(beforeText.manifest), afterManifest = JSON.parse(afterText.manifest);
+  const nowIso = afterManifest?.proDataInvalidation?.updatedAtUtc;
+  treeNeed(typeof projectId === 'string' && beforeManifest?.projectId === projectId && afterManifest?.projectId === projectId
+    && typeof nowIso === 'string' && new Date(nowIso).toJSON() === nowIso, code);
+  const { applyFreeEditProDataInvalidation } = await import('./proRoundtripPreservation.mjs');
+  const projected = applyFreeEditProDataInvalidation(beforeManifest, { changedSceneIds: [relative], deletedSceneIds: [], nowIso });
+  treeNeed(projected.ok === true && JSON.stringify(projected.manifest, null, 2) === afterText.manifest, code);
+}
+
 function freezeTreeValue(value) {
   if(value && typeof value === 'object') {for(const child of Object.values(value))freezeTreeValue(child);Object.freeze(value);}
   return value;
@@ -2824,4 +2862,5 @@ module.exports = Object.freeze({
   readVerifiedProjectTreeMutation: bindTransaction(readVerifiedProjectTreeMutation, 'tree'),
   treeCommitPathFor,
   verifyArchivedProjectRenamePacket,
+  verifyArchivedPlainProjectSave,
 });
