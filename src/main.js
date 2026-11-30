@@ -35647,6 +35647,7 @@ async function readCapturedCanonicalMarkdownExportSource() {
   const file = currentFilePath, subject = currentLifecycleSubjectId(), session = commentAuthoringSessionId;
   const owner = activeStage10ApplicationBootstrap, generation = lastSignaledEditGeneration;
   const window = mainWindow, contents = window?.webContents;
+  let boundTreeProjectId = '';
   const stale = () => Object.assign(Error('MARKDOWN_CONTEXT_STALE'), {
     code: 'E_MD_EXPORT_CONTEXT_STALE', reason: 'markdown_context_stale',
   });
@@ -35661,6 +35662,7 @@ async function readCapturedCanonicalMarkdownExportSource() {
     if (projectName !== currentProjectName || projectRoot !== getProjectRootPath()
       || file !== currentFilePath || subject !== currentLifecycleSubjectId() || session !== commentAuthoringSessionId
       || owner !== activeStage10ApplicationBootstrap || generation !== lastSignaledEditGeneration
+      || (boundTreeProjectId && owner?.getProjectId?.() !== boundTreeProjectId)
       || window !== mainWindow || !window || window.isDestroyed() || contents !== window.webContents || contents.isDestroyed()
       || isDirty || autoSaveInProgress) throw stale();
   };
@@ -35688,6 +35690,40 @@ async function readCapturedCanonicalMarkdownExportSource() {
     const manifest = JSON.parse(manifestSource.bytes.toString('utf8'));
     if (!isPlainObjectValue(manifest) || manifest.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
       || !normalizeStableProjectId(manifest.projectId)) throw Error('MARKDOWN_PROJECT_MANIFEST_INVALID_OR_READ_ONLY');
+    const readTreeStamp = async () => {
+      try {
+        const { treeRevision, receipt } = await readVerifiedProjectTreeMutation({ manifestPath, projectId: manifest.projectId });
+        return receipt ? JSON.stringify([treeRevision, receipt.transactionId, receipt.packetDigest]) : null;
+      } catch {
+        throw stale();
+      }
+    };
+    let treeStamp = null;
+    const documentContext = getDocumentContextFromPath(file, projectRoot);
+    if (documentContext.kind !== 'scene') {
+      // A scene moved directly into a chapter still has a canonical scene binding.
+      const relative = path.relative(projectRoot, file);
+      const parts = relative.split(path.sep);
+      const unavailable = () => Error('Current file is not a saved scene');
+      if (documentContext.kind !== 'chapter-file' || parts.length !== 3 || parts.some(part => part.startsWith('.'))
+        || sceneSource.physicalPath !== path.join(physicalRoot, relative) || owner?.getProjectId?.() !== manifest.projectId) {
+        throw unavailable();
+      }
+      const canonical = await buildCanonicalRomanExportSceneIndex(manifest);
+      const bindingKey = toProjectTreeBindingKey(projectRoot, file);
+      const chapterKey = toProjectTreeBindingKey(projectRoot, path.dirname(file));
+      const scene = canonical.byBinding.get(bindingKey), chapter = canonical.byBinding.get(chapterKey);
+      const sceneKey = canonical.reservationKey(bindingKey.slice('file:'.length));
+      const hasAlias = Array.from(canonical.byBinding.keys()).some(key => key !== bindingKey && key.startsWith('file:')
+        && canonical.reservationKey(key.slice('file:'.length)) === sceneKey);
+      if (scene?.present !== true || scene.kind !== 'scene' || chapter?.present !== true || chapter.kind !== 'chapter-folder'
+        || canonical.reserved.has(sceneKey) || hasAlias) throw unavailable();
+
+      boundTreeProjectId = manifest.projectId;
+      assertContext();
+      treeStamp = await readTreeStamp();
+      if (treeStamp === null) throw stale();
+    }
     const assertCapture = async () => {
       assertContext();
       const root = await fs.lstat(projectRoot, { bigint: true });
@@ -35698,6 +35734,7 @@ async function readCapturedCanonicalMarkdownExportSource() {
         if (!sameVersion(current.identity, source.identity) || current.physicalPath !== source.physicalPath
           || !current.bytes.equals(source.bytes)) throw stale();
       }
+      if (treeStamp !== null && await readTreeStamp() !== treeStamp) throw stale();
       assertContext();
     };
     const targets = new Map();
@@ -35747,7 +35784,7 @@ async function readCapturedCanonicalMarkdownExportSource() {
       }
       assertContext();
     };
-    const source = await readCanonicalMarkdownExportSource();
+    const source = await serializeCapturedMarkdownExportSource(file, sceneSource.bytes);
     await assertCapture();
     const freeze = value => {
       if (value && typeof value === 'object') {
@@ -35761,24 +35798,9 @@ async function readCapturedCanonicalMarkdownExportSource() {
   }, 'capture markdown source');
 }
 
-async function readCanonicalMarkdownExportSource() {
-  if (isDirty || autoSaveInProgress) {
-    throw new Error('Unsaved current scene state cannot be used as Markdown export source');
-  }
-  if (typeof currentFilePath !== 'string' || !currentFilePath.trim()) {
-    throw new Error('No saved current scene is open');
-  }
-  if (!isAllowedFilePath(currentFilePath)) {
-    throw new Error('Current scene path is not allowed');
-  }
-  const documentContext = getDocumentContextFromPath(currentFilePath);
-  if (!documentContext || documentContext.kind !== 'scene') {
-    throw new Error('Current file is not a saved scene');
-  }
-
-  const observableContent = await fs.readFile(currentFilePath, 'utf8');
+async function serializeCapturedMarkdownExportSource(file, bytes) {
   const envelopeModule = await loadDocumentContentEnvelopeModule();
-  const parsed = envelopeModule.parseObservablePayload(observableContent || '');
+  const parsed = envelopeModule.parseObservablePayload(bytes.toString('utf8'));
   if (!parsed || typeof parsed.text !== 'string') {
     throw new Error('Current scene envelope could not be parsed');
   }
@@ -35798,7 +35820,7 @@ async function readCanonicalMarkdownExportSource() {
   return {
     scene,
     artifact,
-    defaultName: `${path.basename(currentFilePath, path.extname(currentFilePath))}.md`,
+    defaultName: `${path.basename(file, path.extname(file))}.md`,
   };
 }
 
