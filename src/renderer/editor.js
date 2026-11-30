@@ -15376,15 +15376,74 @@ function manualMapHasRetainedDraft() {
   return !!manualMapCommandDraft && !['applied', 'cancelled'].includes(manualMapCommandDraft.state);
 }
 
-async function selectManualMap(mapId) {
-  if (manualMapHasRetainedDraft() || !currentProjectId || !manualMapWorkbenchState.mapRows.some(row => row.mapId === mapId)) return;
+function setManualMapNavigationState(nextState) {
   invalidateAtlasPublications();
   manualMapDraftOwnership += 1;
   manualMapCommandDraft = null;
-  manualMapWorkbenchState = { ...manualMapWorkbenchState, mapId };
+  manualMapWorkbenchState = nextState;
   manualMapTransientViewState = normalizeManualMapViewState({ viewport: MANUAL_MAP_DEFAULT_VIEWPORT }, {});
   manualMapListState = { activeRowId: '' }; manualMapPinnedNodeIds = new Set(); manualMapDragState = null;
+}
+
+async function selectManualMap(mapId) {
+  if (manualMapHasRetainedDraft() || !currentProjectId || !manualMapWorkbenchState.mapRows.some(row => row.mapId === mapId)) return;
+  setManualMapNavigationState({ ...manualMapWorkbenchState, mapId });
   await refreshManualMapWorkbench({ force: true });
+}
+
+async function openManualMapPortal(host, sourceMapId, portalId, isCurrent) {
+  const source = manualMapWorkbenchState;
+  const projectId = currentProjectId;
+  if (!projectId || source.state !== 'ready' || source.projectId !== projectId || source.mapId !== sourceMapId
+    || source.graph.projectId !== projectId || source.graph.mapId !== sourceMapId || manualMapHasRetainedDraft()) return;
+  const portal = source.graph.portals.find(item => item.id === portalId);
+  const { mapId: targetMapId, nodeId: targetNodeId } = portal?.target || {};
+  if (!manualMapText(targetMapId) || typeof targetNodeId !== 'string') {
+    if (isCurrent()) holdAuthorActionStatus('Карта или узел портала недоступны.');
+    return;
+  }
+
+  const current = beginAtlasQueryPublication('manualMapWorkbench', {
+    isCurrent: () => isCurrent() && manualMapWorkbenchState === source && !manualMapHasRetainedDraft(),
+  });
+  if (!current) return;
+  const focused = document.activeElement;
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(MANUAL_MAP_WORKBENCH_QUERY_ID, { projectId, mapId: targetMapId });
+  } catch {
+    if (current()) holdAuthorActionStatus('Карта или узел портала недоступны.');
+    return;
+  }
+  if (!current()) return;
+
+  // Main can return the first map when the requested map no longer exists.
+  const destination = normalizeManualMapWorkbench(readAtlasQueryProjection(result, 'manualMapWorkbench', projectId));
+  if (destination.state !== 'ready' || destination.mapId !== targetMapId
+    || destination.graph.projectId !== projectId || destination.graph.mapId !== targetMapId
+    || (targetNodeId && !destination.graph.nodes.some(node => node.id === targetNodeId))) {
+    holdAuthorActionStatus('Карта или узел портала недоступны.');
+    return;
+  }
+
+  const restoreFocus = document.activeElement === focused;
+  setManualMapNavigationState(destination);
+  if (targetNodeId) {
+    if (manualMapSearchQuery && !filterManualMapGraphForWorkbench(destination.graph).nodes.some(node => node.id === targetNodeId)) {
+      manualMapSearchQuery = '';
+    }
+    manualMapTransientViewState = reduceManualMapViewIntent(manualMapTransientViewState, {
+      type: MANUAL_MAP_VIEW_INTENT.SELECT_NODE,
+      payload: { nodeId: targetNodeId },
+    }, destination.graph);
+  }
+  renderManualMapWorkbenchState();
+  if (restoreFocus && host.isConnected && !host.closest('[hidden]')) {
+    const row = [...host.querySelectorAll('[data-manual-map-row-id][data-row-kind="node"]')]
+      .find(item => item.dataset.itemId === targetNodeId && item.getClientRects().length);
+    const control = row || host.querySelector('[data-manual-map-selector]');
+    if (control?.getClientRects().length && !control.disabled) control.focus();
+  }
 }
 
 async function refreshManualMapPortalTargets() {
@@ -16113,6 +16172,7 @@ function renderManualMapList(parent, runtime, options = {}) {
 
 function renderManualMapPortabilityReadback(parent, runtime, options = {}) {
   const graph = runtime.sourceGraph || {};
+  const host = options.host;
   const rows = [
     ...(Array.isArray(graph.attachments) ? graph.attachments : []).map((attachment) => ({
       kind: 'attachment',
@@ -16155,6 +16215,29 @@ function renderManualMapPortabilityReadback(parent, runtime, options = {}) {
     meta.className = options.compact ? 'right-rail-atlas-matrix-list-row__meta' : 'manual-map-workspace__row-meta';
     meta.textContent = `${row.kind} · ${row.meta}`.trim();
     item.append(main, meta);
+    if (row.kind === 'portal' && host instanceof HTMLElement) {
+      const current = captureManualMapControlContext(host);
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'right-rail-atlas-action manual-map-workspace__action';
+      open.dataset.manualMapPortalOpen = row.id;
+      open.textContent = 'Открыть портал';
+      open.setAttribute('aria-label', `Открыть портал: ${row.label || row.id}`);
+      open.disabled = manualMapHasRetainedDraft();
+      if (open.disabled) open.title = 'Сначала примените или отмените черновик.';
+      const isCurrent = () => open.isConnected && !open.closest('[hidden]') && open.getClientRects().length > 0 && current()
+        && open.closest('[data-manual-map-plan-host], [data-manual-map-workbench-host]') === host;
+      open.addEventListener('click', async () => {
+        if (!isCurrent() || open.disabled || open.getAttribute('aria-busy') === 'true') return;
+        open.setAttribute('aria-busy', 'true');
+        try {
+          await openManualMapPortal(host, graph.mapId, row.id, isCurrent);
+        } finally {
+          open.removeAttribute('aria-busy');
+        }
+      });
+      item.appendChild(open);
+    }
     section.appendChild(item);
   }
   parent.appendChild(section);
@@ -16522,7 +16605,7 @@ function renderManualMapWorkbenchInto(host, options = {}) {
     renderManualMapList(listSection, runtime, { compact: true });
     renderManualMapInspector(host, state, runtime, { host });
     const portabilitySection = appendAtlasOverviewSection(host, 'Portability records', { open: true });
-    renderManualMapPortabilityReadback(portabilitySection, runtime, { compact: true });
+    renderManualMapPortabilityReadback(portabilitySection, runtime, { compact: true, host });
     const commandSection = appendAtlasOverviewSection(host, 'Portability commands', { open: true });
     renderManualMapPortabilityCommandReadback(commandSection, { compact: true });
     return;
@@ -16584,7 +16667,7 @@ function renderManualMapWorkbenchInto(host, options = {}) {
   const listColumn = document.createElement('div');
   listColumn.className = 'manual-map-workspace__list-column';
   renderManualMapList(listColumn, runtime);
-  renderManualMapPortabilityReadback(listColumn, runtime);
+  renderManualMapPortabilityReadback(listColumn, runtime, { host });
   renderManualMapPortabilityCommandReadback(listColumn);
   renderManualMapInspector(listColumn, state, runtime, { host });
   body.append(graphColumn, listColumn);
