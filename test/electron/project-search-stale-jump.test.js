@@ -23,7 +23,7 @@ async function createHarness() {
   const { sha256Hex } = await import('../../src/core/browser-safe-hash.mjs');
   const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
   const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
-  const { runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const { COMMAND_BUS_ROUTE, runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
   const { registerProjectCommands, EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
   const projection = buildProjectSearchReadModel({
     projectId,
@@ -34,6 +34,8 @@ async function createHarness() {
   });
   const frames = [];
   const effects = [];
+  const statusMessages = [];
+  const statusElement = { textContent: '', style: {} };
   const opening = [];
   const commandTargets = [];
   const digests = [];
@@ -51,6 +53,8 @@ async function createHarness() {
     capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' },
   });
   let liveText = sceneText.first;
+  let liveSelection = { from: 4, to: 4 };
+  let notifyStatus;
   const sandbox = vm.createContext({
     projectSearchState: { sequence: 0 },
     pendingProjectSearchJump: null,
@@ -63,6 +67,15 @@ async function createHarness() {
     activeDocumentRevealRequested: false,
     metaEnabled: false,
     EXTRA_COMMAND_IDS,
+    COMMAND_BUS_ROUTE,
+    runCommand,
+    runCommandThroughBus,
+    isTiptapMode: true,
+    statusElement,
+    initialDocumentFailureStatus: null,
+    heldCommandStatusMessage: false,
+    uiErrorMapDoc: require('../../src/runtime-governance/renderer/ui-errors.json'),
+    window: { electronAPI: { onStatusUpdate(listener) { notifyStatus = listener; } } },
     sha256Hex,
     TextEncoder,
     crypto: { subtle: { digest(algorithm, bytes) {
@@ -74,19 +87,31 @@ async function createHarness() {
     getEffectiveDocumentKind: node => node.kind,
     normalizeProjectId: value => typeof value === 'string' ? value.trim() : '',
     invalidateAtlasPublications() { sandbox.atlasPublicationEpoch += 1; },
-    async dispatchUiCommand(id, payload) {
-      return runCommandThroughBus(runCommand, id, { ...payload, editorMode: 'tiptap' }, { route: 'command.bus' });
-    },
     requestAnimationFrame: callback => frames.push(callback),
     getPlainText: () => liveText,
     focusEditorSurface: () => effects.push('focus'),
-    setSelectionRange: (from, to) => effects.push({ from, to, text: liveText.slice(from, to) }),
+    setSelectionRange(from, to) {
+      liveSelection = { from, to };
+      effects.push({ from, to, text: liveText.slice(from, to) });
+    },
     updateMetaVisibility() {},
     updateInspectorSnapshot() {},
     refreshMetadataInspector() {},
     applyLeftTab() {},
-    updateStatusText() {},
+    updateWarningStateText() {},
+    updatePerfHintText() {},
   });
+  vm.runInContext([
+    sourceBetween('const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='),
+    sourceBetween('function sanitizeUiErrorMap(', 'async function invokePreloadUiCommandBridge('),
+    sourceBetween('function updateStatusText(', 'function holdInitialDocumentFailure('),
+    sourceBetween('  window.electronAPI.onStatusUpdate(', '  window.electronAPI.onSetDirty('),
+  ].join('\n'), sandbox);
+  const updateStatusText = sandbox.updateStatusText;
+  sandbox.updateStatusText = (message, options) => {
+    if (message) statusMessages.push(message);
+    updateStatusText(message, options);
+  };
   vm.runInContext(sourceBetween('async function openDocumentNode(', 'function captureNodeNameTarget('), sandbox);
   vm.runInContext(sourceBetween('function normalizeProjectSearchReadModel(', 'function setProjectSearchStatus('), sandbox);
   vm.runInContext(sourceBetween('function getProjectSearchResultById(', 'async function replaceProjectSearchResult('), sandbox);
@@ -104,6 +129,14 @@ async function createHarness() {
   return {
     effects,
     commandTargets,
+    statusMessages,
+    get status() { return statusElement.textContent; },
+    get pendingNodeId() { return sandbox.pendingProjectSearchJump?.nodeId ?? null; },
+    get draft() {
+      return { projectId: sandbox.currentProjectId, documentId: sandbox.currentDocumentId,
+        text: liveText, generation: sandbox.localEditGeneration, selection: liveSelection };
+    },
+    notifyStatus,
     click,
     async start(nodeId, matchIndex = 0) {
       const completed = click(nodeId, matchIndex);
@@ -137,6 +170,38 @@ async function createHarness() {
     },
   };
 }
+
+const cancelledOpen = {
+  ok: false,
+  reason: 'COMMAND_EXECUTION_FAILED',
+  value: { ok: false, cancelled: true },
+  code: 'COMMAND_EXECUTION_FAILED',
+};
+const unavailableOpen = {
+  ok: false,
+  reason: 'E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED',
+  value: { ok: false, error: 'E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED' },
+  code: 'E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED',
+};
+
+test('a cancelled Search jump keeps the pre-switch Save error and the active draft', async () => {
+  const h = await createHarness();
+  h.edit('Черновик 🧭 в первой сцене');
+  const draft = h.draft;
+  const opening = await h.start('second');
+  assert.equal(h.pendingNodeId, 'second');
+  h.notifyStatus('Ошибка сохранения');
+  opening.reply(cancelledOpen);
+  await opening.completed;
+  await h.paint();
+
+  assert.deepEqual(h.commandTargets, [{ projectId, nodeId: 'second' }]);
+  assert.deepEqual(h.draft, draft);
+  assert.deepEqual(h.effects, []);
+  assert.equal(h.pendingNodeId, null);
+  assert.equal(h.status, 'Ошибка сохранения');
+  assert.deepEqual(h.statusMessages, ['Ошибка сохранения']);
+});
 
 test('search locate focuses the exact match in the current scene or a newly opened scene', async () => {
   const h = await createHarness();
@@ -233,15 +298,35 @@ test('a cancelled open cannot select and an old failed reply cannot clear a late
   await h.paint();
   assert.deepEqual(h.effects, []);
 
-  const older = await h.start('first');
-  const newer = await h.start('second');
-  older.reply({ ok: false, cancelled: true });
-  await older.completed;
-  h.publish('second');
-  newer.reply();
-  await newer.completed;
+  for (const oldReply of [cancelledOpen, unavailableOpen]) {
+    const current = await createHarness();
+    const older = await current.start('first');
+    const newer = await current.start('second');
+    current.notifyStatus('Готово');
+    older.reply(oldReply);
+    await older.completed;
+    assert.equal(current.pendingNodeId, 'second');
+    assert.equal(current.status, 'Готово');
+    assert.deepEqual(current.statusMessages, ['Готово']);
+    current.publish('second');
+    newer.reply();
+    await newer.completed;
+    await current.paint();
+    assert.deepEqual(current.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+  }
+});
+
+test('a current Search jump still reports a genuine Open refusal', async () => {
+  const h = await createHarness();
+  const opening = await h.start('second');
+  opening.reply(unavailableOpen);
+  await opening.completed;
   await h.paint();
-  assert.deepEqual(h.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+
+  assert.equal(h.pendingNodeId, null);
+  assert.deepEqual(h.effects, []);
+  assert.equal(h.status, 'Команда завершилась с ошибкой');
+  assert.deepEqual(h.statusMessages, ['Команда завершилась с ошибкой', 'Источник недоступен']);
 });
 
 test('a later click supersedes an already queued selection in the same scene', async () => {
