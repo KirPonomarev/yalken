@@ -15215,8 +15215,10 @@ async function publishTxtImportSceneIdentity(binding, targetPath, receipt, lease
   assertSource();
   if (raw !== binding.manifestRaw) throw Error('TXT_IMPORT_MANIFEST_CHANGED');
   const manifest = JSON.parse(raw);
-  if (manifest.projectId !== binding.projectId) throw Error('TXT_IMPORT_PROJECT_CHANGED');
+  if (manifest.projectId !== binding.projectId || receipt.projectId !== binding.projectId)
+    throw Error('TXT_IMPORT_PROJECT_CHANGED');
   let registry = manifest.treeIdentity;
+  let sceneNodeId = '';
   for (const [candidatePath, kind] of [[path.dirname(targetPath), 'chapter-folder'], [targetPath, 'scene']]) {
     const bindingKey = toProjectTreeBindingKey(binding.projectRoot, candidatePath);
     const existing = Object.values(registry?.nodes || {}).find(node => node.bindingKey === bindingKey);
@@ -15225,11 +15227,14 @@ async function publishTxtImportSceneIdentity(binding, targetPath, receipt, lease
     const next = identity.upsertProjectTreeIdentityNode({ projectId: manifest.projectId, registry, bindingKey, kind });
     if (!next.ok) throw Object.assign(Error(next.error?.reason || 'TXT_IMPORT_IDENTITY_INVALID'), { code: next.error?.code });
     registry = next.value;
+    if (kind === 'scene') sceneNodeId = next.nodeId;
   }
+  if (!/^tree-node-[a-f0-9]{32}$/u.test(sceneNodeId)) throw Error('TXT_IMPORT_IDENTITY_INVALID');
   assertSource(); await lease.assertOwned(); assertSource();
   await persistProjectTreeIdentityMigration(binding.manifestPath, binding.projectRoot, raw,
     { ...manifest, treeIdentity: registry }, { lease, assertCurrent: assertSource });
   assertSource();
+  return { projectId: manifest.projectId, nodeId: sceneNodeId };
 }
 
 async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
@@ -15358,9 +15363,9 @@ async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
           isPlainObjectValue(resultShape.details) ? resultShape.details : undefined,
         );
       }
-      await publishTxtImportSceneIdentity(projectBinding, publishedPath, commandResult.receipt, lease, guard);
+      const publicSceneLocator = await publishTxtImportSceneIdentity(projectBinding, publishedPath, commandResult.receipt, lease, guard);
       guard();
-      return commandResult;
+      return { ...commandResult, publicSceneLocator };
     });
   } catch (error) {
     return makeTxtImportSafeCreateTypedError('E_TXT_IMPORT_IDENTITY_PUBLICATION_FAILED',
