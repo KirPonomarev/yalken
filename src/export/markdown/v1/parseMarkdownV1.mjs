@@ -1,4 +1,5 @@
 import { appendLoss, createLossReport, finalizeLossReport } from './lossReport.mjs';
+import { findUnescapedSequence, pairedAngleOpeners } from './documentIr.mjs';
 import {
   createMarkdownTransformError,
   normalizeLimits,
@@ -45,14 +46,40 @@ function validateUriTarget(target) {
   }
 }
 
+function keepRawLinkDestinations(text, escaped) {
+  // Use the inline parser's unescaped delimiters. Examine every destination
+  // suffix so earlier label-like text cannot hide one in the raw HTML scan.
+  const destinationBackslashes = new Set();
+  let labelEnd = findUnescapedSequence(text, '](', 0);
+  while (labelEnd !== -1) {
+    const targetStart = labelEnd + 2;
+    const targetEnd = findUnescapedSequence(text, ')', targetStart);
+    if (targetEnd === -1) break;
+    for (let offset = targetStart; offset < targetEnd; offset += 1) {
+      if (text[offset] === '\\') destinationBackslashes.add(offset);
+    }
+    labelEnd = findUnescapedSequence(text, '](', targetEnd + 1);
+  }
+  const count = escaped.size;
+  for (const [opening, closing] of escaped) {
+    if (destinationBackslashes.has(opening) || destinationBackslashes.has(closing)) escaped.delete(opening);
+  }
+  return escaped.size !== count;
+}
+
+function refuseRawHtml(text) {
+  throw createMarkdownTransformError('E_MD_SECURITY_RAW_HTML', 'raw_html_not_allowed', {
+    evidence: text.slice(0, 140),
+  });
+}
+
 function scanTextSecurity(text) {
   const value = String(text || '');
-  const htmlRe = /<[^>\n]+>/g;
-  if (htmlRe.test(value)) {
-    throw createMarkdownTransformError('E_MD_SECURITY_RAW_HTML', 'raw_html_not_allowed', {
-      evidence: value.slice(0, 140),
-    });
-  }
+  const escaped = pairedAngleOpeners(value);
+  if (escaped.size) keepRawLinkDestinations(value, escaped);
+  // Keep each raw opener visible, even when it follows an escaped one.
+  const htmlText = escaped.size ? value.replace(/</gu, (angle, index) => escaped.has(index - 1) ? ' ' : angle) : value;
+  if (/<[^>\n]+>/u.test(htmlText)) refuseRawHtml(value);
   const linkRe = /\[[^\]]+]\(([^)]+)\)/g;
   let match;
   while ((match = linkRe.exec(value)) !== null) {
@@ -78,7 +105,12 @@ function joinParagraphLines(lines) {
   for (let index = 0; index < lines.length; index += 1) {
     const rawLine = String(lines[index] ?? '');
     const hardBreak = / {2,}$/u.test(rawLine);
-    const text = rawLine.trim();
+    let text = rawLine.trim();
+    if (!hardBreak && index + 1 < lines.length && text.includes('\\<')) {
+      // Joining lines must not turn a previous isolated literal into an escape.
+      const escaped = pairedAngleOpeners(text);
+      text = text.replace(/\\[\\<]/gu, (token, offset) => token === '\\<' && !escaped.has(offset) ? '\\\\<' : token);
+    }
     if (index > 0) out += previousHardBreak ? '\n' : ' ';
     out += text;
     previousHardBreak = hardBreak;
@@ -249,7 +281,13 @@ function parseBlocks(lines, limits, lossReport, startMs) {
       paragraphLines.push(paragraphLine);
       i += 1;
     }
-    pushBlock({ type: 'paragraph', text: joinParagraphLines(paragraphLines) });
+    const text = joinParagraphLines(paragraphLines);
+    if (paragraphLines.length > 1 && text.includes('\\<')) {
+      // A destination can span source lines even though the raw scan runs per line.
+      const escaped = pairedAngleOpeners(text);
+      if (escaped.size && keepRawLinkDestinations(text, escaped)) refuseRawHtml(text);
+    }
+    pushBlock({ type: 'paragraph', text });
   }
 
   return { blocks, nodes };
