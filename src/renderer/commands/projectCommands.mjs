@@ -2274,7 +2274,13 @@ export function registerProjectCommands(registry, options = {}) {
         ? response.value
         : response;
       if (bridged && (bridged.ok === 1 || bridged.ok === true)) {
-        return ok({ deleted: true, projectId, nodeId });
+        return ok({
+          deleted: true, projectId, nodeId,
+          ...(bridged.draftRetained === true ? {
+            draftRetained: true,
+            retainedDocumentId: typeof bridged.retainedDocumentId === 'string' ? bridged.retainedDocumentId : '',
+          } : {}),
+        });
       }
       return fail(
         'E_COMMAND_FAILED',
