@@ -19,9 +19,6 @@ const {
   writeFlowSceneBatchAtomic,
 } = require('./utils/flowSceneBatchAtomic');
 const {
-  applyMarkdownImportSafeCreate,
-} = require('./utils/markdownImportSafeCreate');
-const {
   applyDocxImportSafeCreate,
   readDocxImportAttempt,
   acknowledgeDocxImportAttempt,
@@ -31649,6 +31646,10 @@ function makeTypedMarkdownError(op, inputCode, inputReason, details) {
   return { ok: 0, error };
 }
 
+function refuseMarkdownExistingProjectCreate(op) {
+  return makeTypedMarkdownError(op, 'MDV1_SECURITY_VIOLATION', 'markdown_existing_project_create_not_allowed');
+}
+
 async function appendMarkdownReliabilityLog(markdownIo, input = {}) {
   if (!markdownIo || typeof markdownIo.buildReliabilityLogRecord !== 'function') {
     return { logRecord: null, logPath: '' };
@@ -31686,9 +31687,6 @@ function normalizeMarkdownImportPayload(payload) {
     sourcePath: typeof payload.sourcePath === 'string' ? payload.sourcePath : '',
     preview: payload.preview === true,
     safeCreate: payload.safeCreate === true,
-    previewPayload: payload.previewPayload && typeof payload.previewPayload === 'object' && !Array.isArray(payload.previewPayload)
-      ? cloneJsonSafe(payload.previewPayload)
-      : null,
     limits: payload.limits && typeof payload.limits === 'object' && !Array.isArray(payload.limits)
       ? payload.limits
       : {},
@@ -35095,57 +35093,7 @@ async function handleImportMarkdownV1(payloadRaw) {
   }
 
   if (payload.safeCreate === true) {
-    try {
-      await ensureProjectStructure();
-      const projectBinding = await resolveProjectBindingForFile(getProjectSectionPath('roman'));
-      const safeCreateResult = await applyMarkdownImportSafeCreate(
-        {
-          previewPayload: payload.previewPayload,
-        },
-        {
-          projectRoot: getProjectRootPath(),
-          romanRoot: getProjectSectionPath('roman'),
-          projectId: projectBinding && typeof projectBinding.projectId === 'string'
-            ? projectBinding.projectId
-            : '',
-          previewSchemaVersion: MARKDOWN_IMPORT_PREVIEW_SCHEMA,
-          reservedTopLevelRomanNames: [...ROMAN_SECTION_FILENAME_SET],
-          queueDiskOperation,
-          operationLabel: 'safe create import scene batch',
-          writeBatchAtomic: writeAvailableFlowSceneBatch,
-        },
-      );
-      if (safeCreateResult.ok) {
-        return {
-          ok: 1,
-          safeCreate: true,
-          created: true,
-          createdSceneIds: Array.isArray(safeCreateResult.value.createdSceneIds)
-            ? safeCreateResult.value.createdSceneIds
-            : [],
-          receipt: safeCreateResult.value.receipt,
-        };
-      }
-      return makeTypedMarkdownError(
-        IMPORT_MARKDOWN_V1_CHANNEL,
-        safeCreateResult.error && typeof safeCreateResult.error.code === 'string'
-          ? safeCreateResult.error.code
-          : 'MDV1_SAFE_CREATE_WRITE_FAIL',
-        safeCreateResult.error && typeof safeCreateResult.error.reason === 'string'
-          ? safeCreateResult.error.reason
-          : 'import_safe_create_failed',
-        safeCreateResult.error && safeCreateResult.error.details && typeof safeCreateResult.error.details === 'object'
-          ? safeCreateResult.error.details
-          : {},
-      );
-    } catch (error) {
-      return makeTypedMarkdownError(
-        IMPORT_MARKDOWN_V1_CHANNEL,
-        'MDV1_SAFE_CREATE_WRITE_FAIL',
-        'import_safe_create_failed',
-        { message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN' },
-      );
-    }
+    return refuseMarkdownExistingProjectCreate(IMPORT_MARKDOWN_V1_CHANNEL);
   }
 
   let transform;
@@ -35512,32 +35460,6 @@ function sanitizeMarkdownLocalFilePreviewForRenderer(previewResult) {
   };
 }
 
-function sanitizeMarkdownLocalFileReceiptForRenderer(receipt) {
-  if (!isPlainObjectValue(receipt)) return null;
-  return {
-    schemaVersion: typeof receipt.schemaVersion === 'string' ? receipt.schemaVersion : '',
-    type: typeof receipt.type === 'string' ? receipt.type : '',
-    reason: typeof receipt.reason === 'string' ? receipt.reason : '',
-    projectId: typeof receipt.projectId === 'string' ? receipt.projectId : '',
-    batchId: typeof receipt.batchId === 'string' ? receipt.batchId : '',
-    inputHash: typeof receipt.inputHash === 'string' ? receipt.inputHash : '',
-    outputHash: typeof receipt.outputHash === 'string' ? receipt.outputHash : '',
-    createdSceneIds: Array.isArray(receipt.createdSceneIds)
-      ? receipt.createdSceneIds.filter((sceneId) => typeof sceneId === 'string')
-      : [],
-    createdScenes: Array.isArray(receipt.createdScenes)
-      ? receipt.createdScenes
-        .filter(isPlainObjectValue)
-        .map((scene) => ({
-          sceneId: typeof scene.sceneId === 'string' ? scene.sceneId : '',
-          kind: typeof scene.kind === 'string' ? scene.kind : '',
-          bytesWritten: Number.isInteger(scene.bytesWritten) ? scene.bytesWritten : 0,
-          outputHash: typeof scene.outputHash === 'string' ? scene.outputHash : '',
-        }))
-      : [],
-  };
-}
-
 function remapMarkdownLocalFileError(commandId, result, fallbackCode, fallbackReason) {
   const error = isPlainObjectValue(result?.error) ? result.error : {};
   return makeTypedMarkdownError(
@@ -35690,7 +35612,6 @@ async function handleMarkdownImportLocalFilePreviewCommandSurface(payload = {}, 
     context, window, generation,
     projectRoot: path.resolve(getProjectRootPath()),
     createdAtMs: Date.now(),
-    previewPayload: cloneJsonSafe(preview.previewResult),
     source: freezeMarkdownImportSource({ canonicalContent: entries[0].content,
       sourceSha256: crypto.createHash('sha256').update(sourceBytes).digest('hex'), lossReport: cloneJsonSafe(preview.lossReport) }),
   };
@@ -35716,10 +35637,6 @@ async function handleMarkdownImportLocalFileAcceptCommandSurface(payload = {}) {
     MARKDOWN_IMPORT_LOCAL_FILE_ACCEPT_COMMAND_ID,
   );
   if (payloadState.ok !== 1) return payloadState;
-  const requestId = normalizeMarkdownLocalFileRequestId(
-    payload.requestId,
-    'markdown-local-file-accept-request',
-  );
   const previewId = typeof payload.previewId === 'string' ? payload.previewId.trim() : '';
   const pending = pendingMarkdownLocalFilePreview;
   const previewAgeMs = isPlainObjectValue(pending) ? Date.now() - pending.createdAtMs : -1;
@@ -35741,31 +35658,7 @@ async function handleMarkdownImportLocalFileAcceptCommandSurface(payload = {}) {
     );
   }
 
-  pendingMarkdownLocalFilePreview = null;
-  const result = await handleImportMarkdownV1({
-    safeCreate: true,
-    previewPayload: pending.previewPayload,
-  });
-  if (!result || result.ok !== 1) {
-    return remapMarkdownLocalFileError(
-      MARKDOWN_IMPORT_LOCAL_FILE_ACCEPT_COMMAND_ID,
-      result,
-      'E_MD_IMPORT_SAFE_CREATE_FAILED',
-      'local_file_safe_create_failed',
-    );
-  }
-  return {
-    ok: 1,
-    commandId: MARKDOWN_IMPORT_LOCAL_FILE_ACCEPT_COMMAND_ID,
-    requestId,
-    previewId,
-    safeCreate: result.safeCreate === true,
-    created: result.created === true,
-    createdSceneIds: Array.isArray(result.createdSceneIds)
-      ? result.createdSceneIds.filter((sceneId) => typeof sceneId === 'string')
-      : [],
-    receipt: sanitizeMarkdownLocalFileReceiptForRenderer(result.receipt),
-  };
+  return refuseMarkdownExistingProjectCreate(MARKDOWN_IMPORT_LOCAL_FILE_ACCEPT_COMMAND_ID);
 }
 
 async function handleMarkdownExportLocalFileCommandSurface(payload = {}, options = {}) {
