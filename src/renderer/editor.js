@@ -13593,12 +13593,16 @@ async function scheduleProjectSearchJump(jump) {
   });
 }
 
-function applyPendingProjectSearchJump(documentId, content) {
+function applyPendingProjectSearchJump(documentId, content, projectId) {
   const jump = pendingProjectSearchJump;
   if (!jump) return;
-  if (jump.projectId !== currentProjectId || jump.nodeId !== documentId) {
-    jump.publication = null;
-    if (jump.opened) pendingProjectSearchJump = null;
+  if (projectId !== jump.projectId || projectId !== currentProjectId
+    || !documentId || documentId !== currentDocumentId) {
+    pendingProjectSearchJump = null;
+    return;
+  }
+  if (jump.nodeId !== documentId) {
+    if (jump.publication || jump.opened) pendingProjectSearchJump = null;
     return;
   }
   jump.publication = { generation: localEditGeneration, content };
@@ -30029,7 +30033,7 @@ if (window.electronAPI) {
         refreshAtlasCurrentScene();
       }
     }
-    applyPendingProjectSearchJump(currentDocumentId || '', content);
+    applyPendingProjectSearchJump(documentId, content, normalizeProjectId(projectId));
     if (previousProjectId !== currentProjectId) refreshTreeForProjectPublication(previousProjectId);
     if (!initialDocumentAdopted) {
       initialDocumentAdopted = true;

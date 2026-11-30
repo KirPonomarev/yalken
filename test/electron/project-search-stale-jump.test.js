@@ -72,6 +72,7 @@ async function createHarness() {
     } } },
     getEffectiveDocumentId: node => node.nodeId,
     getEffectiveDocumentKind: node => node.kind,
+    normalizeProjectId: value => typeof value === 'string' ? value.trim() : '',
     invalidateAtlasPublications() { sandbox.atlasPublicationEpoch += 1; },
     async dispatchUiCommand(id, payload) {
       return runCommandThroughBus(runCommand, id, { ...payload, editorMode: 'tiptap' }, { route: 'command.bus' });
@@ -90,6 +91,9 @@ async function createHarness() {
   vm.runInContext(sourceBetween('function normalizeProjectSearchReadModel(', 'function setProjectSearchStatus('), sandbox);
   vm.runInContext(sourceBetween('function getProjectSearchResultById(', 'async function replaceProjectSearchResult('), sandbox);
   sandbox.projectSearchState = sandbox.normalizeProjectSearchReadModel(projection);
+  const applyPublication = new vm.Script(sourceBetween(
+    '    applyPendingProjectSearchJump(', '    if (previousProjectId !== currentProjectId)',
+  ));
 
   function click(nodeId, matchIndex) {
     const result = projection.results.filter(item => item.source.nodeId === nodeId)[matchIndex];
@@ -113,7 +117,14 @@ async function createHarness() {
       sandbox.currentDocumentId = nodeId;
       sandbox.invalidateAtlasPublications();
       liveText = text;
-      sandbox.applyPendingProjectSearchJump(nodeId, content);
+      Object.assign(sandbox, { hasProjectId: true, projectId: bookId, documentId: nodeId, content });
+      applyPublication.runInContext(sandbox);
+    },
+    publishWithoutIdentity(content) {
+      sandbox.invalidateAtlasPublications();
+      liveText = content;
+      Object.assign(sandbox, { hasProjectId: false, projectId: '', documentId: '', content });
+      applyPublication.runInContext(sandbox);
     },
     edit(text) {
       liveText = text;
@@ -187,6 +198,30 @@ test('a result from a different project cannot dispatch an open in the active pr
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.commandTargets, []);
   await click;
+});
+
+test('leaving and returning to the target cannot revive the jump while its old reply is pending', async () => {
+  for (const navigateAway of [h => h.publish('first', sceneText.first, 'another-book'), h => h.publish('second')]) {
+    const h = await createHarness();
+    const opening = await h.start('first');
+    h.publish('first');
+    navigateAway(h);
+    h.publish('first');
+    opening.reply();
+    await opening.completed;
+    await h.paint();
+    assert.deepEqual(h.effects, []);
+  }
+});
+
+test('an editor publication without explicit project and document identity cannot authorize a search jump', async () => {
+  const h = await createHarness();
+  const opening = await h.start('first');
+  h.publishWithoutIdentity(sceneText.first);
+  opening.reply();
+  await opening.completed;
+  await h.paint();
+  assert.deepEqual(h.effects, []);
 });
 
 test('a cancelled open cannot select and an old failed reply cannot clear a later search jump', async () => {
