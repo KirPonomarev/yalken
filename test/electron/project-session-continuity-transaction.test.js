@@ -156,7 +156,8 @@ async function fixture(t) {
     assert.deepEqual(editor.selectionRange, selectionRange);
   }
   return {
-    settings, settingsPath, restoreArchived, assertEditor, sceneAndMarker,
+    host, scenePath, settings, settingsPath, restoreArchived, assertEditor, sceneAndMarker,
+    requestLibraryOpen: () => host.invoke('ui:command-bridge', 'cmd.project.lifecycle.open', { projectId }),
     startup: () => firstStartupPublication(host.root),
     async saveWithWrongSelectionIdentity() {
       host.editor = { ...host.editor, documentId: 'tree-node-' + '0'.repeat(32) };
@@ -204,6 +205,60 @@ function registerTests() {
     f.assertEditor(f.startup(), archived, undefined);
     assert.deepEqual(f.sceneAndMarker(), before);
     assert.equal(f.settings()[witnessKey], undefined);
+  });
+
+  test('library reopen cannot publish scene bytes that changed during selection verification', async t => {
+    const f = await fixture(t);
+    const beforeEditor = structuredClone(f.host.editor);
+    const beforePointer = f.settings()[continuityKey];
+    const manager = require('../../src/utils/fileManager.js');
+    const readScene = manager.readFile;
+    let loadedScene = false;
+    t.mock.method(manager, 'readFile', async (file, ...args) => {
+      const result = await readScene(file, ...args);
+      if (file === f.scenePath && result.content === working) loadedScene = true;
+      return result;
+    });
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const markerPath = commitPathFor(f.scenePath);
+    const previousMarker = fs.readFileSync(markerPath);
+    const readFile = fs.promises.readFile;
+    let held = false;
+    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+      if (loadedScene && !held && file === markerPath) {
+        held = true;
+        entered.resolve();
+        await resume.promise;
+      }
+      return readFile(file, ...args);
+    });
+    const publications = [];
+    const send = f.host.window.webContents.send;
+    f.host.window.webContents.send = (channel, payload) => {
+      if (channel === 'editor:set-text') publications.push(payload);
+      return send(channel, payload);
+    };
+
+    const pending = f.requestLibraryOpen();
+    const newer = 'A newer saved scene replaces the loaded bytes.';
+    try {
+      await Promise.race([
+        entered.promise,
+        pending.then(result => assert.fail(`Library open did not reach the held witness: ${JSON.stringify(result)}`)),
+      ]);
+      fs.writeFileSync(f.scenePath, newer);
+    } finally {
+      resume.resolve();
+    }
+    const refused = await pending;
+    assert.equal(refused.ok, false, JSON.stringify({ refused, publications }));
+    assert.equal(refused.value?.code, 'E_RECOVERY_SOURCE_CHANGED', JSON.stringify(refused));
+    assert.deepEqual(publications, []);
+    assert.deepEqual(f.host.editor, beforeEditor);
+    assert.deepEqual(f.settings()[continuityKey], beforePointer);
+    assert.equal(fs.readFileSync(f.scenePath, 'utf8'), newer);
+    assert.deepEqual(fs.readFileSync(markerPath), previousMarker);
   });
 
   test('a V1 profile without a witness remembers the book and scene but cannot restore the old position', async t => {

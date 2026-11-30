@@ -23280,40 +23280,50 @@ async function getReadOnlyProjectDocumentIdentityPayload(filePath, projectBindin
 
 async function openProjectDocumentFile(filePath, options = {}) {
   const previousFilePath = currentFilePath;
-  const assertCurrent = expectedFile => { if (typeof options.assertCurrent === 'function') options.assertCurrent(expectedFile); };
+  const rememberSelection = Boolean(options.continuitySettings);
+  let source = null;
+  const assertCurrent = expectedFile => {
+    if (typeof options.assertCurrent === 'function') options.assertCurrent(expectedFile);
+    if (source) assertRecoverySnapshot(source);
+  };
   assertCurrent(previousFilePath);
   if (!filePath || !isAllowedFilePath(filePath)) {
     return makeProjectLifecycleError('E_PROJECT_OPEN_PATH_NOT_ALLOWED', 'PROJECT_OPEN_PATH_NOT_ALLOWED');
   }
+  if (rememberSelection) source = await readRecoverySnapshot(filePath, () => assertCurrent(previousFilePath));
   const fileResult = await fileManager.readFile(filePath);
   assertCurrent(previousFilePath);
   if (!fileResult.success) {
     return makeProjectLifecycleError('E_PROJECT_OPEN_READ_FAILED', 'PROJECT_OPEN_READ_FAILED');
   }
-  currentFilePath = filePath;
+  if (source && !source.raw?.equals(Buffer.from(fileResult.content, 'utf8'))) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+  if (!rememberSelection) currentFilePath = filePath;
+  const pendingFilePath = rememberSelection ? previousFilePath : filePath;
   const context = getDocumentContextFromPath(filePath);
   const readOnlyProject = options.readOnlyProject === true;
   const projectBinding = isPlainObjectValue(options.projectBinding) ? options.projectBinding : null;
   const documentIdentity = readOnlyProject && projectBinding
     ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
     : await getProjectDocumentIdentityPayload(filePath);
-  assertCurrent(filePath);
-  const rememberedSelection = await readRememberedSessionSelection(
-    options.continuitySettings, filePath, fileResult.content, projectBinding,
-  );
+  assertCurrent(pendingFilePath);
+  const rememberedSelection = rememberSelection
+    ? await readRememberedSessionSelection(options.continuitySettings, filePath, fileResult.content, projectBinding)
+    : null;
+  assertCurrent(pendingFilePath);
   const selectionRange = rememberedSelection?.range;
   const editorPayload = await attachProjectIdToEditorPayload({
     content: fileResult.content, title: context.title, ...documentIdentity,
     projectId: options.projectId || documentIdentity.projectId || projectBinding?.projectId || '',
     kind: context.kind, metaEnabled: context.metaEnabled, selectionRange, readOnlyProject,
   }, filePath);
-  assertCurrent(filePath);
+  assertCurrent(pendingFilePath);
   const continuityCommit = await saveLastFile({
+    filePath,
     selectionRange,
     projectBinding,
-    beforeWrite: () => assertCurrent(filePath),
+    beforeWrite: () => assertCurrent(pendingFilePath),
   });
-  assertCurrent(filePath);
+  assertCurrent(pendingFilePath);
   if (!continuityCommit.ok) {
     currentFilePath = previousFilePath;
     updateStatus('Ошибка');
@@ -23330,6 +23340,7 @@ async function openProjectDocumentFile(filePath, options = {}) {
     || editorPayload.projectId !== rememberedSelection.projectId || !rememberedSelection.isCurrent())) {
     delete editorPayload.selectionRange;
   }
+  currentFilePath = filePath;
   sendEditorText(editorPayload);
   setDirtyState(false);
   const contentHash = computeHash(fileResult.content);
@@ -23578,8 +23589,9 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   const previousActiveProjectName = currentProjectName;
   const previousCurrentFilePath = currentFilePath;
   let openCommitted = false;
+  let ownsPendingOpen = () => true;
   const restoreActiveProjectOnFailedOpen = (result) => {
-    if (!openCommitted) {
+    if (!openCommitted && ownsPendingOpen()) {
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
       currentProjectName = previousActiveProjectName;
       currentFilePath = previousCurrentFilePath;
@@ -23619,10 +23631,28 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   const settings = await loadSettings();
   const target = await resolveProjectContinueTarget(projectBindingForOpen, settings);
   if (!target.filePath) return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError('E_PROJECT_EMPTY', 'PROJECT_EMPTY'));
+  let continuation = {};
+  if (target.source === 'last-active') {
+    const context = recoveryContext();
+    const pendingFilePath = currentFilePath;
+    const generation = lastSignaledEditGeneration;
+    ownsPendingOpen = () => currentFilePath === pendingFilePath
+      && recoveryContext().every((value, index) => value === context[index]);
+    continuation = {
+      continuitySettings: settings,
+      assertCurrent: () => {
+        if (!ownsPendingOpen() || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()
+          || generation !== lastSignaledEditGeneration || isDirty || autoSaveInProgress || isWindowClosing || isQuitting) {
+          throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
+        }
+        userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
+      },
+    };
+  }
   let opened;
   try {
     opened = await openProjectDocumentFile(target.filePath, {
-      continuitySettings: target.source === 'last-active' ? settings : null,
+      ...continuation,
       statusText: target.source === 'last-active' ? 'Проект открыт' : 'Проект открыт с первой сцены',
       projectId: binding.projectId,
       projectBinding: projectBindingForOpen,
