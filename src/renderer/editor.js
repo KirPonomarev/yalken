@@ -25261,7 +25261,7 @@ function closeImportSurfaceModal() {
 
 function runImportSurfaceFormat(format) {
   const normalizedFormat = typeof format === 'string' ? format.trim().toLowerCase() : '';
-  const archiveFocusTarget = normalizedFormat === 'archive' ? document.activeElement : null;
+  const focusTarget = ['archive', 'txt-new-project'].includes(normalizedFormat) ? document.activeElement : null;
   closeImportSurfaceModal();
   if (normalizedFormat === 'docx') {
     return openDocxImportPreviewFlow();
@@ -25269,11 +25269,14 @@ function runImportSurfaceFormat(format) {
   if (normalizedFormat === 'txt') {
     return openTxtImportPreviewFlow();
   }
+  if (normalizedFormat === 'txt-new-project') {
+    return openTxtNewProjectImportFlow(focusTarget);
+  }
   if (normalizedFormat === 'markdown') {
     return handleMarkdownImportUiPath();
   }
   if (normalizedFormat === 'archive') {
-    return handleProjectArchiveImportUiPath(archiveFocusTarget);
+    return handleProjectArchiveImportUiPath(focusTarget);
   }
   updateStatusText('Import format unavailable');
   return undefined;
@@ -26927,6 +26930,134 @@ async function openTxtImportPreviewFlow() {
     ? '; opened imported TXT scene'
     : (createdSceneIds.length > 0 ? `; ${openResult.reason}` : '');
   updateStatusText(`Imported TXT scenes: ${createdSceneIds.length}${openSuffix}`);
+}
+
+let pendingTxtNewProjectImport = null;
+
+function confirmTxtNewProjectImport(summary, focusTarget, isCurrent) {
+  if (isLinkDialogOpen() || activeNumberingDialog) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal__content';
+    dialog.setAttribute('aria-labelledby', 'txt-new-book-title');
+    dialog.setAttribute('aria-describedby', 'txt-new-book-description');
+    const title = document.createElement('h2');
+    title.id = 'txt-new-book-title';
+    title.className = 'modal__title';
+    title.textContent = 'Новая книга из TXT';
+    const description = document.createElement('p');
+    description.id = 'txt-new-book-description';
+    description.textContent = summary;
+    const actions = document.createElement('div');
+    actions.className = 'modal__actions';
+    let finished = false;
+    const finish = confirmed => {
+      if (finished) return;
+      finished = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      if (isCurrent()) {
+        if (focusTarget instanceof HTMLElement && focusTarget.isConnected && !focusTarget.disabled
+          && focusTarget.getClientRects().length) {
+          focusTarget.focus({ preventScroll: true });
+        } else if (editor?.getClientRects().length) {
+          focusEditorSurface('current');
+        } else {
+          const openDocument = document.querySelector('[data-action="left-open-doc"]');
+          if (openDocument?.getClientRects().length) openDocument.focus({ preventScroll: true });
+        }
+      }
+      resolve(confirmed);
+    };
+    const button = (label, confirmed) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = 'modal__button';
+      element.textContent = label;
+      element.addEventListener('click', () => finish(confirmed));
+      actions.append(element);
+      return element;
+    };
+    const cancel = button('Отмена', false);
+    button('Создать новую книгу из TXT', true);
+    dialog.append(title, description, actions);
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+    dialog.addEventListener('cancel', event => { event.preventDefault(); finish(false); });
+    dialog.addEventListener('close', () => finish(false));
+    document.body.append(dialog);
+    try {
+      dialog.showModal();
+      cancel.focus({ preventScroll: true });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function openTxtNewProjectImportFlow(focusTarget) {
+  if (pendingTxtNewProjectImport) return;
+  const attempt = { requestId: 'txt-new-book-' + crypto.randomUUID(), projectId: currentProjectId,
+    documentId: currentDocumentId, epoch: atlasPublicationEpoch, generation: localEditGeneration };
+  pendingTxtNewProjectImport = attempt;
+  const isCurrent = () => pendingTxtNewProjectImport === attempt && currentProjectId === attempt.projectId
+    && currentDocumentId === attempt.documentId && atlasPublicationEpoch === attempt.epoch
+    && localEditGeneration === attempt.generation;
+  let published = false;
+  try {
+    updateStatusText('Подготовка предпросмотра TXT');
+    const request = { requestId: attempt.requestId, target: 'new-project' };
+    const previewWire = await invokePreloadUiCommandBridge('cmd.project.txt.previewLocalFile', request);
+    if (!isCurrent()) return;
+    const preview = unwrapBridgeResult(previewWire);
+    if (previewWire?.ok === true && preview?.status === 'cancelled') {
+      updateStatusText('Импорт TXT отменён');
+      return;
+    }
+    const summary = preview?.sourceSummary;
+    if (previewWire?.ok !== true || preview?.target !== 'new-project' || preview.status !== 'preview'
+      || preview.writeEffects !== false || preview.requestId !== attempt.requestId
+      || !/^txp_[a-f0-9]{24}$/u.test(preview.txtImportPreviewRef ?? '')
+      || typeof summary?.sourceName !== 'string' || !Number.isSafeInteger(summary.lineCount)) {
+      updateStatusText('Предпросмотр TXT недоступен');
+      return;
+    }
+    const confirmed = await confirmTxtNewProjectImport(
+      'В новой книге будет одна сцена из файла «' + summary.sourceName + '». Строк: ' + summary.lineCount + '.',
+      focusTarget, isCurrent,
+    );
+    if (!isCurrent()) return;
+    if (!confirmed) {
+      updateStatusText('Импорт TXT отменён');
+      return;
+    }
+    const requestId = attempt.requestId;
+    const createWire = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_CREATE, {
+      requestId, txtImportPreviewRef: preview.txtImportPreviewRef, action: 'create',
+    });
+    if (!isCurrent()) return;
+    const created = unwrapBridgeResult(createWire);
+    if (createWire?.ok !== true || created?.ok !== true || created.created !== true || created.projectCreated !== true
+      || created.target !== 'new-project' || created.requestId !== requestId || created.projectId === attempt.projectId
+      || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(created.projectId ?? '')) {
+      updateStatusText('Не удалось подтвердить создание книги из TXT');
+      return;
+    }
+    published = true;
+    const opened = await dispatchUiCommand(EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN, { projectId: created.projectId });
+    if (pendingTxtNewProjectImport !== attempt) return;
+    if (opened?.ok !== true || opened.value?.opened !== true || opened.value.projectId !== created.projectId) {
+      if (isCurrent()) updateStatusText('Книга сохранена. Её можно открыть из библиотеки.');
+      return;
+    }
+    if (currentProjectId !== created.projectId) return;
+    await loadTree();
+    if (currentProjectId === created.projectId) updateStatusText('Новая книга из TXT открыта');
+  } catch {
+    if (isCurrent()) updateStatusText(published ? 'Книга сохранена. Её можно открыть из библиотеки.'
+      : 'Не удалось подтвердить создание книги из TXT');
+  } finally {
+    if (pendingTxtNewProjectImport === attempt) pendingTxtNewProjectImport = null;
+  }
 }
 
 function applyCollabGate() {
