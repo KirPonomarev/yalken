@@ -783,6 +783,13 @@ function buildTxtImportAcceptedValue(safeCreateResult, options = {}) {
     ? safeCreate.createdSceneIds.filter((sceneId) => typeof sceneId === 'string' && sceneId.length > 0)
     : [];
   const receipt = getObjectOrNull(safeCreate?.receipt);
+  const locator = getObjectOrNull(safeCreate?.publicSceneLocator);
+  const publicSceneLocator = locator && Object.keys(locator).length === 2
+    && typeof locator.projectId === 'string' && locator.projectId.length > 0
+    && locator.projectId === receipt?.projectId
+    && typeof locator.nodeId === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(locator.nodeId)
+    ? { projectId: locator.projectId, nodeId: locator.nodeId }
+    : null;
   return {
     imported: true,
     preview: Boolean(options.localFilePreview),
@@ -792,6 +799,7 @@ function buildTxtImportAcceptedValue(safeCreateResult, options = {}) {
     createdSceneIds,
     userVisible: createdSceneIds.length > 0,
     visibleCreatedSceneIds: createdSceneIds,
+    publicSceneLocator,
     receipt,
     sourceSummary: getObjectOrNull(options.sourceSummary),
   };
