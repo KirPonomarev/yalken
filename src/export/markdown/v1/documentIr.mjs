@@ -455,7 +455,15 @@ function appendInlineNode(nodes, node) {
   nodes.push(node);
 }
 
-function parseInlineMarkdownV1(value, angleOpeners, offset = 0) {
+export function inlineCodeSpans(text) {
+  const spans = [];
+  if (text.includes('`') && /<[^>\n]+>/u.test(text)) {
+    parseInlineMarkdownV1(text, undefined, 0, (start, end) => spans.push({ start, end }));
+  }
+  return spans;
+}
+
+function parseInlineMarkdownV1(value, angleOpeners, offset = 0, onCodeSpan) {
   const text = normalizeMarkdownInput(value);
   angleOpeners ??= pairedAngleOpeners(text);
   const nodes = [];
@@ -531,6 +539,11 @@ function parseInlineMarkdownV1(value, angleOpeners, offset = 0) {
       const end = findClosingToken(text, fence, index + fenceLength);
       if (end !== -1) {
         flushPlain();
+        // The HTML exception requires whole delimiter runs, even where the
+        // older inline parser treats part of a longer run as code.
+        if (onCodeSpan && text[index - 1] !== '`' && text[end - 1] !== '`' && text[end + fenceLength] !== '`') {
+          onCodeSpan(offset + index, offset + end + fenceLength);
+        }
         let code = text.slice(index + fenceLength, end);
         if (code.startsWith(' ') && code.endsWith(' ') && code.length >= 2) {
           code = code.slice(1, -1);
@@ -548,7 +561,7 @@ function parseInlineMarkdownV1(value, angleOpeners, offset = 0) {
         const href = decodeEscapedInlineLiteral(text.slice(labelEnd + 2, targetEnd));
         if (isSafeLinkTarget(href)) {
           flushPlain();
-          const labelNodes = parseInlineMarkdownV1(label, angleOpeners, offset + index + 1);
+          const labelNodes = parseInlineMarkdownV1(label, angleOpeners, offset + index + 1, onCodeSpan);
           for (const labelNode of labelNodes) {
             if (labelNode?.type === 'text') {
               appendInlineNode(nodes, {

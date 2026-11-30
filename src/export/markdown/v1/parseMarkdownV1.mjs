@@ -1,5 +1,5 @@
 import { appendLoss, createLossReport, finalizeLossReport } from './lossReport.mjs';
-import { findUnescapedSequence, pairedAngleOpeners } from './documentIr.mjs';
+import { findUnescapedSequence, inlineCodeSpans, pairedAngleOpeners } from './documentIr.mjs';
 import {
   createMarkdownTransformError,
   normalizeLimits,
@@ -73,16 +73,20 @@ function refuseRawHtml(text) {
   });
 }
 
-function scanTextSecurity(text) {
-  const value = String(text || '');
-  const escaped = pairedAngleOpeners(value);
-  if (escaped.size) keepRawLinkDestinations(value, escaped);
-  // Keep each raw opener visible, even when it follows an escaped one.
-  const htmlText = escaped.size ? value.replace(/</gu, (angle, index) => escaped.has(index - 1) ? ' ' : angle) : value;
-  if (/<[^>\n]+>/u.test(htmlText)) refuseRawHtml(value);
+function scanTextSecurity(text, inline = text, codeSpans = inlineCodeSpans(inline), offset = 0) {
+  const escaped = pairedAngleOpeners(inline);
+  if (escaped.size) keepRawLinkDestinations(inline, escaped);
+  let code = 0;
+  const htmlText = escaped.size || codeSpans.length ? inline.replace(/</gu, (angle, index) => {
+    const position = offset + index;
+    while (codeSpans[code]?.end <= position) code += 1;
+    // Leave raw openers and every closer visible, including across code boundaries.
+    return escaped.has(index - 1) || codeSpans[code]?.start <= position ? ' ' : angle;
+  }) : inline;
+  if (/<[^>\n]+>/u.test(htmlText)) refuseRawHtml(text);
   const linkRe = /\[[^\]]+]\(([^)]+)\)/g;
   let match;
-  while ((match = linkRe.exec(value)) !== null) {
+  while ((match = linkRe.exec(text)) !== null) {
     validateUriTarget(match[1]);
   }
 }
@@ -100,6 +104,7 @@ function normalizeListLine(line) {
 }
 
 function joinParagraphLines(lines) {
+  const ranges = [];
   let out = '';
   let previousHardBreak = false;
   for (let index = 0; index < lines.length; index += 1) {
@@ -112,10 +117,11 @@ function joinParagraphLines(lines) {
       text = text.replace(/\\[\\<]/gu, (token, offset) => token === '\\<' && !escaped.has(offset) ? '\\\\<' : token);
     }
     if (index > 0) out += previousHardBreak ? '\n' : ' ';
+    ranges.push({ start: out.length, end: out.length + text.length });
     out += text;
     previousHardBreak = hardBreak;
   }
-  return out;
+  return { text: out, ranges };
 }
 
 function decodeEscapedParagraphBlockMarker(line) {
@@ -277,11 +283,23 @@ function parseBlocks(lines, limits, lossReport, startMs) {
       if (currentTrim.startsWith('>')) break;
       if (normalizeListLine(current)) break;
       const paragraphLine = decodeEscapedParagraphBlockMarker(current.trimStart());
-      scanTextSecurity(paragraphLine.trim());
       paragraphLines.push(paragraphLine);
       i += 1;
     }
-    const text = joinParagraphLines(paragraphLines);
+    const { text, ranges } = joinParagraphLines(paragraphLines);
+    const spans = inlineCodeSpans(text);
+    let nextSpan = 0;
+    for (const [index, { start, end }] of ranges.entries()) {
+      // Use consumed spans from the real paragraph. A code-looking fragment
+      // cannot opt out of the check on a partial source line.
+      const lineSpans = [];
+      while (spans[nextSpan]?.start < end) {
+        const span = spans[nextSpan++];
+        if (span.start >= start && span.end <= end) lineSpans.push(span);
+      }
+      const source = paragraphLines[index].trim();
+      scanTextSecurity(source, lineSpans.length ? text.slice(start, end) : source, lineSpans, start);
+    }
     if (paragraphLines.length > 1 && text.includes('\\<')) {
       // A destination can span source lines even though the raw scan runs per line.
       const escaped = pairedAngleOpeners(text);
