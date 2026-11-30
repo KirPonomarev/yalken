@@ -14861,6 +14861,7 @@ function normalizeManualMapWorkbench(result = {}) {
     mapId: typeof source.mapId === 'string' ? source.mapId : '',
     mapRows: Array.isArray(source.mapRows) ? source.mapRows.filter(reviewSurfaceIsPlainObject) : [],
     nodeEditRevisions: reviewSurfaceIsPlainObject(source.nodeEditRevisions) ? source.nodeEditRevisions : {},
+    edgeEditRevisions: reviewSurfaceIsPlainObject(source.edgeEditRevisions) ? source.edgeEditRevisions : {},
     graph: {
       schemaVersion: typeof graph.schemaVersion === 'string' ? graph.schemaVersion : 'derived.manualMap.graph.v1',
       projectId: typeof graph.projectId === 'string' ? graph.projectId : '',
@@ -15427,14 +15428,16 @@ async function applyManualMapCommandDraft() {
     renderManualMapWorkbenchState();
     return;
   }
-  const nodeEditIntent = payload.nodeEditIntent;
-  if (commandId === 'manualMap.node.update' && (nodeEditIntent?.schemaVersion !== 'manualMap.nodeEditIntent.v1'
-    || typeof nodeEditIntent.expectedNodeRevision !== 'string'
-    || !/^sha256:[a-f0-9]{64}$/u.test(nodeEditIntent.expectedNodeRevision))) {
+  const editKind = commandId === 'manualMap.node.update' ? 'node'
+    : commandId === 'manualMap.edge.update' ? 'edge' : '';
+  const editIntent = payload[`${editKind}EditIntent`];
+  const expectedRevision = editKind === 'node' ? editIntent?.expectedNodeRevision : editIntent?.expectedEdgeRevision;
+  if (editKind && (editIntent?.schemaVersion !== `manualMap.${editKind}EditIntent.v1`
+    || typeof expectedRevision !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(expectedRevision))) {
     manualMapCommandDraft = {
       ...draft,
       state: 'failed',
-      result: { status: 'NOT_APPLIED', reason: 'E_MANUAL_MAP_NODE_EDIT_INTENT_INVALID', mutationDispatched: false },
+      result: { status: 'NOT_APPLIED', reason: `E_MANUAL_MAP_${editKind.toUpperCase()}_EDIT_INTENT_INVALID`, mutationDispatched: false },
     };
     renderManualMapWorkbenchState();
     return;
@@ -15710,6 +15713,11 @@ function renderManualMapToolbar(parent, state, runtime, options = {}) {
       mapId,
       edgeId: selectedEdgeId,
       label: selectedEdge?.label || 'Edge',
+      edgeEditIntent: {
+        schemaVersion: 'manualMap.edgeEditIntent.v1',
+        expectedEdgeRevision: Object.hasOwn(state.edgeEditRevisions || {}, selectedEdgeId)
+          ? state.edgeEditRevisions[selectedEdgeId] : '',
+      },
     },
     fields: [
       { name: 'label', label: 'Edge label', type: 'text', value: selectedEdge?.label || 'Edge' },
