@@ -8,7 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { buildParagraphDocumentFromText, composeObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const {
-  commitPathFor, commitProjectTransaction, journalPathFor, readVerifiedProjectTreeMutation,
+  commitPathFor, commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation,
   recoverProjectTransaction, recoveryPacketPathFor, treeCommitPathFor,
 } = require('../../src/core/project-transaction-v1.cjs');
 
@@ -35,7 +35,7 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 
-async function openedBook(t) {
+async function openedBook(t, version = 1) {
   const host = await shim.exports(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   const invoke = (id, payload = {}) => host.invoke('ui:command-bridge', id, payload);
@@ -54,9 +54,11 @@ async function openedBook(t) {
   const chapter = originalTree.root.children.find(node => node.kind === 'roman-root').children
     .find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === nodeId));
   assert.ok(chapter);
-  const { nodeId: neighborId } = await ok('cmd.project.tree.createNode', {
+  const createNeighbor = () => ok('cmd.project.tree.createNode', {
     projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Neighbor',
   });
+  let neighbor;
+  if (version === 1) neighbor = await createNeighbor();
   const save = async (value, generation) => {
     const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(value) });
     host.editor = { ...host.editor, content, plainText: value, generation };
@@ -67,6 +69,12 @@ async function openedBook(t) {
     return content;
   };
   await save('Original scene 📚 Café', 1);
+  let beforeSibling;
+  if (version === 2) {
+    beforeSibling = fs.readFileSync(manifestPath, 'utf8');
+    neighbor = await createNeighbor();
+  }
+  const neighborId = neighbor.nodeId;
   await ok('cmd.project.lifecycle.open', { projectId });
   await ok('cmd.project.document.open', { projectId, nodeId: neighborId });
   const manifestText = fs.readFileSync(manifestPath, 'utf8');
@@ -75,6 +83,20 @@ async function openedBook(t) {
   const neighborPath = path.join(book, manifest.treeIdentity.nodes[neighborId].bindingKey.slice(5));
   const scenePath = path.join(book, relativePath);
   const markerPath = commitPathFor(scenePath);
+  if (version === 2) {
+    const prior = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    assert.equal(prior.manifestDigest, sha(beforeSibling));
+    assert.notEqual(prior.manifestDigest, sha(manifestText));
+    const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+    const authority = createMainProjectManifestAuthority({
+      anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors'),
+    });
+    const verified = await readVerifiedProjectTransaction({
+      scenePath, manifestPath,
+      verifyManifestContinuation: input => authority.verifyManifestContinuation({ ...input, projectId }),
+    });
+    assert.equal(verified.transactionId, prior.transactionId);
+  }
   return { root: host.root, invoke, ok, tree, projectId, nodeId, chapter, book, manifestPath, manifestText,
     relativePath, neighborId, neighborPath, scenePath, markerPath, save };
 }
@@ -91,7 +113,7 @@ function sealedPlan(beforePlan, manifestPath) {
     packetPath: recoveryPacketPathFor(manifestPath, transactionId), receiptPath: treeCommitPathFor(manifestPath) };
 }
 
-async function modeledTrash(book) {
+async function modeledTrash(book, version = 1) {
   const { applyFreeEditProDataInvalidation } = await import('../../src/core/proRoundtripPreservation.mjs');
   const { manifestText, manifestPath, relativePath, nodeId, projectId } = book;
   const operationId = 'tree-fixture-trash';
@@ -118,7 +140,7 @@ async function modeledTrash(book) {
     ].sort((left, right) => left.relativePath.localeCompare(right.relativePath)),
     directories: [], affectedScenes: [], pathBindings: [],
     identityMap: { nodes: {}, scenes: {}, notes: {}, bookmarks: {}, threads: {}, messages: {} },
-    input: { schemaVersion: 'PROJECT_TREE_SCENE_TRASH_V1', projectId, operationId, manifestPath,
+    input: { schemaVersion: version === 1 ? 'PROJECT_TREE_SCENE_TRASH_V1' : 'PROJECT_TREE_SCENE_TRASH_V2', projectId, operationId, manifestPath,
       expectedTreeRevision: 0, beforeManifestText: manifestText, source: { nodeId, parentNodeId: book.chapter.nodeId, relativePath },
       inventory, now: retirementTime },
   };
@@ -198,10 +220,11 @@ function runColdMain(book) {
   return JSON.parse(child.stdout);
 }
 
-for (const kind of ['forward', 'inverse']) {
-  test(`Terminal Trash ${kind} keeps Navigator and ordinary neighbor Save available without admitting Undo`, async t => {
-    const book = await openedBook(t);
-    const packets = await modeledTrash(book);
+for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [2, 'inverse']]) {
+  test(`Terminal Trash V${version} ${kind} keeps Navigator and ordinary neighbor Save available without admitting Undo`, async t => {
+    const book = await openedBook(t, version);
+    const originalMarker = fs.readFileSync(book.markerPath);
+    const packets = await modeledTrash(book, version);
     const terminal = packets[kind];
     if (kind === 'inverse') installModeledTerminal(book, packets.forward);
     installModeledTerminal(book, terminal);
@@ -217,18 +240,33 @@ for (const kind of ['forward', 'inverse']) {
     assert.equal(cold.documentId, book.neighborId);
     assert.equal(cold.mutation.id, terminal.receipt.transactionId);
     assert.equal(cold.mutation.canUndo, false);
+    if (version === 2) {
+      const beforeUndo = bookBytes(book);
+      const undo = await book.invoke('cmd.project.tree.undoLastMutation', {
+        projectId: book.projectId, expectedTreeRevision: projection.treeRevision, mutationId: projection.lastMutation.id,
+      });
+      assert.equal(undo.ok, false, JSON.stringify(undo));
+      assert.deepEqual(bookBytes(book), beforeUndo);
+    }
     if (kind === 'forward') {
       const before = bookBytes(book);
       const retiredOpen = await book.invoke('cmd.project.document.open', { projectId: book.projectId, nodeId: book.nodeId });
       assert.equal(retiredOpen.ok, false);
       assert.deepEqual(bookBytes(book), before);
     }
+    if (kind === 'inverse' && version === 2) {
+      await book.ok('cmd.project.document.open', { projectId: book.projectId, nodeId: book.nodeId });
+      assert.deepEqual(fs.readFileSync(book.markerPath), originalMarker);
+    }
     await book.ok('cmd.project.document.open', { projectId: book.projectId, nodeId: book.neighborId });
     await book.save('Independently saved neighbor 🖋️', 2);
     assert.match(fs.readFileSync(book.neighborPath, 'utf8'), /Independently saved neighbor/);
     assert.equal(fs.readFileSync(terminal.packetPath, 'utf8'), terminal.packetText);
     assert.equal(fs.readFileSync(terminal.receiptPath, 'utf8'), terminal.receiptText);
-    if (kind === 'inverse') assert.equal(fs.readFileSync(packets.forward.packetPath, 'utf8'), packets.forward.packetText);
+    if (kind === 'inverse') {
+      assert.equal(fs.readFileSync(packets.forward.packetPath, 'utf8'), packets.forward.packetText);
+      if (version === 2) assert.deepEqual(fs.readFileSync(book.markerPath), originalMarker);
+    }
     const afterSave = JSON.parse(fs.readFileSync(book.manifestPath, 'utf8'));
     const owner = afterSave.treeIdentity.nodes[book.nodeId];
     assert.equal(owner.present, kind === 'inverse');
@@ -243,9 +281,9 @@ for (const kind of ['forward', 'inverse']) {
   });
 }
 
-test('Both marked phases refuse capable Core write and pending recovery before any effect', async t => {
-  const book = await openedBook(t);
-  const { forward, inverse } = await modeledTrash(book);
+async function checkMarkedRefusals(t, version) {
+  const book = await openedBook(t, version);
+  const { forward, inverse } = await modeledTrash(book, version);
   const forbidden = () => assert.fail('Reader invocation crossed into publication');
   for (const [terminal, previous] of [[forward, null], [inverse, forward]]) {
     if (previous) installModeledTerminal(book, previous);
@@ -269,7 +307,12 @@ test('Both marked phases refuse capable Core write and pending recovery before a
     assert.deepEqual(bookBytes(book), atPending);
     fs.unlinkSync(journal);
   }
-});
+}
+
+for (const version of [1, 2]) {
+  test(`Both V${version} marked phases refuse capable Core write and pending recovery before any effect`, t =>
+    checkMarkedRefusals(t, version));
+}
 
 test('Resealed marked artifacts cannot change the owned parent, marker or recognized provenance', async t => {
   const book = await openedBook(t);
@@ -312,5 +355,53 @@ test('Resealed marked artifacts cannot change the owned parent, marker or recogn
   await assert.rejects(readVerifiedProjectTreeMutation({
     projectId: book.projectId, manifestPath: book.manifestPath,
   }), { code: 'E_TREE_UNDO_CAS' });
+  assert.deepEqual(bookBytes(book), before);
+});
+
+test('V2 rejects non-continued, malformed and foreign markers and a resealed inverse that rewrites the original', async t => {
+  const book = await openedBook(t, 2);
+  const { forward, inverse } = await modeledTrash(book, 2);
+  const { validateProjectTreeCohort } = await import('../../src/core/project-tree-cohort-v1.mjs');
+  const v1 = await modeledTrash(book);
+  assert.throws(() => validateProjectTreeCohort(v1.forward.plan), { code: 'E_TREE_TRASH_MARKER' });
+  const unknownVersion = structuredClone(forward.plan);
+  delete unknownVersion.planDigest;
+  unknownVersion.input.schemaVersion = 'PROJECT_TREE_SCENE_TRASH_V3';
+  assert.throws(() => validateProjectTreeCohort(sealedPlan(unknownVersion, book.manifestPath).plan),
+    { code: 'E_TREE_TRASH_INPUT' });
+  installModeledTerminal(book, forward);
+  const alteredMarkers = [
+    { manifestDigest: sha(book.manifestText) },
+    { manifestDigest: 'invalid digest' },
+    { manifestPath: path.join(book.book, 'foreign.craftsman.json') },
+    { sceneDigest: 'f'.repeat(64) },
+  ];
+  for (const changes of alteredMarkers) {
+    const plan = structuredClone(forward.plan);
+    delete plan.planDigest;
+    const input = plan.input.inventory.find(item => item.role === 'sceneCommit');
+    const marker = { ...JSON.parse(Buffer.from(input.contentBase64, 'base64').toString('utf8')), ...changes };
+    input.contentBase64 = b64(sourceBytes(marker));
+    plan.entries.find(item => item.role === 'sceneCommit').beforeBase64 = input.contentBase64;
+    const malformed = sealedPlan(plan, book.manifestPath);
+    fs.writeFileSync(malformed.packetPath, malformed.packetText);
+    fs.writeFileSync(malformed.receiptPath, malformed.receiptText);
+    const before = bookBytes(book);
+    await assert.rejects(readVerifiedProjectTreeMutation({ projectId: book.projectId, manifestPath: book.manifestPath }),
+      { code: 'E_TREE_TRASH_MARKER' });
+    assert.deepEqual(bookBytes(book), before);
+  }
+  const wrongInverse = structuredClone(inverse.plan);
+  delete wrongInverse.planDigest;
+  const restored = wrongInverse.entries.find(item => item.role === 'sceneCommit');
+  const marker = JSON.parse(Buffer.from(restored.afterBase64, 'base64').toString('utf8'));
+  marker.manifestDigest = sha(book.manifestText);
+  restored.afterBase64 = b64(sourceBytes(marker));
+  const resealed = sealedPlan(wrongInverse, book.manifestPath);
+  fs.writeFileSync(resealed.packetPath, resealed.packetText);
+  fs.writeFileSync(resealed.receiptPath, resealed.receiptText);
+  const before = bookBytes(book);
+  await assert.rejects(readVerifiedProjectTreeMutation({ projectId: book.projectId, manifestPath: book.manifestPath }),
+    { code: 'E_TREE_COHORT_PLAN_MISMATCH' });
   assert.deepEqual(bookBytes(book), before);
 });
