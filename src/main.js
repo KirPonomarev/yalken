@@ -25979,6 +25979,161 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
   return inherited;
 }
 
+function archiveHasCopyLocalReview({ entries, directories }) {
+  const notesName = 'notes.craftsman.json';
+  const commentsName = '.yalken/word-review/non-text-return-state.v1.json';
+  const pathKey = name => name.normalize('NFC').toLowerCase();
+  const notes = [...entries, ...directories].some(entry => pathKey(entry.relativePath) === notesName);
+  const comments = entries.find(entry => pathKey(entry.relativePath) === commentsName);
+  const inspect = entry => {
+    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.buffer)); }
+    catch { return null; }
+  };
+  const local = comments ? inspect(comments) : null;
+  if (Array.isArray(local?.threads)
+    && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY')) return true;
+  return notes && entries.some(entry => {
+    if (!pathKey(entry.relativePath).endsWith('.wp201-commit.json')) return false;
+    const record = inspect(entry);
+    return record?.schemaVersion === 'yalken.project-transaction.commit.v4'
+      && record.commentState?.mode === 'SAFE_ANCHOR_REBASE_V1';
+  });
+}
+
+async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, projectId) {
+  const { entries, directories } = archivePayload;
+  const notesName = 'notes.craftsman.json';
+  const commentsName = '.yalken/word-review/non-text-return-state.v1.json';
+  const commitSuffix = '.wp201-commit.json';
+  const pathKey = name => name.normalize('NFC').toLowerCase();
+  const members = [...entries, ...directories];
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const receipts = entries.filter(entry => pathKey(entry.relativePath).endsWith(commitSuffix));
+  const decode = buffer => new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  const parse = entry => JSON.parse(decode(entry.buffer));
+
+  const unsupported = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED');
+  const own = (condition) => { if (!condition) throw unsupported(); };
+  try {
+    // This path admits only the verified local DOCX authoring cohort. Other
+    // live/replay objects cannot be carried into the recipient project.
+    const reserved = new Set();
+    for (const { relativePath } of members) {
+      const key = pathKey(relativePath);
+      own(!reserved.has(key));
+      reserved.add(key);
+    }
+    own(receipts.length === 1);
+    const [receipt] = receipts;
+    const inherited = '.yalken-wp201.inherited-' + receipt.sha256 + '.json';
+    if (reserved.has(pathKey(inherited))) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION');
+    const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
+    const notes = byPath.get(notesName), comments = byPath.get(commentsName);
+    const manifest = parse(donor);
+    const manifestFields = ['createdAtUtc', 'lastCommandId', 'projectId', 'projectName', 'schemaVersion', 'treeIdentity', 'proDataInvalidation'];
+    own(manifest.projectId === sourceProjectId && manifest.schemaVersion === PROJECT_MANIFEST_SCHEMA_VERSION
+      && Object.keys(manifest).every(key => manifestFields.includes(key)));
+    const identity = (await loadProjectTreeIdentityModule()).normalizeProjectTreeIdentity(manifest.treeIdentity);
+    own(identity.ok);
+    const scenes = Object.values(identity.value.nodes).filter(node => node.present && node.kind === 'scene');
+    own(scenes.length === 1);
+    const sceneName = scenes[0].bindingKey.slice('file:'.length);
+    const scene = byPath.get(sceneName);
+    own(scenes[0].bindingKey.startsWith('file:roman/') && scene && receipt.relativePath === sceneName + commitSuffix);
+    own(notes && comments);
+    const sessionName = '.stage10-local/product-session.v2.json';
+    const storeName = '.stage10-local/command-receipt-authority-store.v2.json';
+    const supported = new Set([donor.relativePath, sceneName, receipt.relativePath, commentsName, notesName, sessionName, storeName]);
+    own(entries.every(({ relativePath }) => supported.has(relativePath)
+      || /^backups\/[a-f0-9]{64}\/(?:\d+_project\.craftsman\.json|meta\.json)$/u.test(relativePath)));
+    own(directories.every(({ relativePath }) => !/^\.(?:yalken|stage10-local)(?:\/|$)/iu.test(relativePath)
+      || ['.yalken', '.yalken/word-review', '.stage10-local'].includes(relativePath)));
+    own(parse(byPath.get(sessionName)).projectId === sourceProjectId && parse(byPath.get(storeName)).projectId === sourceProjectId);
+
+    const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
+    own(logicalManifestPath);
+    const verified = await readVerifiedProjectTransaction({ manifestPath: logicalManifestPath,
+      scenePath: path.join(path.dirname(logicalManifestPath), sceneName),
+      fsAdapter: makeArchiveReceiptReadPort(byPath, directories, logicalManifestPath) });
+    own(verified.schemaVersion === 'yalken.project-transaction.commit.v4'
+      && verified.commentState?.mode === 'SAFE_ANCHOR_REBASE_V1'
+      && verified.manifestDigest === donor.sha256 && verified.commentState.afterDigest === comments.sha256);
+
+    const text = decode(scene.buffer);
+    const envelope = require('./core/document-content-envelope-v1.cjs');
+    const parsed = envelope.parseObservablePayload(text);
+    own(!parsed.issue && parsed.doc && !parsed.hasMetaBlock && !parsed.hasCardsBlock);
+    const ledger = pendingTextRevisions.readLedger(parsed.doc);
+    own(ledger?.schemaVersion === 3 && ledger.roundUndo.length === 0 && ledger.roundRedo.length === 0
+      && ledger.returnReceipts.length === 0 && parsed.doc.attrs?.wordUserBookmarks == null);
+
+    const commentModel = require('./core/word-comment-authoring-v1.cjs');
+    const { serializeCommentState } = require('./core/word-comment-body-v1.cjs');
+    const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');
+    const commentState = commentModel.readState(decode(comments.buffer), sourceProjectId);
+    const noteState = manuscriptNoteModel.validateManuscriptDocument(parse(notes), sourceProjectId);
+    own(Object.keys(commentState).sort().join(',') === 'events,projectId,revision,schemaVersion,threads'
+      && commentState.events.length === 0 && commentState.threads.length > 0);
+    own(Object.keys(noteState).sort().join(',') === 'notes,projectId,schemaVersion');
+    const paragraphs = commentSceneParagraphs(text);
+    for (const thread of commentState.threads) {
+      own(Object.keys(thread).sort().join(',') === 'anchor,messages,rootCommentId,sceneId,status,threadId'
+        && thread.sceneId === sceneName && thread.anchor?.sceneId === sceneName && thread.status !== 'deleted'
+        && thread.anchor.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY'
+        && thread.messages[0].commentId === thread.rootCommentId);
+      own(thread.messages.every((message, index) => message.kind === (index ? 'reply' : 'root')
+        && Object.keys(message).every(key => ['commentId', 'kind', 'richBody', 'body', 'provenance'].includes(key))
+        && isPlainObjectValue(message.provenance) && Object.keys(message.provenance).every(key => key === 'author' || key === 'date')));
+      const anchor = validateCommentAnchor({ sceneId: sceneName, paragraphs, anchor: thread.anchor });
+      own(thread.anchor.paragraphIndex === anchor.sceneParagraphIndex
+        && Object.keys(thread.anchor).every(key => Object.hasOwn(anchor, key)
+          || ['authoritySource', 'sourceChangeId', 'pendingUnionLocator'].includes(key)));
+      if (thread.anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: parsed.doc, anchor: thread.anchor });
+    }
+    const points = pendingTextRevisions.noteProjection(parsed.doc);
+    const current = manuscriptNoteModel.sceneText(text);
+    const currentDigest = computeHash(current);
+    own(points?.length > 0 && points.length === noteState.notes.length);
+    for (const note of noteState.notes) {
+      const reference = note.manuscript?.reference;
+      const point = points.find(row => row.noteId === note.id);
+      own(note.deleted === false && note.manuscript?.kind === 'footnote' && point && reference.sceneId === sceneName
+        && note.attachment?.scope === 'manuscript' && Object.keys(note.attachment).length === 1
+        && reference.sourceTextSha256 === currentDigest && reference.offsetUtf16 === point.globalOffsetUtf16
+        && manuscriptNoteModel.boundary(current, reference.offsetUtf16));
+    }
+
+    const nextDoc = pendingTextRevisions.bindLedger({ ...ledger, undo: [], redo: [] });
+    const nextScene = envelope.composeObservablePayload({ doc: nextDoc });
+    const checked = envelope.parseObservablePayload(nextScene);
+    const view = pendingTextRevisions.projection(parsed.doc);
+    const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    own(!checked.issue && sameValue(pendingTextRevisions.projection(checked.doc), { ...view, canUndo: false, canRedo: false })
+      && sameValue(pendingTextRevisions.noteProjection(checked.doc), points)
+      && sameValue(envelope.canonicalizeDocumentJson(checked.doc), envelope.canonicalizeDocumentJson(nextDoc)));
+    for (const { anchor } of commentState.threads) {
+      if (anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: checked.doc, anchor });
+    }
+    const nextComments = { ...commentState, projectId };
+    const commentText = serializeCommentState(nextComments);
+    own(sameValue(commentModel.readState(commentText, projectId), { ...commentState, projectId }));
+    const nextNotes = { ...noteState, projectId };
+    const noteText = JSON.stringify(nextNotes, null, 2) + '\n';
+    own(sameValue(manuscriptNoteModel.validateManuscriptDocument(JSON.parse(noteText), projectId), nextNotes));
+
+    const replacements = new Map([[scene, nextScene], [comments, commentText], [notes, noteText]]);
+    return { ...archivePayload, entries: entries.map(entry => {
+      if (entry === receipt) return { ...entry, relativePath: inherited, archivePath: 'project/' + inherited };
+      if (!replacements.has(entry)) return entry;
+      const buffer = Buffer.from(replacements.get(entry));
+      return { ...entry, buffer, size: buffer.length, sha256: computeHash(buffer) };
+    }) };
+  } catch (error) {
+    if (error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION') throw error;
+    throw unsupported();
+  }
+}
+
 async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
@@ -34736,8 +34891,9 @@ function archiveLibraryPreviewStale() {
 }
 
 async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
+  const selectedArchivePreview = pendingProjectArchiveImportPreview;
   const openContext = { window: mainWindow, contents: mainWindow?.webContents, projectName: currentProjectName,
-    filePath: currentFilePath, session: commentAuthoringSessionId, owner: activeStage10ApplicationBootstrap,
+    filePath: currentFilePath, projectRoot: getProjectRootPath(), session: commentAuthoringSessionId, owner: activeStage10ApplicationBootstrap,
     generation: lastSignaledEditGeneration };
   const recoverImportJournal = async () => {
     const recovered = await recoverProjectLifecycleJournal();
@@ -34851,6 +35007,17 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     if (recoveryFailure) return recoveryFailure;
   }
   const mode = normalizeProjectArchiveImportMode(payload.mode);
+  const reviewedCopy = mode === 'copy' && archiveHasCopyLocalReview(archivePayload);
+  const reviewSourceStale = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+  if (payload.confirmed && mode === 'copy' && (reviewedCopy
+    || selectedArchivePreview?.requestId === payload.requestId && selectedArchivePreview.reviewedCopySource)) {
+    if (pendingProjectArchiveImportPreview !== selectedArchivePreview || selectedArchivePreview?.requestId !== payload.requestId
+      || selectedArchivePreview.archiveSha256 !== archiveSummary.archiveSha256
+      || !sameExternalFileIdentity(selectedArchivePreview.reviewedCopySource, loaded.identity)) {
+      const error = reviewSourceStale();
+      return makeTypedProjectArchiveImportError(error.code, error.message);
+    }
+  }
   const existingBinding = await findProjectBindingByProjectId(archiveProjectId);
   const collision = Boolean(existingBinding && existingBinding.projectRoot);
   if (payload.confirmed !== true) {
@@ -34861,6 +35028,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       projectId: archiveProjectId,
       createdAtUtc: new Date().toISOString(),
       libraryRestoreContext: payload.archivePath ? null : openContext,
+      ...(reviewedCopy ? { reviewedCopySource: loaded.identity } : {}),
     };
     return {
       ok: true,
@@ -34906,8 +35074,19 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   const targetRoot = await getUniqueProjectLifecycleRoot(documentsRoot, targetName);
   const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-archive-import');
   const newProjectId = mode === 'copy' ? createStableProjectId() : archiveProjectId;
+  let reviewedCopyPayload = null;
+  if (reviewedCopy) {
+    try {
+      reviewedCopyPayload = await planArchiveCopyLocalReview(archivePayload, archiveProjectId, newProjectId);
+    } catch (error) {
+      return makeTypedProjectArchiveImportError(error.code, error.message);
+    }
+  }
   const authority = await getMainProjectManifestAuthority();
   const sameArchiveObject = (a,b) => a && b && a.dev === b.dev && a.ino === b.ino;
+  const matchesArchiveSource = (stat, realPath) => stat.isFile() && !stat.isSymbolicLink()
+    && sameExternalFileIdentity({ realPath, size: Number(stat.size), dev: String(stat.dev), ino: String(stat.ino),
+      mode: String(stat.mode), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) }, loaded.identity);
   const context = { root: getProjectRootPath(), owner: activeStage10ApplicationBootstrap, session: commentAuthoringSessionId };
   const ownership = { identity: null, files: new Map(), directories: new Map(), assertParent: async () => {
     const stat = await fs.lstat(parent, { bigint: true });
@@ -34934,11 +35113,27 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     if (!isArchiveLibraryPreviewCurrent(libraryPreview)
       || !source || !sameExternalFileIdentity(source.identity, loaded.identity)) throw archiveLibraryPreviewStale();
   };
-  let ownedLibraryJournal = null;
+  const assertReviewedCopyCurrent = () => {
+    if (pendingProjectArchiveImportPreview !== selectedArchivePreview) throw reviewSourceStale();
+    const access = evaluateWriterLocalCommandAccess({ profile: getWriterLocalRuntimeProfile(), commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
+      productCommandRecord: getProductCommandRecord(IMPORT_PROJECT_ARCHIVE_COMMAND_ID) });
+    if (!access.allowed || mainWindow !== openContext.window || mainWindow?.webContents !== openContext.contents
+      || mainWindow?.isDestroyed() || mainWindow?.webContents?.isDestroyed()
+      || getProjectRootPath() !== openContext.projectRoot || currentFilePath !== openContext.filePath
+      || commentAuthoringSessionId !== openContext.session || activeStage10ApplicationBootstrap !== openContext.owner
+      || lastSignaledEditGeneration !== openContext.generation || isDirty) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_CONTEXT_STALE');
+    try {
+      if (matchesArchiveSource(fsSync.lstatSync(loaded.filePath, { bigint: true }), fsSync.realpathSync(loaded.filePath))) return;
+    } catch {}
+    throw reviewSourceStale();
+  };
+  const requiresOwnedImportJournal = Boolean(libraryPreview || reviewedCopyPayload);
+  let ownedImportJournal = null;
   const assertCurrent = async () => {
     await ownership.assertOwned();
+    if (reviewedCopyPayload) assertReviewedCopyCurrent();
     await assertLibraryRestoreCurrent();
-    if (ownedLibraryJournal && !sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedLibraryJournal)) {
+    if (ownedImportJournal && !sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedImportJournal)) {
       throw projectArchiveImportJournalStale();
     }
     if (libraryPreview && !isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
@@ -34964,7 +35159,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       await assertLibraryRestoreCurrent();
       let stagedArchivePayload = archivePayload;
       if (mode === 'copy') {
-        stagedArchivePayload = await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+        stagedArchivePayload = reviewedCopyPayload || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
         await lease.assertOwned();
       }
       const startingJournal = {
@@ -34975,9 +35170,10 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         targetRoot,
         tempRoot,
       };
-      await writeProjectLifecycleJournal(startingJournal, libraryPreview ? null : undefined,
-        libraryPreview ? assertLibraryRestoreCurrent : undefined);
-      if (libraryPreview) ownedLibraryJournal = startingJournal;
+      const assertBeforeJournal = reviewedCopyPayload ? assertReviewedCopyCurrent
+        : libraryPreview ? assertLibraryRestoreCurrent : undefined;
+      await writeProjectLifecycleJournal(startingJournal, requiresOwnedImportJournal ? null : undefined, assertBeforeJournal);
+      if (requiresOwnedImportJournal) ownedImportJournal = startingJournal;
       if (typeof options.beforeExtract === 'function') await options.beforeExtract({ tempRoot, targetRoot });
       await executeImportOrLibraryThroughAtomicGateway({
         targetRole: ATOMIC_IMPORT_LIBRARY_TARGET_ROLES.PROJECT_ARCHIVE_IMPORT_BATCH,
@@ -35084,8 +35280,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         await assertCurrent(); await lease.assertOwned();
         return publishDirectory({ tempRoot: path.join(parent, path.basename(tempRoot)), targetRoot: path.join(parent, path.basename(targetRoot)),
           parentIdentity, stagingIdentity: ownership.identity, assertCurrent,
-          ...(libraryPreview ? { assertBeforeSpawn: () => {
-            if (!isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
+          ...(libraryPreview || reviewedCopyPayload ? { assertBeforeSpawn: () => {
+            if (libraryPreview && !isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
+            if (reviewedCopyPayload) assertReviewedCopyCurrent();
           } } : {}),
         });
       });
@@ -35100,8 +35297,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         parentIdentity: { dev: String(parentIdentity.dev), ino: String(parentIdentity.ino) },
         stagingIdentity: { dev: String(ownership.identity.dev), ino: String(ownership.identity.ino) },
       };
-      await writeProjectLifecycleJournal(publishedJournal, ownedLibraryJournal || undefined);
-      if (libraryPreview) ownedLibraryJournal = publishedJournal;
+      await writeProjectLifecycleJournal(publishedJournal, ownedImportJournal || undefined);
+      if (requiresOwnedImportJournal) ownedImportJournal = publishedJournal;
 
       const manifestPath = joinPathSegmentsWithinRoot(targetRoot, [PROJECT_MANIFEST_FILENAME], {
         resolveSymlinks: false,
@@ -35139,7 +35336,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (!registered.some(entry => entry.projectId === newProjectId && entry.projectRoot === targetRoot && entry.manifestPath === manifestPath)) {
         throw Error('PROJECT_ARCHIVE_IMPORT_REGISTRATION_UNCONFIRMED');
       }
-      await clearProjectArchiveImportJournal(ownedLibraryJournal);
+      await clearProjectArchiveImportJournal(ownedImportJournal);
       publishedBinding = projectBinding;
       return {
         ok: true,
@@ -35177,8 +35374,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         const access = evaluateWriterLocalCommandAccess({ profile: getWriterLocalRuntimeProfile(), commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
           productCommandRecord: getProductCommandRecord(IMPORT_PROJECT_ARCHIVE_COMMAND_ID) });
         if (!stat.isDirectory() || stat.isSymbolicLink() || !sameArchiveObject(stat, ownership.identity)
-          || !source.isFile() || source.isSymbolicLink() || ['dev', 'ino', 'mode', 'mtimeNs', 'ctimeNs'].some(key => String(source[key]) !== loaded.identity[key])
-          || Number(source.size) !== loaded.identity.size || sourceRealPath !== loaded.identity.realPath
+          || !matchesArchiveSource(source, sourceRealPath)
           || !access.allowed || getProjectRootPath() !== context.root || mainWindow !== openContext.window
           || mainWindow?.webContents !== openContext.contents
           || mainWindow?.isDestroyed() || openContext.contents?.isDestroyed() || currentFilePath !== openContext.filePath
@@ -35236,9 +35432,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       catch { cleanup = publication.namePublished ? 'PUBLISHED_ROOT_RETAINED' : 'STAGING_OWNERSHIP_UNCONFIRMED'; }
     }
-    if ((!libraryPreview || ownedLibraryJournal) && !publication.namePublished
-      && publication.publicationOutcome !== 'UNKNOWN' && cleanup !== 'STAGING_OWNERSHIP_UNCONFIRMED') {
-      try { await clearProjectArchiveImportJournal(ownedLibraryJournal); }
+    if ((!requiresOwnedImportJournal || ownedImportJournal)
+      && !publication.namePublished && publication.publicationOutcome !== 'UNKNOWN' && cleanup !== 'STAGING_OWNERSHIP_UNCONFIRMED') {
+      try { await clearProjectArchiveImportJournal(ownedImportJournal); }
       catch { cleanup += '_JOURNAL_RECONCILIATION_REQUIRED'; }
     }
     if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;

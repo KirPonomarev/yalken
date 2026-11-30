@@ -594,9 +594,365 @@ async function coldTreeHistorySave(root, h, donor, copy) {
     firstSave: firstSave.sceneDigest, recipientTreeRevision: tree.treeRevision, inheritedHashes: Object.values(donor.records) }));
 }
 
+const reviewScene = 'roman/Imported/0001 Imported DOCX.txt';
+const reviewComments = '.yalken/word-review/non-text-return-state.v1.json';
+const reviewNotes = 'notes.craftsman.json';
+const reviewMembers = [manifestName, reviewScene, reviewScene + suffix, reviewComments, reviewNotes];
+const reviewStateAt = (root, name) => path.join(root, 'review-' + name + '.json');
+
+function projectById(library, projectId) {
+  const books = fs.readdirSync(library).map(name => path.join(library, name))
+    .filter(book => fs.existsSync(manifestAt(book)) && json(manifestAt(book)).projectId === projectId);
+  assert.equal(books.length, 1);
+  return books[0];
+}
+
+function reviewHashes(book) {
+  return Object.fromEntries(reviewMembers.map(name => [name, sha(fs.readFileSync(path.join(book, name)))]));
+}
+
+async function openReviewedScene(h, { projectId, documentId, book }) {
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(opened.projectId, projectId);
+  assert.equal(h.host.editor.documentId, documentId);
+  assert.equal(h.host.editor.projectId, projectId);
+  assert.equal(json(manifestAt(book)).treeIdentity.nodes[documentId].bindingKey, 'file:' + reviewScene);
+  assert.deepEqual(Buffer.from(h.host.editor.content), fs.readFileSync(path.join(book, reviewScene)));
+}
+
+async function readReviewedScene(h, { projectId, book }) {
+  const query = (id, input) => h.host.invoke('ui:workspace-query-bridge', id, input);
+  const review = await query('query.reviewSurface', {});
+  const notes = await query('query.projectNotes', { projectId, scope: 'manuscript' });
+  const { commentAuthoring: comments, pendingRevisions: pending } = review.reviewSurface;
+  assert.equal(comments.available, true, JSON.stringify({ comments, pending, notes }));
+  assert.equal(pending.available, true, JSON.stringify(pending));
+  assert.equal(notes.state, 'ready', JSON.stringify(notes));
+  assert.equal(comments.projectId, projectId);
+  assert.equal(pending.projectId, projectId);
+  const storedComments = json(path.join(book, reviewComments));
+  assert.equal(storedComments.projectId, projectId);
+  const storedNotes = json(path.join(book, reviewNotes));
+  assert.equal(storedNotes.projectId, projectId);
+  assert.equal(comments.expectedStateSha256, sha(fs.readFileSync(path.join(book, reviewComments))));
+  assert.equal(comments.expectedSceneSha256, sha(fs.readFileSync(path.join(book, reviewScene))));
+  assert.equal(comments.threads.length, 3);
+  assert.equal(storedNotes.notes.length, 1);
+  const { projectId: _commentsProject, ...commentData } = storedComments;
+  const { projectId: _notesProject, ...noteData } = storedNotes;
+  return {
+    current: pending.current, original: pending.original, revisions: pending.revisions,
+    canUndo: pending.canUndo, canRedo: pending.canRedo,
+    threads: comments.threads, commentData, noteData,
+  };
+}
+
+async function saveReviewedScene(h) {
+  const acks = [];
+  const web = h.host.window.webContents, send = web.send;
+  web.send = function(channel, payload) {
+    if (channel === 'set-dirty' && payload.ack) acks.push(payload.ack);
+    return send.call(this, channel, payload);
+  };
+  try {
+    await h.command('cmd.project.save', {});
+    assert.ok(acks.some(ack => ack.kind === 'SAVED' && ack.savedGeneration === h.host.editor.generation),
+      JSON.stringify(acks));
+  } finally {
+    web.send = send;
+  }
+}
+
+async function createReviewedArchive(root, h) {
+  const fixture = path.join(root, 'original.docx');
+  fs.copyFileSync(path.join(__dirname, '../fixtures/docx-pending-deleted-comment-import.docx'), fixture);
+  const fixtureSha = sha(fs.readFileSync(fixture));
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [fixture] });
+  const [{ createCommandRegistry }, { createCommandRunner }, { runCommandThroughBus }, { registerProjectCommands, COMMAND_IDS }]
+    = await Promise.all(['registry.mjs', 'runCommand.mjs', 'commandBusGuard.mjs', 'projectCommands.mjs']
+      .map(file => import('../../src/renderer/commands/' + file)));
+  const registry = createCommandRegistry();
+  registerProjectCommands(registry, { electronAPI: { invokeUiCommandBridge: ({ commandId, payload }) => h.call(commandId, payload) } });
+  const runner = createCommandRunner(registry, { capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' } });
+  const input = payload => runCommandThroughBus(runner, COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, payload, { route: 'command.bus' });
+  const request = { requestId: 'archive-copy-reviewed-docx', target: 'new-project', editorMode: 'tiptap' };
+  const preview = await input(request);
+  assert.equal(preview.value?.newProjectPreview?.ok, true, JSON.stringify(preview));
+  const imported = await input({ ...request, accept: true, docxImportPreviewRef: preview.value.docxImportPreviewRef });
+  assert.equal(imported.value?.projectCreated, true, JSON.stringify(imported));
+  const { projectId } = imported.value, book = projectById(h.library, projectId);
+  const { documentId } = await h.command('cmd.project.lifecycle.open', { projectId });
+  const { reviewSurface } = await h.host.invoke('ui:workspace-query-bridge', 'query.reviewSurface', {});
+  const pending = reviewSurface.pendingRevisions;
+  assert.equal(pending.available, true, JSON.stringify(pending));
+  const insertion = pending.revisions.find(item => item.operation === 'insert' && item.text === 'ВСТАВКА😀');
+  assert.equal(insertion.state, 'pending');
+  const decision = await h.command('cmd.project.review.decidePendingRevision', {
+    projectId, sceneId: reviewScene, subjectId: pending.subjectId,
+    expectedSceneSha256: pending.expectedSceneSha256, action: 'accept', revisionId: insertion.id,
+  });
+  assert.equal(decision.receipt?.success, true, JSON.stringify(decision));
+  await saveReviewedScene(h);
+  const views = await readReviewedScene(h, { projectId, book });
+  assert.deepEqual(views.revisions.map(row => [row.operation, row.state]), [['insert', 'accepted'], ['delete', 'pending']]);
+  assert.equal(views.canUndo, true);
+  const repeat = views.commentData.threads.find(thread => thread.messages[0].body === 'Именно второй повтор');
+  assert.equal(repeat.anchor.paragraphIndex, 3);
+  assert.equal(repeat.anchor.selectedText, 'повтор 🧭');
+  assert.deepEqual(views.commentData.threads.find(thread => thread.messages[0].body === 'Обсуждение вставки')
+    .messages.map(message => message.body), ['Обсуждение вставки', 'Ответ к вставке']);
+  const marker = json(path.join(book, reviewScene + suffix));
+  assert.equal(marker.schemaVersion, 'yalken.project-transaction.commit.v4');
+  assert.equal(marker.commentState.mode, 'SAFE_ANCHOR_REBASE_V1');
+  const hashes = reviewHashes(book);
+  const archive = archiveAt(root, 'review');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: archive });
+  const exported = await h.command('cmd.project.exportFullArchiveV1', { requestId: 'review-donor', confirmed: true });
+  assert.equal(exported.publication.writeHandleClosed, true);
+  assert.equal(sha(fs.readFileSync(archive)), exported.archiveSha256);
+  assert.deepEqual(reviewHashes(book), hashes);
+  fs.writeFileSync(reviewStateAt(root, 'donor'), JSON.stringify({
+    projectId, documentId, book, root: h.root, archive, archiveSha: exported.archiveSha256,
+    fixture, fixtureSha, views, hashes, transactionId: marker.transactionId,
+  }));
+}
+
+async function importReviewedArchive(h, archive, mode, requestId, openAfterImport = false) {
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [archive] });
+  const request = { requestId, mode };
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.ok(preview.archiveManifest.projectId);
+  return h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
+    openAfterImport, projectName: copyName });
+}
+
+async function rejectMixedReviewedArchives(root, h, donor) {
+  const documentsBefore = fs.readdirSync(h.library);
+  const profile = path.join(h.root, 'userData');
+  const profileBefore = fs.readdirSync(profile);
+  const markerName = reviewScene + suffix;
+  const replaceJson = (name, changes) => book => JSON.stringify({ ...json(path.join(book, name)), ...changes });
+  const incompatible = 'E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED';
+  const variants = [
+    ['missing-comments', reviewComments, () => null, incompatible],
+    ['missing-notes', reviewNotes, () => null, incompatible],
+    ['foreign-notes', reviewNotes, replaceJson(reviewNotes, { projectId: 'foreign-project' }), incompatible],
+    ['foreign-note-attachment', reviewNotes, book => {
+      const notes = json(path.join(book, reviewNotes));
+      notes.notes[0].attachment = { scope: 'scene', sceneId: 'foreign-scene' };
+      return JSON.stringify(notes);
+    }, incompatible],
+    ['tampered-marker', markerName, replaceJson(markerName, { sceneDigest: 'f'.repeat(64) }), incompatible],
+    ['mixed-tree', path.basename(treeCommitPathFor(manifestName)), book => fs.readFileSync(path.join(book, markerName)), incompatible],
+    ['mixed-word', '.yalken/recovery/non-text-return-state.v1.json', book => fs.readFileSync(path.join(book, reviewComments)), incompatible],
+    ['aliased-notes', 'Notes.craftsman.json', book => fs.readFileSync(path.join(book, reviewNotes)), incompatible],
+    ['aliased-history', archiveHistoryName(donor.hashes[markerName]).toUpperCase(), () => 'Independent attachment',
+      'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION'],
+  ];
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  const written = [];
+  storage.writeFileAtomic = function(file, content) {
+    if (file === journal) written.push(file);
+    return write.call(this, file, content);
+  };
+  try {
+    for (const [id, member, replacement, refusal] of variants) {
+      const clone = path.join(root, id);
+      fs.cpSync(donor.book, clone, { recursive: true });
+      const target = path.join(clone, member);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const bytes = replacement(clone);
+      if (id === 'aliased-notes') fs.unlinkSync(path.join(clone, reviewNotes));
+      if (bytes === null) fs.unlinkSync(target);
+      else fs.writeFileSync(target, bytes);
+      const archive = archiveAt(root, id);
+      fs.writeFileSync(archive, (await buildProjectArchiveBuffer(clone)).buffer);
+      const archiveSha = sha(fs.readFileSync(archive));
+      const wire = await importReviewedArchive(h, archive, 'copy', id);
+      assert.equal(wire.value?.error?.code, refusal, JSON.stringify({ id, wire }));
+      assert.deepEqual(written, []);
+      assert.deepEqual(fs.readdirSync(h.library), documentsBefore);
+      assert.deepEqual(fs.readdirSync(profile), profileBefore);
+      assert.equal(sha(fs.readFileSync(archive)), archiveSha);
+    }
+    const selectedZip = archiveAt(root, 'review-preview-source');
+    fs.copyFileSync(donor.archive, selectedZip);
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [selectedZip] });
+    const request = { requestId: 'review-preview-source', mode: 'copy' };
+    await h.command('cmd.project.importFullArchiveV1', request);
+    fs.copyFileSync(archiveAt(root, 'missing-comments'), selectedZip);
+    const stale = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true });
+    assert.equal(stale.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(stale));
+    assert.deepEqual(written, []);
+    assert.deepEqual(fs.readdirSync(h.library), documentsBefore);
+  } finally {
+    storage.writeFileAtomic = write;
+  }
+  console.log(JSON.stringify({ reviewedCopyRefusals: variants.map(([id, , , code]) => ({ id, code })),
+    changedPreview: 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', journalWrites: written.length }));
+}
+
+async function refuseChangedReviewedStaging(h, donor) {
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  let substituted;
+  storage.writeFileAtomic = async function(file, content) {
+    const result = await write.call(this, file, content);
+    if (result.success && file.startsWith(h.library + path.sep) && file.endsWith(path.sep + reviewNotes)) {
+      assert.match(path.dirname(file), /project-archive-import/u);
+      assert.equal(substituted, undefined);
+      const value = JSON.parse(content);
+      assert.notEqual(value.projectId, donor.projectId);
+      value.notes[0].body += ' Подмена только в синтетическом staging.';
+      fs.writeFileSync(file, JSON.stringify(value));
+      substituted = file;
+    }
+    return result;
+  };
+  try {
+    const wire = await importReviewedArchive(h, donor.archive, 'copy', 'reviewed-staging-readback');
+    assert.ok(substituted);
+    assert.equal(wire.value?.error?.reason, 'PROJECT_ARCHIVE_IMPORT_RAW_READBACK_MISMATCH', JSON.stringify(wire));
+    assert.equal(wire.value?.error?.details?.publication?.namePublished, false);
+    assert.equal(fs.existsSync(path.join(h.library, copyName)), false);
+    assert.equal(fs.existsSync(substituted), true, 'a modified staging member must be left for recovery');
+    console.log(JSON.stringify({ changedReviewedStaging: wire.value.error.reason, published: false }));
+  } finally {
+    storage.writeFileAtomic = write;
+  }
+}
+
+async function refuseChangedReviewedSource(root, h, donor) {
+  const selectedZip = archiveAt(root, 'selected-source');
+  fs.copyFileSync(donor.archive, selectedZip);
+  const libraryBefore = fs.readdirSync(h.library);
+  const reader = fs.promises, read = reader.readFile;
+  let replaced = false;
+  reader.readFile = async function(file, ...args) {
+    const result = await read.call(this, file, ...args);
+    // The actual publisher reads the verified helper after its async guard.
+    if (typeof file === 'string' && file.endsWith('/dist/native/project-archive-fs')) {
+      assert.equal(replaced, false);
+      const newObject = archiveAt(root, 'identical-replacement');
+      fs.copyFileSync(selectedZip, newObject);
+      fs.renameSync(newObject, selectedZip);
+      replaced = true;
+    }
+    return result;
+  };
+  try {
+    const wire = await importReviewedArchive(h, selectedZip, 'copy', 'changed-source-before-publish');
+    assert.equal(replaced, true);
+    assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(wire));
+    assert.equal(wire.value?.error?.details?.publication?.namePublished, false);
+    assert.equal(wire.value?.error?.details?.cleanup, 'OWNED_STAGING_REMOVED');
+    assert.deepEqual(fs.readdirSync(h.library), libraryBefore);
+    assert.equal(sha(fs.readFileSync(selectedZip)), donor.archiveSha);
+    console.log(JSON.stringify({ changedReviewedSource: wire.value.error.code, journalCleared: true, published: false }));
+  } finally {
+    reader.readFile = read;
+  }
+}
+
+async function restoreReviewedDonor(root, donor) {
+  const parked = path.join(root, 'retained-reviewed-source');
+  const unchanged = inputGuard(donor, donor.archive);
+  unchanged();
+  fs.renameSync(donor.book, parked);
+  const sameParkedDonor = inputGuard({ book: parked }, donor.archive);
+  const h = await openHost(donor.root);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.archive] });
+  const request = { requestId: 'restore-reviewed-donor' };
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.equal(preview.restoreAvailable, true);
+  assert.equal(preview.archiveManifest.projectId, donor.projectId);
+  const imported = await h.command('cmd.project.importFullArchiveV1', { ...request, mode: 'restore', confirmed: true,
+    openAfterImport: false, restoreToLibrary: true });
+  assert.equal(imported.projectId, donor.projectId);
+  assert.equal(imported.publication.readbackVerified, true);
+  const book = projectById(h.library, donor.projectId);
+  assert.deepEqual(reviewHashes(book), donor.hashes);
+  assert.deepEqual(reviewHashes(parked), donor.hashes);
+  assert.equal(fs.existsSync(path.join(book, archiveHistoryName(donor.hashes[reviewScene + suffix]))), false);
+  sameParkedDonor();
+  console.log(JSON.stringify({ sameIdRestoreReviewedBytes: reviewHashes(book) }));
+}
+
+async function runReviewedArchive(root, phase) {
+  if (phase === 'review-docx-donor') return createReviewedArchive(root, await openHost('', true));
+  const donor = json(reviewStateAt(root, 'donor'));
+  if (phase === 'review-docx-restore') return restoreReviewedDonor(root, donor);
+  const unchanged = inputGuard(donor, donor.archive);
+  if (phase === 'review-docx-unsupported') {
+    await rejectMixedReviewedArchives(root, await openHost(), donor);
+  } else if (phase === 'review-docx-staging-drift') {
+    await refuseChangedReviewedStaging(await openHost(), donor);
+  } else if (phase === 'review-docx-source-drift') {
+    await refuseChangedReviewedSource(root, await openHost(), donor);
+  } else if (phase === 'review-docx-copy') {
+    const h = await openHost();
+    const wire = await importReviewedArchive(h, donor.archive, 'copy', phase, true);
+    assert.equal(wire.ok, true, JSON.stringify(wire));
+    assert.equal(wire.value?.opened, true, JSON.stringify(wire));
+    assert.equal(wire.value?.documentId, donor.documentId);
+    assert.equal(wire.value?.publication?.readbackVerified, true, JSON.stringify(wire));
+    const { projectId, sourceProjectId } = wire.value;
+    assert.equal(sourceProjectId, donor.projectId);
+    assert.notEqual(projectId, donor.projectId);
+    const book = projectById(h.library, projectId);
+    fs.writeFileSync(reviewStateAt(root, 'copy'), JSON.stringify({
+      root: h.root, projectId, documentId: donor.documentId, book, pid: process.pid,
+      provenance: readProvenance(book, donor, projectId), anchor: readAnchor(h.root),
+    }));
+  } else {
+    const copy = json(reviewStateAt(root, 'copy'));
+    assert.notEqual(process.pid, copy.pid);
+    const h = await openHost(copy.root);
+    await openReviewedScene(h, copy);
+    const views = await readReviewedScene(h, copy);
+    assert.deepEqual(views, { ...donor.views, canUndo: false, canRedo: false });
+    assert.equal(readProvenance(copy.book, donor, copy.projectId), copy.provenance);
+    assert.equal(readAnchor(h.root), copy.anchor);
+    const scenePath = path.join(copy.book, reviewScene), manifestPath = manifestAt(copy.book);
+    const markerPath = scenePath + suffix;
+    assert.equal(sha(fs.readFileSync(path.join(copy.book, archiveHistoryName(donor.hashes[reviewScene + suffix])))),
+      donor.hashes[reviewScene + suffix]);
+    assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
+    if (phase === 'review-docx-cold') {
+      assert.equal(fs.existsSync(markerPath), false);
+      const unchangedMembers = [reviewScene, reviewNotes, reviewComments];
+      const unchangedHashes = unchangedMembers.map(name => sha(fs.readFileSync(path.join(copy.book, name))));
+      await saveReviewedScene(h);
+      const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+      assert.notEqual(receipt.transactionId, donor.transactionId);
+      assert.equal(receipt.scenePath, scenePath);
+      assert.equal(receipt.manifestPath, manifestPath);
+      assert.equal(receipt.sceneDigest, sha(fs.readFileSync(scenePath)));
+      assert.equal(receipt.manifestDigest, sha(fs.readFileSync(manifestPath)));
+      assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
+      assert.deepEqual(await readReviewedScene(h, copy), views);
+      const hashes = reviewHashes(copy.book);
+      assert.deepEqual(unchangedMembers.map(name => hashes[name]), unchangedHashes);
+      console.log(JSON.stringify({ donorProjectId: donor.projectId, projectId: copy.projectId, documentId: copy.documentId,
+        copyPid: copy.pid, savePid: process.pid, recipientTransactionId: receipt.transactionId,
+        donorTransactionId: donor.transactionId, hashes, current: sha(views.current), original: sha(views.original) }));
+      fs.writeFileSync(reviewStateAt(root, 'save'), JSON.stringify({ pid: process.pid, hashes }));
+    } else {
+      const saved = json(reviewStateAt(root, 'save'));
+      assert.notEqual(process.pid, saved.pid);
+      assert.deepEqual(reviewHashes(copy.book), saved.hashes);
+      console.log(JSON.stringify({ secondOpenPid: process.pid, savedPid: saved.pid, unchanged: saved.hashes }));
+    }
+  }
+  unchanged();
+  assert.equal(donor.fixtureSha, sha(fs.readFileSync(donor.fixture)));
+  assert.equal(donor.archiveSha, sha(fs.readFileSync(donor.archive)));
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
+    if (phase.startsWith('review-docx-')) return runReviewedArchive(root, phase);
     const coldTreeHistory = ['rename-cold', 'move-cold', 'terminal-cold'].includes(phase);
     const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
     const h = await openHost(copy?.root, coldTreeHistory);
@@ -638,6 +994,9 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('Reviewed DOCX Full Archive Copy keeps authoring in the new book and can Save',
+    ['review-docx-donor', 'review-docx-copy', 'review-docx-cold', 'review-docx-second',
+      'review-docx-unsupported', 'review-docx-staging-drift', 'review-docx-source-drift', 'review-docx-restore']);
   archiveTest('Full Archive Copy keeps donor history and saves the copied scene after cold Open',
     ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']);
   archiveTest('Full Archive Copy retires only verified ordinary Rename history before cold Navigator and Save',
