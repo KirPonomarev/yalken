@@ -39219,64 +39219,138 @@ guardedHandle('ui:rename-node', async (_, payload) => {
 });
 
 async function handleUiDeleteNodeCommand(payload) {
+  const commandId = 'cmd.project.tree.deleteNode';
   const safePayload = normalizeLegacyUiBridgePayload(payload);
-  let resolvedNode;
+  const projectRoot = getProjectRootPath(), projectOwner = activeStage10ApplicationBootstrap, window = mainWindow;
+  const projectCurrent = () => getProjectRootPath() === projectRoot
+    && activeStage10ApplicationBootstrap === projectOwner && mainWindow === window;
+  const refuse = error => ({ ok: false, error });
+  const draftPending = () => isDirty || lastSignaledEditGeneration !== lastAcknowledgedEditGeneration
+    || autoSaveInProgress || activePendingRecording;
+  const draftError = 'E_TREE_TRASH_ACTIVE_DRAFT';
+  const staleError = 'E_TREE_TRASH_CONTEXT_STALE';
+  let resolvedNode, nodePath;
   try {
+    userBookmarkCapability(commandId);
     resolvedNode = await resolveProjectTreeNodeIdentity(safePayload.nodeId, safePayload.projectId);
+    if (!projectCurrent() || resolvedNode.projectRoot !== projectRoot) return refuse(staleError);
+    const guard = sanitizePayloadWithinProjectRoot({ path: resolvedNode.nodePath }, ['path']);
+    if (!guard.ok || !guard.payload) return guard.error;
+    nodePath = guard.payload.path;
   } catch (error) {
-    return {
-      ok: false,
-      error: error && typeof error.code === 'string' ? error.code : 'E_TREE_NODE_RESOLUTION_FAILED',
-    };
+    return refuse(error?.code || 'E_TREE_NODE_RESOLUTION_FAILED');
   }
-  const nodePathGuard = sanitizePayloadWithinProjectRoot({ path: resolvedNode.nodePath }, ['path']);
-  if (!nodePathGuard.ok || !nodePathGuard.payload) return nodePathGuard.error;
-  const nodePath = nodePathGuard.payload.path;
-  let deletedSceneIds = [];
+  const affectsEditor = () => currentFilePath && isPathInside(nodePath, currentFilePath);
+  if (affectsEditor() && draftPending()) return refuse(draftError);
+
+  let moved;
   try {
-    deletedSceneIds = await collectFreeEditDeletedSceneIds(nodePath);
+    moved = await queueDiskOperation(async () => {
+      if (!projectCurrent()) return refuse(staleError);
+      if (affectsEditor() && draftPending()) return refuse(draftError);
+      const currentNode = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, resolvedNode.projectId);
+      if (!projectCurrent() || currentNode.nodePath !== nodePath) return refuse(staleError);
+      let deletedSceneIds = [];
+      try {
+        deletedSceneIds = await collectFreeEditDeletedSceneIds(nodePath);
+      } catch (error) {
+        logDevError('delete node collect pro data invalidation', error);
+      }
+      if (!projectCurrent()) return refuse(staleError);
+      if (affectsEditor() && draftPending()) return refuse(draftError);
+
+      const trashPath = getProjectSectionPath('trash');
+      await fs.mkdir(trashPath, { recursive: true });
+      const baseName = path.basename(nodePath);
+      let targetPath = joinPathSegmentsWithinRoot(trashPath, [baseName], { resolveSymlinks: false });
+      if (await fileExists(targetPath)) {
+        targetPath = joinPathSegmentsWithinRoot(trashPath, [`${Date.now()}_${baseName}`], { resolveSymlinks: false });
+      }
+      if (!projectCurrent()) return refuse(staleError);
+
+      let active = null;
+      if (affectsEditor()) {
+        if (draftPending()) return refuse(draftError);
+        const file = currentFilePath, session = commentAuthoringSessionId;
+        const authored = await requestEditorSnapshot();
+        if (!projectCurrent() || currentFilePath !== file || commentAuthoringSessionId !== session) return refuse(staleError);
+        if (draftPending() || authored.generation !== lastSignaledEditGeneration
+          || authored.commentAuthoringPending || authored.manuscriptNoteAuthoringPending) return refuse(draftError);
+        if (authored.projectId !== resolvedNode.projectId || !authored.documentId) return refuse(staleError);
+        active = { file, session, documentId: authored.documentId, generation: authored.generation };
+      }
+      userBookmarkCapability(commandId);
+      await fs.rename(nodePath, targetPath);
+      // Detach any editor still bound within the moved subtree before a queued Save
+      // can recreate its path. Only the original clean selection may be cleared.
+      let detached = null;
+      if (projectCurrent() && affectsEditor()) {
+        const sameEditor = active && currentFilePath === active.file && commentAuthoringSessionId === active.session;
+        if (sameEditor) {
+          detached = active;
+        } else {
+          const relative = getProjectRelativeFilePath(currentFilePath, currentNode.manifestPath);
+          const record = Object.entries(currentNode.manifest.treeIdentity?.nodes || {})
+            .find(([, node]) => node.present !== false && node.bindingKey === `file:${relative}`);
+          detached = { session: commentAuthoringSessionId, documentId: record?.[0] || '' };
+        }
+        currentFilePath = null;
+      }
+      return { ok: true, detached, deletedSceneIds };
+    }, 'move project tree node to Trash');
   } catch (error) {
-    logDevError('delete node collect pro data invalidation', error);
+    return refuse(error?.code || error?.message || 'E_TREE_TRASH_FAILED');
   }
+  if (!moved.ok) return moved;
 
-  const trashPath = getProjectSectionPath('trash');
-  await fs.mkdir(trashPath, { recursive: true });
-  const baseName = path.basename(nodePath);
-  let targetPath = joinPathSegmentsWithinRoot(trashPath, [baseName], { resolveSymlinks: false });
-  if (await fileExists(targetPath)) {
-    const stamped = `${Date.now()}_${baseName}`;
-    targetPath = joinPathSegmentsWithinRoot(trashPath, [stamped], { resolveSymlinks: false });
-  }
-
-  try {
-    await fs.rename(nodePath, targetPath);
-  } catch (error) {
-    logDevError('delete node', error);
-    return { ok: false, error: error.message || 'Failed to move to trash' };
-  }
-
-  if (deletedSceneIds.length > 0) {
+  if (moved.deletedSceneIds.length > 0 && projectCurrent()) {
     try {
-      await persistFreeEditProDataInvalidationForSceneIds(deletedSceneIds, {
-        changedSceneIds: [],
-        deletedSceneIds,
-        staleReason: 'FREE_SCENE_DELETED',
-        operationLabel: 'delete pro data invalidation',
-      });
+      const binding = await readProjectManifestRawAtPath(resolvedNode.manifestPath);
+      if (projectCurrent() && binding.manifest.projectId === resolvedNode.projectId) {
+        await persistFreeEditProDataInvalidationForSceneIds(moved.deletedSceneIds, {
+          changedSceneIds: [],
+          deletedSceneIds: moved.deletedSceneIds,
+          staleReason: 'FREE_SCENE_DELETED',
+          operationLabel: 'delete pro data invalidation',
+          manifestPath: resolvedNode.manifestPath,
+          manifest: binding.manifest,
+          manifestRaw: binding.raw,
+        });
+      }
     } catch (error) {
       logDevError('delete node pro data invalidation', error);
     }
   }
 
-  if (currentFilePath && isPathInside(nodePath, currentFilePath)) {
-    currentFilePath = null;
-    await saveLastFile();
-    sendEditorText(await attachProjectIdToEditorPayload({ content: '', title: '', documentId: '', kind: 'empty', metaEnabled: false }));
-    setDirtyState(false);
-    updateStatus('Готово');
+  const detached = moved.detached;
+  const editorStillDetached = () => detached && projectCurrent()
+    && currentFilePath === null && commentAuthoringSessionId === detached.session;
+  const editorCanClear = () => editorStillDetached() && !draftPending()
+    && lastSignaledEditGeneration === detached.generation;
+  if (editorCanClear()) {
+    await saveLastFile({ beforeWrite: () => {
+      if (!editorCanClear()) throw treeCohortError(staleError);
+    } });
+    if (editorCanClear()) {
+      currentReviewSurfacePayload = {};
+      currentReviewSurfacePayloadSource = 'none';
+      currentReviewSurfacePayloadContentHash = '';
+      window?.webContents.send('editor:set-text', {
+        content: '', title: '', documentId: '', projectId: resolvedNode.projectId, kind: 'empty', metaEnabled: false,
+        treeTrashClear: {
+          projectId: resolvedNode.projectId,
+          documentId: detached.documentId,
+          expectedGeneration: detached.generation,
+        },
+      });
+      updateStatus('Готово');
+    }
   }
-
-  return { ok: true, nodeId: resolvedNode.nodeId, removed: true };
+  return {
+    ok: true, nodeId: resolvedNode.nodeId, removed: true,
+    ...(editorStillDetached() && !editorCanClear()
+      ? { draftRetained: true, retainedDocumentId: detached.documentId } : {}),
+  };
 }
 
 guardedHandle('ui:delete-node', async (_, payload) => {

@@ -10913,24 +10913,32 @@ function appendTreeUndoMenuItem(items) {
 }
 
 async function handleDeleteNode(node) {
-  const confirmed = window.confirm('Переместить в корзину?');
-  if (!confirmed) return;
+  const projectId = currentProjectId;
   const nodeId = getEffectiveDocumentId(node);
-  const result = await dispatchUiCommand(EXTRA_COMMAND_IDS.TREE_DELETE_NODE, {
-    projectId: currentProjectId,
-    nodeId,
-  });
+  const documentId = currentDocumentId;
+  const containsDocument = (candidate, id) => getEffectiveDocumentId(candidate) === id
+    || (candidate.children || []).some(child => containsDocument(child, id));
+  if (!window.confirm('Переместить в корзину?')) return;
+  const samePresentation = () => currentProjectId === projectId && currentDocumentId === documentId;
+  const result = await dispatchUiCommand(EXTRA_COMMAND_IDS.TREE_DELETE_NODE, { projectId, nodeId },
+    { isCurrentPresentation: samePresentation });
+  if (currentProjectId !== projectId) return;
   if (!result || result.ok === false) {
+    if (result?.error?.reason === 'E_TREE_TRASH_ACTIVE_DRAFT' && samePresentation()) {
+      updateStatusText('Сначала сохраните черновик, затем переместите сцену в корзину.', { visible: true });
+    }
     return;
   }
-  if (currentDocumentId && currentDocumentId === nodeId) {
-    invalidateAtlasPublications();
-    currentDocumentId = null;
-  }
   await loadTree();
-  if (!currentDocumentId) {
-    collapseSelection();
+  if (currentProjectId !== projectId) return;
+  const locallyRetained = currentDocumentId === documentId && documentId && localDirty && containsDocument(node, documentId);
+  const retained = result.value?.draftRetained === true && currentDocumentId
+    && result.value.retainedDocumentId === currentDocumentId;
+  if (retained || locallyRetained) {
+    updateStatusText('Сцена в корзине. Черновик в редакторе. Сохраните его через «Сохранить как».', { visible: true });
+    return;
   }
+  if (!currentDocumentId && !localDirty) collapseSelection();
   updateInspectorSnapshot();
 }
 
@@ -29953,6 +29961,16 @@ function applyTreeContextPublication(payload) {
 if (window.electronAPI) {
   window.electronAPI.onEditorSetText((payload) => {
     if (isTiptapMode && (!primaryTiptapEditor || primaryTiptapEditor.isDestroyed || !editor.isConnected)) return;
+    if (payload?.treeTrashClear) {
+      const target = payload.treeTrashClear;
+      if (target.projectId !== currentProjectId || target.documentId !== currentDocumentId) return;
+      const snapshot = composeEditorSnapshot();
+      if (target.expectedGeneration !== snapshot.generation || localDirty
+        || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending) {
+        updateStatusText('Сцена в корзине. Черновик в редакторе. Сохраните его через «Сохранить как».', { visible: true });
+        return;
+      }
+    }
     if (payload?.recordingPublicationRequestId) {
       const before = composeEditorSnapshot();
       const parsed = typeof payload.content === 'string' ? parseDocumentContent(payload.content) : null;
