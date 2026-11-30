@@ -94,6 +94,7 @@ const {
   commitPathFor,
   commitProjectTransaction,
   journalPathFor,
+  recoveryPacketPathFor,
   readPendingProjectTransactionBinding,
   readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation,
@@ -24805,12 +24806,111 @@ function inferArchiveRestoreManifestPath(entries) {
   return logicalManifestPath;
 }
 
+// The archive's absolute names are a logical namespace for verification.
+// This port has no ambient filesystem or write operation.
+function makeArchiveReceiptReadPort(files, directories, manifestPath) {
+  const root = path.dirname(manifestPath);
+  const folders = new Set(['', ...directories.map(entry => entry.relativePath)]);
+  const members = [...files.keys(), ...directories.map(entry => entry.relativePath)];
+  function relative(target) {
+    const name = path.relative(root, target);
+    if (path.resolve(target) !== target || path.isAbsolute(name) || name === '..' || name.startsWith('../')) {
+      throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_RECEIPT_READ_BOUNDARY');
+    }
+    return name;
+  }
+  const missing = () => Object.assign(new Error('Archive member absent'), { code: 'ENOENT' });
+  async function stat(target) {
+    const name = relative(target), file = files.get(name), directory = folders.has(name);
+    if (!file && !directory) throw missing();
+    return { size: file?.buffer.length || 0, nlink: 1,
+      isFile: () => Boolean(file), isDirectory: () => directory, isSymbolicLink: () => false };
+  }
+  return {
+    lstat: stat,
+    stat,
+    async readFile(target, encoding) {
+      const name = relative(target), file = files.get(name);
+      if (folders.has(name)) throw projectLocationFailure('EISDIR');
+      if (!file) throw missing();
+      return encoding === 'utf8' ? file.buffer.toString('utf8') : Buffer.from(file.buffer);
+    },
+    async readdir(target) {
+      const name = relative(target);
+      if (!folders.has(name)) throw missing();
+      const parent = name || '.';
+      return members.filter(member => path.posix.dirname(member) === parent).map(member => path.posix.basename(member));
+    },
+  };
+}
+
+async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sourceProjectId, treeReceipt, receipts,
+  manifestPath, decode }) {
+  if (receipts.length !== 1 || byPath.has(locationPathFor(PROJECT_MANIFEST_FILENAME))) return null;
+  const receipt = decode(treeReceipt.buffer);
+  if (receipt?.projectId !== sourceProjectId || receipt.kind !== 'rename' || receipt.treeRevision !== 1
+    || Object.keys(receipt).sort().join(',') !== 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision'
+    || !/^[a-f0-9]{64}$/u.test(receipt.transactionId)) return null;
+
+  const root = path.dirname(manifestPath);
+  const packetPath = path.relative(root, recoveryPacketPathFor(manifestPath, receipt.transactionId));
+  const packetEntry = byPath.get(packetPath);
+  if (!packetEntry || packetEntry.buffer.at(-1) !== 10
+    || computeHash(packetEntry.buffer.subarray(0, -1)) !== receipt.packetDigest
+    || [...byPath.keys()].some(name => name !== packetPath && name.startsWith(path.dirname(packetPath) + '/'))) return null;
+
+  const fsAdapter = makeArchiveReceiptReadPort(byPath, directories, manifestPath);
+  const verified = await readVerifiedProjectTreeMutation({ manifestPath, projectId: sourceProjectId, fsAdapter });
+  const packet = verified.retainedPacket, plan = packet?.plan;
+  if (verified.lastMutation?.canUndo !== true || plan?.expectedTreeRevision !== 0
+    || Object.keys(packet).sort().join(',') !== 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId'
+    || plan.affectedScenes.length !== 1 || plan.pathBindings.length !== 1
+    || plan.input.commentsText !== null || plan.input.notesText !== null
+    || !donor.buffer.equals(Buffer.from(plan.manifestText, 'utf8'))) return null;
+
+  const binding = plan.pathBindings[0];
+  const from = binding.fromRelativePath, to = binding.toRelativePath;
+  const affected = plan.affectedScenes[0];
+  const liveReceipt = receipts[0], afterScene = byPath.get(to);
+  if (binding.copy !== false || !binding.nodeId || binding.nodeId !== binding.newNodeId
+    || affected.copy !== false || affected.from !== from || affected.to !== to
+    || !from.startsWith('roman/') || path.posix.dirname(from) !== path.posix.dirname(to)
+    || path.extname(to).toLowerCase() !== '.txt' || !afterScene
+    || liveReceipt.relativePath !== commitPathFor(to)
+    || [...byPath.keys()].some(name => name !== liveReceipt.relativePath && name.startsWith('roman/')
+      && name.endsWith('.wp201-commit.json'))) return null;
+  const afterRecord = decode(liveReceipt.buffer);
+  const plainKeys = 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId';
+  if (afterRecord?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+    || Object.keys(afterRecord).sort().join(',') !== plainKeys
+    || afterRecord.transactionId !== receipt.transactionId || afterRecord.manifestDigest !== donor.sha256
+    || afterRecord.sceneDigest !== afterScene.sha256
+    || !packet.entries.some(entry => entry.role === 'sceneCommit' && entry.relativePath === liveReceipt.relativePath
+      && entry.afterBase64 === liveReceipt.buffer.toString('base64'))) return null;
+
+  const beforeScene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === from);
+  const beforeCommit = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === commitPathFor(from));
+  if (typeof beforeScene?.beforeBase64 !== 'string' || typeof beforeCommit?.beforeBase64 !== 'string') return null;
+  const beforeReceiptBytes = Buffer.from(beforeCommit.beforeBase64, 'base64');
+  const beforeRecord = decode(beforeReceiptBytes);
+  if (beforeRecord?.schemaVersion !== COMMIT_SCHEMA_VERSION || Object.keys(beforeRecord).sort().join(',') !== plainKeys) return null;
+  const beforeFiles = new Map([
+    [PROJECT_MANIFEST_FILENAME, { buffer: Buffer.from(plan.beforeManifestText, 'utf8') }],
+    [from, { buffer: Buffer.from(beforeScene.beforeBase64, 'base64') }],
+    [commitPathFor(from), { buffer: beforeReceiptBytes }],
+  ]);
+  await readVerifiedProjectTransaction({ manifestPath, scenePath: path.join(root, from),
+    fsAdapter: makeArchiveReceiptReadPort(beforeFiles, directories, manifestPath) });
+  await readVerifiedProjectTransaction({ manifestPath, scenePath: path.join(root, to), fsAdapter });
+  return [treeReceipt, packetEntry, liveReceipt];
+}
+
 async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
   const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
-  if (!donor || byPath.has(journalPathFor(PROJECT_MANIFEST_FILENAME))
-    || byPath.has(treeCommitPathFor(PROJECT_MANIFEST_FILENAME))) return archivePayload;
+  if (!donor || byPath.has(journalPathFor(PROJECT_MANIFEST_FILENAME))) return archivePayload;
+  const treeReceipt = byPath.get(treeCommitPathFor(PROJECT_MANIFEST_FILENAME));
 
   const documents = entries.filter(entry => path.extname(entry.relativePath).toLowerCase() === '.txt');
   const receipts = documents.map(entry => byPath.get(commitPathFor(entry.relativePath))).filter(Boolean);
@@ -24820,21 +24920,29 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
 
   // Copy reinitializes the project's active persistence. Only a complete set
   // of ordinary current-scene receipts can leave those active paths together.
+  let inherited = receipts;
   try {
     const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
     const decode = buffer => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
-    for (const receipt of receipts) {
-      const record = decode(receipt.buffer);
-      if (record.schemaVersion !== COMMIT_SCHEMA_VERSION || record.manifestDigest !== donor.sha256
-        || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId') {
-        return archivePayload;
+    if (treeReceipt) {
+      inherited = await verifyArchiveCopyOrdinaryRename({
+        byPath, directories, donor, sourceProjectId, treeReceipt, receipts, manifestPath: logicalManifestPath, decode,
+      });
+      if (!inherited) return archivePayload;
+    } else {
+      for (const receipt of receipts) {
+        const record = decode(receipt.buffer);
+        if (record.schemaVersion !== COMMIT_SCHEMA_VERSION || record.manifestDigest !== donor.sha256
+          || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId') {
+          return archivePayload;
+        }
       }
-    }
-    const location = byPath.get(locationPathFor(PROJECT_MANIFEST_FILENAME));
-    if (location) {
-      const record = decode(location.buffer);
-      if (validateLocationRecord(record, record.physicalManifestPath, sourceProjectId).logicalManifestPath !== logicalManifestPath) {
-        return archivePayload;
+      const location = byPath.get(locationPathFor(PROJECT_MANIFEST_FILENAME));
+      if (location) {
+        const record = decode(location.buffer);
+        if (validateLocationRecord(record, record.physicalManifestPath, sourceProjectId).logicalManifestPath !== logicalManifestPath) {
+          return archivePayload;
+        }
       }
     }
   } catch {
@@ -24844,7 +24952,7 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const pathKey = value => value.normalize('NFC').toLowerCase();
   const reserved = new Set([...entries, ...directories].map(entry => pathKey(entry.relativePath)));
   const history = new Map();
-  for (const receipt of receipts) {
+  for (const receipt of inherited) {
     const relativePath = '.yalken-wp201.inherited-' + receipt.sha256 + '.json';
     const key = pathKey(relativePath);
     if (reserved.has(key)) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION');
