@@ -2488,6 +2488,24 @@ async function validateTreePacket(packet, manifestPath) {
   validateTreePacketBinding(packet, manifestPath);
   return packet;
 }
+
+// Verify a retained archive packet without making it an active tree receipt.
+async function verifyArchivedProjectRenamePacket({ bytes, manifestPath, projectId, transactionId }) {
+  const code = 'E_TREE_COHORT_ARCHIVE_RENAME_PACKET';
+  treeNeed(Buffer.isBuffer(bytes) && bytes.length <= MAX_ARTIFACT_BYTES, code);
+  const packet = JSON.parse(bytes.toString('utf8'));
+  const input = packet?.plan?.input;
+  treeNeed(typeof projectId === 'string' && isDigest(transactionId)
+    && packet?.projectId === projectId && packet.transactionId === transactionId
+    && Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId'
+    && packet.plan?.kind === 'rename' && input?.operation === 'rename' && input.manifestPath === manifestPath
+    && Object.keys(input).sort().join(',')
+      === 'beforeManifestText,bindings,commentsText,expectedTreeRevision,inventory,manifestPath,notesText,now,operation,operationId,projectId', code);
+  const verified = await validateTreePacket(packet, manifestPath);
+  treeNeed(bytes.equals(Buffer.from(canonicalBytes(verified))), code);
+  return verified;
+}
+
 function freezeTreeValue(value) {
   if(value && typeof value === 'object') {for(const child of Object.values(value))freezeTreeValue(child);Object.freeze(value);}
   return value;
@@ -2805,4 +2823,5 @@ module.exports = Object.freeze({
   repairCorruptProjectCommit: bindTransaction(repairCorruptProjectCommit),
   readVerifiedProjectTreeMutation: bindTransaction(readVerifiedProjectTreeMutation, 'tree'),
   treeCommitPathFor,
+  verifyArchivedProjectRenamePacket,
 });
