@@ -192,33 +192,38 @@ test('a scene changed after staging aborts before rename and remains readable wi
   assertNoPublication(sends);
 });
 
-test('a late refusal preserves an intent that belongs to a different transaction', async t => {
-  const { host, scenePath, payload, sends } = await fixture(t);
-  const markdown = await import('../../src/io/markdown/index.mjs');
-  let otherIntent;
-  const result = await host.main.handleReplaceSingleSafeCommand(payload, {
-    async loadMarkdownIoModule() {
-      return {
-        ...markdown,
-        writeMarkdownWithTransactionRecovery(target, content, options) {
-          return markdown.writeMarkdownWithTransactionRecovery(target, content, {
-            ...options,
-            async afterTempWrite() {
-              const staged = await markdown.readTransactionIntent(scenePath);
-              otherIntent = { ...staged, transactionId: `${staged.transactionId}-other` };
-              fs.writeFileSync(staged.intentPath, JSON.stringify(otherIntent));
-              fs.writeFileSync(scenePath, newer);
-            },
-          });
-        },
-      };
-    },
+for (const [label, currentScene, reason] of [
+  ['a revised scene', newer, 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH'],
+  ['an unchanged scene', original, 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING'],
+]) {
+  test(`late replacement preserves a different transaction intent with ${label}`, async t => {
+    const { host, scenePath, payload, sends } = await fixture(t);
+    const markdown = await import('../../src/io/markdown/index.mjs');
+    let otherIntent;
+    const result = await host.main.handleReplaceSingleSafeCommand(payload, {
+      async loadMarkdownIoModule() {
+        return {
+          ...markdown,
+          writeMarkdownWithTransactionRecovery(target, content, options) {
+            return markdown.writeMarkdownWithTransactionRecovery(target, content, {
+              ...options,
+              async afterTempWrite() {
+                const staged = await markdown.readTransactionIntent(scenePath);
+                otherIntent = { ...staged, transactionId: `${staged.transactionId}-other` };
+                fs.writeFileSync(staged.intentPath, JSON.stringify(otherIntent));
+                if (currentScene !== original) fs.writeFileSync(scenePath, currentScene);
+              },
+            });
+          },
+        };
+      },
+    });
+    assertRefused(result, reason);
+    assert.deepEqual(await markdown.readTransactionIntent(scenePath), otherIntent);
+    assert.equal(fs.readFileSync(scenePath, 'utf8'), currentScene);
+    assertNoPublication(sends);
   });
-  assertRefused(result, 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH');
-  assert.deepEqual(await markdown.readTransactionIntent(scenePath), otherIntent);
-  assert.equal(fs.readFileSync(scenePath, 'utf8'), newer);
-  assertNoPublication(sends);
-});
+}
 
 test('a dirty draft before the queue blocks replacement without a write or a clean acknowledgement', async t => {
   const { host, scenePath, payload, sends } = await fixture(t);

@@ -21901,6 +21901,9 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       requireEditorOwner();
       let transactionId = '';
       let refusedBeforeRename = false;
+      const ownsStagedIntent = intent => Boolean(transactionId) && intent?.corrupt === false
+        && intent.transactionId === transactionId && intent.targetPath === resolvedNode.nodePath
+        && intent.state === 'SNAPSHOT_CREATED';
       try {
         return await markdownIo.writeMarkdownWithTransactionRecovery(resolvedNode.nodePath, nextText, {
           maxSnapshots: 20,
@@ -21911,6 +21914,11 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           async beforeRename() {
             try {
               await requireCurrentSource();
+              if (!ownsStagedIntent(await markdownIo.readTransactionIntent(resolvedNode.nodePath))) {
+                const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
+                throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+              }
+              requireEditorOwner();
             } catch (error) {
               refusedBeforeRename = true;
               throw error;
@@ -21920,10 +21928,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       } catch (error) {
         if (refusedBeforeRename && transactionId) {
           const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
-          if (intent?.corrupt === false && intent.transactionId === transactionId
-            && intent.targetPath === resolvedNode.nodePath && intent.state === 'SNAPSHOT_CREATED') {
-            await markdownIo.clearTransactionIntent(resolvedNode.nodePath);
-          }
+          if (ownsStagedIntent(intent)) await markdownIo.clearTransactionIntent(resolvedNode.nodePath);
         }
         throw error;
       }
