@@ -2454,10 +2454,19 @@ function validateTreePacketBinding(packet, manifestPath) {
   treeNeed(Buffer.byteLength(isNovelTreePacket(packet)||isNovelWordReturnPacket(packet) ? canonicalBytes(packet) : canonicalize(packet))
     <= treeEnvelopeLimit(packet), 'E_TREE_COHORT_BUDGET');
 }
+function isMarkedSceneTrash(plan) {
+  return plan?.kind === 'trash-scene'
+    || (plan?.kind === 'undo' && plan.input?.retainedPacket?.plan?.kind === 'trash-scene');
+}
 async function validateTreePacket(packet, manifestPath) {
   const model = await treeModel();
   validateTreePacketShape(packet, manifestPath);
   model.validateProjectTreeCohort(packet.plan);
+  if (isMarkedSceneTrash(packet.plan)) {
+    const bindingPath = packet.plan.kind === 'trash-scene' ? packet.plan.input.manifestPath : packet.plan.input.retainedPacket.manifestPath;
+    treeNeed(bindingPath === manifestPath && Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId',
+      'E_TREE_TRASH_PACKET_BINDING');
+  }
   if (packet.plan.kind === 'undo') await validateTreePacket(packet.plan.input.retainedPacket, manifestPath);
   if(packet.plan.kind==='word-mixed-return'&&packet.plan.input.history) {
     // Schema 6's independently regenerated meaning already validates this
@@ -2565,6 +2574,7 @@ async function preserveTreeConflict(journal, error, fsAdapter) {
 async function recoverTreeCohort({ manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, source }) {
   treeNeed(typeof revalidate === 'function' && typeof publishManifest === 'function', 'E_TREE_COHORT_AUTHORITY');
   const journal = await parseTreeJournal(source, manifestPath);
+  treeNeed(!isMarkedSceneTrash(journal.packet.plan), 'E_TREE_TRASH_RECOVERY_REQUIRES_WRITER');
   await revalidate();
   const currentReceipt = await readOptionalText(treeCommitPathFor(manifestPath), fsAdapter);
   const committed = currentReceipt === journal.receiptText;
@@ -2600,6 +2610,12 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
     ||(invocation?.origin?.packet.transactionId===receipt.transactionId?invocation.origin.packet:null);
   const packet = owned || await validateTreePacket(JSON.parse(packetSource), manifestPath);
   let packetCanonical=canonicalize(packet);
+  if (isMarkedSceneTrash(packet.plan)) {
+    treeNeed(packetSource === packetCanonical + '\n'
+      && source === treeB64(canonicalBytes(receipt))
+      && Object.keys(receipt).sort().join(',') === 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision',
+    'E_TREE_TRASH_PACKET_BINDING');
+  }
   if(owned)treeNeed(packetSource===packetCanonical+'\n','E_TREE_COHORT_RECEIPT_BINDING');
   treeNeed(packet.projectId === parsed.projectId && packet.transactionId === receipt.transactionId
     && sha256hex(packetCanonical) === receipt.packetDigest && packet.plan.expectedTreeRevision + 1 === receipt.treeRevision
@@ -2612,6 +2628,10 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
   }
   packetCanonical=null; // Same checked value; no serialized graph retained over I/O.
   let canUndo = !['undo','word-mixed-return','word-generic-import'].includes(receipt.kind), unavailableReason = canUndo ? null : receipt.kind === 'word-generic-import' ? 'IMPORT_COHORT_INVERSE_UNPROVEN' : receipt.kind === 'word-mixed-return' ? 'EDITORIAL_SCENE_HISTORY_ONLY' : 'TREE_UNDO_CONSUMED';
+  if (receipt.kind === 'trash-scene') {
+    canUndo = false;
+    unavailableReason = 'E_TREE_TRASH_UNDO_REQUIRES_WRITER';
+  }
   let wordReturnHistory=null;
   if(packet.plan.kind==='word-mixed-return') {
     const proof=JSON.parse(packet.plan.input.returnProofJson);
@@ -2672,6 +2692,7 @@ async function prepareWordHistory({manifestPath,revision,publishManifest,revalid
   return {treeCohort:plan,current,privateRead,metadata};
 }
 async function commitTreeCohort({ manifestPath, revision, treeCohort: plan, publishManifest, verifyManifestContinuation, revalidate, afterTreeFilesPublish, fsAdapter },prepared=null) {
+  treeNeed(!isMarkedSceneTrash(plan), 'E_TREE_TRASH_WRITE_REQUIRES_WRITER');
   treeNeed(typeof revalidate === 'function' && typeof publishManifest === 'function', 'E_TREE_COHORT_AUTHORITY');
   treeNeed(Number.isSafeInteger(revision) && revision >= 0 && plan?.input?.manifestPath === manifestPath ||
     (plan?.kind === 'undo' && plan?.input?.retainedPacket?.manifestPath === manifestPath && Number.isSafeInteger(revision) && revision >= 0), 'E_TREE_COHORT_IDENTITY');

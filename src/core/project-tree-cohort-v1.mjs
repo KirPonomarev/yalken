@@ -16,6 +16,7 @@ import mediaData from '../io/documentMedia.js';
 import { replayDocumentStoryMutationSteps } from '../io/revisionBridge/reviewTransportStoriesV1.mjs';
 import { materializeGenericComments } from '../io/revisionBridge/genericWordComments.mjs';
 import sections from './word-sections-v1.cjs';
+import { applyFreeEditProDataInvalidation } from './proRoundtripPreservation.mjs';
 
 export const TREE_COHORT_MODE = 'PROJECT_TREE_COHORT_V1';
 export const TREE_COHORT_LIMITS = Object.freeze({ files: 2048, bytes: 32 * 1024 * 1024, scenes: 512 });
@@ -1005,8 +1006,100 @@ export function planProjectDocxImportCohort(input) {
   plan.planDigest=sha(stable(plan));need(Buffer.byteLength(stable(plan))<=TREE_COHORT_LIMITS.bytes,'E_TREE_COHORT_BUDGET');return frozen(plan);
 }
 
+function hasExactTrashFields(value, fields) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).sort().join(',') === fields;
+}
+
+function planSceneTrash(input) {
+  need(hasExactTrashFields(input, 'beforeManifestText,expectedTreeRevision,inventory,manifestPath,now,operationId,projectId,schemaVersion,source')
+    && input.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V1'
+    && typeof input.projectId === 'string' && input.projectId.length > 0 && input.projectId.length <= 128
+    && typeof input.operationId === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.operationId)
+    && typeof input.manifestPath === 'string' && path.isAbsolute(input.manifestPath)
+    && path.basename(input.manifestPath) === 'project.craftsman.json'
+    && typeof input.beforeManifestText === 'string'
+    && Number.isSafeInteger(input.expectedTreeRevision) && input.expectedTreeRevision >= 0
+    && typeof input.now === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(input.now)
+    && Number.isFinite(Date.parse(input.now)) && new Date(input.now).toISOString() === input.now,
+  'E_TREE_TRASH_INPUT');
+  const { source } = input;
+  need(hasExactTrashFields(source, 'nodeId,parentNodeId,relativePath')
+    && [source.nodeId, source.parentNodeId].every(id => typeof id === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(id)),
+  'E_TREE_TRASH_SOURCE');
+  const relative = treeRelativePath(source.relativePath);
+  const basename = path.posix.basename(relative);
+  const parent = path.posix.dirname(relative);
+  need(parent.startsWith('roman/') && !relative.split('/').some(segment => segment.startsWith('.'))
+    && /\.txt$/u.test(basename), 'E_TREE_TRASH_SOURCE');
+  const manifest = JSON.parse(input.beforeManifestText);
+  need(manifest?.projectId === input.projectId, 'E_TREE_COHORT_PROJECT');
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  need(registry.ok, 'E_TREE_COHORT_IDENTITY');
+  const node = registry.value.nodes[source.nodeId];
+  const parentNode = registry.value.nodes[source.parentNodeId];
+  need(node?.present === true && node.kind === 'scene' && node.bindingKey === `file:${relative}`
+    && parentNode?.present === true && parentNode.kind === 'chapter-folder' && parentNode.bindingKey === `file:${parent}`,
+  'E_TREE_TRASH_SOURCE');
+
+  const inventory = validateInventory(input.inventory);
+  const scene = inventory.get(relative);
+  const markerPath = relative + '.wp201-commit.json';
+  const marker = inventory.get(markerPath);
+  need(scene?.role === 'scene' && marker?.role === 'sceneCommit', 'E_TREE_TRASH_SOURCE');
+  const physicalScene = path.join(path.dirname(input.manifestPath), relative);
+  const record = JSON.parse(text(marker.contentBase64));
+  need(hasExactTrashFields(record, 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId')
+    && record.schemaVersion === 'yalken.project-transaction.commit.v1'
+    && record.manifestPath === input.manifestPath && record.scenePath === physicalScene
+    && typeof record.transactionId === 'string' && /^[a-f0-9]{64}$/u.test(record.transactionId)
+    && record.sceneDigest === sha(text(scene.contentBase64))
+    && record.manifestDigest === sha(input.beforeManifestText)
+    && Number.isSafeInteger(record.revision) && record.revision >= 0, 'E_TREE_TRASH_MARKER');
+  const backupDirectory = `backups/${sha(physicalScene)}`;
+  const metadataPath = backupDirectory + '/meta.json';
+  const metadata = inventory.get(metadataPath);
+  if (metadata) {
+    const owner = JSON.parse(text(metadata.contentBase64));
+    need(metadata.role === 'backupMetadata' && owner?.originalPath === physicalScene
+      && owner.baseName === basename, 'E_TREE_TRASH_COMPANION');
+  }
+  for (const item of inventory.values()) {
+    if (item === scene || item === marker || item === metadata) continue;
+    const leaf = path.posix.basename(item.relativePath);
+    const directory = path.posix.dirname(item.relativePath);
+    const snapshot = item.role === 'recoverySnapshot' && directory === parent
+      && leaf.startsWith(`.${basename}.bak.`) && /^\d{13}$/u.test(leaf.slice(basename.length + 6));
+    const backup = item.role === 'backupSnapshot' && Boolean(metadata) && directory === backupDirectory
+      && /^\d{13}_/u.test(leaf) && leaf.slice(14) === basename;
+    need(snapshot || backup, 'E_TREE_TRASH_COMPANION');
+  }
+  const tag = `virtual:trashed:${source.nodeId}`;
+  need(!Object.values(registry.value.nodes).some(existing => existing.bindingKey === tag), 'E_TREE_TRASH_SOURCE');
+  registry.value.nodes[source.nodeId] = { ...node, present: false, bindingKey: tag };
+  const afterManifest = applyFreeEditProDataInvalidation({ ...manifest, treeIdentity: registry.value }, {
+    deletedSceneIds: [relative], staleReason: 'FREE_SCENE_DELETED', nowIso: input.now,
+  }).manifest;
+  const target = treeRelativePath(`trash/${input.operationId}_${basename}`);
+  const entries = [...inventory.values()].map(({ relativePath, role, contentBase64 }) =>
+    ({ relativePath, role, beforeBase64: contentBase64, afterBase64: null }));
+  entries.push({ relativePath: target, role: 'trashScene', beforeBase64: null, afterBase64: scene.contentBase64 });
+  entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  const plan = {
+    mode: TREE_COHORT_MODE, projectId: input.projectId, operationId: input.operationId,
+    expectedTreeRevision: input.expectedTreeRevision, kind: 'trash-scene', changed: true, code: 'TREE_COHORT_READY',
+    beforeManifestText: input.beforeManifestText, manifestText: json(afterManifest),
+    entries, directories: [], affectedScenes: [], pathBindings: [],
+    identityMap: { nodes: {}, scenes: {}, notes: {}, bookmarks: {}, threads: {}, messages: {} }, input: clone(input),
+  };
+  plan.planDigest = sha(stable(plan));
+  need(Buffer.byteLength(stable(plan)) <= TREE_COHORT_LIMITS.bytes, 'E_TREE_COHORT_BUDGET');
+  return frozen(plan);
+}
+
 export function validateProjectTreeCohort(plan) {
   need(plan?.mode === TREE_COHORT_MODE, 'E_TREE_COHORT_MODE');
+  if (plan.kind === 'trash-scene') { need(same(planSceneTrash(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
   if (plan.kind === 'word-generic-import') { need(same(planProjectDocxImportCohort(plan.input),plan),'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
   // Structural equality avoids canonical-string copies for ordinary JSON. The
   // complete old comparison preserves canonical -0 and prototype semantics.
@@ -1027,9 +1120,21 @@ export function planProjectTreeUndo(input) {
     && sha(stable(packet)) === receipt.packetDigest, 'E_TREE_UNDO_PACKET');
   const original = validateProjectTreeCohort(packet.plan);
   need(input.currentManifestText === original.manifestText, 'E_TREE_UNDO_CAS');
-  const current = validateInventory(input.currentInventory);
-  for (const entry of packet.entries.filter(x => !['notes', 'comments'].includes(x.role))) need((current.get(entry.relativePath)?.contentBase64 ?? null) === entry.afterBase64, 'E_TREE_UNDO_CAS');
-  for (const dir of original.directories) need((current.get(dir.relativePath)?.role === 'directory') === dir.after, 'E_TREE_UNDO_CAS');
+  if (original.kind === 'trash-scene') {
+    const target = original.entries.find(entry => entry.role === 'trashScene');
+    need(hasExactTrashFields(input, 'currentInventory,currentManifestText,expectedTreeRevision,lastMutation,operationId,projectId,receipt,retainedPacket')
+      && typeof input.operationId === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.operationId)
+      && hasExactTrashFields(receipt, 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision')
+      && receipt.schemaVersion === 'yalken.project-transaction.tree-receipt.v1'
+      && receipt.kind === 'trash-scene' && receipt.treeRevision === original.expectedTreeRevision + 1
+      && same(packet.entries, original.entries)
+      && same(input.currentInventory, [{ relativePath: target.relativePath, role: 'trashScene', contentBase64: target.afterBase64 }]),
+    'E_TREE_UNDO_CAS');
+  } else {
+    const current = validateInventory(input.currentInventory);
+    for (const entry of packet.entries.filter(x => !['notes', 'comments'].includes(x.role))) need((current.get(entry.relativePath)?.contentBase64 ?? null) === entry.afterBase64, 'E_TREE_UNDO_CAS');
+    for (const dir of original.directories) need((current.get(dir.relativePath)?.role === 'directory') === dir.after, 'E_TREE_UNDO_CAS');
+  }
   const inverse = { mode: TREE_COHORT_MODE, projectId: input.projectId, operationId: input.operationId,
     expectedTreeRevision: input.expectedTreeRevision, kind: 'undo', changed: true, code: 'TREE_COHORT_READY',
     beforeManifestText: original.manifestText, manifestText: original.beforeManifestText,
