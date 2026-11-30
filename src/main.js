@@ -239,7 +239,9 @@ const guardedProtocolHandle = (channel, handler) => guardedHandle(channel, async
   return normalizeProtocolResult(result);
 });
 const {
+  inspectExternalReadSource,
   readExternalFileBounded,
+  sameIdentity: sameExternalFileIdentity,
   validateExternalWriteTarget,
 } = require('./utils/externalFileAuthority');
 const {
@@ -23741,15 +23743,21 @@ function makeProjectLifecycleReceipt(commandId, projectId, extra = {}) {
   };
 }
 
-async function writeProjectLifecycleJournal(entry) {
+async function writeProjectLifecycleJournal(entry, expectedArchiveImportJournal, assertArchiveImportCurrent) {
   const payload = { schemaVersion: 'project-lifecycle-journal.v1', updatedAtUtc: new Date().toISOString(), ...entry };
   const text = `${JSON.stringify(payload, null, 2)}\n`;
   const writeResult = await queueDiskOperation(async () => {
     const current = await readProjectLifecycleJournal();
+    if (expectedArchiveImportJournal !== undefined
+      && (expectedArchiveImportJournal === null ? current !== null
+        : !sameProjectArchiveImportJournal(current, expectedArchiveImportJournal))) {
+      throw projectArchiveImportJournalStale();
+    }
     if (payload.schemaVersion === 'project-lifecycle-journal.v2' || current?.schemaVersion === 'project-lifecycle-journal.v2') {
       if (current && (payload.schemaVersion !== current.schemaVersion || !sameProjectLocationJournal(current, payload))
         || !current && payload.phase !== 'prepared') throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
     }
+    if (assertArchiveImportCurrent) await assertArchiveImportCurrent();
     const result = await fileManager.writeFileAtomic(getProjectLifecycleJournalPath(), text);
     if (result?.success === true && payload.schemaVersion === 'project-lifecycle-journal.v2') {
       const handle = await fs.open(getProjectLifecycleJournalPath(), 'r');
@@ -24801,7 +24809,25 @@ async function verifyProjectArchiveImportStaging(archivePayload, tempRoot, owner
   await ownership.assertOwned();
 }
 
-async function clearProjectArchiveImportJournal() {
+function sameProjectArchiveImportJournal(current, expected) {
+  return current?.schemaVersion === 'project-lifecycle-journal.v1'
+    && ['commandId', 'projectId', 'sourceProjectId', 'phase', 'targetRoot', 'tempRoot']
+      .every(key => current[key] === expected[key]);
+}
+
+function projectArchiveImportJournalStale() {
+  return Object.assign(new Error('project_archive_import_journal_stale'), { code: 'E_PROJECT_ARCHIVE_IMPORT_JOURNAL_STALE' });
+}
+
+async function clearProjectArchiveImportJournal(expected) {
+  if (expected) {
+    return queueDiskOperation(async () => {
+      if (!sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), expected)) {
+        throw projectArchiveImportJournalStale();
+      }
+      await clearProjectArchiveImportJournal();
+    }, 'clear owned project archive import journal');
+  }
   const target = getProjectLifecycleJournalPath();
   try { await fs.unlink(target); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const parent = await fs.open(path.dirname(target), 'r');
@@ -30648,6 +30674,7 @@ const PROJECT_ARCHIVE_IMPORT_ALLOWED_PAYLOAD_KEYS = Object.freeze([
   'openAfterImport',
   'projectName',
   'requestId',
+  'restoreToLibrary',
 ]);
 const PROJECT_ARCHIVE_IMPORT_FORBIDDEN_AUTHORITY_KEYS = Object.freeze([
   'archiveBuffer',
@@ -30968,12 +30995,24 @@ function normalizeProjectArchiveImportPayload(payload = {}) {
   const archivePath = typeof payload.archivePath === 'string' ? payload.archivePath.trim() : '';
   const modeRaw = typeof payload.mode === 'string' ? payload.mode.trim().toLowerCase() : '';
   const mode = modeRaw === 'restore' ? 'restore' : 'copy';
+  const restoreToLibrary = Object.hasOwn(payload, 'restoreToLibrary');
+  if (restoreToLibrary && (payload.restoreToLibrary !== true || payload.confirmed !== true
+    || payload.mode !== 'restore' || payload.openAfterImport !== false
+    || typeof payload.requestId !== 'string' || !payload.requestId.trim()
+    || Object.hasOwn(payload, 'archivePath') || Object.hasOwn(payload, 'projectName'))) {
+    return {
+      ok: false,
+      code: 'E_PROJECT_ARCHIVE_IMPORT_PAYLOAD_INVALID',
+      reason: 'project_archive_library_restore_invalid_intent',
+    };
+  }
   const normalized = {
     requestId,
     archivePath,
     confirmed: payload.confirmed === true,
     mode,
     openAfterImport: payload.openAfterImport === true,
+    restoreToLibrary,
   };
   if (typeof payload.projectName === 'string' && payload.projectName.trim()) {
     normalized.projectName = payload.projectName.trim();
@@ -33217,13 +33256,35 @@ async function openImportedArchiveProject(binding, captured, preparedStage10 = n
   }
 }
 
+function isArchiveLibraryPreviewCurrent(preview) {
+  const captured = preview?.libraryRestoreContext;
+  return !!captured && !!mainWindow && pendingProjectArchiveImportPreview === preview
+    && mainWindow === captured.window && !mainWindow.isDestroyed()
+    && mainWindow?.webContents === captured.contents && !captured.contents?.isDestroyed()
+    && currentProjectName === captured.projectName && currentFilePath === captured.filePath
+    && activeStage10ApplicationBootstrap === captured.owner && commentAuthoringSessionId === captured.session
+    && lastSignaledEditGeneration === captured.generation;
+}
+
+function archiveLibraryPreviewStale() {
+  const error = new Error('project_archive_library_restore_preview_stale');
+  error.code = 'E_PROJECT_ARCHIVE_LIBRARY_RESTORE_PREVIEW_STALE';
+  return error;
+}
+
 async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   const openContext = { window: mainWindow, contents: mainWindow?.webContents, projectName: currentProjectName,
     filePath: currentFilePath, session: commentAuthoringSessionId, owner: activeStage10ApplicationBootstrap,
     generation: lastSignaledEditGeneration };
-  const recovered = await recoverProjectLifecycleJournal();
-  if (!recovered.ok) return makeTypedProjectArchiveImportError(recovered.code || 'E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED',
-    recovered.reason || 'PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', recovered.details || {});
+  const recoverImportJournal = async () => {
+    const recovered = await recoverProjectLifecycleJournal();
+    return recovered.ok ? null : makeTypedProjectArchiveImportError(recovered.code || 'E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED',
+      recovered.reason || 'PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', recovered.details || {});
+  };
+  if (!isPlainObjectValue(payloadRaw) || !Object.hasOwn(payloadRaw, 'restoreToLibrary')) {
+    const recoveryFailure = await recoverImportJournal();
+    if (recoveryFailure) return recoveryFailure;
+  }
 
   const payload = normalizeProjectArchiveImportPayload(payloadRaw);
   if (!payload) {
@@ -33241,6 +33302,13 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       'path_boundary_violation',
       buildPathBoundaryDetails(payload.pathBoundaryError),
     );
+  }
+
+  const libraryPreview = payload.restoreToLibrary ? pendingProjectArchiveImportPreview : null;
+  if (payload.restoreToLibrary && (libraryPreview?.requestId !== payload.requestId
+    || !isArchiveLibraryPreviewCurrent(libraryPreview))) {
+    const error = archiveLibraryPreviewStale();
+    return makeTypedProjectArchiveImportError(error.code, error.message);
   }
 
   let resolvedPath;
@@ -33303,11 +33371,21 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
 
   const archiveSummary = summarizeProjectArchivePayload(archivePayload);
   const archiveProjectId = normalizeStableProjectId(archiveSummary.projectId);
+  if (libraryPreview && (!isArchiveLibraryPreviewCurrent(libraryPreview)
+    || archiveSummary.archiveSha256 !== libraryPreview.archiveSha256
+    || archiveProjectId !== libraryPreview.projectId)) {
+    const error = archiveLibraryPreviewStale();
+    return makeTypedProjectArchiveImportError(error.code, error.message);
+  }
   if (!archiveProjectId) {
     return makeTypedProjectArchiveImportError(
       'E_PROJECT_ARCHIVE_IMPORT_PROJECT_ID_MISSING',
       'project_id_missing',
     );
+  }
+  if (libraryPreview) {
+    const recoveryFailure = await recoverImportJournal();
+    if (recoveryFailure) return recoveryFailure;
   }
   const mode = normalizeProjectArchiveImportMode(payload.mode);
   const existingBinding = await findProjectBindingByProjectId(archiveProjectId);
@@ -33319,6 +33397,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       archiveSha256: archiveSummary.archiveSha256,
       projectId: archiveProjectId,
       createdAtUtc: new Date().toISOString(),
+      libraryRestoreContext: payload.archivePath ? null : openContext,
     };
     return {
       ok: true,
@@ -33338,7 +33417,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     };
   }
   if (mode === 'restore' && collision) {
-    pendingProjectArchiveImportPreview = null;
+    if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;
     return makeTypedProjectArchiveImportError(
       'E_PROJECT_ARCHIVE_IMPORT_PROJECT_ID_COLLISION',
       'project_archive_import_project_id_collision',
@@ -33357,7 +33436,11 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   const documentsRoot = fileManager.getDocumentsPath();
   const parent = await fs.realpath(documentsRoot);
   const parentIdentity = await fs.lstat(parent, { bigint: true });
-  const targetRoot = await getUniqueProjectLifecycleRoot(documentsRoot, preferredName);
+  // Startup considers this physical directory even without a saved selection.
+  const targetName = libraryPreview
+    && preferredName.normalize('NFC').toLowerCase() === DEFAULT_PROJECT_NAME.normalize('NFC').toLowerCase()
+    ? preferredName + ' 2' : preferredName;
+  const targetRoot = await getUniqueProjectLifecycleRoot(documentsRoot, targetName);
   const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-archive-import');
   const newProjectId = mode === 'copy' ? createStableProjectId() : archiveProjectId;
   const authority = await getMainProjectManifestAuthority();
@@ -33376,8 +33459,26 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (!sameArchiveObject(current, identity) || !current.isDirectory() || current.isSymbolicLink()) throw Error('PROJECT_ARCHIVE_IMPORT_STAGING_CHANGED');
     }
   } };
+  const assertLibraryRestoreCurrent = async () => {
+    if (!libraryPreview) return;
+    if (!isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
+    const source = await inspectExternalReadSource(loaded.filePath, {
+      allowedExtensions: ['.zip'],
+      allowEmpty: false,
+      maxBytes: PROJECT_ARCHIVE_IMPORT_MAX_BYTES,
+      projectRoot: context.root,
+    }).catch(() => null);
+    if (!isArchiveLibraryPreviewCurrent(libraryPreview)
+      || !source || !sameExternalFileIdentity(source.identity, loaded.identity)) throw archiveLibraryPreviewStale();
+  };
+  let ownedLibraryJournal = null;
   const assertCurrent = async () => {
     await ownership.assertOwned();
+    await assertLibraryRestoreCurrent();
+    if (ownedLibraryJournal && !sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedLibraryJournal)) {
+      throw projectArchiveImportJournalStale();
+    }
+    if (libraryPreview && !isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
     const access = evaluateWriterLocalCommandAccess({ profile: getWriterLocalRuntimeProfile(), commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
       productCommandRecord: getProductCommandRecord(IMPORT_PROJECT_ARCHIVE_COMMAND_ID) });
     if (!access.allowed || context.root !== getProjectRootPath() || context.owner !== activeStage10ApplicationBootstrap
@@ -33397,19 +33498,23 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         error.reason = 'project_archive_import_project_id_collision';
         throw error;
       }
+      await assertLibraryRestoreCurrent();
       let stagedArchivePayload = archivePayload;
       if (mode === 'copy') {
         stagedArchivePayload = await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
         await lease.assertOwned();
       }
-      await writeProjectLifecycleJournal({
+      const startingJournal = {
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
         sourceProjectId: archiveProjectId,
         phase: 'importing-to-temp',
         targetRoot,
         tempRoot,
-      });
+      };
+      await writeProjectLifecycleJournal(startingJournal, libraryPreview ? null : undefined,
+        libraryPreview ? assertLibraryRestoreCurrent : undefined);
+      if (libraryPreview) ownedLibraryJournal = startingJournal;
       if (typeof options.beforeExtract === 'function') await options.beforeExtract({ tempRoot, targetRoot });
       await executeImportOrLibraryThroughAtomicGateway({
         targetRole: ATOMIC_IMPORT_LIBRARY_TARGET_ROLES.PROJECT_ARCHIVE_IMPORT_BATCH,
@@ -33515,9 +33620,13 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       publication = await lease.publish(async () => {
         await assertCurrent(); await lease.assertOwned();
         return publishDirectory({ tempRoot: path.join(parent, path.basename(tempRoot)), targetRoot: path.join(parent, path.basename(targetRoot)),
-          parentIdentity, stagingIdentity: ownership.identity, assertCurrent });
+          parentIdentity, stagingIdentity: ownership.identity, assertCurrent,
+          ...(libraryPreview ? { assertBeforeSpawn: () => {
+            if (!isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
+          } } : {}),
+        });
       });
-      await writeProjectLifecycleJournal({
+      const publishedJournal = {
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
         sourceProjectId: archiveProjectId,
@@ -33527,7 +33636,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         publication,
         parentIdentity: { dev: String(parentIdentity.dev), ino: String(parentIdentity.ino) },
         stagingIdentity: { dev: String(ownership.identity.dev), ino: String(ownership.identity.ino) },
-      });
+      };
+      await writeProjectLifecycleJournal(publishedJournal, ownedLibraryJournal || undefined);
+      if (libraryPreview) ownedLibraryJournal = publishedJournal;
 
       const manifestPath = joinPathSegmentsWithinRoot(targetRoot, [PROJECT_MANIFEST_FILENAME], {
         resolveSymlinks: false,
@@ -33565,11 +33676,12 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (!registered.some(entry => entry.projectId === newProjectId && entry.projectRoot === targetRoot && entry.manifestPath === manifestPath)) {
         throw Error('PROJECT_ARCHIVE_IMPORT_REGISTRATION_UNCONFIRMED');
       }
-      await clearProjectArchiveImportJournal();
+      await clearProjectArchiveImportJournal(ownedLibraryJournal);
       publishedBinding = projectBinding;
       return {
         ok: true,
         imported: true,
+        ...(libraryPreview ? { opened: false } : {}),
         mode,
         projectId: newProjectId,
         sourceProjectId: archiveProjectId,
@@ -33621,7 +33733,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       imported.documentId = opened.documentId;
     }
     updateStatus('Архив проекта импортирован');
-    pendingProjectArchiveImportPreview = null;
+    if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;
     return imported;
   } catch (error) {
     if (error?.details?.publication) publication = { ...publication, ...error.details.publication };
@@ -33661,11 +33773,12 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       catch { cleanup = publication.namePublished ? 'PUBLISHED_ROOT_RETAINED' : 'STAGING_OWNERSHIP_UNCONFIRMED'; }
     }
-    if (!publication.namePublished && publication.publicationOutcome !== 'UNKNOWN' && cleanup !== 'STAGING_OWNERSHIP_UNCONFIRMED') {
-      try { await clearProjectArchiveImportJournal(); }
+    if ((!libraryPreview || ownedLibraryJournal) && !publication.namePublished
+      && publication.publicationOutcome !== 'UNKNOWN' && cleanup !== 'STAGING_OWNERSHIP_UNCONFIRMED') {
+      try { await clearProjectArchiveImportJournal(ownedLibraryJournal); }
       catch { cleanup += '_JOURNAL_RECONCILIATION_REQUIRED'; }
     }
-    pendingProjectArchiveImportPreview = null;
+    if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;
     logDevError('project archive import', error);
     return makeTypedProjectArchiveImportError(
       typeof error?.code === 'string' ? error.code : 'E_PROJECT_ARCHIVE_IMPORT_FAILED',
