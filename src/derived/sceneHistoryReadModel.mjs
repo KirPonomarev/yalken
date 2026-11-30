@@ -49,10 +49,17 @@ function normalizeSnapshotRecord(record = {}, index = 0) {
   };
 }
 
+function isInsideSurrogatePair(text, offset) {
+  return offset > 0 && text.codePointAt(offset - 1) > 0xffff;
+}
+
 function findCommonPrefixLength(before, after) {
   const limit = Math.min(before.length, after.length);
   let offset = 0;
   while (offset < limit && before[offset] === after[offset]) offset += 1;
+  if (isInsideSurrogatePair(before, offset) || isInsideSurrogatePair(after, offset)) {
+    offset -= 1;
+  }
   return offset;
 }
 
@@ -66,6 +73,12 @@ function findCommonSuffixLength(before, after, prefixLength) {
     && before[before.length - 1 - offset] === after[after.length - 1 - offset]
   ) {
     offset += 1;
+  }
+  if (
+    isInsideSurrogatePair(before, before.length - offset)
+    || isInsideSurrogatePair(after, after.length - offset)
+  ) {
+    offset -= 1;
   }
   if (offset > 0) {
     const beforeBoundaryIndex = before.length - offset;
@@ -83,8 +96,10 @@ function countWords(text) {
 }
 
 function sliceContext(text, start, end) {
-  const safeStart = Math.max(0, start - DIFF_CONTEXT_CHARS);
-  const safeEnd = Math.min(text.length, end + DIFF_CONTEXT_CHARS);
+  let safeStart = Math.max(0, start - DIFF_CONTEXT_CHARS);
+  let safeEnd = Math.min(text.length, end + DIFF_CONTEXT_CHARS);
+  if (isInsideSurrogatePair(text, safeStart)) safeStart -= 1;
+  if (isInsideSurrogatePair(text, safeEnd)) safeEnd += 1;
   return text.slice(safeStart, safeEnd);
 }
 
