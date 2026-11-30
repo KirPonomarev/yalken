@@ -1,0 +1,346 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const Module = require('node:module');
+const path = require('node:path');
+const test = require('node:test');
+const { journalPathFor, readVerifiedProjectTreeMutation } = require('../../src/core/project-transaction-v1.cjs');
+
+const all = 'cmd.project.exportAllScenesTxtV1';
+const first = 'Перенесённая сцена · Cafe\u0301 🧭\nעברית · العربية';
+const second = 'Соседняя сцена · Ω 👩🏽‍💻\n最後';
+const manifestName = 'project.craftsman.json';
+const initialBookName = 'Synthetic All Scenes TXT';
+const manifestOf = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const rows = node => node.kind === 'scene' ? [node.nodeId] : (node.children || []).flatMap(rows);
+
+function bookBytes(book) {
+  return Object.fromEntries(fs.readdirSync(book, { recursive: true }).sort().map(relative => {
+    const file = path.join(book, relative);
+    return [relative, fs.lstatSync(file).isFile() ? fs.readFileSync(file).toString('base64') : null];
+  }));
+}
+
+async function fixture(t) {
+  const filename = require.resolve('../support/atlas-reader-main.cjs');
+  const harness = new Module(filename, module);
+  harness.filename = filename;
+  harness.paths = Module._nodeModulePaths(path.dirname(filename));
+  const stock = fs.readFileSync(filename, 'utf8');
+  const loadPending = 'h.url = url.href; return new Promise(() => {});';
+  const snapshot = "if (channel === 'editor:snapshot-request')";
+  for (const marker of [loadPending, snapshot]) assert.equal(stock.split(marker).length, 2, marker);
+  harness._compile(stock.replace(loadPending, 'h.url = url.href; return Promise.resolve();').replace(snapshot,
+    "if (channel === 'set-dirty') { h.startupNotice = true; h.notifyStartup?.(); }\n        " + snapshot), filename);
+  const originalRequire = Module.prototype.require;
+  let host, dialog;
+  try {
+    Module.prototype.require = function (id, ...args) {
+      const result = originalRequire.call(this, id, ...args);
+      if (id === 'electron' && this.filename === path.resolve('src/main.js')) dialog = result.dialog;
+      return result;
+    };
+    host = await harness.exports(t);
+  } finally {
+    Module.prototype.require = originalRequire;
+  }
+  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  if (!host.startupNotice) await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Synthetic editor startup did not finish')), 5000);
+    host.notifyStartup = () => { clearTimeout(timer); resolve(); };
+  });
+  const call = (id, payload = {}) => host.invoke('ui:command-bridge', id, payload);
+  async function ok(id, payload) {
+    const result = await call(id, payload);
+    assert.equal(result.ok, true, JSON.stringify({ id, result }));
+    return result.value;
+  }
+  async function edit(content) {
+    const generation = host.editor.generation + 1;
+    host.editor = { ...host.editor, content, plainText: content, generation };
+    const signal = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(signal.ok, true, JSON.stringify(signal));
+  }
+  async function save(content) {
+    await edit(content);
+    return ok('cmd.project.save');
+  }
+  const { projectId, documentId } = await ok('cmd.project.lifecycle.create', { projectName: initialBookName });
+  await save(first);
+  const book = path.join(host.documents, 'craftsman', initialBookName), manifest = path.join(book, manifestName);
+  const binding = id => manifestOf(manifest).treeIdentity.nodes[id];
+  const relative = id => binding(id).bindingKey.slice('file:'.length);
+  const sceneFile = id => path.join(book, relative(id));
+  const query = (id, payload = {}) => host.invoke('ui:workspace-query-bridge', id, payload);
+  async function navigator() {
+    const wire = await query('query.projectTree', { tab: 'roman', projectId });
+    assert.equal(wire.ok, true, JSON.stringify(wire));
+    return wire;
+  }
+  const origin = (await navigator()).root.children.find(row => row.kind === 'roman-root');
+  const chapter = origin.children.find(row => row.children?.some(child => child.nodeId === documentId));
+  const create = (parentNodeId, kind, name) => ok('cmd.project.tree.createNode', { projectId, parentNodeId, kind, name });
+  async function open(nodeId) {
+    assert.equal((await ok('cmd.project.document.open', { projectId, nodeId })).documentId, nodeId);
+    assert.equal(host.editor.documentId, nodeId);
+  }
+  const external = path.join(host.root, 'external');
+  fs.mkdirSync(external);
+  async function exportAll(name, texts) {
+    const outPath = path.join(external, name);
+    const before = bookBytes(book);
+    let picks = 0;
+    dialog.showSaveDialog = async (_window, options) => {
+      assert.equal(options.title, 'Экспорт TXT всех сцен');
+      picks++;
+      return { canceled: false, filePath: outPath };
+    };
+    const result = await ok(all);
+    const bytes = fs.readFileSync(outPath);
+    const expected = Buffer.from(texts.join('\n\n'));
+    assert.equal(picks, 1);
+    assert.deepEqual(bookBytes(book), before);
+    assert.equal(result.sceneCount, texts.length);
+    assert.equal(result.bytesWritten, expected.length);
+    assert.deepEqual(bytes, expected);
+    assert.equal(fs.statSync(outPath).mode & 0o777, 0o666 & ~process.umask());
+  }
+  return { host, call, ok, edit, save, query, navigator, create, open, exportAll, dialog, external, projectId,
+    documentId, book, manifest, chapter, origin, relative, sceneFile, binding };
+}
+
+test('All TXT follows the new canonical scene order after a cross-chapter Move', async t => {
+  const f = await fixture(t);
+  const { nodeId: destination } = await f.create(f.origin.nodeId, 'chapter-folder', 'Новая глава');
+  const { nodeId: neighbour } = await f.create(f.chapter.nodeId, 'scene', 'Соседняя сцена');
+  await f.open(neighbour);
+  await f.save(second);
+  await f.open(f.documentId);
+  const before = await f.navigator(), oldFile = f.sceneFile(f.documentId);
+  assert.deepEqual(rows(before.root), [neighbour, f.documentId]);
+  await f.exportAll('ordinary.txt', [second, first]);
+
+  const move = await f.ok('cmd.project.tree.moveNode', { projectId: f.projectId, nodeId: f.documentId,
+    targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: before.treeRevision });
+  const after = await f.navigator();
+  assert.equal(move.nodeId, f.documentId);
+  assert.equal(after.treeRevision, before.treeRevision + 1);
+  assert.deepEqual(rows(after.root), [f.documentId, neighbour]);
+  assert.equal(path.posix.dirname(f.relative(f.documentId)), f.relative(destination));
+  assert.equal(fs.existsSync(oldFile), false);
+  assert.deepEqual(fs.readFileSync(f.sceneFile(f.documentId)), Buffer.from(first));
+  assert.deepEqual(fs.readFileSync(f.sceneFile(neighbour)), Buffer.from(second));
+
+  const selected = await f.query('query.selectedScenesTxtExportScope');
+  assert.equal(selected.ok, true, JSON.stringify(selected));
+  assert.deepEqual(selected.scope.sceneCandidates.map(row => row.nodeId), [neighbour]);
+  assert.deepEqual(selected.scope.defaultSceneIds, []);
+  await f.exportAll('after-move.txt', [first, second]);
+});
+
+test('All TXT excludes chapter files, foreign leaves and occupied Trash reservations', async t => {
+  const f = await fixture(t);
+  const { nodeId: chapterFile } = await f.create(f.chapter.nodeId, 'chapter-file', 'Не сцена');
+  fs.writeFileSync(f.sceneFile(chapterFile), 'Chapter document must not be exported');
+  const identity = await import('../../src/core/projectTreeIdentity.mjs');
+  const registry = manifestOf(f.manifest);
+  const reservedName = 'roman/Imported/99_Reserved.txt';
+  const retiredId = identity.createDeterministicTreeNodeId(f.projectId, 'file:' + reservedName);
+  registry.treeIdentity.nodes[retiredId] = {
+    present: false, kind: 'scene', bindingKey: 'virtual:trashed:' + retiredId,
+    trashReservation: { schemaVersion: 'PROJECT_TREE_SCENE_PATH_RESERVATION_V1', relativePath: reservedName },
+  };
+  const oldRetired = 'roman/Imported/98_Retired.txt';
+  registry.treeIdentity.nodes[identity.createDeterministicTreeNodeId(f.projectId, 'file:' + oldRetired)] = {
+    present: false, kind: 'scene', bindingKey: 'file:' + oldRetired,
+  };
+  assert.equal(identity.readProjectTreeTrashReservations(registry.treeIdentity).has(
+    identity.projectTreeTrashReservationKey(reservedName)), true);
+  fs.writeFileSync(f.manifest, JSON.stringify(registry, null, 2) + '\n');
+  fs.writeFileSync(path.join(f.book, 'roman', 'Imported', '99_reserved.txt'),
+    'Foreign bytes at a reserved path alias', { flag: 'wx' });
+  fs.writeFileSync(path.join(f.book, 'roman', 'Imported', '98_retired.txt'),
+    'Foreign bytes at a retired binding alias', { flag: 'wx' });
+
+  const authored = await f.create(f.origin.nodeId, 'chapter-folder', 'Авторская глава');
+  const unknownFolder = path.join(f.sceneFile(authored.nodeId), 'ordinary materials');
+  fs.mkdirSync(unknownFolder);
+  fs.writeFileSync(path.join(unknownFolder, 'unbound.txt'), 'Unbound foreign text');
+  fs.writeFileSync(path.join(f.book, 'materials', 'material.txt'), 'Reference text');
+  assert.equal((await readVerifiedProjectTreeMutation({ manifestPath: f.manifest, projectId: f.projectId })).treeRevision, 0);
+  await f.exportAll('only-scenes.txt', [first]);
+});
+
+test('All TXT refuses when a tree journal is pending before the picker', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(journalPathFor(f.manifest), '{}', { flag: 'wx' });
+  const before = bookBytes(f.book);
+  let picks = 0;
+  f.dialog.showSaveDialog = async () => { picks++; return { canceled: true }; };
+  const refusal = await f.call(all);
+  assert.equal(refusal.ok, false, JSON.stringify(refusal));
+  assert.equal(refusal.value?.error?.code, 'E_EXPORT_ALL_SCENES_TXT_SCOPE_UNAVAILABLE');
+  assert.equal(picks, 0);
+  assert.deepEqual(fs.readdirSync(f.external), []);
+  assert.deepEqual(bookBytes(f.book), before);
+});
+
+test('All TXT refuses a tree revision change while the Save picker is open', async t => {
+  const f = await fixture(t);
+  const { nodeId: neighbour } = await f.create(f.chapter.nodeId, 'scene', 'Соседняя сцена');
+  await f.open(neighbour);
+  await f.save(second);
+  await f.open(f.documentId);
+  const oldRevision = (await f.navigator()).treeRevision;
+  const outPath = path.join(f.external, 'keep.txt');
+  fs.writeFileSync(outPath, 'Existing output');
+  let rightAfterRename, picks = 0;
+  f.dialog.showSaveDialog = async () => {
+    picks++;
+    await f.ok('cmd.project.tree.renameNode', { projectId: f.projectId, nodeId: neighbour, name: 'Свежая сцена',
+      expectedTreeRevision: oldRevision });
+    rightAfterRename = bookBytes(f.book);
+    return { canceled: false, filePath: outPath };
+  };
+  const refusal = await f.call(all);
+  assert.equal(refusal.ok, false, JSON.stringify(refusal));
+  assert.equal(refusal.value?.error?.code, 'E_EXPORT_ALL_SCENES_TXT_SOURCE_UNAVAILABLE');
+  assert.equal(refusal.value?.error?.reason, 'txt_context_stale');
+  assert.equal(picks, 1);
+  assert.equal((await f.navigator()).treeRevision, oldRevision + 1);
+  assert.deepEqual(bookBytes(f.book), rightAfterRename);
+  assert.deepEqual(fs.readdirSync(f.external), ['keep.txt']);
+  assert.equal(fs.readFileSync(outPath, 'utf8'), 'Existing output');
+});
+
+for (const variant of ['owned', 'replaced', 'modified', 'cleanup-replaced']) {
+  test(`All TXT handles a late refusal or conflict with a ${variant} staging file`, async t => {
+    const f = await fixture(t);
+    const outPath = path.join(f.external, 'book.txt'), sibling = path.join(f.external, 'book.txt.fedcba1234.tmp');
+    fs.writeFileSync(outPath, 'Existing output');
+    fs.writeFileSync(sibling, 'Foreign sibling');
+    const before = bookBytes(f.book);
+    f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: outPath });
+    const originalWrite = fsp.writeFile, originalOpen = fsp.open, originalRename = fsp.rename;
+    let stage, seen = 0, renames = 0, replacedDuringCleanup = false;
+    const isStage = file => typeof file === 'string' && path.dirname(file) === f.external && file !== sibling && file.endsWith('.tmp');
+    async function holdAfterWrite(file) {
+      assert.equal(++seen, 1);
+      stage = file;
+      assert.deepEqual(fs.readFileSync(file), Buffer.from(first));
+      if (variant === 'replaced') {
+        fs.renameSync(file, path.join(f.host.root, 'original-stage'));
+        fs.writeFileSync(file, 'Foreign replacement', { flag: 'wx' });
+      } else if (variant === 'modified') {
+        fs.writeFileSync(file, 'Foreign in-place change');
+      }
+      if (variant !== 'modified') await f.edit(first + '\nНесохранённый черновик');
+    }
+    t.mock.method(fsp, 'writeFile', async function (file, data, ...args) {
+      const result = await originalWrite.call(this, file, data, ...args);
+      if (isStage(file)) await holdAfterWrite(file);
+      return result;
+    });
+    t.mock.method(fsp, 'open', async function (file, flags, ...args) {
+      const handle = await originalOpen.call(this, file, flags, ...args);
+      if (flags === 'wx' && isStage(file)) {
+        const write = handle.writeFile.bind(handle), stat = handle.stat.bind(handle);
+        let written = false, sealed = false;
+        handle.writeFile = async (...input) => {
+          const result = await write(...input);
+          written = true;
+          return result;
+        };
+        handle.stat = async (...input) => {
+          const version = await stat(...input);
+          if (written && !sealed) {
+            sealed = true;
+            await holdAfterWrite(file);
+          }
+          return version;
+        };
+      }
+      return handle;
+    });
+    t.mock.method(fsp, 'rename', function (from, to, ...args) {
+      if (to === outPath) renames++;
+      return originalRename.call(this, from, to, ...args);
+    });
+    if (variant === 'cleanup-replaced') {
+      const lstat = fsp.lstat;
+      t.mock.method(fsp, 'lstat', async function (file, ...args) {
+        const observed = await lstat.call(this, file, ...args);
+        if (file === stage && !replacedDuringCleanup) {
+          replacedDuringCleanup = true;
+          fs.renameSync(file, path.join(f.host.root, 'original-stage'));
+          fs.writeFileSync(file, 'Foreign replacement', { flag: 'wx' });
+        }
+        return observed;
+      });
+    }
+    const refusal = await f.call(all);
+    assert.equal(seen, 1);
+    assert.equal(renames, 0);
+    assert.equal(refusal.ok, false, JSON.stringify(refusal));
+    assert.equal(refusal.value?.error?.code, variant === 'modified'
+      ? 'E_EXPORT_ALL_SCENES_TXT_WRITE_FAILED' : 'E_EXPORT_ALL_SCENES_TXT_TARGET_FORBIDDEN');
+    assert.equal(refusal.value?.error?.reason, variant === 'modified' ? 'txt_write_failed' : 'txt_context_stale');
+    assert.equal(fs.readFileSync(outPath, 'utf8'), 'Existing output');
+    assert.equal(fs.readFileSync(sibling, 'utf8'), 'Foreign sibling');
+    assert.deepEqual(bookBytes(f.book), before);
+    if (variant === 'owned') assert.deepEqual(fs.readdirSync(f.external).sort(), ['book.txt', 'book.txt.fedcba1234.tmp']);
+    else assert.equal(fs.readFileSync(stage, 'utf8'), variant === 'modified' ? 'Foreign in-place change' : 'Foreign replacement');
+    if (variant === 'cleanup-replaced') assert.equal(replacedDuringCleanup, true);
+  });
+}
+
+test('All TXT preserves a new destination installed during the final stage check', async t => {
+  const f = await fixture(t);
+  const target = path.join(f.external, 'book.txt');
+  const previous = path.join(f.external, 'old-book.txt');
+  const replacement = path.join(f.external, 'new-book.txt');
+  fs.writeFileSync(target, 'Original destination');
+  fs.writeFileSync(replacement, 'Independent new destination');
+  const before = bookBytes(f.book);
+  f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+  const originalLstat = fsp.lstat, originalRename = fsp.rename;
+  let changed = false, destinationRenames = 0;
+  t.mock.method(fsp, 'lstat', async function (file, ...args) {
+    const stat = await originalLstat.call(this, file, ...args);
+    if (!changed && typeof file === 'string' && path.dirname(file) === f.external && file.endsWith('.tmp')) {
+      assert.deepEqual(fs.readFileSync(file), Buffer.from(first));
+      changed = true;
+      fs.renameSync(target, previous);
+      fs.renameSync(replacement, target);
+    }
+    return stat;
+  });
+  t.mock.method(fsp, 'rename', function (from, to, ...args) {
+    if (to === target) destinationRenames++;
+    return originalRename.call(this, from, to, ...args);
+  });
+  const refusal = await f.call(all);
+  assert.equal(changed, true);
+  assert.equal(destinationRenames, 0);
+  assert.equal(refusal.ok, false, JSON.stringify(refusal));
+  assert.equal(refusal.value?.error?.code, 'E_EXPORT_ALL_SCENES_TXT_TARGET_FORBIDDEN');
+  assert.equal(refusal.value?.error?.reason, 'txt_context_stale');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'Independent new destination');
+  assert.equal(fs.readFileSync(previous, 'utf8'), 'Original destination');
+  assert.deepEqual(fs.readdirSync(f.external).sort(), ['book.txt', 'old-book.txt']);
+  assert.deepEqual(bookBytes(f.book), before);
+});
+
+test('All TXT may replace the same selected destination through its case alias', async t => {
+  const f = await fixture(t);
+  const original = path.join(f.external, 'book.txt'), alias = path.join(f.external, 'Book.txt');
+  fs.writeFileSync(original, 'Selected existing output');
+  const selected = fs.existsSync(alias) ? alias : original;
+  f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: selected });
+  const result = await f.ok(all);
+  assert.equal(result.outPath, selected);
+  assert.deepEqual(fs.readFileSync(selected), Buffer.from(first));
+  assert.equal(fs.readdirSync(f.external).length, 1);
+});
