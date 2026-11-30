@@ -23820,22 +23820,215 @@ async function handleProjectLifecycleCreateCommand(payload = {}) {
   };
 }
 
+async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
+  const { projectId, projectRoot, manifestPath } = binding;
+  const journalFile = journalPathFor(manifestPath);
+  let journalText;
+  const journal = await readPendingProjectTransactionBinding({ manifestPath, includeDigest: true, fsAdapter: {
+    ...fs,
+    async readFile(target, ...args) {
+      const source = await fs.readFile(target, ...args);
+      if (target === journalFile && args[0] === 'utf8') journalText = source;
+      return source;
+    },
+  } });
+  if (!journal.pending || journal.mode === 'tree') return null;
+  if (JSON.parse(journalText).noteState?.mode !== 'MANUSCRIPT_POINT_REBASE_V1') return null;
+  assertOpenCurrent();
+  if (binding.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
+    throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+  }
+
+  const documentsRoot = fileManager.getDocumentsPath();
+  if (path.dirname(projectRoot) !== documentsRoot || getProjectManifestPath(path.basename(projectRoot)) !== manifestPath
+    || journal.manifestPath !== manifestPath || !isPathInside(projectRoot, journal.scenePath)) {
+    throw recoveryFailure('E_PROJECT_TRANSACTION_JOURNAL_PATH_MISMATCH');
+  }
+  const root = await inspectProjectLocationRoot(projectRoot);
+  if (!root) throw recoveryFailure('E_PROJECT_LOCATION_STALE');
+  const rootIdentity = projectLocationIdentity(root);
+  const assertRoot = () => {
+    const current = fsSync.lstatSync(projectRoot, { bigint: true });
+    if (!current.isDirectory() || !sameProjectLocationIdentity(rootIdentity, current)) {
+      throw recoveryFailure('E_PROJECT_LOCATION_STALE');
+    }
+  };
+  const assertTarget = () => { assertOpenCurrent(); assertRoot(); };
+  const assertUniqueTarget = async () => {
+    const candidates = await collectProjectLibraryManifestCandidates(documentsRoot, [], {}, new Date().toISOString());
+    assertTarget();
+    const matches = candidates.filter(candidate => candidate.projectId === projectId);
+    if (matches.length !== 1 || matches[0].manifestPath !== manifestPath) {
+      throw recoveryFailure('E_PROJECT_LOCATION_PROJECT');
+    }
+  };
+  const assertComplete = () => {
+    assertRoot();
+    try { fsSync.lstatSync(journalPathFor(manifestPath)); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+  };
+  const anchorRoot = path.join(app.getPath('userData'), 'stage10-integrity-anchors');
+  const authority = await getMainProjectManifestAuthority();
+  const { createStage10MainPersistenceAdapter } = await loadStage10MainPersistenceAdapterModule();
+  const { createMainProjectManifestAuthority } = await loadMainProjectManifestAuthorityModule();
+  await assertUniqueTarget();
+  const persistence = createStage10MainPersistenceAdapter({ projectRoot, anchorRoot, transactionAuthority: authority });
+  const assertOwner = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertTarget);
+  assertOwner();
+  return authority.withProjectLease(projectId, lease => lease.publish(async proof => {
+    await assertUniqueTarget();
+    assertOwner();
+    const manifest = await readRecoverySnapshot(manifestPath, assertTarget);
+    const manifestContent = recoveryText(manifest.raw);
+    if (manifestContent !== binding.manifestRaw || JSON.parse(manifestContent).projectId !== projectId) {
+      throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    }
+    const location = await getProjectLocation({ manifestPath, projectId });
+    const reservation = await bindProjectScenePathReservation(journal.scenePath);
+    const scene = await readRecoverySnapshot(journal.scenePath, assertTarget);
+    reservation.assertAvailable();
+    const sceneContent = scene.raw === null ? null : recoveryText(scene.raw);
+    assertOwner();
+    assertRecoverySnapshot(manifest);
+    assertRecoverySnapshot(scene);
+    const journalSource = await readRecoverySnapshot(journalFile, assertTarget);
+    if (computeHash(journalSource.raw) !== journal.journalDigest) {
+      throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    }
+    const notesPath = path.join(projectRoot, 'notes.craftsman.json');
+    const notes = await readRecoverySnapshot(notesPath, assertTarget);
+    let notesPublished = false, notesRefusal = null, journalRetired = false;
+    const assertEffectCurrent = () => {
+      assertOwner();
+      reservation.assertAvailable();
+      if (!journalRetired) assertRecoverySnapshot(journalSource);
+      if (!notesPublished) {
+        try { assertRecoverySnapshot(notes); }
+        catch {
+          notesRefusal = recoveryFailure('E_PROJECT_TRANSACTION_NOTE_CAS');
+          throw notesRefusal;
+        }
+      }
+    };
+    const assertEffect = async () => {
+      await proof.assertOwned();
+      await location.assertCurrent();
+      assertEffectCurrent();
+      return assertEffectCurrent;
+    };
+    const guardedFs = {
+      ...fs,
+      open: async (target, flags, ...args) => {
+        const writeFlags = fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR | fsSync.constants.O_CREAT
+          | fsSync.constants.O_APPEND | fsSync.constants.O_TRUNC;
+        const writable = typeof flags === 'number' ? (flags & writeFlags) !== 0 : !['r', 'rs', 'sr'].includes(flags);
+        if (writable) (await assertEffect())();
+        return fs.open(target, flags, ...args);
+      },
+      async rename(from, to) {
+        (await assertEffect())();
+        if (to === manifestPath) assertRecoverySnapshot(manifest);
+        await fs.rename(from, to);
+        if (to === notesPath) notesPublished = true;
+      },
+      async unlink(target) {
+        (await assertEffect())();
+        await fs.unlink(target);
+        if (target === journalFile) journalRetired = true;
+      },
+    };
+    for (const operation of ['writeFile', 'link', 'mkdir', 'rm', 'rmdir', 'copyFile', 'truncate']) {
+      guardedFs[operation] = async (...args) => {
+        (await assertEffect())();
+        return fs[operation](...args);
+      };
+    }
+    const recoveryAuthority = createMainProjectManifestAuthority({
+      anchorRoot,
+      writeFileAtomic: (targetPath, text) => {
+        assertEffectCurrent();
+        return durableSaveTransaction({ filePath: targetPath, content: text, revision: 0, fsAdapter: guardedFs });
+      },
+    });
+    const result = await recoverProjectTransaction({
+      scenePath: journal.scenePath,
+      manifestPath,
+      fsAdapter: guardedFs,
+      revalidate: assertEffect,
+      expectedSceneRecovery: {
+        transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
+      },
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
+      publishManifest: ({ manifestPath: targetPath, expectedText, nextText, reason }) => {
+        assertOwner();
+        if (targetPath !== manifestPath) throw recoveryFailure('E_PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH');
+        if (expectedText !== manifestContent) throw recoveryFailure('E_PROJECT_TRANSACTION_MANIFEST_CAS');
+        assertRecoverySnapshot(manifest);
+        return recoveryAuthority.commitManifestText({
+          projectId, lease, targetPath, expectedText, nextText, label: 'Library scene recovery: ' + reason,
+        });
+      },
+    }).catch(error => { throw notesRefusal || error; });
+    const recovered = await readProjectManifestRawAtPath(manifestPath);
+    if (!result.recovered || recovered.raw !== result.manifestContent || recovered.manifest.projectId !== projectId
+      || recovered.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
+      || (await readPendingProjectTransactionBinding({ manifestPath, includeDigest: true })).pending) {
+      throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    }
+    (await assertEffect())();
+    return { ...recovered, assertComplete };
+  }));
+}
+
+let projectLifecycleOpenIntent = 0;
+
 async function handleProjectLifecycleOpenCommand(payload = {}) {
   const normalized = normalizeProjectLifecyclePayload(payload);
   if (!normalized.projectId) {
     return makeProjectLifecycleError('E_PROJECT_ID_REQUIRED', 'PROJECT_ID_REQUIRED');
   }
+  const intent = ++projectLifecycleOpenIntent;
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
   const canProceed = await confirmDiscardChanges();
   if (!canProceed) return { ok: false, cancelled: true };
-  const binding = await findProjectBindingByProjectId(normalized.projectId);
+  const sourceContext = recoveryContext();
+  const generation = lastSignaledEditGeneration;
+  const sourceFile = currentFilePath;
+  const subject = currentLifecycleSubjectId();
+  const assertOpenIntent = () => {
+    if (intent !== projectLifecycleOpenIntent || mainWindow !== sourceContext[0] || !mainWindow || mainWindow.isDestroyed()
+      || mainWindow.webContents !== sourceContext[1] || sourceContext[1].isDestroyed()
+      || generation !== lastSignaledEditGeneration || isDirty || autoSaveInProgress || isWindowClosing || isQuitting
+      || projectArchiveOpenCapture || app.getPath('userData') !== sourceContext[5]) throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
+    userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
+  };
+  const assertSourceCurrent = () => {
+    assertOpenIntent();
+    if (sourceFile !== currentFilePath || subject !== currentLifecycleSubjectId()
+      || recoveryContext().some((value, index) => value !== sourceContext[index])) {
+      throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
+    }
+  };
+  let binding = await findProjectBindingByProjectId(normalized.projectId);
   if (!binding) return makeProjectLifecycleError('E_PROJECT_NOT_FOUND', 'PROJECT_NOT_FOUND');
+  let recovered;
+  try {
+    recovered = await recoverLibraryOpenTarget(binding, assertSourceCurrent);
+    if (recovered) {
+      assertSourceCurrent();
+      binding = { ...binding, manifest: recovered.manifest, manifestRaw: recovered.raw };
+    }
+  } catch (error) {
+    const code = error?.code || 'E_PROJECT_OPEN_RECOVERY_FAILED';
+    return makeProjectLifecycleError(code, error?.reason || code);
+  }
   const previousActiveProjectName = currentProjectName;
   const previousCurrentFilePath = currentFilePath;
   let openCommitted = false;
-  let ownsPendingOpen = () => true;
+  let ownsPendingOpen = recovered ? () => intent === projectLifecycleOpenIntent : () => true;
   const restoreActiveProjectOnFailedOpen = (result) => {
     if (!openCommitted && ownsPendingOpen()) {
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
@@ -23848,7 +24041,9 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   let manifestForBinding = binding.manifest;
   if (!readOnlyProject) {
     try {
+      if (recovered) assertSourceCurrent();
       await buildProjectTreeRootsWithIdentities(path.basename(binding.projectRoot));
+      if (recovered) assertSourceCurrent();
       const manifestRecord = await readProjectManifest(path.basename(binding.projectRoot));
       manifestForBinding = manifestRecord?.manifest || manifestForBinding;
     } catch (error) {
@@ -23865,7 +24060,10 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   };
   let stage10Bootstrap = null;
   try {
-    stage10Bootstrap = await bootstrapStage10ApplicationForProject(binding.projectRoot, manifestForBinding, 'reopen');
+    const assertRecoveredSource = () => { assertSourceCurrent(); recovered.assertComplete(); };
+    stage10Bootstrap = await bootstrapStage10ApplicationForProject(binding.projectRoot, manifestForBinding, 'reopen', recovered
+      ? { assertCurrent: assertRecoveredSource, publish: false } : undefined);
+    if (recovered) assertRecoveredSource();
   } catch (error) {
     return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError(
       'E_STAGE10_APPLICATION_BOOTSTRAP_FAILED_CLOSED',
@@ -23874,35 +24072,61 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
     ));
   }
   setActiveProjectNameFromRoot(binding.projectRoot);
-  const settings = await loadSettings();
-  const target = await resolveProjectContinueTarget(projectBindingForOpen, settings);
-  if (!target.filePath) return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError('E_PROJECT_EMPTY', 'PROJECT_EMPTY'));
-  let continuation = {};
-  if (target.source === 'last-active') {
-    const context = recoveryContext();
-    const pendingFilePath = currentFilePath;
-    const generation = lastSignaledEditGeneration;
-    ownsPendingOpen = () => currentFilePath === pendingFilePath
-      && recoveryContext().every((value, index) => value === context[index]);
-    continuation = {
-      continuitySettings: settings,
-      assertCurrent: () => {
-        if (!ownsPendingOpen() || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()
-          || generation !== lastSignaledEditGeneration || isDirty || autoSaveInProgress || isWindowClosing || isQuitting) {
-          throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
-        }
-        userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
-      },
-    };
-  }
+  const expectedProjectName = currentProjectName;
+  const ownsRecoveredOpen = (expectedFile = sourceFile) => intent === projectLifecycleOpenIntent
+    && mainWindow === sourceContext[0] && mainWindow?.webContents === sourceContext[1]
+    && commentAuthoringSessionId === sourceContext[2] && activeStage10ApplicationBootstrap === sourceContext[6]
+    && currentProjectName === expectedProjectName && currentFilePath === expectedFile;
+  const assertRecoveredOpen = expectedFile => {
+    assertOpenIntent();
+    if (!ownsRecoveredOpen(expectedFile) || getProjectRootPath() !== binding.projectRoot) {
+      throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
+    }
+    recovered.assertComplete();
+  };
+  if (recovered) ownsPendingOpen = ownsRecoveredOpen;
+
   let opened;
+  let target;
   try {
+    const settings = await loadSettings();
+    if (recovered) assertRecoveredOpen();
+    target = await resolveProjectContinueTarget(projectBindingForOpen, settings);
+    if (recovered) assertRecoveredOpen();
+    if (!target.filePath) {
+      return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError('E_PROJECT_EMPTY', 'PROJECT_EMPTY'));
+    }
+    let continuation = {};
+    if (recovered) {
+      continuation = { continuitySettings: settings, assertCurrent: assertRecoveredOpen };
+    } else if (target.source === 'last-active') {
+      const context = recoveryContext();
+      const pendingFilePath = currentFilePath;
+      const generation = lastSignaledEditGeneration;
+      ownsPendingOpen = () => currentFilePath === pendingFilePath
+        && recoveryContext().every((value, index) => value === context[index]);
+      continuation = {
+        continuitySettings: settings,
+        assertCurrent: () => {
+          if (!ownsPendingOpen() || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()
+            || generation !== lastSignaledEditGeneration || isDirty || autoSaveInProgress || isWindowClosing || isQuitting) {
+            throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
+          }
+          userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
+        },
+      };
+    }
     opened = await openProjectDocumentFile(target.filePath, {
       ...continuation,
       statusText: target.source === 'last-active' ? 'Проект открыт' : 'Проект открыт с первой сцены',
       projectId: binding.projectId,
       projectBinding: projectBindingForOpen,
       readOnlyProject,
+      ...(recovered ? { beforeEditorPublication: () => () => {
+        assertRecoveredOpen();
+        activeStage10ApplicationBootstrap = stage10Bootstrap.bootstrap;
+        activeStage10ApplicationCommandRoute = stage10Bootstrap.commandRoute;
+      } } : {}),
     });
   } catch (error) {
     return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError(

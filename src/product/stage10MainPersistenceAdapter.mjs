@@ -1752,6 +1752,74 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         return {ok:true,storageWritten:true,readbackVerified:true,integrityAnchorDigest:anchor.integrityAnchorDigest,recoveryRoot:cloneJson(recoveryRoot)};
       }));
     },
+    async prepareLibrarySceneRecoveryOwner(projectId, assertCurrent) {
+      if (typeof assertCurrent !== 'function') {
+        throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_REQUIRED');
+      }
+      const paths = pathsFor(projectId);
+      const legacyRoot = path.join(anchorRoot, paths.legacyProjectKey);
+      const copyIntent = path.join(paths.anchorRoot, 'import-copy-intent.v1.json');
+      const requireAbsent = (target, code, reason) => {
+        try { lstatSync(target); }
+        catch (error) { if (error.code === 'ENOENT') return; throw error; }
+        throw typedError(code, reason);
+      };
+      const checkClosedOwner = () => {
+        assertCurrent();
+        if (legacyRoot !== paths.anchorRoot) {
+          requireAbsent(legacyRoot, 'E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_CANONICAL_OWNER_REQUIRED');
+        }
+        for (const target of [paths.transaction, copyIntent]) {
+          requireAbsent(target, 'E_STAGE10_LIBRARY_RECOVERY_PENDING', 'LIBRARY_RECOVERY_STAGE10_PENDING');
+        }
+      };
+
+      checkClosedOwner();
+      const pinnedFiles = [];
+      const readMember = async (base, target, optional = false) => {
+        let raw;
+        try {
+          raw = await copyRaw(base, target, optional, cohort => {
+            pinnedFiles.push(() => copyAssertRawCohort(base, target, cohort));
+          });
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_CANONICAL_OWNER_REQUIRED');
+        }
+        if (raw === null) {
+          pinnedFiles.push(() => requireAbsent(target, 'E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_CHANGED'));
+          return null;
+        }
+        const text = raw.toString('utf8');
+        if (!Buffer.from(text).equals(raw)) {
+          throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_INVALID');
+        }
+        return JSON.parse(text);
+      };
+      const [session, authorityStore, integrityAnchor, previousIntegrityAnchor] = await Promise.all([
+        readMember(projectRoot, paths.session),
+        readMember(projectRoot, paths.authority),
+        readMember(anchorRoot, paths.anchor),
+        readMember(anchorRoot, paths.anchorRecovery, true),
+      ]);
+      if (integrityAnchor.projectId !== projectId) {
+        throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_CANONICAL_OWNER_REQUIRED');
+      }
+      const canonical = await inspectAnchorRootIdentity(paths.anchorRoot);
+      if (canonical.projectId !== projectId) {
+        throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_CANONICAL_OWNER_REQUIRED');
+      }
+      const bundle = { session, authorityStore, integrityAnchor, previousIntegrityAnchor };
+      validateBundleIntegrity(projectId, bundle, previousIntegrityAnchor);
+      validateStage10MissingAnchorRecoveryPair(session, authorityStore, projectId);
+
+      const assertOwner = () => {
+        checkClosedOwner();
+        for (const assertPinned of pinnedFiles) assertPinned();
+      };
+      assertOwner();
+      return assertOwner;
+    },
     async readStage10State(projectId) {
       await ensureProjectAnchorRootBinding(projectId);
       return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, async (lease) => {

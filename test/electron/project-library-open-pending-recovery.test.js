@@ -1,0 +1,453 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const Module = require('node:module');
+const sha = data => createHash('sha256').update(data).digest('hex');
+const hostPath = require.resolve('../support/atlas-reader-main.cjs');
+const { readSessionContinuityV1 } = require('../../src/core/session-continuity-v1.cjs');
+const { commitPathFor, journalPathFor, readVerifiedProjectTransaction } =
+  require('../../src/core/project-transaction-v1.cjs');
+const oldText = 'Cafe\u0301 🧭 anchor\nThe manuscript carries a canonical footnote.';
+const prefix = 'Начало 🦉 — ';
+const nextText = prefix + oldText;
+const oldOffset = 'Cafe\u0301 🧭'.length;
+const nextOffset = oldOffset + prefix.length;
+const originalBody = 'Неизменная авторская сноска 📘';
+const get = file => fs.readFileSync(file);
+const json = file => JSON.parse(get(file));
+const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+const send = (host, id, payload = {}) => host.invoke('ui:command-bridge', id, payload);
+const queryNotes = (host, projectId) => host.invoke('ui:workspace-query-bridge', 'query.projectNotes', { projectId });
+const ok = async (host, id, payload) => {
+  const reply = await send(host, id, payload);
+  assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+  return reply.value;
+};
+
+async function loadHost(root, initializeFirst = false) {
+  const stock = get(hostPath).toString('utf8');
+  const temp = "const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wse-main-'));";
+  const ready = 'h.url = url.href; return new Promise(() => {});';
+  const create = 'h.main = compiled.exports; h.main.createWindow();';
+  const adapt = (source, before, after) => {
+    assert.equal(source.split(before).length, 2);
+    return source.replace(before, after);
+  };
+  let source = adapt(stock, temp, 'const root = process.argv[3];');
+  source = adapt(source,
+    "const documents = path.join(root, 'Documents'), userData = path.join(root, 'userData');",
+    "const documents = path.join(root, 'Documents'), userData = process.argv[4] || path.join(root, 'userData');");
+  source = adapt(source, 'fs.mkdirSync(userData);', 'fs.mkdirSync(userData, { recursive: true });');
+  if (initializeFirst) {
+    source = adapt(source, create, 'h.main = compiled.exports; h.startCold = async () => { ' +
+      'const previousLoad = Module._load; ' +
+      'Module._load = function(id, ...args) { return id === "electron" ? electron : previousLoad.call(this, id, ...args); }; ' +
+      'try { await h.main.initializeApp(); h.main.createWindow(); } finally { Module._load = previousLoad; } ' +
+      '};');
+  }
+  source = adapt(source, ready, 'h.url = url.href; return Promise.resolve();');
+  assert.equal(root, process.argv[3]);
+  const compiled = new Module(hostPath, module);
+  compiled.filename = hostPath;
+  compiled.paths = Module._nodeModulePaths(path.dirname(hostPath));
+  compiled._compile(source, hostPath);
+  const host = await compiled.exports({ after() {}, diagnostic() {} });
+  if (initializeFirst) await host.startCold();
+  return host;
+}
+
+async function dirty(host, content) {
+  const generation = host.editor.generation + 1;
+  host.editor = { ...host.editor, content, plainText: content, generation };
+  const reply = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  return generation;
+}
+
+function bookFiles(host,title,sceneId) {
+  const book=path.join(host.documents,'craftsman',title);
+  const manifestPath=path.join(book,'project.craftsman.json');
+  const scenePath=path.join(book,json(manifestPath).treeIdentity.nodes[sceneId].bindingKey.slice(5));
+  return {manifestPath,scenePath,notesPath:path.join(book,'notes.craftsman.json'),
+    markerPath:commitPathFor(scenePath),journalPath:journalPathFor(manifestPath)};
+}
+const healthyText='Другая сохранённая здоровая книга 🌳';
+const newerDraft='Новый черновик в открытой книге B';
+const alternateText = 'Другая сцена той же книги 🌿';
+const healthyName='Healthy alternate book';
+const conflictName='Recoverable interrupted Save book';
+const materialNames=['manifestPath','scenePath','notesPath','markerPath','journalPath'];
+function material(files) {
+  return Object.fromEntries(materialNames.map(key=>[key,fs.existsSync(files[key])?sha(get(files[key])):null]));
+}
+
+function divergentNotes(conflict) {
+  const changed = json(conflict.files.notesPath);
+  const footnote = changed.notes.find(note => note.id === conflict.noteId);
+  const body = 'A third valid Notes version';
+  footnote.body = body;
+  footnote.manuscript.body.content[0].content[0].text = body;
+  const { validateManuscriptDocument } = require('../../src/core/word-manuscript-notes-v1.cjs');
+  assert.equal(validateManuscriptDocument(changed, conflict.projectId).notes[0].body, body);
+  const bytes = Buffer.from(JSON.stringify(changed, null, 2) + '\n');
+  const pending = json(conflict.files.journalPath);
+  assert.notEqual(sha(bytes), sha(pending.noteState.beforeText));
+  assert.notEqual(sha(bytes), sha(pending.noteState.afterText));
+  return bytes;
+}
+
+async function setup(root, control) {
+  const host=await loadHost(root);
+  const conflict=await ok(host,'cmd.project.lifecycle.create',{projectName:conflictName});
+  await dirty(host,oldText);
+  await ok(host,'cmd.project.save',{});
+  let alternateId = null;
+  if (control === 'newer-document') {
+    const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { projectId:conflict.projectId, tab:'roman' });
+    assert.equal(tree.ok, true);
+    const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
+    const alternate = await ok(host, 'cmd.project.tree.createNode', {
+      projectId:conflict.projectId, parentNodeId:chapter.nodeId, kind:'scene', name:'Якорь второй сцены',
+    });
+    alternateId = alternate.nodeId;
+    assert.notEqual(alternateId, conflict.documentId);
+    await ok(host, 'cmd.project.document.open', { projectId:conflict.projectId, nodeId:alternateId });
+    await dirty(host, alternateText);
+    await ok(host, 'cmd.project.save', {});
+    await ok(host, 'cmd.project.document.open', { projectId:conflict.projectId, nodeId:conflict.documentId });
+  }
+  const source=await queryNotes(host,conflict.projectId);
+  assert.equal(source.manuscriptAuthoring.available,true,JSON.stringify(source));
+  const authored=await ok(host,'cmd.project.notes.create',{
+    projectId:conflict.projectId,subjectId:source.manuscriptAuthoring.subjectId,
+    expectedSceneSha256:source.manuscriptAuthoring.expectedSceneSha256,expectedDocumentHash:source.documentHash,
+    manuscript:{kind:'footnote',offsetUtf16:oldOffset,bodyJson:JSON.stringify({
+      type:'doc',content:[{type:'paragraph',content:[{type:'text',text:originalBody}]}],
+    })},
+  });
+  assert.equal(authored.receipt.noteId,authored.note.id);
+  let targetName = conflictName;
+  if (control === 'relocated') {
+    targetName = 'Relocated pending recovery book';
+    const renamed = await ok(host, 'cmd.project.lifecycle.rename', { projectId: conflict.projectId, projectName: targetName });
+    assert.equal(renamed.renamed, true);
+  }
+  const healthy=await ok(host,'cmd.project.lifecycle.create',{projectName:healthyName});
+  await dirty(host,healthyText);
+  await ok(host,'cmd.project.save',{});
+  assert.equal(host.editor.projectId,healthy.projectId);
+  const snapshot={healthy:{projectId:healthy.projectId,documentId:healthy.documentId,
+    files:bookFiles(host,healthyName,healthy.documentId)},
+    conflict:{projectId:conflict.projectId,documentId:conflict.documentId,
+      noteId:authored.note.id,alternateId,files:bookFiles(host,targetName,conflict.documentId)}};
+  assert.equal(get(snapshot.healthy.files.scenePath).toString('utf8'),healthyText);
+  write(path.join(root,'SETUP.json'),snapshot);
+}
+
+async function writer(root, control){
+  const baseline=json(path.join(root,'SETUP.json'));
+  const host=await loadHost(root,true);
+  const {healthy,conflict}=baseline;
+  await ok(host,'cmd.project.document.open',{projectId:healthy.projectId,nodeId:healthy.documentId});
+  assert.equal(host.editor.content,healthyText);
+  // Ordinary named Open is initially demonstrated with the same healthy A.
+  const opened=await ok(host,'cmd.project.lifecycle.open',{projectId:conflict.projectId});
+  assert.equal(opened.documentId,conflict.documentId);
+  assert.equal(host.editor.content,oldText);
+  const {files}=conflict;
+  const before=material(files);
+  const sent=[];
+  const priorSend=host.window.webContents.send.bind(host.window.webContents);
+  host.window.webContents.send=(channel,payload)=>{
+    if(channel==='set-dirty'&&payload?.ack?.kind==='SAVED')sent.push(payload.ack.savedGeneration);
+    return priorSend(channel,payload);
+  };
+  await dirty(host,nextText);
+  const rename=fsp.rename;
+  const notesPublished = control === 'notes-published';
+  const cutPath = notesPublished ? files.markerPath : files.notesPath;
+  fsp.rename=async(from,to)=>{
+    if(to===cutPath && path.dirname(from)===path.dirname(cutPath)){
+      const raw=get(files.journalPath),journal=JSON.parse(raw);
+      assert.equal(journal.noteState.mode,'MANUSCRIPT_POINT_REBASE_V1');
+      assert.equal(sha(journal.noteState.beforeText),before.notesPath);
+      assert.equal(get(files.scenePath).toString('utf8'),nextText);
+      assert.equal(sha(get(files.notesPath)), sha(notesPublished ? journal.noteState.afterText : journal.noteState.beforeText));
+      assert.equal(sha(get(files.markerPath)),before.markerPath);
+      assert.deepEqual(sent,[]);
+      write(path.join(root,'CUT.json'),{writerPid:process.pid,before,atCut:material(files),savedAcks:sent,transactionId:journal.transactionId});
+      fs.writeFileSync(path.join(root,'CUT-JOURNAL.json'),raw);
+      process.exit(77);
+    }
+    return rename(from,to);
+  };
+  const refused=await send(host,'cmd.project.save',{});
+  throw Error('Did not hit the selected Notes recovery cut: '+JSON.stringify(refused));
+}
+
+async function observer(root, control) {
+  const {healthy,conflict}=json(path.join(root,'SETUP.json'));
+  const host=await loadHost(root,true);
+  await ok(host,'cmd.project.document.open',{projectId:healthy.projectId,nodeId:healthy.documentId});
+  assert.equal(host.editor.content,healthyText);
+  const library=await host.invoke('ui:workspace-query-bridge','query.projectLibrary',{});
+  assert.equal(library.ok,true,JSON.stringify(library));
+  assert.ok(library.entries.some(row=>row.projectId===healthy.projectId));
+  assert.ok(library.entries.some(row=>row.projectId===conflict.projectId));
+  const settingsPath = path.join(root, 'userData', 'settings.json');
+  const settingsBefore = sha(get(settingsPath));
+  const selected = () => {
+    const result = readSessionContinuityV1(json(settingsPath));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.record?.projectId || result.projectId;
+  };
+  assert.equal(selected(), healthy.projectId);
+  const before = material(conflict.files), healthyBefore = material(healthy.files);
+  const open = () => send(host, 'cmd.project.lifecycle.open', { projectId: conflict.projectId });
+  let reply, foreignMaterial, continuedScope;
+  if (control === 'foreign-manifest' || control === 'late-notes') {
+    const held = Promise.withResolvers(), release = Promise.withResolvers();
+    const openFile = fsp.open;
+    const prefix = conflict.files.manifestPath + '.p2-';
+    let entered = false;
+    fsp.open = async (file, ...args) => {
+      const handle = await openFile(file, ...args);
+      if (!entered && typeof file === 'string' && file.startsWith(prefix) && args[0] === 'wx') {
+        entered = true;
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          held.resolve();
+          await release.promise;
+        };
+      }
+      return handle;
+    };
+    const pending = open();
+    try {
+      await Promise.race([held.promise, pending.then(result => {
+        throw Error('Library Open never synced its recovery manifest temp: ' + JSON.stringify(result));
+      })]);
+      const key = control === 'foreign-manifest' ? 'manifestPath' : 'notesPath';
+      const target = conflict.files[key];
+      const external = target + '.external-fixture';
+      if (control === 'foreign-manifest') {
+        const next = json(target);
+        next.projectName = 'Newer external manifest for the same book';
+        write(external, next);
+      } else {
+        fs.writeFileSync(external, divergentNotes(conflict));
+      }
+      foreignMaterial = { key, hash:sha(get(external)) };
+      assert.notEqual(foreignMaterial.hash, before[key]);
+      fs.renameSync(external, target);
+    } finally {
+      release.resolve();
+      fsp.open = openFile;
+    }
+    reply = await pending;
+    assert.equal(fs.readdirSync(path.dirname(prefix)).some(name => name.startsWith(path.basename(prefix))), false);
+  } else if (control === 'newer-document') {
+    const held = Promise.withResolvers(), release = Promise.withResolvers();
+    const readFile = fsp.readFile;
+    let entered = false;
+    fsp.readFile = async (file, ...args) => {
+      const atPublication = !entered && file === conflict.files.scenePath
+        && new Error().stack.includes('openProjectDocumentFile');
+      const bytes = await readFile(file, ...args);
+      if (atPublication) {
+        entered = true;
+        assert.equal(fs.existsSync(conflict.files.journalPath), false);
+        held.resolve();
+        await release.promise;
+      }
+      return bytes;
+    };
+    const pending = open();
+    try {
+      await Promise.race([held.promise, pending.then(result => {
+        throw Error('Library Open never reached the recovered publication read: ' + JSON.stringify(result));
+      })]);
+      const switched = await ok(host, 'cmd.project.document.open', {
+        projectId:conflict.projectId, nodeId:conflict.alternateId,
+      });
+      assert.equal(switched.documentId, conflict.alternateId);
+      assert.equal(host.editor.content, alternateText);
+    } finally {
+      release.resolve();
+      fsp.readFile = readFile;
+    }
+    reply = await pending;
+    const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab:'roman' });
+    assert.equal(tree.ok, true, JSON.stringify(tree));
+    continuedScope = tree.projectId || tree.root?.projectId;
+    assert.equal(continuedScope, conflict.projectId, JSON.stringify(tree));
+  } else if (control === 'newer-draft' || control === 'newer-open') {
+    const held = Promise.withResolvers(), release = Promise.withResolvers();
+    const readFile = fsp.readFile;
+    let entered = false;
+    fsp.readFile = async (file, ...options) => {
+      const bytes = await readFile(file, ...options);
+      if (!entered && file === conflict.files.scenePath && options[0] === 'utf8') {
+        entered = true;
+        held.resolve();
+        await release.promise;
+      }
+      return bytes;
+    };
+    const pending = open();
+    try {
+      await Promise.race([held.promise, pending.then(result => {
+        throw Error('Library Open never entered the target recovery read: ' + JSON.stringify(result));
+      })]);
+      if (control === 'newer-draft') await dirty(host, newerDraft);
+      else await ok(host, 'cmd.project.lifecycle.open', { projectId: healthy.projectId });
+    } finally {
+      release.resolve();
+      fsp.readFile = readFile;
+    }
+    reply = await pending;
+  } else {
+    reply = await open();
+  }
+  const after = material(conflict.files), healthyAfter = material(healthy.files);
+  const outcome = {
+    observerPid:process.pid, reply, before, after, healthyBefore, healthyAfter, settingsBefore,
+    settingsAfter:sha(get(settingsPath)), selectedAfter:selected(), foreignMaterial, continuedScope,
+    editor:{ id:host.editor.documentId, projectId:host.editor.projectId, content:host.editor.content },
+  };
+  if (reply.ok === true && outcome.after.journalPath === null) {
+    const model = await queryNotes(host, conflict.projectId);
+    outcome.note = model.notes.find(note => note.id === conflict.noteId);
+    const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+    const authority = createMainProjectManifestAuthority({anchorRoot:path.join(root,'userData','stage10-integrity-anchors')});
+    outcome.marker = await readVerifiedProjectTransaction({
+      manifestPath:conflict.files.manifestPath, scenePath:conflict.files.scenePath,
+      verifyManifestContinuation:request => authority.verifyManifestContinuation({ ...request, projectId:conflict.projectId }),
+    });
+    const reopen = await ok(host, 'cmd.project.document.open', {
+      projectId:conflict.projectId, nodeId:conflict.documentId,
+    });
+    outcome.reopen = { documentId:reopen.documentId, content:host.editor.content, persisted:material(conflict.files) };
+  }
+  write(path.join(root,'LIBRARY-OPEN.json'),outcome);
+}
+
+if(process.argv[2]){
+  const [,,role,root]=process.argv;
+  const run=role==='setup'?setup(root,process.argv[5]):role==='writer'?writer(root,process.argv[5]):observer(root,process.argv[5]);
+  run.then(()=>process.exit(0),error=>{process.stderr.write(String(error?.stack||error?.message||JSON.stringify(error)));process.exit(1);});
+}else{
+  const test=require('node:test');
+  const scenarios = [
+    { label:'restores an interrupted Save before publishing the target book', control:'recoverable' },
+    { label:'restores the exact Notes bytes when an interrupted Save already published them', control:'notes-published' },
+    { label:'recovers a logical WAL only at a physically relocated book', control:'relocated' },
+    { label:'preserves the active book when the target Notes bytes diverged', control:'divergent-notes', code:'E_PROJECT_TRANSACTION_NOTE_CAS' },
+    { label:'leaves a newer draft in the active book intact', control:'newer-draft', code:'E_PROJECT_OPEN_CONTEXT_STALE' },
+    { label:'allows a newer Library Open to supersede the pending request', control:'newer-open', code:'E_PROJECT_OPEN_CONTEXT_STALE' },
+    { label:'does not replace a newer document in the recovered book', control:'newer-document', code:'E_PROJECT_OPEN_CONTEXT_STALE' },
+    { label:'preserves a newer manifest arriving during recovery staging', control:'foreign-manifest', code:'E_PROJECT_TRANSACTION_MANIFEST_PUBLISH' },
+    { label:'refuses recovery if Notes change during manifest staging', control:'late-notes', code:'E_PROJECT_TRANSACTION_NOTE_CAS' },
+    { label:'preserves the target when the local anchor is missing', control:'missing-anchor', code:'E_STAGE10_LIBRARY_RECOVERY_OWNER' },
+    { label:'preserves the target when a different project owns the anchor', control:'foreign-anchor', code:'E_STAGE10_LIBRARY_RECOVERY_OWNER' },
+    { label:'does not run scene recovery ahead of a Stage10 journal', control:'stage10-pending', code:'E_STAGE10_LIBRARY_RECOVERY_PENDING' },
+    { label:'does not run scene recovery ahead of a Copy intent', control:'copy-pending', code:'E_STAGE10_LIBRARY_RECOVERY_PENDING' },
+    { label:'does not recover a manifest from a future schema', control:'future-schema', code:'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' },
+  ];
+  for (const {label, control, code} of scenarios) {
+    test('Library Open ' + label, async t => {
+      const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'yalken-library-recovery-'));
+      t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+      const run = (role, profile) => {
+        const args = [__filename, role, root];
+        args.push(profile || '', control);
+        return spawnSync(process.execPath, args, { encoding:'utf8', timeout:15_000 });
+      };
+      const baseline = run('setup');
+      assert.equal(baseline.status, 0, baseline.stderr);
+      const {healthy,conflict} = json(path.join(root,'SETUP.json'));
+      // Both synthetic clients share the managed books. The second runtime
+      // inherits an exact copy of the previously created local profile.
+      const writerProfile = path.join(root, 'writer-profile');
+      fs.cpSync(path.join(root,'userData'),writerProfile,{recursive:true,dereference:false});
+      const writer = run('writer', writerProfile);
+      assert.equal(writer.status, 77, writer.stderr);
+      const cut = json(path.join(root,'CUT.json'));
+      assert.deepEqual(cut.savedAcks, []);
+      assert.deepEqual(material(conflict.files), cut.atCut);
+      const pending = json(conflict.files.journalPath);
+      assert.equal(sha(get(conflict.files.notesPath)), sha(control === 'notes-published' ? pending.noteState.afterText : pending.noteState.beforeText));
+      const logicalManifest = pending.manifestPath;
+      if (control === 'relocated') {
+        assert.notEqual(logicalManifest, conflict.files.manifestPath);
+        assert.equal(fs.existsSync(path.dirname(logicalManifest)), false);
+      }
+      if (control === 'divergent-notes') fs.writeFileSync(conflict.files.notesPath, divergentNotes(conflict));
+      const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+      const anchorDirectory = projectId => path.join(root, 'userData', 'stage10-integrity-anchors',
+        stage10ProjectPathIdentity(projectId).canonicalKey);
+      const directory = anchorDirectory(conflict.projectId);
+      const anchorPath = path.join(directory, 'integrity-anchor.v1.json');
+      const stage10Journal = path.join(directory, 'pending-transaction.v1.json');
+      const copyIntent = path.join(directory, 'import-copy-intent.v1.json');
+      if (control === 'missing-anchor') fs.unlinkSync(anchorPath);
+      if (control === 'foreign-anchor') {
+        fs.copyFileSync(path.join(anchorDirectory(healthy.projectId), 'integrity-anchor.v1.json'), anchorPath);
+      }
+      if (control === 'stage10-pending') write(stage10Journal, {fixture:'unfinished Stage10'});
+      if (control === 'copy-pending') write(copyIntent, {fixture:'unfinished Copy'});
+      if (control === 'future-schema') {
+        const manifest = json(conflict.files.manifestPath);
+        manifest.schemaVersion += 1;
+        write(conflict.files.manifestPath, manifest);
+      }
+      const pendingAuthority = () => Object.fromEntries([anchorPath, stage10Journal, copyIntent]
+        .map(file => [path.basename(file), fs.existsSync(file) ? sha(get(file)) : null]));
+      const targetBefore = material(conflict.files), ownershipBefore = pendingAuthority();
+      const observed = run('observer');
+      assert.equal(observed.status, 0, observed.stderr);
+      const outcome = json(path.join(root,'LIBRARY-OPEN.json'));
+      assert.notEqual(outcome.observerPid,cut.writerPid);
+      assert.deepEqual(outcome.before,targetBefore);
+      assert.deepEqual(outcome.healthyAfter,outcome.healthyBefore);
+      if (code) {
+        assert.equal(outcome.reply.ok, false, JSON.stringify(outcome.reply));
+        assert.equal(outcome.reply.value?.code, code, JSON.stringify(outcome.reply));
+        if (control === 'newer-document') {
+          assert.deepEqual(outcome.after, cut.before);
+          assert.equal(outcome.selectedAfter, conflict.projectId);
+          assert.equal(outcome.continuedScope, conflict.projectId);
+          assert.deepEqual(outcome.editor, {id:conflict.alternateId,projectId:conflict.projectId,content:alternateText});
+        } else {
+          const changed = outcome.foreignMaterial;
+          const expected = changed ? { ...targetBefore, [changed.key]:changed.hash } : targetBefore;
+          assert.deepEqual(outcome.after,expected);
+          if (control !== 'newer-open') assert.equal(outcome.settingsAfter,outcome.settingsBefore);
+          assert.equal(outcome.selectedAfter,healthy.projectId);
+          assert.deepEqual(pendingAuthority(), ownershipBefore);
+          assert.deepEqual(outcome.editor, {id:healthy.documentId,projectId:healthy.projectId,
+            content:control === 'newer-draft' ? newerDraft : healthyText});
+        }
+      } else {
+        assert.equal(outcome.reply.ok,true,JSON.stringify(outcome.reply));
+        assert.equal(outcome.reply.value.recoveryChecked,true);
+        assert.equal(outcome.selectedAfter,conflict.projectId);
+        assert.deepEqual(outcome.editor,{id:conflict.documentId,projectId:conflict.projectId,content:oldText});
+        assert.deepEqual(outcome.after,cut.before);
+        assert.equal(outcome.marker.sceneDigest,sha(oldText));
+        assert.equal(outcome.note.id,conflict.noteId);
+        assert.equal(outcome.note.body,originalBody);
+        assert.equal(outcome.note.manuscript.reference.offsetUtf16,oldOffset);
+        assert.equal(outcome.note.manuscript.reference.sourceTextSha256,sha(oldText));
+        assert.deepEqual(outcome.reopen,{documentId:conflict.documentId,content:oldText,persisted:cut.before});
+        if (control === 'relocated') assert.equal(fs.existsSync(path.dirname(logicalManifest)), false);
+      }
+    });
+  }
+}
