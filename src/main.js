@@ -182,7 +182,8 @@ function getExpectedIpcShellUrl() {
 const IPC_CALLER_IDENTITY_POLICY = {
   expectedFrameUrl: getExpectedIpcShellUrl,
   resolveLiveCaller: () => {
-    if (!mainWindow || (typeof mainWindow.isDestroyed === 'function' && mainWindow.isDestroyed())) return null;
+    if (!mainWindow || mainWindow === pendingColdBookWindow
+      || (typeof mainWindow.isDestroyed === 'function' && mainWindow.isDestroyed())) return null;
     const shell = mainWindow.webContents;
     if (!shell
       || !Number.isInteger(shell.id)
@@ -329,6 +330,7 @@ const { normalizeProjectId } = require('./product/projectIdDomain.cjs');
 const launchT0 = performance.now();
 const atlasAnalyticsScheduler = createAtlasAnalyticsScheduler({ maxRetainedResults: 32 });
 let mainWindow;
+let pendingColdBookWindow = null;
 let currentFilePath = null; // Путь к текущему открытому файлу
 let currentProjectName = '';
 let currentReviewSurfacePayload = {};
@@ -410,7 +412,7 @@ const singleInstanceLockAcquired = typeof app.requestSingleInstanceLock === 'fun
   : true;
 
 function focusExistingMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!mainWindow || mainWindow === pendingColdBookWindow || mainWindow.isDestroyed()) return false;
   if (typeof mainWindow.isMinimized === 'function' && mainWindow.isMinimized()) {
     mainWindow.restore();
   }
@@ -16337,6 +16339,7 @@ async function recoverMissingIntegrityAnchorAtStartup() {
   try {
     const result=await dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_RECOVER_MISSING_INTEGRITY_ANCHOR,{});
     if(result?.ok!==true)throw Object.assign(new Error(result?.error?.reason || 'E_STAGE10_RECOVERY_FAILED'),result?.error);
+    return result.skipped === true ? binding : null;
   } finally {pendingMissingIntegrityAnchorRecoveryBinding=null;}
 }
 
@@ -16437,7 +16440,7 @@ async function resolveStartupStage10ProjectBinding() {
   };
 }
 
-async function recoverSelectedProjectAtStartup() {
+async function recoverSelectedProjectAtStartup(existingOwner) {
   const settings = await loadSettings();
   const continuity = readSessionContinuityV1(settings);
   if (!continuity.ok && continuity.present) throw Object.assign(new Error('E_SESSION_CONTINUITY_INVALID'), { code: 'E_SESSION_CONTINUITY_INVALID' });
@@ -16469,8 +16472,243 @@ async function recoverSelectedProjectAtStartup() {
   if (!isPlainObjectValue(manifest) || !normalizeStableProjectId(manifest.projectId)) throw new Error('E_STARTUP_PROJECT_MANIFEST');
   if (Number(manifest.schemaVersion) > PROJECT_MANIFEST_SCHEMA_VERSION) throw Object.assign(new Error('PROJECT_READONLY_SCHEMA'), { code: 'PROJECT_READONLY_SCHEMA' });
   setActiveProjectNameFromRoot(path.dirname(manifestPath));
-  await recoverPendingWriterProjectTransaction();
+  const conflict = process.platform === 'darwin' && selectedId && existingOwner?.projectId === selectedId && existingOwner.manifestPath === manifestPath
+    ? await captureColdNotesConflict(selectedId, manifestPath, raw, settings) : null;
+  try {
+    await recoverPendingWriterProjectTransaction(conflict);
+  } catch (error) {
+    if (error !== conflict?.initialFailure) throw error;
+    conflict.assertCurrent();
+    return { coldNotesConflict: conflict };
+  }
   // Bootstrap resolves and reads the recovered manifest again; never reuse the before-image.
+}
+
+async function captureColdNotesConflict(projectId, manifestPath, manifestText, expectedSettings) {
+  // Classify the initial conflict before the stock recovery can make effects.
+  const journalPath = journalPathFor(manifestPath);
+  let journalText;
+  try {
+    const pending = await readPendingProjectTransactionBinding({ manifestPath, includeDigest: true, fsAdapter: {
+      ...fs,
+      async readFile(target, ...args) {
+        const source = await fs.readFile(target, ...args);
+        if (target === journalPath && args[0] === 'utf8') journalText = source;
+        return source;
+      },
+    } });
+    if (!pending.pending || pending.mode === 'tree' || pending.manifestPath !== manifestPath) return null;
+    const noteState = JSON.parse(journalText).noteState;
+    if (noteState?.mode !== 'MANUSCRIPT_POINT_REBASE_V1') return null;
+    const projectRoot = path.dirname(manifestPath);
+    if (!isPathInside(projectRoot, pending.scenePath) || !await inspectProjectLocationRoot(projectRoot)) return null;
+    const userData = app.getPath('userData');
+    const assertInactive = () => {
+      if (mainWindow || currentFilePath || isDirty || activeStage10ApplicationBootstrap
+        || getProjectRootPath() !== projectRoot || app.getPath('userData') !== userData || isQuitting) {
+        throw recoveryFailure('E_COLD_NOTES_SELECTION_STALE');
+      }
+    };
+    const [settings, manifest, journal, notes] = await Promise.all([
+      readRecoverySnapshot(getSettingsPath(), assertInactive),
+      readRecoverySnapshot(manifestPath, assertInactive),
+      readRecoverySnapshot(journalPath, assertInactive),
+      readRecoverySnapshot(path.join(projectRoot, 'notes.craftsman.json'), assertInactive),
+    ]);
+    const notesText = recoveryText(notes.raw);
+    if (notesText === noteState.beforeText || notesText === noteState.afterText
+      || recoveryText(manifest.raw) !== manifestText || computeHash(journal.raw) !== pending.journalDigest
+      || JSON.stringify(recoverySettings(settings)) !== JSON.stringify(expectedSettings)) return null;
+    const { createStage10MainPersistenceAdapter } = await loadStage10MainPersistenceAdapterModule();
+    const persistence = createStage10MainPersistenceAdapter({ projectRoot, anchorRoot: path.join(userData, 'stage10-integrity-anchors') });
+    const assertOwner = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertInactive);
+    const assertCurrent = () => {
+      assertOwner();
+      for (const source of [settings, manifest, journal, notes]) assertRecoverySnapshot(source);
+    };
+    assertCurrent();
+    return { projectId, userData, settings, scenePath: pending.scenePath, assertCurrent };
+  } catch (error) {
+    logDevError('captureColdNotesConflict', error);
+    return null;
+  }
+}
+
+function coldBookManifestRoster(documentsRoot) {
+  const root = fsSync.lstatSync(documentsRoot, { bigint: true });
+  if (!root.isDirectory() || root.isSymbolicLink()) throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+  const entries = fsSync.readdirSync(documentsRoot, { withFileTypes: true });
+  if (entries.length > 2048) throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+  const roster = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort().map(name => {
+    const directory = path.join(documentsRoot, name);
+    const stat = fsSync.lstatSync(directory, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+    let manifest = null;
+    try { manifest = fsSync.lstatSync(path.join(directory, PROJECT_MANIFEST_FILENAME), { bigint: true }); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return [name, String(stat.dev), String(stat.ino), manifest ? recoveryLeafIdentity(manifest) : null];
+  });
+  return JSON.stringify([String(root.dev), String(root.ino), roster]);
+}
+
+async function selectBookAfterColdNotesConflict(conflict) {
+  const assertChoice = () => {
+    conflict.assertCurrent();
+    userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
+  };
+  assertChoice();
+  const choice = await dialog.showMessageBox({ type: 'warning', title: 'Ялкен: конфликт сносок',
+    message: 'Сохранённые версии сносок расходятся. Можно открыть другую проверенную книгу.',
+    buttons: ['Закрыть', 'Выбрать другую книгу'], defaultId: 0, cancelId: 0, noLink: true });
+  assertChoice();
+  if (choice.response !== 1) return null;
+  const documentsRoot = fileManager.getDocumentsPath();
+  const picked = await dialog.showOpenDialog({ title: 'Выберите папку другой книги',
+    defaultPath: documentsRoot, properties: ['openDirectory', 'dontAddToRecent'] });
+  assertChoice();
+  if (picked.canceled) return null;
+  const projectRoot = picked.filePaths?.length === 1 ? picked.filePaths[0] : '';
+  if (typeof projectRoot !== 'string' || path.dirname(projectRoot) !== documentsRoot
+    || path.basename(projectRoot) !== sanitizeFilename(path.basename(projectRoot))
+    || ['archived', 'trash'].includes(path.basename(projectRoot).normalize('NFC').toLowerCase())
+    || !await inspectProjectLocationRoot(projectRoot)) throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+
+  const manifestPath = path.join(projectRoot, PROJECT_MANIFEST_FILENAME);
+  const manifestSource = await readRecoverySnapshot(manifestPath, assertChoice);
+  const manifest = JSON.parse(recoveryText(manifestSource.raw));
+  const projectId = normalizeStableProjectId(manifest?.projectId);
+  if (!projectId || projectId === conflict.projectId || manifest.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
+    throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+  }
+  const roster = coldBookManifestRoster(documentsRoot);
+  const assertBookRoster = () => {
+    if (coldBookManifestRoster(documentsRoot) !== roster) throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+  };
+  const indexSource = await readRecoverySnapshot(getProjectLibraryIndexPath(), assertChoice);
+  const indexed = await readProjectLibraryPrivateIndex(documentsRoot);
+  const candidates = await collectProjectLibraryManifestCandidates(documentsRoot, indexed, {}, new Date().toISOString());
+  assertBookRoster();
+  const matches = candidates.filter(record => record.projectId === projectId);
+  if (matches.length !== 1 || matches[0].projectRoot !== projectRoot || matches[0].status !== 'available') {
+    throw recoveryFailure('E_COLD_NOTES_PROJECT_TARGET');
+  }
+  const blocked = await Promise.all([journalPathFor(manifestPath), getProjectLifecycleJournalPath(), getAutosavePath()]
+    .map(target => readRecoverySnapshot(target, assertChoice)));
+  if (blocked.some((source, i) => i === 2 ? source.raw?.length : source.raw !== null)) {
+    throw recoveryFailure('E_COLD_NOTES_TARGET_RECOVERY_PENDING');
+  }
+  const location = await getProjectLocation({ manifestPath, projectId });
+  const locationSource = await readRecoverySnapshot(locationPathFor(manifestPath), assertChoice);
+  await location.assertCurrent();
+  const binding = { manifest, manifestPath, projectRoot, projectId };
+  const { filePath } = await resolveProjectContinueTarget(binding, {});
+  if (!filePath || !isPathInside(projectRoot, filePath)) throw recoveryFailure('E_COLD_NOTES_SCENE_UNAVAILABLE');
+  const scene = await readRecoverySnapshot(filePath, assertChoice);
+  const reservation = await bindProjectScenePathReservation(filePath);
+  const identity = await loadProjectTreeIdentityModule();
+  const registry = identity.normalizeProjectTreeIdentity(manifest.treeIdentity);
+  if (!registry.ok) throw recoveryFailure('E_COLD_NOTES_SCENE_UNAVAILABLE');
+  const bindingKey = toProjectTreeBindingKey(projectRoot, filePath);
+  const currentNode = Object.entries(registry.value.nodes).find(([, node]) => node.present !== false && node.bindingKey === bindingKey
+    && ['scene', 'chapter-file'].includes(node.kind));
+  if (!currentNode) throw recoveryFailure('E_COLD_NOTES_SCENE_UNAVAILABLE');
+  const content = recoveryText(scene.raw, await loadDocumentContentEnvelopeModule());
+  const verifiedSources = new Map();
+  const proofFs = { ...fs, async readFile(target, options) {
+    const existing = verifiedSources.get(target);
+    if (existing) assertRecoverySnapshot(existing);
+    const source = existing || await readRecoverySnapshot(target, assertChoice);
+    verifiedSources.set(target, source);
+    if (source.raw === null) throw Object.assign(new Error('Project receipt source is absent'), { code: 'ENOENT' });
+    const encoding = typeof options === 'string' ? options : options?.encoding;
+    return encoding ? source.raw.toString(encoding) : Buffer.from(source.raw);
+  } };
+  await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter: proofFs });
+  const marker = await readRecoverySnapshot(commitPathFor(filePath), assertChoice);
+  verifiedSources.set(marker.filePath, marker);
+  if (marker.raw !== null) {
+    const authority = await getMainProjectManifestAuthority();
+    await readVerifiedProjectTransaction({ manifestPath, scenePath: filePath, fsAdapter: proofFs,
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
+    });
+  }
+  const [documentId] = currentNode;
+  const editorPayload = { ...getDocumentContextFromPath(filePath, projectRoot), projectId, documentId, content, bookProfile: manifest.bookProfile };
+  const { createStage10MainPersistenceAdapter } = await loadStage10MainPersistenceAdapterModule();
+  const persistence = createStage10MainPersistenceAdapter({ projectRoot, anchorRoot: path.join(conflict.userData, 'stage10-integrity-anchors') });
+  const assertTarget = () => {
+    assertBookRoster();
+    for (const source of [manifestSource, locationSource, scene, ...blocked, ...verifiedSources.values()]) assertRecoverySnapshot(source);
+    reservation.assertAvailable();
+  };
+  const { assertCurrent: assertOwner, bundle } = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertTarget, { includeBundle: true });
+  const assertBeforePublish = () => {
+    assertChoice();
+    assertOwner();
+    assertRecoverySnapshot(indexSource);
+  };
+  const { createStage10ApplicationBootstrap } = await loadStage10ApplicationBootstrapModule();
+  const { createStage10ApplicationCommandRoute } = await loadStage10ApplicationCommandRouteModule();
+  let bundleConsumed = false;
+  const bootstrap = createStage10ApplicationBootstrap({ persistencePort: {
+    ...persistence,
+    readStage10State(id) {
+      if (bundleConsumed || id !== projectId) throw recoveryFailure('E_COLD_NOTES_SELECTION_STALE');
+      assertBeforePublish();
+      bundleConsumed = true;
+      return bundle;
+    },
+  } });
+  await bootstrap.reopenProjectRuntime({ projectId });
+  const commandRoute = createStage10ApplicationCommandRoute({
+    getBootstrap: () => activeStage10ApplicationBootstrap,
+    canonicalProjectTruthPort: { prepare: prepareCanonicalProjectTruthCommand },
+  });
+  const settings = recoverySettings(conflict.settings);
+  const relativePath = normalizeSessionDocumentRelativePath(path.relative(projectRoot, filePath));
+  if (!relativePath) throw recoveryFailure('E_COLD_NOTES_SCENE_UNAVAILABLE');
+  const selectionRange = { start: 0, end: 0 };
+  settings[SESSION_CONTINUITY_SETTINGS_KEY] = commitSessionContinuityV1(settings[SESSION_CONTINUITY_SETTINGS_KEY], {
+    projectId, documentRelativePath: relativePath, selectionRange,
+  });
+  delete settings[SESSION_SELECTION_WITNESS_SETTINGS_KEY];
+  Object.assign(settings, { projectId, projectManifestPath: manifestPath, lastProjectId: projectId,
+    lastProjectRelativePath: relativePath, lastProjectSelectionRange: selectionRange });
+  delete settings.lastExternalFilePath;
+  delete settings.lastFilePath;
+  const nextSettings = JSON.stringify(settings);
+  assertBeforePublish();
+  let renamed = false;
+  try {
+    const result = await writeNotesOrSettingsThroughAtomicGateway({
+      filePath: conflict.settings.filePath, content: nextSettings, targetRole: ATOMIC_SINGLE_FILE_TARGET_ROLES.SETTINGS_PRIMARY,
+      projectId: null, operationLabel: 'select another book during startup recovery',
+      beforeWrite: assertBeforePublish, beforeNotesPublish: () => assertBeforePublish, onAtomicRename: () => { renamed = true; },
+    });
+    if (!result?.success) throw recoveryFailure(result?.code || 'E_SESSION_CONTINUITY_COMMIT_FAILED');
+    const publishedSettings = await readRecoverySnapshot(conflict.settings.filePath, assertOwner);
+    if (recoveryText(publishedSettings.raw) !== nextSettings) throw recoveryFailure('E_COLD_NOTES_SELECTION_STALE');
+    const assertReady = () => {
+      assertOwner();
+      userBookmarkCapability(PROJECT_LIFECYCLE_OPEN_COMMAND_ID);
+      assertRecoverySnapshot(publishedSettings);
+      if (app.getPath('userData') !== conflict.userData) throw recoveryFailure('E_COLD_NOTES_SELECTION_STALE');
+    };
+    assertReady();
+    setActiveProjectNameFromRoot(projectRoot);
+    currentFilePath = filePath;
+    activeStage10ApplicationBootstrap = bootstrap;
+    activeStage10ApplicationCommandRoute = commandRoute;
+    return { editorPayload, binding, assertReady() {
+      assertReady();
+      if (getProjectRootPath() !== projectRoot || currentFilePath !== filePath || activeStage10ApplicationBootstrap !== bootstrap) {
+        throw recoveryFailure('E_COLD_NOTES_SELECTION_STALE');
+      }
+    } };
+  } catch (error) {
+    if (renamed) error.coldSelectionPublished = true;
+    throw error;
+  }
 }
 
 async function bootstrapStage10ApplicationAtStartup() {
@@ -17865,6 +18103,7 @@ async function writeNotesOrSettingsThroughAtomicGateway({
   operationLabel,
   beforeWrite,
   beforeNotesPublish,
+  onAtomicRename,
   inDiskOperation = false,
 }) {
   const request = {
@@ -17904,7 +18143,8 @@ async function writeNotesOrSettingsThroughAtomicGateway({
                 refusal = error;
                 throw error;
               }
-              return fs.rename(from, to);
+              await fs.rename(from, to);
+              if (onAtomicRename) onAtomicRename();
             } };
             try {
               result = await durableSaveTransaction({ filePath, content, fsAdapter });
@@ -27288,7 +27528,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
   }
 }
 
-async function recoverWriterProjectTransactionForFile(filePath) {
+async function recoverWriterProjectTransactionForFile(filePath, coldConflict = null) {
   if (typeof filePath !== 'string' || !filePath.trim()) return { recovered: false, outcome: 'NOT_A_FILE' };
   const projectRoot = getProjectRootPath();
   if (!isPathInside(projectRoot, filePath)) return { recovered: false, outcome: 'NOT_PROJECT_BOUND' };
@@ -27303,6 +27543,7 @@ async function recoverWriterProjectTransactionForFile(filePath) {
   guard();
   const boundProjectId = normalizeStableProjectId(boundManifest.projectId);
   if (!boundProjectId) throw Object.assign(new Error('PROJECT_TRANSACTION_PROJECT_ID_REQUIRED'), { code: 'E_PROJECT_TRANSACTION_PROJECT_ID_REQUIRED' });
+  let recoveryWriteStarted = false;
   return authority.withProjectLease(boundProjectId, lease => lease.publish(proof => recoverProjectTransaction({
     fsAdapter: new Proxy(fs, { get(target, key) {
       if (typeof target[key] !== 'function') return target[key];
@@ -27311,6 +27552,8 @@ async function recoverWriterProjectTransactionForFile(filePath) {
           guard();
           await proof.assertOwned();
           guard();
+          if (coldConflict && (key !== 'open' || !['r', 'rs', 'sr', fsSync.constants.O_RDONLY,
+            fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW].includes(args[1]))) recoveryWriteStarted = true;
         }
         return target[key](...args);
       };
@@ -27345,6 +27588,7 @@ async function recoverWriterProjectTransactionForFile(filePath) {
         error.code = 'E_PROJECT_TRANSACTION_PROJECT_ID_REQUIRED';
         throw error;
       }
+      recoveryWriteStarted = true;
       await authority.commitManifestText({
         projectId,
         lease,
@@ -27354,10 +27598,15 @@ async function recoverWriterProjectTransactionForFile(filePath) {
         label: `project transaction ${reason}`,
       });
     },
-  })));
+  }))).catch(error => {
+    if (coldConflict && !recoveryWriteStarted && error.code === 'E_PROJECT_TRANSACTION_NOTE_CAS') {
+      coldConflict.initialFailure = error;
+    }
+    throw error;
+  });
 }
 
-async function recoverPendingWriterProjectTransaction() {
+async function recoverPendingWriterProjectTransaction(coldConflict = null) {
   const manifestPath = getProjectManifestPath(currentProjectName || DEFAULT_PROJECT_NAME);
   const binding = await readPendingProjectTransactionBinding({ manifestPath });
   if (!binding.pending) return { recovered: false, outcome: 'NO_JOURNAL' };
@@ -27387,7 +27636,8 @@ async function recoverPendingWriterProjectTransaction() {
     error.code = 'E_PROJECT_TRANSACTION_SCENE_PATH_FORBIDDEN';
     throw error;
   }
-  return recoverWriterProjectTransactionForFile(scenePathGuard.payload.path);
+  return recoverWriterProjectTransactionForFile(scenePathGuard.payload.path,
+    coldConflict?.scenePath === scenePathGuard.payload.path ? coldConflict : null);
 }
 
 function isFileUrl(url) {
@@ -36967,8 +37217,7 @@ async function buildReferenceTree(projectName = DEFAULT_PROJECT_NAME) {
   });
 }
 
-function getDocumentContextFromPath(filePath) {
-  const projectRoot = getProjectRootPath();
+function getDocumentContextFromPath(filePath, projectRoot = getProjectRootPath()) {
   const relative = path.relative(projectRoot, filePath);
   const baseTitle = getDisplayNameForEntry(path.basename(filePath));
   const lowerBaseName = path.basename(filePath).toLowerCase();
@@ -40305,7 +40554,7 @@ function getWriterLocalRuntimeProfile() {
   });
 }
 
-function createWindow() {
+function createWindow(startupBook = null) {
   // Восстановление размеров и позиции окна
   const { screen } = require('electron');
   const primaryDisplay = screen.getPrimaryDisplay();
@@ -40322,6 +40571,7 @@ function createWindow() {
     y: windowState.y,
     backgroundColor: '#dbd4ca',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    ...(startupBook ? { show: false } : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.bundle.cjs'),
       nodeIntegration: false,
@@ -40329,6 +40579,8 @@ function createWindow() {
       sandbox: true
     }
   });
+
+  if (startupBook) pendingColdBookWindow = mainWindow;
 
   // A fresh Renderer owns a zero coordinate and a new authoring session.
   // Dirty/recovery risk remains subject to the guarded startup path.
@@ -40354,6 +40606,18 @@ function createWindow() {
     logPerfStage('did-finish-load');
     await loadSavedFontSize(startupWindow);
     if (!isCurrentStartup()) return;
+    if (startupBook) {
+      startupBook.assertReady();
+      pendingColdBookWindow = null;
+      sendEditorText(startupBook.editorPayload);
+      setDirtyState(false);
+      lastAutosaveHash = computeHash(startupBook.editorPayload.content);
+      backupHashes.set(currentFilePath, lastAutosaveHash);
+      updateStatus('Проект открыт');
+      startupWindow.show();
+      await touchProjectLibraryIndexForBinding(startupBook.binding);
+      return;
+    }
     let startupGuard = null;
     const restored = await restoreAutosaveIfExists(startupWindow, isCurrentStartup, guard => { startupGuard = guard; });
     if (!isCurrentStartup()) return;
@@ -40368,6 +40632,11 @@ function createWindow() {
     }
   }).catch((error) => {
     logDevError('editor startup bootstrap', error);
+    if (startupBook && isCurrentStartup()) {
+      dialog.showErrorBox('Ялкен: книга не открылась', 'Выбор книги записан. Перезапустите приложение для проверки.');
+      isQuitting = true;
+      app.quit();
+    }
   });
 
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -40439,19 +40708,20 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    if (pendingColdBookWindow === startupWindow) pendingColdBookWindow = null;
     clearPendingTextRequests('Window closed');
     mainWindow = null;
     isWindowClosing = false;
   });
 
   mainWindow.on('resize', () => {
-    if (mainWindow) {
+    if (mainWindow && mainWindow !== pendingColdBookWindow) {
       persistWindowState(mainWindow.getBounds()).catch(() => {});
     }
   });
 
   mainWindow.on('move', () => {
-    if (mainWindow) {
+    if (mainWindow && mainWindow !== pendingColdBookWindow) {
       persistWindowState(mainWindow.getBounds()).catch(() => {});
     }
   });
@@ -44556,11 +44826,12 @@ function createMenu() {
 
 // Подготовка локальных директорий (Documents/craftsman + autosave) при запуске
 async function initializeApp() {
-  await recoverMissingIntegrityAnchorAtStartup();
+  const existingOwner = await recoverMissingIntegrityAnchorAtStartup();
   await fileManager.migrateDocumentsFolder();
   await fileManager.ensureDocumentsFolder();
   await ensureAutosaveDirectory();
-  const startupApplicability = await recoverSelectedProjectAtStartup();
+  const startupApplicability = await recoverSelectedProjectAtStartup(existingOwner);
+  if (startupApplicability?.coldNotesConflict) return startupApplicability;
   if (startupApplicability?.ok === true && startupApplicability.skipped === true
     && startupApplicability.reason === 'NO_SELECTED_PROJECT') return;
   await ensureProjectStructure(currentProjectName || DEFAULT_PROJECT_NAME);
@@ -44625,8 +44896,10 @@ app.whenReady().then(async () => {
   const menuLocalePromise = loadMenuLocaleFromSettings();
   const menuCustomizationPromise = loadMenuCustomizationFromSettings();
   let appInitializationError = null;
+  let startupSelection;
   appInitializationPromise = initializeApp()
-    .then(() => {
+    .then(result => {
+      startupSelection = result;
       logPerfStage('init-complete');
     })
     .catch((error) => {
@@ -44647,8 +44920,22 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
+  let startupBook = null;
+  if (startupSelection?.coldNotesConflict) {
+    try { startupBook = await selectBookAfterColdNotesConflict(startupSelection.coldNotesConflict); }
+    catch (error) {
+      dialog.showErrorBox('Ялкен: книга не открылась', error.coldSelectionPublished
+        ? 'Выбор книги мог быть записан. Перезапустите приложение для проверки.'
+        : `Выбор книги не записан. ${error.code || 'E_COLD_NOTES_SELECTION_FAILED'}`);
+    }
+    if (!startupBook) { app.quit(); return; }
+  }
   logPerfStage('window-state-loaded');
-  createWindow();
+  createWindow(startupBook);
+  if (startupBook) {
+    await editorStartupReadyPromise;
+    if (isQuitting) return;
+  }
   try {
     verifyMenuArtifactLockAtRuntime();
   } catch (error) {

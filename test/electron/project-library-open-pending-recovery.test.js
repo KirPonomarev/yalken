@@ -10,7 +10,7 @@ const Module = require('node:module');
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hostPath = require.resolve('../support/atlas-reader-main.cjs');
 const { readSessionContinuityV1 } = require('../../src/core/session-continuity-v1.cjs');
-const { commitPathFor, journalPathFor, readVerifiedProjectTransaction } =
+const { commitPathFor, journalPathFor, readVerifiedProjectTransaction, treeCommitPathFor } =
   require('../../src/core/project-transaction-v1.cjs');
 const oldText = 'Cafe\u0301 🧭 anchor\nThe manuscript carries a canonical footnote.';
 const prefix = 'Начало 🦉 — ';
@@ -29,7 +29,7 @@ const ok = async (host, id, payload) => {
   return reply.value;
 };
 
-async function loadHost(root, initializeFirst = false) {
+async function loadHost(root, initializeFirst = false, nativeStartup = false) {
   const stock = get(hostPath).toString('utf8');
   const temp = "const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wse-main-'));";
   const ready = 'h.url = url.href; return new Promise(() => {});';
@@ -49,6 +49,13 @@ async function loadHost(root, initializeFirst = false) {
       'Module._load = function(id, ...args) { return id === "electron" ? electron : previousLoad.call(this, id, ...args); }; ' +
       'try { await h.main.initializeApp(); h.main.createWindow(); } finally { Module._load = previousLoad; } ' +
       '};');
+  }
+  if (nativeStartup) {
+    source = adapt(source, 'function Window() {', 'h.ready = Promise.withResolvers(); h.terminal = Promise.withResolvers(); h.events = []; function Window() { h.events.push({ kind: "window" }); this.show = () => {};');
+    source = adapt(source, 'whenReady: () => new Promise(() => {})', 'whenReady: () => h.ready.promise');
+    source = adapt(source, 'quit() {}, exit() {}', 'quit() { h.events.push({ kind: "quit" }); h.terminal.resolve(); }, exit(code) { h.events.push({ kind: "exit", code }); h.terminal.resolve(); }');
+    source = adapt(source, create, 'h.main = compiled.exports; h.electron = electron;');
+    source = adapt(source, "if (channel === 'editor:set-text') h.editor = { ...payload, generation: h.editor.generation };", "if (channel === 'editor:set-text') { h.editor = { ...payload, generation: h.editor.generation }; h.events?.push({ kind: 'editor', projectId: payload.projectId }); } ");
   }
   source = adapt(source, ready, 'h.url = url.href; return Promise.resolve();');
   assert.equal(root, process.argv[3]);
@@ -107,7 +114,7 @@ async function setup(root, control) {
   await dirty(host,oldText);
   await ok(host,'cmd.project.save',{});
   let alternateId = null;
-  if (control === 'newer-document') {
+  if (control === 'newer-document' || control === 'cold-tree-proof') {
     const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { projectId:conflict.projectId, tab:'roman' });
     assert.equal(tree.ok, true);
     const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
@@ -119,6 +126,13 @@ async function setup(root, control) {
     await ok(host, 'cmd.project.document.open', { projectId:conflict.projectId, nodeId:alternateId });
     await dirty(host, alternateText);
     await ok(host, 'cmd.project.save', {});
+    if (control === 'cold-tree-proof') {
+      const before = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { projectId: conflict.projectId, tab: 'roman' });
+      const renamed = await ok(host, 'cmd.project.tree.renameNode', {
+        projectId: conflict.projectId, nodeId: alternateId, name: 'Якорь после переименования', expectedTreeRevision: before.treeRevision,
+      });
+      assert.equal(renamed.nodeId, alternateId);
+    }
     await ok(host, 'cmd.project.document.open', { projectId:conflict.projectId, nodeId:conflict.documentId });
   }
   const source=await queryNotes(host,conflict.projectId);
@@ -140,6 +154,13 @@ async function setup(root, control) {
   const healthy=await ok(host,'cmd.project.lifecycle.create',{projectName:healthyName});
   await dirty(host,healthyText);
   await ok(host,'cmd.project.save',{});
+  if (control === 'cold-tree-proof') {
+    const before = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { projectId: healthy.projectId, tab: 'roman' });
+    const renamed = await ok(host, 'cmd.project.tree.renameNode', {
+      projectId: healthy.projectId, nodeId: healthy.documentId, name: 'Здоровая переименованная сцена', expectedTreeRevision: before.treeRevision,
+    });
+    assert.equal(renamed.nodeId, healthy.documentId);
+  }
   assert.equal(host.editor.projectId,healthy.projectId);
   const snapshot={healthy:{projectId:healthy.projectId,documentId:healthy.documentId,
     files:bookFiles(host,healthyName,healthy.documentId)},
@@ -338,9 +359,120 @@ async function observer(root, control) {
   write(path.join(root,'LIBRARY-OPEN.json'),outcome);
 }
 
+async function coldAlternative(root, control) {
+  const { healthy, conflict } = json(path.join(root, 'SETUP.json'));
+  const host = await loadHost(root, false, true);
+  const { electron } = host;
+  const userData = process.argv[4] || path.join(root, 'userData');
+  const settingsPath = path.join(userData, 'settings.json');
+  const indexPath = path.join(userData, 'project-library-index.v1.json');
+  const settingsBefore = sha(get(settingsPath));
+  const indexBefore = sha(get(indexPath));
+  const rawA = material(conflict.files);
+  const rawB = material(healthy.files);
+  const exactOptionalBytes = file => fs.existsSync(file) ? sha(get(file)) : null;
+  const treeReceipts = () => [conflict, healthy].map(book => exactOptionalBytes(treeCommitPathFor(book.files.manifestPath)));
+  const treeBefore = treeReceipts();
+  const selected = () => {
+    const current = readSessionContinuityV1(json(settingsPath));
+    assert.equal(current.ok, true);
+    return current.record?.projectId || current.projectId;
+  };
+  assert.equal(selected(), control === 'reopen' ? healthy.projectId : conflict.projectId);
+  electron.dialog.showErrorBox = (title, message) => host.events.push({ kind: 'errorBox', title, message });
+  electron.dialog.showMessageBox = async options => {
+    host.events.push({ kind: 'choice', buttons: options.buttons });
+    assert.equal(host.window, undefined);
+    assert.equal(sha(get(settingsPath)), settingsBefore);
+    assert.equal(sha(get(indexPath)), indexBefore);
+    return { response: control === 'cancel' ? 0 : 1 };
+  };
+  electron.dialog.showOpenDialog = async () => {
+    host.events.push({ kind: 'picker' });
+    const target = control === 'alias' ? path.join(host.documents, 'craftsman', 'Alternate alias') : path.dirname(healthy.files.manifestPath);
+    return { canceled: false, filePaths: [target] };
+  };
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const anchorDir = path.join(userData, 'stage10-integrity-anchors', stage10ProjectPathIdentity(healthy.projectId).canonicalKey);
+  const lateJournal = path.join(anchorDir, control === 'late-copy' ? 'import-copy-intent.v1.json' : 'pending-transaction.v1.json');
+  const foreignManifest = path.join(host.documents, 'craftsman', 'Duplicate during admission', 'project.craftsman.json');
+  const actualOpen = fsp.open, actualRename = fsp.rename, actualRead = fsp.readFile;
+  let injectedSettingsSha = null, renameCalls = 0, held = false;
+  const replaceSettings = () => {
+    const update = { ...json(settingsPath), fontSize: 31 };
+    const temp = settingsPath + '.fixture-new';
+    write(temp, update);
+    injectedSettingsSha = sha(get(temp));
+    fs.renameSync(temp, settingsPath);
+  };
+  if (['late-settings', 'late-stage10', 'late-copy', 'late-duplicate', 'parent-sync'].includes(control)) {
+    fsp.open = async (target, ...args) => {
+      const handle = await actualOpen(target, ...args);
+      if (!held && typeof target === 'string' && target.startsWith(settingsPath + '.p2-') && args[0] === 'wx'
+        && control !== 'parent-sync') {
+        held = true;
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          if (control === 'late-settings') replaceSettings();
+          else if (control === 'late-duplicate') {
+            fs.mkdirSync(path.dirname(foreignManifest));
+            const bytes = get(healthy.files.manifestPath);
+            fs.writeFileSync(foreignManifest, bytes, { flag: 'wx' });
+            injectedSettingsSha = sha(bytes);
+          } else write(lateJournal, { fixture: control });
+        };
+      }
+      if (!held && control === 'parent-sync' && renameCalls && target === userData && args[0] === 'r') {
+        held = true;
+        handle.sync = async () => { throw Object.assign(new Error('fixture parent sync failure'), { code: 'EIO' }); };
+      }
+      return handle;
+    };
+  }
+  fsp.rename = async (from, to) => {
+    const result = await actualRename(from, to);
+    if (to === settingsPath && from.startsWith(settingsPath + '.p2-')) renameCalls++;
+    return result;
+  };
+  if (control === 'readback') fsp.readFile = async (target, ...args) => {
+    if (!held && renameCalls && target === settingsPath) { held = true; replaceSettings(); }
+    return actualRead(target, ...args);
+  };
+  const previous = Module._load;
+  Module._load = function(id, ...args) { return id === 'electron' ? electron : previous.call(this, id, ...args); };
+  try {
+    host.ready.resolve();
+    const delay = require('node:timers/promises').setTimeout;
+    await Promise.race([host.terminal.promise, (async () => {
+      for (let attempts = 0; attempts < 200 && !host.events.some(event => event.kind === 'editor' || event.kind === 'quit'); attempts++) await delay(15);
+      assert.ok(host.events.some(event => event.kind === 'editor' || event.kind === 'quit'), JSON.stringify(host.events));
+    })()]);
+    const result = { events: host.events, selected: selected(), settingsBefore, settingsAfter: sha(get(settingsPath)), indexBefore, indexAfter: sha(get(indexPath)), rawA, rawB, afterA: material(conflict.files), afterB: material(healthy.files), editor: host.editor, held, renameCalls, injectedSettingsSha, treeBefore, treeAfter: treeReceipts(),
+      pendingBytes: exactOptionalBytes(lateJournal), ownedSettingsTemps: fs.readdirSync(userData).filter(name => name.startsWith('settings.json.p2-')),
+    };
+    if (control === 'choose' && host.editor.projectId === healthy.projectId) {
+      assert.equal(host.editor.documentId, healthy.documentId);
+      assert.equal(host.editor.content, healthyText);
+      const edited = healthyText + ' После запуска.';
+      await dirty(host, edited);
+      await ok(host, 'cmd.project.save', {});
+      assert.equal(get(healthy.files.scenePath).toString('utf8'), edited);
+      result.saved = { content: edited, documentId: host.editor.documentId };
+    }
+    write(path.join(root, 'COLD-ALTERNATIVE.json'), result);
+  } finally {
+    Module._load = previous;
+    fsp.open = actualOpen;
+    fsp.rename = actualRename;
+    fsp.readFile = actualRead;
+  }
+}
+
 if(process.argv[2]){
   const [,,role,root]=process.argv;
-  const run=role==='setup'?setup(root,process.argv[5]):role==='writer'?writer(root,process.argv[5]):observer(root,process.argv[5]);
+  const run = role === 'cold-alternative' ? coldAlternative(root, process.argv[5])
+    : role === 'setup' ? setup(root, process.argv[5]) : role === 'writer' ? writer(root, process.argv[5]) : observer(root, process.argv[5]);
   run.then(()=>process.exit(0),error=>{process.stderr.write(String(error?.stack||error?.message||JSON.stringify(error)));process.exit(1);});
 }else{
   const test=require('node:test');
@@ -450,4 +582,97 @@ if(process.argv[2]){
       }
     });
   }
+
+  test('Cold Notes conflict offers another book and opens only the admitted book', async t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'yalken-cold-notes-other-book-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const run = (role, control = '', profile = '') => spawnSync(process.execPath, [__filename, role, root, profile, control], { encoding: 'utf8', timeout: 15000 });
+    const initial = run('setup', 'cold-tree-proof');
+    assert.equal(initial.status, 0, initial.stderr);
+    const interrupted = run('writer');
+    assert.equal(interrupted.status, 77, interrupted.stderr);
+    const { healthy, conflict } = json(path.join(root, 'SETUP.json'));
+    fs.writeFileSync(conflict.files.notesPath, divergentNotes(conflict));
+    const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+    const owner = json(path.join(root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(conflict.projectId).canonicalKey, 'project-transaction.lease', 'owner.v3.json'));
+    const remaining = owner.monotonicExpiresAtMs - Number(process.hrtime.bigint() / 1000000n);
+    assert.ok(remaining <= 15000, JSON.stringify(owner));
+    if (remaining > 0) await require('node:timers/promises').setTimeout(remaining + 150);
+    fs.symlinkSync(path.dirname(healthy.files.manifestPath), path.join(root, 'Documents', 'craftsman', 'Alternate alias'), 'dir');
+    const failures = ['cancel', 'missing-owner', 'foreign-owner', 'alias', 'foreign-scene', 'foreign-tree', 'late-settings', 'late-stage10', 'late-copy', 'late-duplicate', 'parent-sync', 'readback'];
+    for (const control of failures) await t.test(control, () => {
+      const profile = path.join(root, `profile-${control}`);
+      fs.cpSync(path.join(root, 'userData'), profile, { recursive: true, dereference: false });
+      const ownershipRoot = path.join(profile, 'stage10-integrity-anchors');
+      const ownerFile = id => path.join(ownershipRoot, stage10ProjectPathIdentity(id).canonicalKey, 'integrity-anchor.v1.json');
+      if (control === 'missing-owner') fs.unlinkSync(ownerFile(healthy.projectId));
+      if (control === 'foreign-owner') fs.copyFileSync(ownerFile(conflict.projectId), ownerFile(healthy.projectId));
+      const receiptFor = control === 'foreign-scene' ? files => files.markerPath
+        : control === 'foreign-tree' ? files => treeCommitPathFor(files.manifestPath) : null;
+      const alteredReceipt = receiptFor ? receiptFor(healthy.files) : '';
+      const originalReceipt = alteredReceipt && fs.existsSync(alteredReceipt) ? get(alteredReceipt) : null;
+      if (alteredReceipt) fs.copyFileSync(receiptFor(conflict.files), alteredReceipt);
+      let stopped;
+      try { stopped = run('cold-alternative', control, profile); }
+      finally {
+        if (alteredReceipt && originalReceipt !== null) fs.writeFileSync(alteredReceipt, originalReceipt);
+        if (alteredReceipt && originalReceipt === null) fs.unlinkSync(alteredReceipt);
+      }
+      if (control === 'late-duplicate') {
+        const foreign = path.join(root, 'Documents', 'craftsman', 'Duplicate during admission', 'project.craftsman.json');
+        assert.deepEqual(get(foreign), get(healthy.files.manifestPath));
+        fs.unlinkSync(foreign);
+        fs.rmdirSync(path.dirname(foreign));
+      }
+      assert.equal(stopped.status, 0, `${control}: ${stopped.stderr}`);
+      const check = json(path.join(root, 'COLD-ALTERNATIVE.json'));
+      assert.equal(check.events[0].kind, 'choice', `${control}: ${JSON.stringify(check.events)}`);
+      assert.equal(check.events.at(-1).kind, 'quit');
+      assert.equal(check.events.some(event => event.kind === 'window' || event.kind === 'editor'), false, control);
+      assert.deepEqual(check.afterA, check.rawA, control);
+      assert.deepEqual(check.afterB, check.rawB, control);
+      assert.deepEqual(check.treeAfter, check.treeBefore, control);
+      assert.equal(check.indexAfter, check.indexBefore, control);
+      assert.deepEqual(check.ownedSettingsTemps, [], control);
+      if (control === 'parent-sync' || control === 'readback') {
+        assert.equal(check.held, true, control);
+        assert.equal(check.renameCalls, 1, control);
+        assert.equal(check.selected, healthy.projectId, control);
+        assert.match(check.events.find(event => event.kind === 'errorBox').message, /мог быть записан/u);
+        if (control === 'readback') assert.equal(check.settingsAfter, check.injectedSettingsSha);
+      } else {
+        assert.equal(check.renameCalls, 0, control);
+        assert.equal(check.selected, conflict.projectId, control);
+        assert.equal(check.settingsAfter, control === 'late-settings' ? check.injectedSettingsSha : check.settingsBefore, control);
+        if (control.startsWith('late-')) assert.equal(check.held, true, control);
+        if (control === 'late-stage10' || control === 'late-copy') {
+          assert.equal(check.pendingBytes, sha(JSON.stringify({ fixture: control }, null, 2) + '\n'));
+        }
+        if (control === 'cancel') assert.deepEqual(check.events.map(event => event.kind), ['choice', 'quit']);
+        const expectedRefusal = {
+          'foreign-scene': 'E_PROJECT_TRANSACTION_COMMIT_READBACK',
+          'foreign-tree': 'E_TREE_COHORT_RECEIPT',
+          'late-duplicate': 'E_COLD_NOTES_PROJECT_TARGET',
+        }[control];
+        if (expectedRefusal) assert.ok(check.events.some(event => event.kind === 'errorBox' && event.message.includes(expectedRefusal)),
+          `${control}: ${JSON.stringify(check.events)}`);
+      }
+    });
+    const chosen = run('cold-alternative', 'choose');
+    assert.equal(chosen.status, 0, chosen.stderr);
+    const observed = json(path.join(root, 'COLD-ALTERNATIVE.json'));
+    assert.deepEqual(observed.events.map(event => event.kind), ['choice', 'picker', 'window', 'editor'], JSON.stringify(observed.events));
+    assert.equal(observed.selected, healthy.projectId);
+    assert.equal(observed.editor.documentId, healthy.documentId);
+    assert.deepEqual(observed.afterA, observed.rawA);
+    assert.deepEqual(observed.afterB, observed.rawB);
+    assert.deepEqual(observed.saved, { content: healthyText + ' После запуска.', documentId: healthy.documentId });
+    const reopened = run('cold-alternative', 'reopen');
+    assert.equal(reopened.status, 0, reopened.stderr);
+    const cold = json(path.join(root, 'COLD-ALTERNATIVE.json'));
+    assert.deepEqual(cold.events.map(event => event.kind), ['window', 'editor']);
+    assert.equal(cold.editor.documentId, healthy.documentId);
+    assert.equal(cold.editor.content, observed.saved.content);
+    assert.deepEqual(cold.afterA, observed.rawA);
+  });
 }

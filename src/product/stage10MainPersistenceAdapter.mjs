@@ -1752,7 +1752,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         return {ok:true,storageWritten:true,readbackVerified:true,integrityAnchorDigest:anchor.integrityAnchorDigest,recoveryRoot:cloneJson(recoveryRoot)};
       }));
     },
-    async prepareLibrarySceneRecoveryOwner(projectId, assertCurrent) {
+    async prepareLibrarySceneRecoveryOwner(projectId, assertCurrent, options = {}) {
       if (typeof assertCurrent !== 'function') {
         throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_REQUIRED');
       }
@@ -1818,7 +1818,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         for (const assertPinned of pinnedFiles) assertPinned();
       };
       assertOwner();
-      return assertOwner;
+      return options.includeBundle === true ? { assertCurrent: assertOwner, bundle: cloneJson(bundle) } : assertOwner;
     },
     async readStage10State(projectId) {
       await ensureProjectAnchorRootBinding(projectId);
