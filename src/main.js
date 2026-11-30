@@ -20032,11 +20032,11 @@ const MANUAL_MAP_WORKBENCH_COMMAND_IDS = Object.freeze([
   'manualMap.import.jsonRepeat',
 ]);
 
-function getManualMapNodeEditRevision(hash, projectId, mapId, nodeId, maps) {
+function getManualMapEditRevision(hash, projectId, mapId, kind, id, maps) {
   const map = isPlainObjectValue(maps) && Object.hasOwn(maps, mapId) ? maps[mapId] : null;
-  const nodes = map?.nodes;
-  const node = isPlainObjectValue(nodes) && Object.hasOwn(nodes, nodeId) ? nodes[nodeId] : null;
-  return isPlainObjectValue(node) ? 'sha256:' + hash({ projectId, mapId, nodeId, node }) : '';
+  const records = map?.[`${kind}s`];
+  const record = isPlainObjectValue(records) && Object.hasOwn(records, id) ? records[id] : null;
+  return isPlainObjectValue(record) ? 'sha256:' + hash({ projectId, mapId, [`${kind}Id`]: id, [kind]: record }) : '';
 }
 
 function normalizeManualMapWorkbenchPayload(payload = {}) {
@@ -20228,7 +20228,11 @@ async function handleWorkspaceManualMapWorkbenchQuery(payload = {}) {
     }
     const graph = graphResult.value;
     const nodeEditRevisions = Object.fromEntries(graph.nodes.flatMap(({ id }) => {
-      const revision = getManualMapNodeEditRevision(hashCoreState, projectId, selectedMapId, id, maps);
+      const revision = getManualMapEditRevision(hashCoreState, projectId, selectedMapId, 'node', id, maps);
+      return revision ? [[id, revision]] : [];
+    }));
+    const edgeEditRevisions = Object.fromEntries(graph.edges.flatMap(({ id }) => {
+      const revision = getManualMapEditRevision(hashCoreState, projectId, selectedMapId, 'edge', id, maps);
       return revision ? [[id, revision]] : [];
     }));
     const listParity = listParityModule.buildManualMapListParityModel({ graph });
@@ -20269,6 +20273,7 @@ async function handleWorkspaceManualMapWorkbenchQuery(payload = {}) {
         mapId: selectedMapId,
         mapRows,
         nodeEditRevisions,
+        edgeEditRevisions,
         graph,
         listParity,
         layoutScheduler: layoutAccepted.ok ? {
@@ -42563,21 +42568,27 @@ function prepareAtlasTemporalAnchorPayload(payload, binding) {
   return prepared;
 }
 
-async function prepareManualMapNodeEditIntent(payload, binding) {
-  const { nodeEditIntent, ...authorPayload } = payload;
+async function prepareManualMapEditIntent(payload, binding, kind) {
+  const intentField = `${kind}EditIntent`;
+  const idField = `${kind}Id`;
+  const revisionField = kind === 'node' ? 'expectedNodeRevision' : 'expectedEdgeRevision';
+  const { [intentField]: intent, ...authorPayload } = payload;
   const mapId = typeof payload.mapId === 'string' ? payload.mapId.trim() : '';
-  const nodeId = typeof payload.nodeId === 'string' ? payload.nodeId.trim() : '';
-  if (!mapId || !nodeId || !isPlainObjectValue(nodeEditIntent) || Object.keys(nodeEditIntent).length !== 2
-    || !Object.hasOwn(nodeEditIntent, 'schemaVersion') || nodeEditIntent.schemaVersion !== 'manualMap.nodeEditIntent.v1'
-    || !Object.hasOwn(nodeEditIntent, 'expectedNodeRevision') || typeof nodeEditIntent.expectedNodeRevision !== 'string'
-    || !/^sha256:[a-f0-9]{64}$/u.test(nodeEditIntent.expectedNodeRevision)) {
-    throw Object.assign(new Error('MANUAL_MAP_NODE_EDIT_INTENT_INVALID'), { code: 'E_MANUAL_MAP_NODE_EDIT_INTENT_INVALID' });
+  const id = typeof payload[idField] === 'string' ? payload[idField].trim() : '';
+  const reasonPrefix = `MANUAL_MAP_${kind.toUpperCase()}`;
+  if (!mapId || !id || !isPlainObjectValue(intent) || Object.keys(intent).length !== 2
+    || !Object.hasOwn(intent, 'schemaVersion') || intent.schemaVersion !== `manualMap.${intentField}.v1`
+    || !Object.hasOwn(intent, revisionField) || typeof intent[revisionField] !== 'string'
+    || !/^sha256:[a-f0-9]{64}$/u.test(intent[revisionField])) {
+    const reason = `${reasonPrefix}_EDIT_INTENT_INVALID`;
+    throw Object.assign(new Error(reason), { code: `E_${reason}` });
   }
   const { projectId, coreState } = binding;
   const { hashCoreState } = await loadCoreRuntimeModule();
-  const revision = getManualMapNodeEditRevision(hashCoreState, projectId, mapId, nodeId, coreState.data.projects[projectId]?.manualMaps?.maps);
-  if (revision !== nodeEditIntent.expectedNodeRevision) {
-    throw Object.assign(new Error('MANUAL_MAP_NODE_REVISION_CONFLICT'), { code: 'E_MANUAL_MAP_NODE_REVISION_CONFLICT' });
+  const revision = getManualMapEditRevision(hashCoreState, projectId, mapId, kind, id, coreState.data.projects[projectId]?.manualMaps?.maps);
+  if (revision !== intent[revisionField]) {
+    const reason = `${reasonPrefix}_REVISION_CONFLICT`;
+    throw Object.assign(new Error(reason), { code: `E_${reason}` });
   }
   return cloneJsonSafe(authorPayload);
 }
@@ -42650,8 +42661,10 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
   const sceneLanguage = SCENE_LANGUAGE_TAG_COMMAND_IDS.includes(commandId)
     ? await prepareSceneLanguageIntent(commandId, payload, binding, previousHash, guard) : null;
   const association = commandId === 'atlas.association.record' ? await prepareAtlasAssociationIntent(payload, binding, previousHash, guard) : null;
-  const nodeEditPayload = commandId === 'manualMap.node.update' && Object.hasOwn(payload, 'nodeEditIntent')
-    ? await prepareManualMapNodeEditIntent(payload, binding) : null;
+  const editKind = commandId === 'manualMap.node.update' ? 'node'
+    : commandId === 'manualMap.edge.update' ? 'edge' : '';
+  const mapEditPayload = editKind && Object.hasOwn(payload, `${editKind}EditIntent`)
+    ? await prepareManualMapEditIntent(payload, binding, editKind) : null;
   const temporalAnchorPayload = commandId === 'atlas.sceneTemporalAnchor.set' && Object.hasOwn(payload, 'preserveUntouchedTemporalFields')
     ? prepareAtlasTemporalAnchorPayload(payload, binding) : null;
   const publicResult = portability?.publicResult || (commandId === 'manualMap.create' ? {} : null);
@@ -42662,7 +42675,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     sourceRevision: Number(binding.manifest?.lastCommandId || 0),
     coreState: cloneJsonSafe(binding.coreState),
     ...(assertSourceCurrent ? { assertSourceCurrent } : {}),
-    payload: sceneLanguage?.payload || portability?.payload || temporalAnchorPayload || nodeEditPayload || cloneJsonSafe(payload),
+    payload: sceneLanguage?.payload || portability?.payload || temporalAnchorPayload || mapEditPayload || cloneJsonSafe(payload),
     publicResult,
     async prepareMutation(result = {}) {
       await assertCurrent();
