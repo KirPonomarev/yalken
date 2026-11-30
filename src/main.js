@@ -23259,7 +23259,9 @@ async function bindProjectScenePathReservation(filePath) {
 async function writeAvailableFlowSceneBatch(batch, options) {
   const entries = Array.isArray(batch?.entries) ? batch.entries : [];
   const reservations = await Promise.all(entries.map(entry => bindProjectScenePathReservation(entry.path)));
-  reservations.forEach(reservation => reservation.assertAvailable());
+  if (reservations.some(reservation => reservation.isReserved())) {
+    return { ok: false, error: { code: 'E_TREE_SCENE_PATH_RESERVED', reason: 'tree_scene_path_reserved' } };
+  }
   return writeFlowSceneBatchAtomic(batch, { ...options, beforeActivate: async event => {
     await options?.beforeActivate?.(event);
     reservations[event.index].assertAvailable();
@@ -30570,7 +30572,7 @@ async function syncReviewExactTextApplyEditorFromMainState(request = {}) {
 function mapMarkdownErrorCode(inputCode, inputReason) {
   const code = typeof inputCode === 'string' ? inputCode : '';
   const reason = typeof inputReason === 'string' ? inputReason : '';
-  if (code.startsWith('MDV1_')) return code;
+  if (code.startsWith('MDV1_') || code === 'E_TREE_SCENE_PATH_RESERVED') return code;
   if (code.startsWith('E_IO_')) return code;
   if (code === 'E_MD_LIMIT_SIZE') return 'MDV1_INPUT_TOO_LARGE';
   if (code === 'E_MD_LIMIT_DEPTH' || code === 'E_MD_LIMIT_NODES' || code === 'E_MD_LIMIT_TIMEOUT') {
@@ -35108,10 +35110,20 @@ async function getFlowBatchGuard(projectRoot) {
   };
 }
 
-async function buildFlowStableNodeIdMap(projectName = DEFAULT_PROJECT_NAME) {
+async function buildFlowStableNodeIdMap(projectName, romanRoot) {
   const manifestPath = getProjectManifestPath(projectName);
   const manifestRecord = await readProjectManifest(projectName);
   const manifest = manifestRecord ? manifestRecord.manifest : null;
+  const identityModule = await loadProjectTreeIdentityModule();
+  omitReservedRomanLeaves(romanRoot, path.dirname(manifestPath), identityModule, manifest?.treeIdentity);
+  const witness = manifestRecord && recoveryPhysicalIdentity(manifestPath);
+  const assertManifestCurrent = (compareBytes = false) => {
+    if (witness && (recoveryPhysicalIdentity(manifestPath).key !== witness.key
+      || (compareBytes && fsSync.readFileSync(manifestPath, 'utf8') !== manifestRecord.raw))) {
+      throw treeCohortError('M7_FLOW_CONTEXT_STALE');
+    }
+  };
+  assertManifestCurrent(true);
   const nodes = manifest && manifest.treeIdentity && manifest.treeIdentity.nodes
     && typeof manifest.treeIdentity.nodes === 'object'
     && !Array.isArray(manifest.treeIdentity.nodes)
@@ -35129,7 +35141,7 @@ async function buildFlowStableNodeIdMap(projectName = DEFAULT_PROJECT_NAME) {
       nodeIdsByBindingKey.set(record.bindingKey, nodeId);
     }
   }
-  return { manifestPath, nodeIdsByBindingKey };
+  return { manifestPath, nodeIdsByBindingKey, assertManifestCurrent };
 }
 
 function buildFlowSceneReadDescriptor(node, identity) {
@@ -35184,13 +35196,13 @@ async function handleFlowOpenV1() {
       });
     }
     const romanRoot = await buildRomanTree(projectName);
+    const flowIdentity = await buildFlowStableNodeIdMap(projectName, romanRoot);
     assertCurrent();
     const flowNodes = collectFlowEditableNodes(romanRoot, []);
-    const flowIdentity = await buildFlowStableNodeIdMap(projectName);
-    assertCurrent();
 
     const scenes = [];
     for (const node of flowNodes) {
+      flowIdentity.assertManifestCurrent();
       const descriptor = buildFlowSceneReadDescriptor(node, flowIdentity);
       const filePath = descriptor.path;
       let content = '';
@@ -35223,6 +35235,7 @@ async function handleFlowOpenV1() {
     }
 
     assertCurrent();
+    flowIdentity.assertManifestCurrent(true);
     return {
       ok: 1,
       scenes,
@@ -35275,19 +35288,9 @@ async function handleFlowSaveV1(payloadRaw) {
         staleMarkers: batchGuard.staleMarkers,
       });
     }
-    let source;
-    if (projectName === DEFAULT_PROJECT_NAME) {
-      const romanRoot = await buildRomanTree();
-      assertCurrent();
-      const flowIdentity = await buildFlowStableNodeIdMap();
-      source = { romanRoot, flowIdentity };
-    } else {
-      const romanRoot = await buildRomanTree(projectName);
-      assertCurrent();
-      source = { romanRoot, flowIdentity: await buildFlowStableNodeIdMap(projectName) };
-    }
+    const romanRoot = await buildRomanTree(projectName);
+    const flowIdentity = await buildFlowStableNodeIdMap(projectName, romanRoot);
     assertCurrent();
-    const { romanRoot, flowIdentity } = source;
     const allowedNodes = collectFlowEditableNodes(romanRoot, []);
     const allowed = new Map(allowedNodes.map((item) => [item.path, item]));
 
@@ -35338,6 +35341,7 @@ async function handleFlowSaveV1(payloadRaw) {
         });
       }
       let currentContent = '';
+      flowIdentity.assertManifestCurrent();
       try {
         currentContent = await fs.readFile(safeScenePath, 'utf8');
       } catch (error) {
@@ -35405,10 +35409,12 @@ async function handleFlowSaveV1(payloadRaw) {
       async () => {
         assertCurrent();
         for (const scene of normalizedScenes) {
+          flowIdentity.assertManifestCurrent();
           const raw = await fs.readFile(scene.path, 'utf8'); assertCurrent();
           if (computeHash(normalizeFlowTextInput(raw)) !== scene.baselineHash) throw Error('FLOW_BATCH_SOURCE_BASELINE_CHANGED');
         }
         const guard = await getFlowBatchGuard(projectRoot); assertCurrent();
+        flowIdentity.assertManifestCurrent(true);
         if (guard.hasBlockingBatchState) throw Error('M7_FLOW_BATCH_STALE');
         return writeBatch();
       },

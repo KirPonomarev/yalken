@@ -451,6 +451,28 @@ test('Reserved V3 leaf refuses ordinary Create and path-based adoption while an 
   assert.deepEqual(fs.readFileSync(book.scenePath), original);
   assert.deepEqual(fs.readFileSync(path.join(book.book, trashRelativePath)), original);
 
+  const flowPort = require('node:fs/promises');
+  const priorRead = flowPort.readFile;
+  let forbiddenFlowReads = 0;
+  try {
+    flowPort.readFile = async (target, ...args) => {
+      if (target === book.scenePath) forbiddenFlowReads += 1;
+      return priorRead(target, ...args);
+    };
+    const flow = await book.host.handlers.get('m:cmd:project:flow:open:v1')(book.host.event());
+    assert.equal(flow.ok, 1, JSON.stringify(flow));
+    assert.ok(flow.scenes.some(scene => scene.nodeId === book.neighborId));
+    assert.ok(!flow.scenes.some(scene => scene.sceneId === book.relativePath));
+    const flowSave = await book.host.handlers.get('m:cmd:project:flow:save:v1')(book.host.event(), {
+      scenes: [{ path: book.scenePath, sceneId: book.relativePath, baselineHash: sha(original), content: 'A stale edit' }],
+    });
+    assert.equal(flowSave.ok, 0, JSON.stringify(flowSave));
+    assert.equal(flowSave.error.code, 'M7_FLOW_PATH_FORBIDDEN');
+    assert.equal(forbiddenFlowReads, 0);
+  } finally { flowPort.readFile = priorRead; }
+  assert.deepEqual(book.host.editor, priorEditor);
+  assert.deepEqual(bookBytes(book), occupied);
+
   const ancestor = await book.invoke('cmd.project.tree.renameNode', {
     projectId: book.projectId, nodeId: book.chapter.nodeId, name: 'Do not adopt the reserved subtree',
     expectedTreeRevision: tree.treeRevision,
