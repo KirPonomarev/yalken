@@ -115,8 +115,24 @@ async function createArchives(root, h) {
   fs.writeFileSync(path.join(book, pendingName), pending);
   await exportArchive('pending');
   fs.unlinkSync(path.join(book, pendingName));
+  const { buildTransactionIntentPath, writeMarkdownWithTransactionRecovery } = await import('../../src/io/markdown/index.mjs');
+  const scenePath = path.join(book, scene), intentPath = buildTransactionIntentPath(scenePath);
+  const interruption = new Error('Synthetic interruption before manuscript publication');
+  await assert.rejects(writeMarkdownWithTransactionRecovery(scenePath, afterText, {
+    now: () => 1700000000000,
+    afterStage: ({ stage }) => {
+      assert.equal(stage, 'INTENT_CREATED');
+      throw interruption;
+    },
+  }), error => error === interruption);
+  assert.equal(json(intentPath).state, 'INTENT_CREATED');
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), beforeText);
+  const manuscriptIntent = fs.readFileSync(intentPath, 'utf8');
+  await exportArchive('manuscript-intent');
+  fs.unlinkSync(intentPath);
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({ projectId, documentId, book, scene,
-    historyName, markerSha: sha(marker), otherMarker: otherScene + suffix, unsupported, pending }));
+    historyName, markerSha: sha(marker), otherMarker: otherScene + suffix, unsupported, pending,
+    intentMember: path.relative(book, intentPath), manuscriptIntent }));
 }
 
 function readProvenance(book, donor, projectId) {
@@ -157,11 +173,17 @@ async function copyArchive(root, phase, h, donor) {
   if (phase === 'collision') {
     assert.equal(result.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION', JSON.stringify(result));
     assert.deepEqual(fs.readdirSync(h.library), []);
-  } else if (phase === 'unsupported' || phase === 'pending') {
+  } else if (['unsupported', 'pending', 'manuscript-intent'].includes(phase)) {
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(sha(fs.readFileSync(path.join(book, donor.scene + suffix))), donor.markerSha);
+    const activeMarker = path.join(book, donor.scene + suffix);
+    assert.ok(fs.existsSync(activeMarker), phase + ' preserves the active source marker');
+    assert.equal(sha(fs.readFileSync(activeMarker)), donor.markerSha);
     assert.equal(fs.existsSync(path.join(book, donor.historyName)), false);
-    const [member, bytes] = phase === 'unsupported' ? [donor.otherMarker, donor.unsupported] : [pendingName, donor.pending];
+    const [member, bytes] = {
+      unsupported: [donor.otherMarker, donor.unsupported],
+      pending: [pendingName, donor.pending],
+      'manuscript-intent': [donor.intentMember, donor.manuscriptIntent],
+    }[phase];
     assert.equal(fs.readFileSync(path.join(book, member), 'utf8'), bytes);
   } else {
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -228,7 +250,7 @@ if (process.argv[2] === '--archive-copy-phase') {
       }
       fs.rmSync(root, { recursive: true, force: true });
     });
-    for (const phase of ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'collision']) {
+    for (const phase of ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']) {
       const child = spawnSync(process.execPath, [__filename, '--archive-copy-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });

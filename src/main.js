@@ -24627,17 +24627,18 @@ function inferArchiveRestoreManifestPath(entries) {
   return logicalManifestPath;
 }
 
-function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
+async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
   const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
   if (!donor || byPath.has(journalPathFor(PROJECT_MANIFEST_FILENAME))
     || byPath.has(treeCommitPathFor(PROJECT_MANIFEST_FILENAME))) return archivePayload;
 
-  const receipts = entries.filter(entry =>
-    path.extname(entry.relativePath).toLowerCase() === '.txt' && byPath.has(commitPathFor(entry.relativePath)))
-    .map(entry => byPath.get(commitPathFor(entry.relativePath)));
+  const documents = entries.filter(entry => path.extname(entry.relativePath).toLowerCase() === '.txt');
+  const receipts = documents.map(entry => byPath.get(commitPathFor(entry.relativePath))).filter(Boolean);
   if (!receipts.length) return archivePayload;
+  const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+  if (documents.some(entry => byPath.has(buildTransactionIntentPath(entry.relativePath)))) return archivePayload;
 
   // Copy reinitializes the project's active persistence. Only a complete set
   // of ordinary current-scene receipts can leave those active paths together.
@@ -33270,7 +33271,11 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         error.reason = 'project_archive_import_project_id_collision';
         throw error;
       }
-      let stagedArchivePayload = mode === 'copy' ? planArchiveCopyReceiptHistory(archivePayload, archiveProjectId) : archivePayload;
+      let stagedArchivePayload = archivePayload;
+      if (mode === 'copy') {
+        stagedArchivePayload = await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+        await lease.assertOwned();
+      }
       await writeProjectLifecycleJournal({
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
