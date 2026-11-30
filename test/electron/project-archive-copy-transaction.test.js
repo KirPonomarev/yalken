@@ -264,6 +264,9 @@ function sceneById(node, id) {
 }
 
 const archiveHistoryName = hash => '.yalken-wp201.inherited-' + hash + '.json';
+const mixedAliasDocument = 'materials/Other.txt';
+const mixedAliasReceipt = 'materials/Other.txt.WP201-COMMIT.JSON';
+const pendingAlias = pendingName.toUpperCase();
 
 async function createRenameArchives(root, h) {
   const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
@@ -304,11 +307,17 @@ async function createRenameArchives(root, h) {
     ['rename-foreign', files[0], raw => JSON.stringify({ ...JSON.parse(raw), projectId: 'foreign-project' })],
     ['rename-unknown', files[0], raw => JSON.stringify({ ...JSON.parse(raw), futureField: true })],
     ['rename-pending', pendingName, () => JSON.stringify({ schemaVersion: 'yalken.project-transaction.journal.v1' })],
+    ['rename-pending-alias', pendingAlias, () => '{"pending":true}'],
+    ['rename-mixed-alias', mixedAliasReceipt, () => '{"historical":true}'],
     ['rename-mixed', path.join(path.dirname(packet), 'wp201-' + 'a'.repeat(64) + '.json'), () => '{}'],
     ['rename-collision', archiveHistoryName(records[packet]).toUpperCase(), () => 'Existing attachment'],
   ]) {
     fs.cpSync(book, clone, { recursive: true });
     const target = path.join(clone, member);
+    if (variant === 'rename-mixed-alias') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(path.join(clone, mixedAliasDocument), 'Separate document');
+    }
     const raw = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
     fs.writeFileSync(target, mutate(raw));
     const built = await buildProjectArchiveBuffer(clone);
@@ -355,6 +364,13 @@ async function copyRenameArchive(root, phase, h, donor) {
       const bytes = fs.readFileSync(path.join(book, file));
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(sha(bytes)))), false);
+    }
+    if (phase === 'rename-pending-alias') {
+      assert.equal(fs.readFileSync(path.join(book, pendingAlias), 'utf8'), '{"pending":true}');
+    }
+    if (phase === 'rename-mixed-alias') {
+      assert.equal(fs.readFileSync(path.join(book, mixedAliasDocument), 'utf8'), 'Separate document');
+      assert.equal(fs.readFileSync(path.join(book, mixedAliasReceipt), 'utf8'), '{"historical":true}');
     }
   } else {
     assert.notEqual(projectId, donor.projectId);
@@ -451,5 +467,5 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']);
   archiveTest('Full Archive Copy retires only verified ordinary Rename history before cold Navigator and Save',
     ['rename-donor', 'rename', 'rename-cold', 'rename-restore', 'rename-corrupt', 'rename-digest', 'rename-foreign',
-      'rename-unknown', 'rename-pending', 'rename-mixed', 'rename-collision']);
+      'rename-unknown', 'rename-pending', 'rename-mixed-alias', 'rename-pending-alias', 'rename-mixed', 'rename-collision']);
 }

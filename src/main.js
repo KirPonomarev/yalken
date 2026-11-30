@@ -24877,8 +24877,10 @@ async function verifyArchiveCopyOrdinaryRename({ byPath, directories, donor, sou
     || !from.startsWith('roman/') || path.posix.dirname(from) !== path.posix.dirname(to)
     || path.extname(to).toLowerCase() !== '.txt' || !afterScene
     || liveReceipt.relativePath !== commitPathFor(to)
-    || [...byPath.keys()].some(name => name !== liveReceipt.relativePath && name.startsWith('roman/')
-      && name.endsWith('.wp201-commit.json'))) return null;
+    || [...byPath.keys()].some(name => {
+      const folded = name.toLowerCase();
+      return name !== liveReceipt.relativePath && folded.startsWith('roman/') && folded.endsWith('.wp201-commit.json');
+    })) return null;
   const afterRecord = decode(liveReceipt.buffer);
   const plainKeys = 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId';
   if (afterRecord?.schemaVersion !== 'yalken.project-transaction.commit.v7'
@@ -24913,10 +24915,24 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const treeReceipt = byPath.get(treeCommitPathFor(PROJECT_MANIFEST_FILENAME));
 
   const documents = entries.filter(entry => path.extname(entry.relativePath).toLowerCase() === '.txt');
-  const receipts = documents.map(entry => byPath.get(commitPathFor(entry.relativePath))).filter(Boolean);
+  const receiptPaths = documents.map(entry => commitPathFor(entry.relativePath));
+  const receipts = receiptPaths.map(name => byPath.get(name)).filter(Boolean);
   if (!receipts.length) return archivePayload;
   const { buildTransactionIntentPath } = await loadMarkdownIoModule();
-  if (documents.some(entry => byPath.has(buildTransactionIntentPath(entry.relativePath)))) return archivePayload;
+  const intentPaths = documents.map(entry => buildTransactionIntentPath(entry.relativePath));
+  if (intentPaths.some(name => byPath.has(name))) return archivePayload;
+
+  const pathKey = value => value.normalize('NFC').toLowerCase();
+  if (treeReceipt) {
+    // Archived spelling is literal, while a staged Darwin path can alias it.
+    const activePaths = new Set([
+      treeReceipt.relativePath, journalPathFor(PROJECT_MANIFEST_FILENAME), locationPathFor(PROJECT_MANIFEST_FILENAME),
+      ...receiptPaths, ...intentPaths,
+    ]);
+    const activeKeys = new Set([...activePaths].map(pathKey));
+    if (entries.some(({ relativePath }) => !activePaths.has(relativePath) && activeKeys.has(pathKey(relativePath)))
+      || directories.some(({ relativePath }) => activeKeys.has(pathKey(relativePath)))) return archivePayload;
+  }
 
   // Copy reinitializes the project's active persistence. Only a complete set
   // of ordinary current-scene receipts can leave those active paths together.
@@ -24949,7 +24965,6 @@ async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
     return archivePayload;
   }
 
-  const pathKey = value => value.normalize('NFC').toLowerCase();
   const reserved = new Set([...entries, ...directories].map(entry => pathKey(entry.relativePath)));
   const history = new Map();
   for (const receipt of inherited) {
