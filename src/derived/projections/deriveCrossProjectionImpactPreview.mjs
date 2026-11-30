@@ -348,7 +348,7 @@ function createImpactItems({ originRefs, objectsById, meaningIdeaEdges }) {
   return sortCrossProjectionImpactItems([...originImpactItems, ...promotionImpactItems]);
 }
 
-function buildImpactPreview(coreState, projectId, capabilitySnapshot, meta, params) {
+function buildImpactPreview(coreState, projectId, capabilitySnapshot, meta, params, readMentionIndex) {
   const expectedCoreStateHash = normalizeString(params.expectedCoreStateHash || params.expectedRevisionHash);
   if (!expectedCoreStateHash) {
     throw createDerivedError(
@@ -371,7 +371,7 @@ function buildImpactPreview(coreState, projectId, capabilitySnapshot, meta, para
     );
   }
 
-  const plot = derivePlotProjection({ coreState, params: { projectId }, capabilitySnapshot });
+  const plot = derivePlotProjection({ coreState, params: { projectId }, capabilitySnapshot }, readMentionIndex);
   if (!plot.ok) sourceUnavailable('plot', plot);
   const idea = deriveIdeaProjection({ coreState, params: { projectId }, capabilitySnapshot });
   if (!idea.ok) sourceUnavailable('idea', idea);
@@ -445,7 +445,7 @@ function buildImpactPreview(coreState, projectId, capabilitySnapshot, meta, para
   };
 }
 
-export function deriveCrossProjectionImpactPreview(input = {}) {
+export function deriveCrossProjectionImpactPreview(input = {}, readMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   if (!projectId) {
     return {
@@ -475,7 +475,7 @@ export function deriveCrossProjectionImpactPreview(input = {}) {
           { capabilityId: 'crossProjection.impactPreview' },
         );
       }
-      return buildImpactPreview(coreState, params.projectId, capabilitySnapshot, meta, params);
+      return buildImpactPreview(coreState, params.projectId, capabilitySnapshot, meta, params, readMentionIndex);
     },
   });
 }

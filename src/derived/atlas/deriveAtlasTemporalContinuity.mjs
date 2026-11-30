@@ -293,7 +293,7 @@ function isAtlasTemporalCapabilityEnabled(snapshot) {
   return true;
 }
 
-export function deriveAtlasTemporalContinuity(input = {}) {
+export function deriveAtlasTemporalContinuity(input = {}, readMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   if (!projectId) {
@@ -338,7 +338,7 @@ export function deriveAtlasTemporalContinuity(input = {}) {
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!aggregateResult.ok) {
         throw createDerivedError(
           aggregateResult.error?.code || 'E_ATLAS_OBSERVATION_AGGREGATE_UNAVAILABLE',

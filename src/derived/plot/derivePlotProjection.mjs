@@ -149,12 +149,9 @@ function buildConfirmedDecisionLookup(project) {
   return { byMentionId, byAnchorId };
 }
 
-function deriveOccurrenceEvidence({ coreState, project, projectId, capabilitySnapshot }) {
-  const mentionIndex = deriveAtlasMentionIndex({
-    coreState,
-    params: { projectId },
-    capabilitySnapshot,
-  });
+function deriveOccurrenceEvidence({ coreState, project, projectId, capabilitySnapshot, meta, readMentionIndex }) {
+  const mentionIndex = readMentionIndex?.(projectId, meta)
+    ?? deriveAtlasMentionIndex({ coreState, params: { projectId }, capabilitySnapshot });
   if (!mentionIndex.ok) {
     return {
       state: 'unavailable',
@@ -209,7 +206,7 @@ function createLayout(nodeId, sequenceIndex, laneIndex) {
   };
 }
 
-function buildPlotProjection(coreState, projectId, capabilitySnapshot, meta) {
+function buildPlotProjection(coreState, projectId, capabilitySnapshot, meta, readMentionIndex) {
   const project = getProject(coreState, projectId);
   if (!project) {
     throw createDerivedError(
@@ -244,7 +241,7 @@ function buildPlotProjection(coreState, projectId, capabilitySnapshot, meta) {
     throw createDerivedError('E_PLOT_SCENE_ORDER_INVALID', VIEW_OP, 'EXACT_SCENE_ORDER_REQUIRED');
   }
   const sceneIds = explicitOrder ? [...project.sceneOrder] : sceneKeys.sort();
-  const occurrence = deriveOccurrenceEvidence({ coreState, project, projectId, capabilitySnapshot });
+  const occurrence = deriveOccurrenceEvidence({ coreState, project, projectId, capabilitySnapshot, meta, readMentionIndex });
   const confirmedByScene = new Map();
   for (const evidence of occurrence.confirmedMentions) {
     const sceneId = normalizeString(evidence.sceneId);
@@ -391,7 +388,7 @@ function buildPlotProjection(coreState, projectId, capabilitySnapshot, meta) {
   };
 }
 
-export function derivePlotProjection(input = {}) {
+export function derivePlotProjection(input = {}, readMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   if (!projectId) {
     return {
@@ -421,7 +418,7 @@ export function derivePlotProjection(input = {}) {
           { capabilityId: 'plot.projection' },
         );
       }
-      return buildPlotProjection(coreState, params.projectId, capabilitySnapshot, meta);
+      return buildPlotProjection(coreState, params.projectId, capabilitySnapshot, meta, readMentionIndex);
     },
   });
 }

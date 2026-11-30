@@ -350,7 +350,7 @@ function buildAggregate({ coreState, projectId, indexResult, languageCode, meta 
   };
 }
 
-export function deriveAtlasObservationAggregate(input = {}) {
+export function deriveAtlasObservationAggregate(input = {}, readMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   if (!projectId) {
@@ -382,11 +382,8 @@ export function deriveAtlasObservationAggregate(input = {}) {
           { capabilityId: 'atlas.observationAggregate' },
         );
       }
-      const indexResult = deriveAtlasMentionIndex({
-        coreState,
-        params: { projectId: params.projectId },
-        capabilitySnapshot,
-      });
+      const indexResult = readMentionIndex?.(params.projectId, meta)
+        ?? deriveAtlasMentionIndex({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
       if (!indexResult.ok) {
         throw createDerivedError(
           indexResult.error?.code || 'E_ATLAS_MENTION_INDEX_UNAVAILABLE',
