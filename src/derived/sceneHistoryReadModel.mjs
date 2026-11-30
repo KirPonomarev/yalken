@@ -4,6 +4,8 @@ import path from 'node:path';
 const SCENE_HISTORY_SCHEMA = 'scene-history-read-model.v1';
 const DEFAULT_MAX_SNAPSHOTS = 20;
 const DIFF_CONTEXT_CHARS = 160;
+const MAX_DIFF_CONTEXT_CHARS = DIFF_CONTEXT_CHARS * 2;
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 function sha256(text = '') {
   return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
@@ -100,6 +102,28 @@ function sliceContext(text, start, end) {
   let safeEnd = Math.min(text.length, end + DIFF_CONTEXT_CHARS);
   if (isInsideSurrogatePair(text, safeStart)) safeStart -= 1;
   if (isInsideSurrogatePair(text, safeEnd)) safeEnd += 1;
+  if (safeStart === 0 && safeEnd === text.length) return text;
+
+  const graphemes = graphemeSegmenter.segment(text);
+  // Keep the UTF-16 window if dropping an oversized grapheme would hide changed text.
+  if (safeStart > 0) {
+    const { index, segment } = graphemes.containing(safeStart);
+    const graphemeEnd = index + segment.length;
+    if (start - index <= MAX_DIFF_CONTEXT_CHARS) {
+      safeStart = index;
+    } else if (graphemeEnd <= start) {
+      safeStart = graphemeEnd;
+    }
+  }
+  if (safeEnd < text.length) {
+    const { index, segment } = graphemes.containing(safeEnd - 1);
+    const graphemeEnd = index + segment.length;
+    if (graphemeEnd - end <= MAX_DIFF_CONTEXT_CHARS) {
+      safeEnd = graphemeEnd;
+    } else if (index >= end) {
+      safeEnd = index;
+    }
+  }
   return text.slice(safeStart, safeEnd);
 }
 
