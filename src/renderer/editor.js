@@ -1,4 +1,5 @@
 import wordListNumbering from '../core/word-list-numbering-v1.cjs';
+import { sha256Hex } from '../core/browser-safe-hash.mjs';
 import { renderAtlasGlobalCompositeSurface, validateAtlasGlobalCompositeProjection } from './atlasGlobalCompositeSurface.mjs';
 import wordParagraphLayout from '../core/word-paragraph-layout-v1.cjs';
 import { validateFullEnvironmentConfiguration, createFullEnvironmentBaseline, createFullEnvironmentProfile, diffFullEnvironmentConfigurations,
@@ -13320,6 +13321,7 @@ function normalizeProjectSearchReadModel(result, sequence = projectSearchState.s
     : {};
   return {
     state: typeof source.state === 'string' ? source.state : 'unavailable',
+    projectId: typeof source.projectId === 'string' ? source.projectId : '',
     results,
     counts: {
       total: Number.isFinite(Number(counts.total)) ? Number(counts.total) : results.length,
@@ -13552,20 +13554,65 @@ function getProjectSearchResultById(resultId) {
   return projectSearchState.results.find((result) => result && result.id === normalized) || null;
 }
 
-function applyPendingProjectSearchJump(documentId) {
-  if (!pendingProjectSearchJump || pendingProjectSearchJump.nodeId !== documentId) return;
-  const jump = pendingProjectSearchJump;
-  pendingProjectSearchJump = null;
-  if (!Number.isFinite(jump.from) || !Number.isFinite(jump.to) || jump.to < jump.from) return;
+async function scheduleProjectSearchJump(jump) {
+  const publication = jump.publication;
+  if (!jump.opened || !publication) return;
+  if (!/^[a-f0-9]{64}$/u.test(jump.contentHash || '')) {
+    pendingProjectSearchJump = null;
+    return;
+  }
+  const subtle = globalThis.crypto?.subtle;
+  let sourceHash;
+  try {
+    if (subtle) {
+      const bytes = await subtle.digest('SHA-256', new TextEncoder().encode(publication.content));
+      sourceHash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+    } else {
+      sourceHash = sha256Hex(publication.content);
+    }
+  } catch {
+    if (pendingProjectSearchJump === jump && jump.publication === publication) pendingProjectSearchJump = null;
+    return;
+  }
+  if (pendingProjectSearchJump !== jump || jump.publication !== publication) return;
+  if (sourceHash !== jump.contentHash) {
+    pendingProjectSearchJump = null;
+    return;
+  }
   requestAnimationFrame(() => {
+    if (pendingProjectSearchJump !== jump || jump.publication !== publication) return;
+    pendingProjectSearchJump = null;
+    if (currentProjectId !== jump.projectId || currentDocumentId !== jump.nodeId
+      || localEditGeneration !== publication.generation) return;
+    if (!Number.isSafeInteger(jump.from) || !Number.isSafeInteger(jump.to)
+      || jump.from < 0 || jump.to <= jump.from || !jump.matchText) return;
+    const text = getPlainText();
+    if (jump.to > text.length || text.slice(jump.from, jump.to) !== jump.matchText) return;
     focusEditorSurface('current');
     setSelectionRange(jump.from, jump.to);
   });
 }
 
+function applyPendingProjectSearchJump(documentId, content, projectId) {
+  const jump = pendingProjectSearchJump;
+  if (!jump) return;
+  if (projectId !== jump.projectId || projectId !== currentProjectId
+    || !documentId || documentId !== currentDocumentId) {
+    pendingProjectSearchJump = null;
+    return;
+  }
+  if (jump.nodeId !== documentId) {
+    if (jump.publication || jump.opened) pendingProjectSearchJump = null;
+    return;
+  }
+  jump.publication = { generation: localEditGeneration, content };
+  void scheduleProjectSearchJump(jump);
+}
+
 async function activateProjectSearchResult(resultId) {
   const result = getProjectSearchResultById(resultId);
   if (!result) return;
+  pendingProjectSearchJump = null;
   const source = result.source && typeof result.source === 'object' && !Array.isArray(result.source)
     ? result.source
     : {};
@@ -13579,11 +13626,18 @@ async function activateProjectSearchResult(resultId) {
     return;
   }
   if (source.nodeId) {
-    pendingProjectSearchJump = {
+    if (!currentProjectId || projectSearchState.projectId !== currentProjectId) return;
+    const jump = {
+      projectId: currentProjectId,
       nodeId: source.nodeId,
-      from: Number(result.preview?.from),
-      to: Number(result.preview?.to),
+      from: result.preview?.from,
+      to: result.preview?.to,
+      matchText: result.preview?.matchText,
+      contentHash: source.contentHash,
+      opened: false,
+      publication: null,
     };
+    pendingProjectSearchJump = jump;
     const opened = await openDocumentNode({
       nodeId: source.nodeId,
       id: source.nodeId,
@@ -13591,7 +13645,10 @@ async function activateProjectSearchResult(resultId) {
       label: source.title || result.title || '',
       name: source.title || result.title || '',
     });
+    if (pendingProjectSearchJump !== jump) return;
     if (opened) {
+      jump.opened = true;
+      void scheduleProjectSearchJump(jump);
       applyLeftTab('project');
       updateStatusText('Источник открыт');
     } else {
@@ -29976,7 +30033,7 @@ if (window.electronAPI) {
         refreshAtlasCurrentScene();
       }
     }
-    applyPendingProjectSearchJump(currentDocumentId || '');
+    applyPendingProjectSearchJump(documentId, content, normalizeProjectId(projectId));
     if (previousProjectId !== currentProjectId) refreshTreeForProjectPublication(previousProjectId);
     if (!initialDocumentAdopted) {
       initialDocumentAdopted = true;
