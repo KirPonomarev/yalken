@@ -10675,6 +10675,7 @@ async function openDocumentNode(node, options = {}) {
   const documentId = getEffectiveDocumentId(node);
   if (!documentId) return false;
   const requestedProjectId = currentProjectId, requestedEpoch = atlasPublicationEpoch;
+  const { isCurrentPresentation = () => true, onCancelled } = options;
   activeDocumentRevealRequested = true;
   try {
     const result = await dispatchUiCommand(EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN, {
@@ -10684,10 +10685,10 @@ async function openDocumentNode(node, options = {}) {
       ...(Object.hasOwn(options, 'expectedIdeaSource') ? { expectedIdeaSource: options.expectedIdeaSource } : {}),
       ...(Object.hasOwn(options, 'expectedMeaningSource') ? { expectedMeaningSource: options.expectedMeaningSource } : {}),
       ...(Object.hasOwn(options, 'expectedAtlasAssociationSource') ? { expectedAtlasAssociationSource: options.expectedAtlasAssociationSource } : {}),
-    });
+    }, { isCurrentPresentation });
     // Main may have published this document before the command reply. A later
     // project/document publication must never be replaced by that old reply.
-    if (requestedProjectId !== currentProjectId
+    if (!isCurrentPresentation() || requestedProjectId !== currentProjectId
       || requestedEpoch !== atlasPublicationEpoch && currentDocumentId !== documentId) return false;
     if (!result || result.ok === false) {
       activeDocumentRevealRequested = false;
@@ -10698,6 +10699,7 @@ async function openDocumentNode(node, options = {}) {
       : null;
     if (value && value.cancelled) {
       activeDocumentRevealRequested = false;
+      if (value.cancelled === true) onCancelled?.();
       return false;
     }
     invalidateAtlasPublications();
@@ -10717,7 +10719,7 @@ async function openDocumentNode(node, options = {}) {
     }
     return true;
   } catch {
-    activeDocumentRevealRequested = false;
+    if (isCurrentPresentation()) activeDocumentRevealRequested = false;
     return false;
   }
 }
@@ -13803,14 +13805,19 @@ async function activateProjectSearchResult(resultId) {
       publication: null,
     };
     pendingProjectSearchJump = jump;
+    const isCurrentPresentation = () => pendingProjectSearchJump === jump;
+    let cancelled = false;
     const opened = await openDocumentNode({
       nodeId: source.nodeId,
       id: source.nodeId,
       kind: source.kind || result.kind || 'scene',
       label: source.title || result.title || '',
       name: source.title || result.title || '',
+    }, {
+      isCurrentPresentation,
+      onCancelled: () => { cancelled = true; },
     });
-    if (pendingProjectSearchJump !== jump) return;
+    if (!isCurrentPresentation()) return;
     if (opened) {
       jump.opened = true;
       void scheduleProjectSearchJump(jump);
@@ -13818,7 +13825,8 @@ async function activateProjectSearchResult(resultId) {
       updateStatusText('Источник открыт');
     } else {
       pendingProjectSearchJump = null;
-      updateStatusText('Источник недоступен');
+      // A cancelled Open can already have reported a failed pre-switch Save.
+      if (!cancelled) updateStatusText('Источник недоступен');
     }
     return;
   }
