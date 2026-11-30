@@ -48,6 +48,51 @@ test('whole-word search keeps ASCII word characters and accepts emoji and line s
   assert.deepEqual(ranges(await search('alpha\n😀ALPHA😀', 'alpha', options)), [[0, 5, 'alpha'], [8, 13, 'ALPHA']]);
 });
 
+for (const [label, cluster, leftCount, rightCount] of [
+  ['supplementary emoji', '😀', 55, 55],
+  ['ZWJ emoji', '👩‍🔬', 53, 54],
+  ['letter with a combining mark', 'e\u0301', 55, 55],
+]) {
+  test(`search context drops a partial ${label} at the leading edge`, async () => {
+    const kept = 'a'.repeat(leftCount);
+    const text = `${cluster}${kept}HIT`;
+    const result = await search(text, 'HIT');
+    const from = cluster.length + kept.length;
+    assert.deepEqual(ranges(result), [[from, from + 3, 'HIT']]);
+    assert.equal(result.results[0].preview.text, `...${kept} HIT`);
+  });
+
+  test(`search context drops a partial ${label} at the trailing edge`, async () => {
+    const kept = 'b'.repeat(rightCount);
+    const result = await search(`HIT${kept}${cluster}`, 'HIT');
+    assert.deepEqual(ranges(result), [[0, 3, 'HIT']]);
+    assert.equal(result.results[0].preview.text, `HIT ${kept}...`);
+  });
+}
+
+test('oversized graphemes can leave no context without changing the exact hit', async () => {
+  const cluster = `e${'\u0301'.repeat(80)}`;
+  const leading = await search(`${cluster}HIT`, 'HIT');
+  assert.deepEqual(ranges(leading), [[cluster.length, cluster.length + 3, 'HIT']]);
+  assert.equal(leading.results[0].preview.text, '...HIT');
+
+  const partialHit = await search(cluster, 'e');
+  assert.deepEqual(ranges(partialHit), [[0, 1, 'e']]);
+  assert.equal(partialHit.results[0].preview.text, 'e...');
+});
+
+test('search context preserves complete graphemes that fit and keeps its ASCII size and ellipses', async () => {
+  const before = `👩‍🔬${'a'.repeat(51)}`;
+  const after = `${'b'.repeat(51)}👩‍🔬`;
+  const emoji = await search(`${before}HIT${after}end`, 'HIT');
+  assert.deepEqual(ranges(emoji), [[56, 59, 'HIT']]);
+  assert.equal(emoji.results[0].preview.text, `${before} HIT ${after}...`);
+
+  const ascii = await search(`${'a'.repeat(57)}HIT${'b'.repeat(57)}`, 'HIT');
+  assert.deepEqual(ranges(ascii), [[57, 60, 'HIT']]);
+  assert.equal(ascii.results[0].preview.text, `...${'a'.repeat(56)} HIT ${'b'.repeat(56)}...`);
+});
+
 test('ASCII, case-sensitive, and contextual lowercase matching keep their existing behavior', async () => {
   assert.deepEqual(ranges(await search('Alpha alpha', 'alpha', { limit: 1 })), [[0, 5, 'Alpha']]);
   assert.deepEqual(ranges(await search('İ Alpha alpha', 'alpha', { caseSensitive: true })), [[8, 13, 'alpha']]);
