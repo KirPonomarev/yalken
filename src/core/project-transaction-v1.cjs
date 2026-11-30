@@ -831,7 +831,10 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
   if (typeof manifestPath !== 'string' || manifestPath.length === 0) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_MANIFEST_PATH_REQUIRED', TRANSACTION_PHASES.ADMIT);
   }
-  const source = await readOptionalText(journalPathFor(manifestPath), fsAdapter);
+  const journalPath = journalPathFor(manifestPath);
+  const source = includeDigest
+    ? await readTreeEnvelopeSource(journalPath, manifestPath, fsAdapter)
+    : await readOptionalText(journalPath, fsAdapter);
   if (source === null) return Object.freeze({ pending: false });
 
   let candidate;
@@ -967,10 +970,11 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   const currentManifest = await readOptionalText(manifestPath, fsAdapter);
   const currentScene = await readOptionalText(scenePath, fsAdapter);
   const requireCurrentRecovery = async () => {
+    const checkDraft = await revalidate();
     if (await readOptionalText(journalPath, fsAdapter) !== source) {
       throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
     }
-    await revalidate();
+    checkDraft();
   };
   if (expectedSceneRecovery && (journal.transactionId !== expectedSceneRecovery.transactionId
     || currentManifest !== expectedSceneRecovery.manifestContent || currentScene !== expectedSceneRecovery.sceneContent)) {
@@ -1228,10 +1232,11 @@ async function commitProjectTransaction({
 
   const journalPath = journalPathFor(manifestPath);
   const assertRetryJournalAbsent = async () => {
+    const checkDraft = await assertRetryCurrent();
     if (await readOptionalText(journalPath, fsAdapter) !== null) {
       throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
     }
-    await assertRetryCurrent();
+    checkDraft();
   };
   let recovery;
   if (assertRetryCurrent) {

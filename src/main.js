@@ -26108,7 +26108,10 @@ async function prepareBookProfileManifestForFile(filePath, bookProfile) {
   if (!projectBinding || !projectBinding.manifestPath) {
     return null;
   }
+  return prepareBookProfileManifestForBinding(projectBinding, bookProfile);
+}
 
+async function prepareBookProfileManifestForBinding(projectBinding, bookProfile) {
   const sourceManifest = isPlainObjectValue(projectBinding.manifest) ? projectBinding.manifest : {};
   const projectNameHint = typeof sourceManifest.projectName === 'string' && sourceManifest.projectName.trim()
     ? sourceManifest.projectName.trim()
@@ -26340,14 +26343,19 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
                   sceneContent: expectedSceneContent,
                 },
               });
-              prepared = await prepareBookProfileManifestForFile(filePath, bookProfile);
+              const verified = await readProjectManifestRawAtPath(manifestPath);
               await assertRetryCurrent();
-              if (prepared?.manifestPath !== manifestPath || prepared.projectId !== initialBinding.projectId
-                || prepared.expectedText !== recovered.manifestContent) {
+              if (verified.raw !== recovered.manifestContent || verified.manifest.projectId !== initialBinding.projectId) {
                 throw Object.assign(new Error('PROJECT_TRANSACTION_MANIFEST_CAS'), {
                   code: 'E_PROJECT_TRANSACTION_MANIFEST_CAS', phase: 'ADMIT',
                 });
               }
+              prepared = await prepareBookProfileManifestForBinding({
+                manifest: verified.manifest,
+                manifestPath,
+                manifestRaw: verified.raw,
+                projectRoot: path.dirname(manifestPath),
+              }, bookProfile);
               expectedSceneContent = recovered.sceneContent;
             }
           }

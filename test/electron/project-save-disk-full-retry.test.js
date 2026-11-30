@@ -204,10 +204,14 @@ if (process.argv[2] === 'readback') {
     let foreign;
     const result = await observeRetry(f,
       (filename, stack) => filename === f.manifest && !fs.existsSync(f.journal)
-        && stack.includes('resolveProjectBindingForFile'),
+        && (stack.includes('readProjectManifestRawAtPath') || stack.includes('resolveProjectBindingForFile')),
       () => {
         assert.deepEqual(fs.readFileSync(f.manifest), f.manifestBefore);
-        foreign = Buffer.concat([f.manifestBefore, Buffer.from('\n')]);
+        const peerManifest = JSON.parse(f.manifestBefore);
+        assert.equal(peerManifest.projectId, f.projectId);
+        assert.equal(typeof peerManifest.createdAtUtc, 'string');
+        delete peerManifest.createdAtUtc;
+        foreign = Buffer.from(JSON.stringify(peerManifest));
         fs.writeFileSync(f.manifest, foreign);
       });
     assert.deepEqual(result, { causeCode: 'E_PROJECT_TRANSACTION_MANIFEST_CAS', causePhase: 'ADMIT' });
@@ -222,7 +226,7 @@ if (process.argv[2] === 'readback') {
     const foreign = Buffer.from('Independent scene revision after recovery. 🪶');
     const result = await observeRetry(f,
       (filename, stack) => filename === f.manifest && !fs.existsSync(f.journal)
-        && stack.includes('resolveProjectBindingForFile'),
+        && stack.includes('readProjectManifestRawAtPath'),
       () => fs.writeFileSync(f.scene, foreign));
     assert.deepEqual(result, { causeCode: 'E_PROJECT_TRANSACTION_SCENE_CAS', causePhase: 'ADMIT' });
     assert.deepEqual(fs.readFileSync(f.scene), foreign);
@@ -236,7 +240,7 @@ if (process.argv[2] === 'readback') {
     const newerDraft = 'Newer editor draft while checking recovery. ✍️';
     const staged = fs.readFileSync(f.manifest);
     const result = await observeRetry(f,
-      (filename, stack) => filename === f.journal && stack.includes('readTreeEnvelopeSource'),
+      (filename, stack) => filename === f.journal && stack.includes('recoverProjectTransaction'),
       () => f.dirty(newerDraft, 3));
     assert.equal(result.causeCode, 'E_SAVE_AUTHORING_TARGET_STALE');
     assert.deepEqual(fs.readFileSync(f.journal), f.pending);
@@ -253,7 +257,7 @@ if (process.argv[2] === 'readback') {
     assert.equal(replacement.at(-1), 0x0a);
     replacement[replacement.length - 1] = 0x20;
     const result = await observeRetry(f,
-      (filename, stack) => filename === f.journal && stack.includes('readTreeEnvelopeSource'),
+      (filename, stack) => filename === f.journal && stack.includes('recoverProjectTransaction'),
       () => fs.writeFileSync(f.journal, replacement));
     assert.deepEqual(result, { causeCode: 'E_PROJECT_TRANSACTION_RECOVERY_STALE', causePhase: 'RECOVER' });
     assert.deepEqual(fs.readFileSync(f.journal), replacement);
