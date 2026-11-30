@@ -22962,9 +22962,14 @@ async function handleNotesAttachToSceneCommand(payload = {}, options = {}) {
 
 async function allocateConvertedNoteScenePath(projectRoot, title) {
   const importedRoot = joinPathSegmentsWithinRoot(projectRoot, ['roman', 'Imported'], { resolveSymlinks: false });
-  await fs.mkdir(importedRoot, { recursive: true });
   const safeTitle = sanitizeFilename(title || 'Note scene');
-  const entries = await readDirectoryEntries(importedRoot);
+  let entries;
+  try {
+    entries = await readDirectoryEntries(importedRoot, { throwOnError: true });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    entries = [];
+  }
   const maxPrefix = entries.reduce((max, entry) => (
     Number.isInteger(entry.prefix) && entry.prefix > max ? entry.prefix : max
   ), 0);
@@ -22979,82 +22984,101 @@ async function allocateConvertedNoteScenePath(projectRoot, title) {
 }
 
 async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
-  const context = await getProjectNotesContext(payload);
-  if (!context.ok) {
-    return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, context.code, context.reason);
+  const fail = (code, details) => makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, `E_${code}`, code, details);
+  const expected = payload.previewBinding;
+  const confirmed = payload.confirmed === true;
+  if (confirmed && expected === undefined) return fail('NOTES_CONVERT_PREVIEW_REQUIRED');
+  if (confirmed && (!isPlainObjectValue(expected)
+    || Object.keys(expected).sort().join(',') !== 'bodyHash,noteId,projectId,title'
+    || !Object.values(expected).every(value => typeof value === 'string' && value.trim() && value === value.trim())
+    || !/^[a-f0-9]{64}$/u.test(expected.bodyHash))) {
+    return fail('NOTES_CONVERT_PREVIEW_INVALID');
   }
-  const read = await readProjectNotesDocument(context, options);
-  if (!read.ok) {
-    return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, read.code, read.reason);
-  }
-  const readModel = context.notesStorage.buildNotesReadModel(read.current.document, {
-    projectId: context.projectId,
-    includeDeleted: true,
-  });
-  const noteId = typeof payload.noteId === 'string' ? payload.noteId : '';
-  const note = readModel.notes.find((item) => item.id === noteId) || null;
-  if (!note || note.deleted === true) {
-    return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, 'E_NOTE_NOT_FOUND', 'NOTE_NOT_FOUND');
-  }
-  const title = typeof payload.title === 'string' && payload.title.trim()
-    ? payload.title.trim()
-    : note.title || 'Note scene';
-  const body = typeof note.body === 'string' ? note.body : '';
-  if (payload.confirmed !== true) {
-    return {
-      ok: true,
-      preview: true,
-      noteId: note.id,
-      title,
-      bodyHash: note.contentHash,
-    };
-  }
-  const scenePath = await allocateConvertedNoteScenePath(context.projectRoot, title);
-  const sceneWrite = await queueDiskOperation(
-    () => fileManager.writeFileAtomic(scenePath, body),
-    'convert note to scene',
-  );
-  if (!sceneWrite || sceneWrite.success !== true) {
-    return makeNotesCommandError(
-      NOTES_CONVERT_SCENE_COMMAND_ID,
-      'E_NOTES_CONVERT_SCENE_WRITE_FAILED',
-      'NOTES_CONVERT_SCENE_WRITE_FAILED',
-    );
-  }
-  const sceneId = getProjectRelativeFilePath(scenePath, path.join(context.projectRoot, PROJECT_MANIFEST_FILENAME));
-  const recorded = context.notesStorage.applyNotesMutation(read.current.document, {
-    op: 'recordConversion',
-    noteId: note.id,
-    sceneId,
-  }, {
-    projectId: context.projectId,
-    ...(typeof options.now === 'function' ? { now: options.now } : {}),
-  });
-  if (!recorded.ok) {
-    return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, recorded.code, recorded.reason, {
-      sceneCreated: true,
+
+  const capture = () => [mainWindow, activeStage10ApplicationBootstrap, currentProjectName, getProjectRootPath(),
+    currentFilePath, currentLifecycleSubjectId(), commentAuthoringSessionId];
+  const owner = capture();
+  const isCurrent = () => capture().every((value, index) => value === owner[index])
+    && (!mainWindow || !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed());
+  const context = await getProjectNotesContext(payload, { readOnlyActive: true });
+  if (!context.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, context.code, context.reason);
+
+  const readTarget = async () => {
+    const read = await readProjectNotesDocument(context, options);
+    if (!isCurrent()) return fail('NOTES_PROJECT_STALE');
+    if (!read.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, read.code, read.reason);
+    const readModel = context.notesStorage.buildNotesReadModel(read.current.document, {
+      projectId: context.projectId,
+      includeDeleted: true,
     });
-  }
-  const written = await writeProjectNotesDocument(context, read.current, recorded.document, NOTES_CONVERT_SCENE_COMMAND_ID, options);
-  if (!written.ok) {
-    return written;
-  }
-  return {
-    ok: true,
-    converted: true,
-    note: recorded.note,
-    scene: {
-      sceneId,
-      title,
-      contentHash: computeHash(body),
-    },
-    receipt: buildNotesMutationReceipt({
-      commandId: NOTES_CONVERT_SCENE_COMMAND_ID,
-      mutation: { op: 'recordConversion', noteId: note.id, sceneId },
-      result: recorded,
-      recovery: written.recovery,
-    }),
+    const note = readModel.notes.find(item => item.id === payload.noteId);
+    if (!note || note.deleted) return fail('NOTE_NOT_FOUND');
+    const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : note.title || 'Note scene';
+    const binding = { projectId: context.projectId, noteId: note.id, title, bodyHash: note.contentHash };
+    if (confirmed && (payload.projectId !== binding.projectId
+      || Object.keys(binding).some(key => binding[key] !== expected[key]))) {
+      return fail('NOTES_CONVERT_PREVIEW_STALE');
+    }
+    return { ok: true, current: read.current, note, binding };
   };
+
+  if (!confirmed) {
+    const candidate = await readTarget();
+    if (!candidate.ok) return candidate;
+    return { ok: true, preview: true, ...candidate.binding, previewBinding: candidate.binding };
+  }
+
+  const guard = () => {
+    if (!isCurrent()) throw Object.assign(Error('NOTES_PROJECT_STALE'), { code: 'E_NOTES_PROJECT_STALE' });
+    userBookmarkCapability(NOTES_CONVERT_SCENE_COMMAND_ID);
+  };
+  let publishedScene;
+  try {
+    return await queueDiskOperation(async () => {
+      const initial = await readTarget();
+      if (!initial.ok) return initial;
+      guard();
+      const scenePath = await allocateConvertedNoteScenePath(context.projectRoot, initial.binding.title);
+      const latest = await readTarget();
+      if (!latest.ok) return latest;
+      const { note, binding } = latest;
+      const sceneId = getProjectRelativeFilePath(scenePath, path.join(context.projectRoot, PROJECT_MANIFEST_FILENAME));
+      const mutation = { op: 'recordConversion', noteId: note.id, sceneId };
+      const recorded = context.notesStorage.applyNotesMutation(latest.current.document, mutation, {
+        projectId: context.projectId,
+        ...(typeof options.now === 'function' ? { now: options.now } : {}),
+      });
+      if (!recorded.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, recorded.code, recorded.reason);
+
+      const body = typeof note.body === 'string' ? note.body : '';
+      guard();
+      const sceneWrite = await fileManager.writeFileAtomic(scenePath, body);
+      if (sceneWrite?.success !== true) return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
+      publishedScene = { sceneId, title: binding.title, contentHash: computeHash(body) };
+      const written = await writeProjectNotesDocument(context, latest.current, recorded.document, NOTES_CONVERT_SCENE_COMMAND_ID, {
+        ...options,
+        inDiskOperation: true,
+        beforeWrite: async () => {
+          if (typeof options.beforeWrite === 'function') await options.beforeWrite();
+          const raw = await fs.readFile(context.notesStorage.getNotesStoragePath(context.projectRoot), 'utf8');
+          guard();
+          if (raw !== latest.current.sourceText) throw Error('NOTES_CONVERT_SOURCE_CHANGED');
+        },
+      });
+      if (!written.ok) return { ...written, details: { ...written.details, sceneCreated: true, scene: publishedScene } };
+      return {
+        ok: true,
+        converted: true,
+        note: recorded.note,
+        scene: publishedScene,
+        receipt: buildNotesMutationReceipt({ commandId: NOTES_CONVERT_SCENE_COMMAND_ID, mutation, result: recorded, recovery: written.recovery }),
+      };
+    }, 'convert note to scene');
+  } catch (error) {
+    if (publishedScene) return fail('NOTES_CONVERT_PROVENANCE_WRITE_FAILED', { sceneCreated: true, scene: publishedScene });
+    if (error?.code === 'E_NOTES_PROJECT_STALE') return fail('NOTES_PROJECT_STALE');
+    return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
+  }
 }
 
 async function resolveProjectBindingForFile(filePath) {
