@@ -33068,10 +33068,31 @@ async function buildSelectedScenesTxtExportScope({ allScenes = false } = {}) {
       }
       assertContext();
     };
+    const assertTargetCurrent = (outPath, { destination, parent }) => {
+      const expected = targets.get(outPath);
+      if (!expected) throw stale();
+      try {
+        // Check the armed destination without yielding after the stage check.
+        const directory = path.dirname(destination);
+        const parentNow = fsSync.lstatSync(directory, { bigint: true });
+        const ancestorNow = fsSync.statSync(expected.ancestor, { bigint: true });
+        if (!parentNow.isDirectory() || parentNow.dev !== parent.dev || parentNow.ino !== parent.ino
+          || fsSync.realpathSync.native(path.dirname(outPath)) !== directory
+          || !ancestorNow.isDirectory() || ancestorNow.dev !== expected.parent.dev || ancestorNow.ino !== expected.parent.ino
+          || fsSync.realpathSync.native(expected.ancestor) !== expected.realParent) throw stale();
+        const current = fsSync.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+        if (expected.identity
+          ? !current?.isFile() || !sameVersion(expected.identity, current)
+            || fsSync.realpathSync.native(destination) !== expected.physicalPath
+          : current !== undefined || destination !== expected.physicalPath) throw stale();
+      } catch {
+        throw stale();
+      }
+    };
     await assertCapture();
     return Object.freeze({ ...scope,
       sceneCandidates: Object.freeze(scope.sceneCandidates.map(candidate => Object.freeze(candidate))),
-      defaultSceneIds: Object.freeze([...scope.defaultSceneIds]), assertContext, assertCapture, captureScene, assertTarget });
+      defaultSceneIds: Object.freeze([...scope.defaultSceneIds]), assertContext, assertCapture, captureScene, assertTarget, assertTargetCurrent });
   }, 'capture txt scope');
 }
 
@@ -33082,7 +33103,10 @@ async function publishScenesTxtExport(outPath, content, scope, commandId, valida
     await lease.assertOwned();
     const ownedStaging = commandId === EXPORT_ALL_SCENES_TXT_COMMAND_ID;
     await writeBufferAtomic(outPath, Buffer.from(content, 'utf8'), { ownedStaging,
-      assertCurrent: () => scope.assertContext(commandId), beforePublish: async () => {
+      assertCurrent: stage => {
+        scope.assertContext(commandId);
+        scope.assertTargetCurrent(outPath, stage);
+      }, beforePublish: async () => {
       const target = await validateTarget();
       if (!target.ok) throw Object.assign(Error(target.reason), { reason: target.reason });
       await scope.assertTarget(outPath);

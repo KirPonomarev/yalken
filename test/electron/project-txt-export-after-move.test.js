@@ -215,7 +215,7 @@ test('All TXT refuses a tree revision change while the Save picker is open', asy
   assert.equal(fs.readFileSync(outPath, 'utf8'), 'Existing output');
 });
 
-for (const variant of ['owned', 'replaced', 'modified']) {
+for (const variant of ['owned', 'replaced', 'modified', 'cleanup-replaced']) {
   test(`All TXT handles a late refusal or conflict with a ${variant} staging file`, async t => {
     const f = await fixture(t);
     const outPath = path.join(f.external, 'book.txt'), sibling = path.join(f.external, 'book.txt.fedcba1234.tmp');
@@ -224,7 +224,7 @@ for (const variant of ['owned', 'replaced', 'modified']) {
     const before = bookBytes(f.book);
     f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: outPath });
     const originalWrite = fsp.writeFile, originalOpen = fsp.open, originalRename = fsp.rename;
-    let stage, seen = 0, renames = 0;
+    let stage, seen = 0, renames = 0, replacedDuringCleanup = false;
     const isStage = file => typeof file === 'string' && path.dirname(file) === f.external && file !== sibling && file.endsWith('.tmp');
     async function holdAfterWrite(file) {
       assert.equal(++seen, 1);
@@ -268,6 +268,18 @@ for (const variant of ['owned', 'replaced', 'modified']) {
       if (to === outPath) renames++;
       return originalRename.call(this, from, to, ...args);
     });
+    if (variant === 'cleanup-replaced') {
+      const lstat = fsp.lstat;
+      t.mock.method(fsp, 'lstat', async function (file, ...args) {
+        const observed = await lstat.call(this, file, ...args);
+        if (file === stage && !replacedDuringCleanup) {
+          replacedDuringCleanup = true;
+          fs.renameSync(file, path.join(f.host.root, 'original-stage'));
+          fs.writeFileSync(file, 'Foreign replacement', { flag: 'wx' });
+        }
+        return observed;
+      });
+    }
     const refusal = await f.call(all);
     assert.equal(seen, 1);
     assert.equal(renames, 0);
@@ -279,6 +291,56 @@ for (const variant of ['owned', 'replaced', 'modified']) {
     assert.equal(fs.readFileSync(sibling, 'utf8'), 'Foreign sibling');
     assert.deepEqual(bookBytes(f.book), before);
     if (variant === 'owned') assert.deepEqual(fs.readdirSync(f.external).sort(), ['book.txt', 'book.txt.fedcba1234.tmp']);
-    else assert.equal(fs.readFileSync(stage, 'utf8'), variant === 'replaced' ? 'Foreign replacement' : 'Foreign in-place change');
+    else assert.equal(fs.readFileSync(stage, 'utf8'), variant === 'modified' ? 'Foreign in-place change' : 'Foreign replacement');
+    if (variant === 'cleanup-replaced') assert.equal(replacedDuringCleanup, true);
   });
 }
+
+test('All TXT preserves a new destination installed during the final stage check', async t => {
+  const f = await fixture(t);
+  const target = path.join(f.external, 'book.txt');
+  const previous = path.join(f.external, 'old-book.txt');
+  const replacement = path.join(f.external, 'new-book.txt');
+  fs.writeFileSync(target, 'Original destination');
+  fs.writeFileSync(replacement, 'Independent new destination');
+  const before = bookBytes(f.book);
+  f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+  const originalLstat = fsp.lstat, originalRename = fsp.rename;
+  let changed = false, destinationRenames = 0;
+  t.mock.method(fsp, 'lstat', async function (file, ...args) {
+    const stat = await originalLstat.call(this, file, ...args);
+    if (!changed && typeof file === 'string' && path.dirname(file) === f.external && file.endsWith('.tmp')) {
+      assert.deepEqual(fs.readFileSync(file), Buffer.from(first));
+      changed = true;
+      fs.renameSync(target, previous);
+      fs.renameSync(replacement, target);
+    }
+    return stat;
+  });
+  t.mock.method(fsp, 'rename', function (from, to, ...args) {
+    if (to === target) destinationRenames++;
+    return originalRename.call(this, from, to, ...args);
+  });
+  const refusal = await f.call(all);
+  assert.equal(changed, true);
+  assert.equal(destinationRenames, 0);
+  assert.equal(refusal.ok, false, JSON.stringify(refusal));
+  assert.equal(refusal.value?.error?.code, 'E_EXPORT_ALL_SCENES_TXT_TARGET_FORBIDDEN');
+  assert.equal(refusal.value?.error?.reason, 'txt_context_stale');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'Independent new destination');
+  assert.equal(fs.readFileSync(previous, 'utf8'), 'Original destination');
+  assert.deepEqual(fs.readdirSync(f.external).sort(), ['book.txt', 'old-book.txt']);
+  assert.deepEqual(bookBytes(f.book), before);
+});
+
+test('All TXT may replace the same selected destination through its case alias', async t => {
+  const f = await fixture(t);
+  const original = path.join(f.external, 'book.txt'), alias = path.join(f.external, 'Book.txt');
+  fs.writeFileSync(original, 'Selected existing output');
+  const selected = fs.existsSync(alias) ? alias : original;
+  f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: selected });
+  const result = await f.ok(all);
+  assert.equal(result.outPath, selected);
+  assert.deepEqual(fs.readFileSync(selected), Buffer.from(first));
+  assert.equal(fs.readdirSync(f.external).length, 1);
+});
