@@ -180,6 +180,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Compile editor and preload
         run: npm run build:renderer
+      - name: Run the stock npm pretest step
+        run: npm run pretest
       - name: Build macOS application
         run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
       - name: Verify packaged editor, licenses and native components
@@ -384,6 +386,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Compile editor and preload
         run: npm run build:renderer
+      - name: Run the stock npm pretest step
+        run: npm run pretest
       - name: Build macOS application
         run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
       - name: Verify packaged editor, licenses and native components
