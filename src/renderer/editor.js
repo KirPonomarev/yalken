@@ -853,6 +853,7 @@ let projectSearchState = {
   unavailableReason: '',
 };
 let projectSearchRefreshTimer = null;
+let projectSearchFocusFrame = null;
 let pendingProjectSearchJump = null;
 let sceneHistoryState = {
   state: 'empty',
@@ -9550,13 +9551,21 @@ function positionCaretForCurrentText() {
   setSelectionRange(textLength, textLength);
 }
 
-function focusEditorSurface(position = 'current') {
+function focusEditorSurface(position = 'current', { immediate = false } = {}) {
   if (!editor) {
     return { performed: false, action: 'focusEditorSurface', reason: 'EDITOR_UNAVAILABLE', position };
   }
 
   if (isTiptapMode) {
-    return focusTiptapSurface(position);
+    if (!immediate) return focusTiptapSurface(position);
+    // The Tiptap focus command queues a frame. Focus the mounted view now so
+    // that a later interaction can take focus without a pending editor request.
+    const view = !primaryTiptapEditor?.isDestroyed && primaryTiptapEditor?.view;
+    if (!view?.dom?.isConnected) {
+      return { performed: false, action: 'focusEditorSurface', reason: 'EDITOR_UNAVAILABLE', position };
+    }
+    view.focus();
+    return { performed: true, action: 'focusEditorSurface', reason: null, position };
   }
 
   try {
@@ -10174,7 +10183,9 @@ function showEditorPanelFor(title, { preserveEditorContext = false } = {}) {
   hideProjectSearchWorkspace();
   editorPanel?.classList.add('active');
   hideWriterHomeSurface();
-  currentDocumentTitle = typeof title === 'string' ? title.trim() : '';
+  if (title !== undefined || !preserveEditorContext) {
+    currentDocumentTitle = typeof title === 'string' ? title.trim() : '';
+  }
   showAuthoringSurfacesSurface();
   mainContent?.classList.add('main-content--editor');
   emptyState?.classList.add('hidden');
@@ -13241,15 +13252,48 @@ function showProjectSearchWorkspace() {
   metaPanel?.classList.add('is-hidden');
   renderProjectSearchResults();
   scheduleProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
-  requestAnimationFrame(() => {
+  if (projectSearchFocusFrame !== null) cancelAnimationFrame(projectSearchFocusFrame);
+  const projectId = currentProjectId;
+  const documentId = currentDocumentId;
+  const publicationId = currentTreeContentPublicationId;
+  const focusOrigin = document.activeElement;
+  projectSearchFocusFrame = requestAnimationFrame(() => {
+    projectSearchFocusFrame = null;
+    const active = document.activeElement;
+    if (currentLeftTab !== 'search' || projectSearchWorkspace?.hidden !== false
+      || currentProjectId !== projectId || currentDocumentId !== documentId
+      || currentTreeContentPublicationId !== publicationId
+      || (active !== focusOrigin && active !== document.body)
+      || isLinkDialogOpen() || document.querySelector('dialog[open], .modal:not([hidden])')) return;
     leftSearchInput?.focus({ preventScroll: true });
   });
 }
 
 function hideProjectSearchWorkspace() {
+  if (projectSearchFocusFrame !== null) {
+    cancelAnimationFrame(projectSearchFocusFrame);
+    projectSearchFocusFrame = null;
+  }
   projectSearchWorkspace?.setAttribute('hidden', '');
   projectSearchWorkspace?.classList.remove('is-active');
   mainContent?.classList.remove('main-content--search');
+}
+
+function dismissProjectSearchOnEscape(event) {
+  const target = event.target;
+  if (event.defaultPrevented || event.isComposing || fullEnvironmentComposing || legacyCompositionActive
+    || currentLeftTab !== 'search' || projectSearchWorkspace?.hidden !== false || !currentProjectId || !currentDocumentId
+    || !editor?.isConnected || flowModeState.active || pendingProjectSearchJump
+    || !(target instanceof HTMLElement) || target !== document.activeElement) return false;
+  const searchHasFocus = leftSearchPanel?.contains(target) || searchResultsElement?.contains(target)
+    || projectSearchWorkspace.contains(target)
+    || (target.dataset.leftTab === 'search' && leftTabButtons.includes(target));
+  if (!searchHasFocus || getSpatialLayoutConstraintsForViewport().leftRailMode !== 'docked'
+    || document.querySelector('dialog[open], .modal:not([hidden])')) return false;
+
+  applyLeftTab('project', { preserveEditorContext: true });
+  focusEditorSurface('current', { immediate: true });
+  return true;
 }
 
 function showManualMapPlanWorkspace() {
@@ -13936,7 +13980,7 @@ async function replaceVisibleProjectSearchResults() {
   updateStatusText('Массовая замена отклонена или откатана');
 }
 
-function applyLeftTab(tab) {
+function applyLeftTab(tab, { preserveEditorContext = false } = {}) {
   const environmentChanged = currentLeftTab !== tab;
   const wasNotesWorkspaceVisible = notesWorkspace instanceof HTMLElement && notesWorkspace.hidden !== true;
   const wasSearchWorkspaceVisible = projectSearchWorkspace instanceof HTMLElement && projectSearchWorkspace.hidden !== true;
@@ -13973,7 +14017,7 @@ function applyLeftTab(tab) {
   }
   if (tab !== 'notes' && tab !== 'search' && (wasNotesWorkspaceVisible || wasSearchWorkspaceVisible)) {
     if (currentDocumentId) {
-      showEditorPanelFor('');
+      showEditorPanelFor(preserveEditorContext ? undefined : '', { preserveEditorContext });
     } else {
       collapseSelection();
     }
@@ -29140,7 +29184,6 @@ if (leftRailHeader) {
     const action = button.dataset.leftRailAction;
     if (action === 'search') {
       applyLeftTab('search');
-      requestAnimationFrame(() => leftSearchInput?.focus({ preventScroll: true }));
       return;
     }
     if (action === 'add') {
@@ -29847,6 +29890,11 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     event.stopPropagation();
     setRightRailOverlayOpen(false);
+    return;
+  }
+  if (event.key === 'Escape' && dismissProjectSearchOnEscape(event)) {
+    event.preventDefault();
+    event.stopPropagation();
     return;
   }
   if (event.key === 'Tab' && leftRailOverlayOpen) {
