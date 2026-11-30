@@ -26130,7 +26130,11 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
         && thread.messages[0].commentId === thread.rootCommentId);
       own(thread.messages.every((message, index) => message.kind === (index ? 'reply' : 'root')
         && Object.keys(message).every(key => ['commentId', 'kind', 'richBody', 'body', 'provenance'].includes(key))
-        && isPlainObjectValue(message.provenance) && Object.keys(message.provenance).every(key => key === 'author' || key === 'date')));
+        && isPlainObjectValue(message.provenance) && Object.entries(message.provenance).every(([key, value]) => (
+          key === 'author' || key === 'date'
+          || (plainScene && key === 'dateUtc' && typeof value === 'string' && value.length > 0
+            && !value.includes('\r') && normalizeCommentProvenance({ dateUtc: value }).dateUtc === value)
+        ))));
       const anchor = validateCommentAnchor({ sceneId: sceneName, paragraphs, anchor: thread.anchor });
       own(thread.anchor.paragraphIndex === anchor.sceneParagraphIndex
         && Object.keys(thread.anchor).every(key => Object.hasOwn(anchor, key)

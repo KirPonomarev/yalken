@@ -597,6 +597,8 @@ async function coldTreeHistorySave(root, h, donor, copy) {
 const reviewScene = 'roman/Imported/0001 Imported DOCX.txt';
 const reviewComments = '.yalken/word-review/non-text-return-state.v1.json';
 const reviewNotes = 'notes.craftsman.json';
+const reviewCommentDatesUtc = ['2026-10-17T09:02:01Z', '2026-10-17T09:02:11Z',
+  '2026-10-17T09:02:21Z', '2026-10-17T09:02:31Z'];
 const reviewMembers = [manifestName, reviewScene, reviewScene + suffix, reviewComments, reviewNotes];
 const reviewStateAt = (root, name) => path.join(root, 'review-' + name + '.json');
 
@@ -722,6 +724,17 @@ async function writeReviewedDocxFixture(fixture, hasNotes, hasLedger) {
         assert.equal(parts[member], original[member], member);
       }
     }
+    const commentPart = 'word/comments.xml';
+    const namespace = ' xmlns:w16du="http://schemas.microsoft.com/office/word/2023/wordml/word16du"';
+    const wordIds = [];
+    parts[commentPart] = original[commentPart].replace('<w:comments ', '<w:comments' + namespace + ' ')
+      .replace(/<w:comment w:id="([0-3])"/gu, (entry, id) => {
+        wordIds.push(Number(id));
+        return entry + ' w16du:dateUtc="' + reviewCommentDatesUtc[id] + '"';
+      });
+    assert.deepEqual(wordIds, [0, 1, 2, 3]);
+    assert.equal(parts[commentPart].replace(namespace, '').replace(/ w16du:dateUtc="[^"]*"/gu, ''),
+      original[commentPart]);
   }
   const output = buildZipArchive(Object.entries(parts).map(([archivePath, xml]) => (
     { archivePath, buffer: Buffer.from(xml) }
@@ -772,6 +785,12 @@ async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true)
   } else {
     const receipt = await readVerifiedProjectTransaction({ manifestPath: manifestAt(book), scenePath: path.join(book, reviewScene) });
     assert.equal(receipt.commentState.afterDigest, sha(fs.readFileSync(path.join(book, reviewComments))));
+    const messages = views.commentData.threads.flatMap(thread => thread.messages);
+    assert.deepEqual(messages.map(message => message.provenance), [0, 3, 1, 2].map(id => ({
+      author: 'Читатель',
+      date: '2026-10-17T09:02:00Z',
+      dateUtc: reviewCommentDatesUtc[id],
+    })));
   }
   const repeat = views.commentData.threads.find(thread => thread.messages[0].body === 'Именно второй повтор');
   assert.equal(repeat.anchor.paragraphIndex, 3);
