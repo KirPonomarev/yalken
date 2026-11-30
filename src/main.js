@@ -26231,8 +26231,8 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
     let bookmarkSubjectId = null, bookmarkSessionId = null;
     const recordingPort = commitWriterProjectSnapshot.recordingPort;
     const recordingAdmission = recordingPort?.admit(filePath, content, revision);
-    const prepared = await prepareBookProfileManifestForFile(filePath, bookProfile);
-    const projectBound = Boolean(prepared && typeof prepared.expectedText === 'string');
+    const initialBinding = await prepareBookProfileManifestForFile(filePath, bookProfile);
+    const projectBound = Boolean(initialBinding && typeof initialBinding.expectedText === 'string');
     const legacyRoute = projectBound
       ? SAVE_AUTHORITY_ROUTES.PROJECT_TRANSACTION_V1
       : SAVE_AUTHORITY_ROUTES.DURABLE_SAVE_V1;
@@ -26241,7 +26241,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
       content,
       revision,
       projectBound,
-      projectAuthorityPath: projectBound ? prepared.manifestPath : null,
+      projectAuthorityPath: projectBound ? initialBinding.manifestPath : null,
     };
     const observeLegacy = async (identity) => createAuthorityObservation({
         observerId: SAVE_AUTHORITY_OBSERVER_IDS.LEGACY,
@@ -26284,6 +26284,26 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
       executeGateway: async () => {
         const authority = await getMainProjectManifestAuthority();
         const executeUnderLease = async (lease) => {
+          let prepared = initialBinding;
+          let assertRetryCurrent;
+          const verifyManifestContinuation = (request) =>
+            authority.verifyManifestContinuation({ ...request, projectId: initialBinding.projectId });
+          const publishManifest = async ({ manifestPath, expectedText, nextText, reason }) => {
+            if (manifestPath !== initialBinding.manifestPath) {
+              const error = new Error('PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH');
+              error.code = 'PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH';
+              throw error;
+            }
+            if (assertRetryCurrent) await assertRetryCurrent();
+            return authority.commitManifestText({
+              projectId: initialBinding.projectId,
+              ...(lease ? { lease } : {}),
+              targetPath: manifestPath,
+              expectedText,
+              nextText,
+              label: `${operationLabel}:${reason}`,
+            });
+          };
           if (recordingAdmission) await recordingPort.revalidate(recordingAdmission);
           if (typeof options.beforeScenePublish === 'function') await options.beforeScenePublish();
           let expectedSceneContent = null;
@@ -26291,6 +26311,45 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             expectedSceneContent = await fs.readFile(filePath, 'utf8');
           } catch (error) {
             if (!error || error.code !== 'ENOENT') throw error;
+          }
+          if (options.revalidateSaveRecovery) {
+            const manifestPath = initialBinding.manifestPath;
+            const pending = await readPendingProjectTransactionBinding({ manifestPath, includeDigest: true });
+            if (pending.pending) {
+              if (pending.mode === 'tree' || pending.manifestPath !== manifestPath || pending.scenePath !== filePath) {
+                throw Object.assign(new Error('SAVE_RECOVERY_JOURNAL_MISMATCH'), {
+                  code: 'E_PROJECT_TRANSACTION_JOURNAL_PATH_MISMATCH', phase: 'RECOVER',
+                });
+              }
+              assertRetryCurrent = async () => {
+                await lease.assertOwned();
+                options.revalidateSaveRecovery();
+                return options.revalidateSaveRecovery;
+              };
+              await assertRetryCurrent();
+              const recovered = await recoverProjectTransaction({
+                scenePath: filePath,
+                manifestPath,
+                verifyManifestContinuation,
+                publishManifest,
+                revalidate: assertRetryCurrent,
+                expectedSceneRecovery: {
+                  transactionId: pending.transactionId,
+                  journalDigest: pending.journalDigest,
+                  manifestContent: initialBinding.expectedText,
+                  sceneContent: expectedSceneContent,
+                },
+              });
+              prepared = await prepareBookProfileManifestForFile(filePath, bookProfile);
+              await assertRetryCurrent();
+              if (prepared?.manifestPath !== manifestPath || prepared.projectId !== initialBinding.projectId
+                || prepared.expectedText !== recovered.manifestContent) {
+                throw Object.assign(new Error('PROJECT_TRANSACTION_MANIFEST_CAS'), {
+                  code: 'E_PROJECT_TRANSACTION_MANIFEST_CAS', phase: 'ADMIT',
+                });
+              }
+              expectedSceneContent = recovered.sceneContent;
+            }
           }
           if (typeof options.expectedSceneContent === 'string' && expectedSceneContent !== options.expectedSceneContent) {
             const error = new Error('PROJECT_TRANSACTION_SCENE_CAS');
@@ -26514,22 +26573,9 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             manifestContent,
             expectedManifestContent: prepared.expectedText,
             revision,
-            verifyManifestContinuation: (request) => authority.verifyManifestContinuation({ ...request, projectId: prepared.projectId }),
-            publishManifest: async ({ manifestPath, expectedText, nextText, reason }) => {
-              if (manifestPath !== prepared.manifestPath) {
-                const error = new Error('PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH');
-                error.code = 'E_PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH';
-                throw error;
-              }
-              await authority.commitManifestText({
-                projectId: prepared.projectId,
-                ...(lease ? { lease } : {}),
-                targetPath: manifestPath,
-                expectedText,
-                nextText,
-                label: `${operationLabel}:${reason}`,
-              });
-            },
+            verifyManifestContinuation,
+            publishManifest,
+            ...(assertRetryCurrent ? { assertRetryCurrent } : {}),
           });
           if (recordingAdmission && receipt.success === true) {
             const savedComments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState(recordingAdmission.session);
@@ -26572,7 +26618,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
         // Authenticated review owns its existing outer journal and comment step.
         // This private main option is never accepted from a renderer payload.
         if (options.commentRebaseOwner === 'EXACT_REVIEW_JOURNAL') return executeUnderLease(null);
-        return authority.withProjectLease(prepared.projectId, lease => lease.publish(() => executeUnderLease(lease)));
+        return authority.withProjectLease(initialBinding.projectId, lease => lease.publish(() => executeUnderLease(lease)));
       },
     });
   } catch (error) {
@@ -40097,7 +40143,17 @@ async function handleSave() {
         snapshot.generation,
         snapshot.bookProfile,
         'save existing project transaction',
-        { beforeScenePublish: guardSaveTarget, commentEditIntentsJson: snapshot.commentEditIntentsJson, pulseObservation: true },
+        {
+          beforeScenePublish: guardSaveTarget,
+          revalidateSaveRecovery: () => {
+            guardSaveTarget();
+            if (lastSignaledEditGeneration > snapshot.generation) throw Object.assign(new Error('SAVE_AUTHORING_TARGET_STALE'), {
+              code: 'E_SAVE_AUTHORING_TARGET_STALE',
+            });
+          },
+          commentEditIntentsJson: snapshot.commentEditIntentsJson,
+          pulseObservation: true,
+        },
       );
         if (saved.success !== true || saved.pulseChangedScene !== true || saved.idempotent === true) return saved;
         let pulseHistoryOutcome;
