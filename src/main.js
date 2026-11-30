@@ -25431,6 +25431,37 @@ function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64)
   return parsed.version === 1 && !parsed.issue && !parsed.hasMetaBlock && !parsed.hasCardsBlock;
 }
 
+async function verifyArchiveCopyTerminalSave({ current, verified, byPath, directories, manifestPath, projectId, decode }) {
+  if (verified.lastMutation?.canUndo !== false || verified.lastMutation.unavailableReason !== 'E_TREE_COHORT_UNKNOWN_BYTES') return null;
+  const packet = verified.retainedPacket;
+  const markerPath = commitPathFor(current.path);
+  const scene = packet.entries.find(entry => entry.role === 'scene' && entry.relativePath === current.path);
+  const marker = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === markerPath);
+  if (typeof scene?.afterBase64 !== 'string' || typeof marker?.afterBase64 !== 'string') return null;
+  const historical = { path: current.path, manifest: Buffer.from(packet.plan.manifestText),
+    scene: Buffer.from(scene.afterBase64, 'base64'), marker: Buffer.from(marker.afterBase64, 'base64') };
+  historical.record = decode(historical.marker);
+  if (historical.record?.schemaVersion !== 'yalken.project-transaction.commit.v7'
+    || historical.record.transactionId !== packet.transactionId) return null;
+
+  const scenePath = path.join(path.dirname(manifestPath), current.path);
+  await verifyArchivedPlainProjectSave({ manifestPath, scenePath, projectId,
+    marker: current.marker, before: { scene: historical.scene, manifest: historical.manifest },
+    after: { scene: current.scene, manifest: current.manifest } });
+
+  // Verify the old Rename only in a read-only view of its exact after-image.
+  // All other archive members stay visible and only original bytes can be staged.
+  const afterFiles = new Map(byPath);
+  afterFiles.set(PROJECT_MANIFEST_FILENAME, { buffer: historical.manifest });
+  afterFiles.set(historical.path, { buffer: historical.scene });
+  afterFiles.set(markerPath, { buffer: historical.marker });
+  const fsAdapter = makeArchiveReceiptReadPort(afterFiles, directories, manifestPath);
+  const after = await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter });
+  if (after.lastMutation?.canUndo !== true) return null;
+  await readVerifiedProjectTransaction({ manifestPath, scenePath, fsAdapter });
+  return historical;
+}
+
 async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, sourceProjectId, treeReceipt, receipts,
   manifestPath, decode, pathKey }) {
   if (receipts.length !== 1 || byPath.has(locationPathFor(PROJECT_MANIFEST_FILENAME))) return null;
@@ -25442,7 +25473,10 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
   const receiptKeys = Object.keys(receipt).sort();
   if (receiptKeys.join(',') !== 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision'
     || !treeReceipt.buffer.equals(Buffer.from(JSON.stringify(receipt, receiptKeys) + '\n'))) return null;
-  if (firstMove) {
+  const liveReceipt = receipts[0];
+  const liveRecord = decode(liveReceipt.buffer);
+  const terminalSave = receipt.kind === 'rename' && receipt.treeRevision === 1 && liveRecord?.schemaVersion === COMMIT_SCHEMA_VERSION;
+  if (firstMove || terminalSave) {
     // The verifier reads literal archive names, while Darwin can resolve aliases
     // at these active annotation paths after staging.
     const annotationPaths = new Set(['notes.craftsman.json', '.yalken/word-review/non-text-return-state.v1.json']);
@@ -25461,27 +25495,31 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
   if (!packetEntry || packetEntry.buffer.at(-1) !== 10
     || computeHash(packetEntry.buffer.subarray(0, -1)) !== receipt.packetDigest) return null;
 
-  const liveReceipt = receipts[0];
   if ([...byPath.keys()].some(name => {
     const folded = name.toLowerCase();
     return name !== liveReceipt.relativePath && folded.startsWith('roman/') && folded.endsWith('.wp201-commit.json');
   })) return null;
-  const liveRecord = decode(liveReceipt.buffer);
-  if (liveRecord?.schemaVersion !== 'yalken.project-transaction.commit.v7'
-    || typeof liveRecord.scenePath !== 'string' || liveRecord.transactionId !== receipt.transactionId) return null;
+  if (typeof liveRecord?.scenePath !== 'string'
+    || (!terminalSave && (liveRecord.schemaVersion !== 'yalken.project-transaction.commit.v7'
+      || liveRecord.transactionId !== receipt.transactionId))) return null;
   const scenePath = path.relative(root, liveRecord.scenePath);
   const liveScene = byPath.get(scenePath);
   if (!liveScene || liveReceipt.relativePath !== commitPathFor(scenePath)) return null;
 
   const fsAdapter = makeArchiveReceiptReadPort(byPath, directories, manifestPath);
   const verified = await readVerifiedProjectTreeMutation({ manifestPath, projectId: sourceProjectId, fsAdapter });
-  if (verified.lastMutation?.canUndo !== true) return null;
+  if (!terminalSave && verified.lastMutation?.canUndo !== true) return null;
   await readVerifiedProjectTransaction({ manifestPath, scenePath: path.join(root, scenePath), fsAdapter });
 
   const plainKeys = 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId';
   const inherited = [treeReceipt, liveReceipt];
   let current = { path: scenePath, manifest: donor.buffer, scene: liveScene.buffer,
     marker: liveReceipt.buffer, record: liveRecord };
+  if (terminalSave) {
+    current = await verifyArchiveCopyTerminalSave({ current, verified, byPath, directories, manifestPath,
+      projectId: sourceProjectId, decode });
+    if (!current) return null;
+  }
   let nodeId;
   let usedSaveBridge = false;
   for (let revision = receipt.treeRevision; revision > 0; revision--) {
