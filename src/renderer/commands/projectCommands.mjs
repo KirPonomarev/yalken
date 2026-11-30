@@ -489,11 +489,17 @@ async function runDocxNewProjectImport(electronAPI, input) {
       requestId: input.requestId, docxImportPreviewRef: reference, action: input.accept === true ? 'create' : 'preview',
     }));
   } catch { return bad('DOCX_NEW_PROJECT_BACKEND_UNAVAILABLE'); }
+  const nestedReason = response?.error?.reason;
+  const lifecycleReason = response?.reason;
+  const typedLifecycleReason = typeof lifecycleReason === 'string' && /^[A-Z][A-Z0-9_]{1,95}$/u.test(lifecycleReason)
+    ? lifecycleReason
+    : '';
+  const failureReason = typeof nestedReason === 'string' && nestedReason.trim() ? nestedReason : typedLifecycleReason;
   if (input.accept !== true) return ok({ ...buildDocxImportPreviewValue(localFilePreview, plan), target: 'new-project',
     docxImportPreviewRef: reference, newProjectPreview: response?.ok === true && response.preview === true
       && response.requestId === input.requestId && response.target === 'new-project' ? { ok: true, summary: response.summary }
-      : { ok: false, code: response?.error?.reason || 'DOCX_NEW_PROJECT_PROFILE_UNSUPPORTED' } });
-  if (response?.ok !== true) return bad(response?.error?.reason || 'DOCX_NEW_PROJECT_CREATE_UNCONFIRMED');
+      : { ok: false, code: failureReason || 'DOCX_NEW_PROJECT_PROFILE_UNSUPPORTED' } });
+  if (response?.ok !== true) return bad(failureReason || 'DOCX_NEW_PROJECT_CREATE_UNCONFIRMED');
   if (response.projectCreated !== true || response.created !== true || response.requestId !== input.requestId
     || response.target !== 'new-project' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(response.projectId || ''))
     return bad('DOCX_NEW_PROJECT_CREATE_UNCONFIRMED');
