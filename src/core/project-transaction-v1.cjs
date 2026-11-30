@@ -827,11 +827,14 @@ async function failCorruptCommit({
   throw error;
 }
 
-async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = fsp }) {
+async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = fsp, includeDigest = false }) {
   if (typeof manifestPath !== 'string' || manifestPath.length === 0) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_MANIFEST_PATH_REQUIRED', TRANSACTION_PHASES.ADMIT);
   }
-  const source = await readOptionalText(journalPathFor(manifestPath), fsAdapter);
+  const journalPath = journalPathFor(manifestPath);
+  const source = includeDigest
+    ? await readTreeEnvelopeSource(journalPath, manifestPath, fsAdapter)
+    : await readOptionalText(journalPath, fsAdapter);
   if (source === null) return Object.freeze({ pending: false });
 
   let candidate;
@@ -857,6 +860,7 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
     scenePath: journal.scenePath,
     manifestPath: journal.manifestPath,
     transactionId: journal.transactionId,
+    ...(includeDigest ? { journalDigest: sha256hex(source) } : {}),
   });
 }
 
@@ -870,7 +874,7 @@ async function publishManifestExact({ publishManifest, manifestPath, expectedTex
   }
 }
 
-async function publishSceneExact({ scenePath, expectedText, nextText, revision, fsAdapter = fsp, verifyBeforeRename = false }) {
+async function publishSceneExact({ scenePath, expectedText, nextText, revision, fsAdapter = fsp, verifyBeforeRename = false, assertCurrent }) {
   const current = await readOptionalText(scenePath, fsAdapter);
   if (current !== expectedText) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
@@ -886,9 +890,18 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
   }
 
   const expected = expectedText === null ? null : Buffer.from(expectedText);
-  let conflict;
+  let refusal;
+  const guardPublication = async () => {
+    try {
+      return await assertCurrent();
+    } catch (error) {
+      refusal = error;
+      throw error;
+    }
+  };
   try {
     await bindDurableSave(savePhysicalTransaction, save, async (adapter, from, to, ...args) => {
+      const checkDraft = assertCurrent && await guardPublication();
       let observed;
       try {
         observed = await adapter.readFile(to);
@@ -897,21 +910,30 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
         observed = null;
       }
       if (expected === null ? observed !== null : !Buffer.isBuffer(observed) || !observed.equals(expected)) {
-        conflict = new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
-        throw conflict;
+        refusal = new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
+        throw refusal;
+      }
+      try {
+        checkDraft?.();
+      } catch (error) {
+        refusal = error;
+        throw error;
       }
       return adapter.rename(from, to, ...args);
     });
   } catch (error) {
     // The physical saver has already handled its temporary file on refusal.
-    if (conflict && error?.code === 'E_SAVE_ATOMIC_PUBLISH') throw conflict;
+    if (refusal && error?.code === 'E_SAVE_ATOMIC_PUBLISH') throw refusal;
     throw error;
   }
 }
 
-async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, fsAdapter = fsp }) {
+async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, expectedSceneRecovery, fsAdapter = fsp }) {
   if(wordHistory!==undefined)admitWordHistory(wordHistory,treeCohort);
   const treeSource = await readTreeEnvelopeSource(journalPathFor(manifestPath), manifestPath, fsAdapter);
+  if (expectedSceneRecovery && (!treeSource || sha256hex(treeSource) !== expectedSceneRecovery.journalDigest)) {
+    throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
+  }
   // A tree admission may fail before staging its journal. Its caller still
   // discharges recovery under the lease; no scene path exists for this mode.
   if (treeSource === null && (treeCohort !== undefined || wordHistory !== undefined)) {
@@ -922,14 +944,17 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   }
   if (treeSource !== null) {
     let head; try { head = JSON.parse(treeSource); } catch { /* Existing parser reports malformed journal. */ }
-    if (head?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && head.mode !== 'SCENE_RESOURCE_CONTINUATION_V1') return recoverTreeCohort({ manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, source: treeSource });
+    if (head?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && head.mode !== 'SCENE_RESOURCE_CONTINUATION_V1') {
+      if (expectedSceneRecovery) throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
+      return recoverTreeCohort({ manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, source: treeSource });
+    }
   }
   assertPathPair(scenePath, manifestPath);
   if (typeof publishManifest !== 'function') {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_MANIFEST_AUTHORITY_REQUIRED', TRANSACTION_PHASES.ADMIT);
   }
   const journalPath = journalPathFor(manifestPath);
-  const source = await readOptionalText(journalPath, fsAdapter);
+  const source = expectedSceneRecovery ? treeSource : await readOptionalText(journalPath, fsAdapter);
   if (source === null) return Object.freeze({ recovered: false, outcome: 'NO_JOURNAL' });
   const journal = parseJournal(source, { scenePath, manifestPath });
   const novelOrigin = await verifyRetainedResources(journal.retainedResources || [], scenePath, manifestPath, fsAdapter);
@@ -944,6 +969,17 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   const stagedResources = journal.resources.length ? [...journal.resources, ...(!mediaUpdate ? [{ path: scenePath, content: Buffer.from(journal.after.scene) }] : [])] : [];
   const currentManifest = await readOptionalText(manifestPath, fsAdapter);
   const currentScene = await readOptionalText(scenePath, fsAdapter);
+  const requireCurrentRecovery = async () => {
+    const checkDraft = await revalidate();
+    if (await readOptionalText(journalPath, fsAdapter) !== source) {
+      throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
+    }
+    checkDraft();
+  };
+  if (expectedSceneRecovery && (journal.transactionId !== expectedSceneRecovery.transactionId
+    || currentManifest !== expectedSceneRecovery.manifestContent || currentScene !== expectedSceneRecovery.sceneContent)) {
+    throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
+  }
   const commitState = await readCommitRecordState({
     scenePath,
     manifestPath,
@@ -952,6 +988,7 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
     fsAdapter,
   });
   if (commitState.status === 'CORRUPT') {
+    if (expectedSceneRecovery) await requireCurrentRecovery();
     await failCorruptCommit({
       manifestPath,
       journal,
@@ -986,6 +1023,7 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
       `manifest=${manifestClass} scene=${sceneClass}`,
     );
   }
+  if (expectedSceneRecovery) await requireCurrentRecovery();
   if (currentManifest !== target.manifest) {
     await publishManifestExact({
       publishManifest,
@@ -1011,6 +1049,8 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
       nextText: target.scene,
       revision: journal.revision,
       fsAdapter,
+      verifyBeforeRename: Boolean(expectedSceneRecovery),
+      assertCurrent: expectedSceneRecovery ? revalidate : undefined,
     });
   }
   for (let index = 0; index < journal.resources.length; index++) {
@@ -1035,12 +1075,15 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_READBACK', TRANSACTION_PHASES.RECOVER);
   }
   if (novelBaseline) await assertNovelAnnotations(novelBaseline,scenePath,manifestPath,fsAdapter);
+  if (expectedSceneRecovery) await requireCurrentRecovery();
   await cleanupResourceStaging(stagedResources, manifestPath, fsAdapter, journal.transactionId);
+  if (expectedSceneRecovery) await requireCurrentRecovery();
   await removeDurably(journalPath, fsAdapter);
   return Object.freeze({
     recovered: true,
     outcome: committed ? 'COMMITTED_CONVERGED' : 'UNCOMMITTED_ROLLED_BACK',
     transactionId: journal.transactionId,
+    ...(expectedSceneRecovery ? { manifestContent: finalManifest, sceneContent: finalScene } : {}),
   });
 }
 
@@ -1100,6 +1143,7 @@ function ownLocationRecoveryInput(input) {
   if (!input) return input;
   const value = { ...input };
   if (value.wordHistory !== undefined) value.wordHistory = admitWordHistory(value.wordHistory, value.treeCohort);
+  if (value.expectedSceneRecovery) value.expectedSceneRecovery = Object.freeze({ ...value.expectedSceneRecovery });
   return value;
 }
 
@@ -1121,6 +1165,7 @@ async function commitProjectTransaction({
   wordHistory,
   revalidate,
   afterTreeFilesPublish,
+  assertRetryCurrent,
   fsAdapter = fsp,
   [OWNED_LOCATION_ADMISSION]: locationAdmission,
 }) {
@@ -1185,7 +1230,21 @@ async function commitProjectTransaction({
     await assertResourceBoundary(commitPathFor(scenePath), manifestPath, fsAdapter);
   }
 
-  const recovery = await recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, fsAdapter });
+  const journalPath = journalPathFor(manifestPath);
+  const assertRetryJournalAbsent = async () => {
+    const checkDraft = await assertRetryCurrent();
+    if (await readOptionalText(journalPath, fsAdapter) !== null) {
+      throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
+    }
+    checkDraft();
+  };
+  let recovery;
+  if (assertRetryCurrent) {
+    await assertRetryJournalAbsent();
+    recovery = Object.freeze({ recovered: false, outcome: 'NO_JOURNAL' });
+  } else {
+    recovery = await recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, fsAdapter });
+  }
   const observedScene = await readOptionalText(scenePath, fsAdapter);
   const observedManifest = await readOptionalText(manifestPath, fsAdapter);
   if (observedScene !== expectedSceneContent) {
@@ -1313,7 +1372,6 @@ async function commitProjectTransaction({
     });
   }
 
-  const journalPath = journalPathFor(manifestPath);
   const journalSource = `${JSON.stringify(journal)}\n`;
   let baselineArgs = null, baselineBytes = null;
   if (novel) {
@@ -1328,6 +1386,15 @@ async function commitProjectTransaction({
     novelNeed(existing === null || existing === baselineBytes,'E_PROJECT_COMMIT_RECOVERY_PACKET_CONFLICT');
   }
   if (novelAuthoring) await revalidate();
+  if (assertRetryCurrent) {
+    if ((await readOptionalText(scenePath, fsAdapter)) !== expectedSceneContent) {
+      throw new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.ADMIT);
+    }
+    if ((await readOptionalText(manifestPath, fsAdapter)) !== expectedManifestContent) {
+      throw new ProjectTransactionError('E_PROJECT_TRANSACTION_MANIFEST_CAS', TRANSACTION_PHASES.ADMIT);
+    }
+    await assertRetryJournalAbsent();
+  }
   await durableSaveTransaction({
     filePath: journalPath,
     content: journalSource,
@@ -1360,6 +1427,7 @@ async function commitProjectTransaction({
     revision,
     fsAdapter,
     verifyBeforeRename: true,
+    assertCurrent: assertRetryCurrent,
   });
 
   if (novelAuthoring) await revalidate();
