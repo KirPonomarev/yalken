@@ -90,13 +90,17 @@ const {
   createShadowAuthorityCell,
 } = require('./core/shadow-authority-cell-v1.cjs');
 const {
+  COMMIT_SCHEMA_VERSION,
+  commitPathFor,
   commitProjectTransaction,
+  journalPathFor,
   readPendingProjectTransactionBinding,
   readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation,
   readVerifiedProjectDocxNovelCohort,
   readVerifiedNovelAnnotationLineage,
   recoverProjectTransaction,
+  treeCommitPathFor,
 } = require('./core/project-transaction-v1.cjs');
 const { getProjectLocation, createLocationRecord, locationPathFor, readLocationRecord, validateLocationRecord } = require('./core/project-location-v1.cjs').createProjectLocationAdapter({
   fsAdapter: fs, path, sha256: value => computeHash(value),
@@ -24628,6 +24632,55 @@ function inferArchiveRestoreManifestPath(entries) {
   return logicalManifestPath;
 }
 
+async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
+  const { entries, directories } = archivePayload;
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
+  if (!donor || byPath.has(journalPathFor(PROJECT_MANIFEST_FILENAME))
+    || byPath.has(treeCommitPathFor(PROJECT_MANIFEST_FILENAME))) return archivePayload;
+
+  const documents = entries.filter(entry => path.extname(entry.relativePath).toLowerCase() === '.txt');
+  const receipts = documents.map(entry => byPath.get(commitPathFor(entry.relativePath))).filter(Boolean);
+  if (!receipts.length) return archivePayload;
+  const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+  if (documents.some(entry => byPath.has(buildTransactionIntentPath(entry.relativePath)))) return archivePayload;
+
+  // Copy reinitializes the project's active persistence. Only a complete set
+  // of ordinary current-scene receipts can leave those active paths together.
+  try {
+    const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
+    const decode = buffer => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
+    for (const receipt of receipts) {
+      const record = decode(receipt.buffer);
+      if (record.schemaVersion !== COMMIT_SCHEMA_VERSION || record.manifestDigest !== donor.sha256
+        || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId') {
+        return archivePayload;
+      }
+    }
+    const location = byPath.get(locationPathFor(PROJECT_MANIFEST_FILENAME));
+    if (location) {
+      const record = decode(location.buffer);
+      if (validateLocationRecord(record, record.physicalManifestPath, sourceProjectId).logicalManifestPath !== logicalManifestPath) {
+        return archivePayload;
+      }
+    }
+  } catch {
+    return archivePayload;
+  }
+
+  const pathKey = value => value.normalize('NFC').toLowerCase();
+  const reserved = new Set([...entries, ...directories].map(entry => pathKey(entry.relativePath)));
+  const history = new Map();
+  for (const receipt of receipts) {
+    const relativePath = '.yalken-wp201.inherited-' + receipt.sha256 + '.json';
+    const key = pathKey(relativePath);
+    if (reserved.has(key)) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION');
+    reserved.add(key);
+    history.set(receipt, { ...receipt, relativePath, archivePath: 'project/' + relativePath });
+  }
+  return { ...archivePayload, entries: entries.map(entry => history.get(entry) || entry) };
+}
+
 async function writeProjectArchivePayloadToTempRoot(archivePayload, tempRoot, ownership) {
   if (!archivePayload || !Array.isArray(archivePayload.entries) || archivePayload.entries.length === 0) {
     throw new Error('PROJECT_ARCHIVE_IMPORT_EMPTY');
@@ -33223,6 +33276,11 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         error.reason = 'project_archive_import_project_id_collision';
         throw error;
       }
+      let stagedArchivePayload = archivePayload;
+      if (mode === 'copy') {
+        stagedArchivePayload = await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+        await lease.assertOwned();
+      }
       await writeProjectLifecycleJournal({
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
@@ -33238,10 +33296,10 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         payloadDigest: archiveSummary.archiveSha256,
         entryCount: archiveSummary.entryCount,
         operationLabel: 'import project archive entries',
-        executeWrite: () => writeProjectArchivePayloadToTempRoot(archivePayload, tempRoot, ownership),
+        executeWrite: () => writeProjectArchivePayloadToTempRoot(stagedArchivePayload, tempRoot, ownership),
       });
       // Check original archive bytes before changing the restored location or copy identity.
-      await verifyProjectArchiveImportStaging(archivePayload, tempRoot, ownership);
+      await verifyProjectArchiveImportStaging(stagedArchivePayload, tempRoot, ownership);
       const tempManifestPath = joinPathSegmentsWithinRoot(tempRoot, [PROJECT_MANIFEST_FILENAME], {
         resolveSymlinks: false,
       });
@@ -33251,7 +33309,6 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         throw new Error('PROJECT_ARCHIVE_IMPORT_PROJECT_ID_MISMATCH');
       }
       let nextManifest = sourceManifest;
-      let stagedArchivePayload = archivePayload;
       const stagingLocationPath = locationPathFor(tempManifestPath);
       const locationName = path.basename(stagingLocationPath);
       const routingEntry = archivePayload.entries.find(entry => entry.relativePath === locationName);
@@ -33279,7 +33336,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
             routingEntry.buffer.toString('utf8'), async () => { await assertCurrent(); await lease.assertOwned(); });
           ownership.files.delete(routingEntry.relativePath);
           ownership.files.set(retired.relativePath, { identity: await fs.lstat(path.join(tempRoot, retired.relativePath), { bigint: true }), buffer: routingEntry.buffer });
-          stagedArchivePayload = { ...archivePayload, entries: archivePayload.entries.map(entry => entry === routingEntry
+          stagedArchivePayload = { ...stagedArchivePayload, entries: stagedArchivePayload.entries.map(entry => entry === routingEntry
             ? { ...entry, relativePath: retired.relativePath } : entry) };
         }
         await writeProjectManifestRawAtomic(tempManifestPath, nextManifest, {
