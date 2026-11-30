@@ -21747,6 +21747,16 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     );
   }
 
+  const ownerWindow = mainWindow;
+  const projectContext = captureDocxImportPreviewContext();
+  const subjectId = currentLifecycleSubjectId();
+  const sessionId = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration;
+  const editorOwnerIsCurrent = () => mainWindow === ownerWindow
+    && captureDocxImportPreviewContext() === projectContext && currentLifecycleSubjectId() === subjectId
+    && commentAuthoringSessionId === sessionId && lastSignaledEditGeneration === generation
+    && !isDirty && !autoSaveInProgress;
+
   let resolvedNode;
   try {
     resolvedNode = await resolveProjectTreeNodeIdentity(normalized.value.nodeId, normalized.value.projectId);
@@ -21858,15 +21868,77 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     return makeReplaceSingleSafeError('E_REPLACE_SINGLE_SAFE_WRITE_UNAVAILABLE', 'REPLACE_SINGLE_SAFE_WRITE_UNAVAILABLE');
   }
 
+  function requireEditorOwner() {
+    const reason = isDirty || autoSaveInProgress ? 'REPLACE_SINGLE_SAFE_DIRTY_EDITOR_BLOCKED'
+      : !editorOwnerIsCurrent() ? 'REPLACE_SINGLE_SAFE_STALE_EDITOR' : '';
+    if (reason) throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+  }
+
+  async function requireCurrentTarget() {
+    requireEditorOwner();
+    const target = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, resolvedNode.projectId);
+    requireEditorOwner();
+    if (target.nodePath !== resolvedNode.nodePath || target.kind !== resolvedNode.kind) {
+      const reason = 'REPLACE_SINGLE_SAFE_STALE_TARGET';
+      throw Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
+    }
+  }
+
+  function staleSource() {
+    const reason = 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH';
+    return Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
+  }
+
   let writeResult;
   try {
-    writeResult = await queueDiskOperation(
-      () => markdownIo.writeMarkdownWithTransactionRecovery(resolvedNode.nodePath, nextText, {
-        maxSnapshots: 20,
-        ...(typeof options.now === 'function' ? { now: options.now } : {}),
-      }),
-      'replace single safe',
-    );
+    writeResult = await queueDiskOperation(async () => {
+      await requireCurrentTarget();
+      if (await markdownIo.readTransactionIntent(resolvedNode.nodePath)) {
+        const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
+        throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+      }
+      const current = await fs.readFile(resolvedNode.nodePath, 'utf8');
+      requireEditorOwner();
+      if (current !== sourceText) throw staleSource();
+      let transactionId = '';
+      let refusedBeforeRename = false;
+      const ownsStagedIntent = intent => Boolean(transactionId) && intent?.corrupt === false
+        && intent.transactionId === transactionId && intent.targetPath === resolvedNode.nodePath
+        && intent.state === 'SNAPSHOT_CREATED';
+      try {
+        return await markdownIo.writeMarkdownWithTransactionRecovery(resolvedNode.nodePath, nextText, {
+          maxSnapshots: 20,
+          ...(typeof options.now === 'function' ? { now: options.now } : {}),
+          afterStage(event) {
+            if (event.stage === 'SNAPSHOT_CREATED') transactionId = event.transactionId;
+          },
+          async beforeRename() {
+            try {
+              await requireCurrentTarget();
+              const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
+              requireEditorOwner();
+              // Leave no awaited work between the source check and returning to the rename.
+              const stat = fsSync.statSync(resolvedNode.nodePath);
+              if (!stat.isFile() || stat.size !== Buffer.byteLength(sourceText, 'utf8')
+                || fsSync.readFileSync(resolvedNode.nodePath, 'utf8') !== sourceText) throw staleSource();
+              if (!ownsStagedIntent(intent)) {
+                const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
+                throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
+              }
+            } catch (error) {
+              refusedBeforeRename = true;
+              throw error;
+            }
+          },
+        });
+      } catch (error) {
+        if (refusedBeforeRename && transactionId) {
+          const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
+          if (ownsStagedIntent(intent)) await markdownIo.clearTransactionIntent(resolvedNode.nodePath);
+        }
+        throw error;
+      }
+    }, 'replace single safe');
   } catch (error) {
     return makeReplaceSingleSafeError(
       error && typeof error.code === 'string' ? error.code : 'E_REPLACE_SINGLE_SAFE_WRITE_FAILED',
@@ -21876,17 +21948,26 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
   }
 
   const contentHashAfter = computeHash(nextText);
-  if (resolvedNode.nodePath === currentFilePath) {
-    lastAutosaveHash = contentHashAfter;
-    backupHashes.set(resolvedNode.nodePath, contentHashAfter);
-    sendEditorText(await attachProjectIdToEditorPayload({
-      content: nextText,
-      title: getDocumentContextFromPath(resolvedNode.nodePath).title,
-      documentId: resolvedNode.nodeId,
-      kind: resolvedNode.kind,
-      metaEnabled: false,
-    }, resolvedNode.nodePath));
-    setDirtyState(false);
+  if (resolvedNode.nodePath === currentFilePath && editorOwnerIsCurrent()) {
+    try {
+      const editorPayload = await attachProjectIdToEditorPayload({
+        content: nextText,
+        title: getDocumentContextFromPath(resolvedNode.nodePath).title,
+        documentId: resolvedNode.nodeId,
+        kind: resolvedNode.kind,
+        metaEnabled: false,
+      }, resolvedNode.nodePath);
+      const currentContent = await fs.readFile(resolvedNode.nodePath, 'utf8');
+      if (editorOwnerIsCurrent() && resolvedNode.nodePath === currentFilePath
+        && editorPayload.projectId === resolvedNode.projectId && currentContent === nextText) {
+        lastAutosaveHash = contentHashAfter;
+        backupHashes.set(resolvedNode.nodePath, contentHashAfter);
+        sendEditorText(editorPayload);
+        setDirtyState(false);
+      }
+    } catch (error) {
+      logDevError('replace single safe: editor publication', error);
+    }
   }
 
   return {
