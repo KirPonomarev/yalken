@@ -621,7 +621,7 @@ async function openReviewedScene(h, { projectId, documentId, book }) {
   assert.deepEqual(Buffer.from(h.host.editor.content), fs.readFileSync(path.join(book, reviewScene)));
 }
 
-async function readReviewedScene(h, { projectId, book }, hasNotes = true) {
+async function readReviewedScene(h, { projectId, book }, hasNotes = true, hasLedger = true) {
   const query = (id, input) => h.host.invoke('ui:workspace-query-bridge', id, input);
   const review = await query('query.reviewSurface', {});
   const notes = await query('query.projectNotes', { projectId, scope: 'manuscript' });
@@ -644,6 +644,18 @@ async function readReviewedScene(h, { projectId, book }, hasNotes = true) {
   assert.equal(comments.threads.length, 3);
   const { projectId: _commentsProject, ...commentData } = storedComments;
   const { projectId: _notesProject, ...noteData } = storedNotes || {};
+  if (!hasLedger) {
+    const { parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+    const revisions = require('../../src/core/word-pending-text-revisions-v1.cjs');
+    const parsed = parseObservablePayload(fs.readFileSync(path.join(book, reviewScene), 'utf8'));
+    assert.equal(parsed.issue, null);
+    assert.equal(parsed.payloadVersion, 3);
+    assert.equal(Object.hasOwn(parsed.doc.attrs || {}, revisions.KEY), false);
+    assert.equal(revisions.readLedger(parsed.doc), null);
+    assert.equal(pending.hasHistory, false);
+    assert.equal(fs.existsSync(path.join(book, reviewNotes)), false);
+    return { threads: comments.threads, commentData };
+  }
   return {
     current: pending.current, original: pending.original, revisions: pending.revisions,
     canUndo: pending.canUndo, canRedo: pending.canRedo,
@@ -667,7 +679,7 @@ async function saveReviewedScene(h) {
   }
 }
 
-async function writeReviewedDocxFixture(fixture, hasNotes) {
+async function writeReviewedDocxFixture(fixture, hasNotes, hasLedger) {
   const bytes = fs.readFileSync(path.join(__dirname, '../fixtures/docx-pending-deleted-comment-import.docx'));
   if (hasNotes) {
     fs.writeFileSync(fixture, bytes);
@@ -687,14 +699,40 @@ async function writeReviewedDocxFixture(fixture, hasNotes) {
   }
   assert.ok(parts['word/footnotes.xml']);
   delete parts['word/footnotes.xml'];
-  fs.writeFileSync(fixture, buildZipArchive(Object.entries(parts).map(([archivePath, xml]) => (
+  if (!hasLedger) {
+    const name = 'word/document.xml';
+    const trackedRuns = [
+      [/<w:ins w:id="10"[^>]*>(<w:r><w:t>ВСТАВКА😀<\/w:t><\/w:r>)<\/w:ins>/gu, '$1'],
+      [/<w:del w:id="11"[^>]*><w:r><w:delText>(УДАЛЕНИЕ🧭)<\/w:delText><\/w:r><\/w:del>/gu, '<w:r><w:t>$1</w:t></w:r>'],
+    ];
+    for (const [pattern, replacement] of trackedRuns) {
+      assert.equal([...parts[name].matchAll(pattern)].length, 1);
+      parts[name] = parts[name].replace(pattern, replacement);
+    }
+    const firstRun = '<w:r><w:t>Одинаковая фраза: повтор 🧭.</w:t></w:r>';
+    assert.equal(parts[name].split(firstRun).length, 2);
+    parts[name] = parts[name].replace(firstRun, firstRun.replace('<w:r>',
+      '<w:r><w:rPr><w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="en-US"/></w:rPr>'));
+    const anchors = xml => xml.match(/<w:comment(?:RangeStart|RangeEnd|Reference) w:id="\d+"\/>/gu);
+    assert.equal(anchors(parts[name]).length, 9);
+    assert.deepEqual(anchors(parts[name]), anchors(original[name]));
+    assert.doesNotMatch(parts[name], /<w:(?:ins|del|delText|footnoteReference)\b/u);
+    for (const member of Object.keys(original)) {
+      if (member !== 'word/footnotes.xml' && !removals.some(([changed]) => changed === member)) {
+        assert.equal(parts[member], original[member], member);
+      }
+    }
+  }
+  const output = buildZipArchive(Object.entries(parts).map(([archivePath, xml]) => (
     { archivePath, buffer: Buffer.from(xml) }
-  ))));
+  )));
+  if (!hasLedger) assert.deepEqual({ ...extractDocxReviewTransportPackagePartsFromZipBytes({ bytes: output }).parts }, parts);
+  fs.writeFileSync(fixture, output);
 }
 
-async function createReviewedArchive(root, h, hasNotes = true) {
+async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true) {
   const fixture = path.join(root, 'original.docx');
-  await writeReviewedDocxFixture(fixture, hasNotes);
+  await writeReviewedDocxFixture(fixture, hasNotes, hasLedger);
   const fixtureSha = sha(fs.readFileSync(fixture));
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [fixture] });
   const [{ createCommandRegistry }, { createCommandRunner }, { runCommandThroughBus }, { registerProjectCommands, COMMAND_IDS }]
@@ -714,20 +752,31 @@ async function createReviewedArchive(root, h, hasNotes = true) {
   const { reviewSurface } = await h.host.invoke('ui:workspace-query-bridge', 'query.reviewSurface', {});
   const pending = reviewSurface.pendingRevisions;
   assert.equal(pending.available, true, JSON.stringify(pending));
-  const insertion = pending.revisions.find(item => item.operation === 'insert' && item.text === 'ВСТАВКА😀');
-  assert.equal(insertion.state, 'pending');
-  const decision = await h.command('cmd.project.review.decidePendingRevision', {
-    projectId, sceneId: reviewScene, subjectId: pending.subjectId,
-    expectedSceneSha256: pending.expectedSceneSha256, action: 'accept', revisionId: insertion.id,
-  });
-  assert.equal(decision.receipt?.success, true, JSON.stringify(decision));
+  if (hasLedger) {
+    const insertion = pending.revisions.find(item => item.operation === 'insert' && item.text === 'ВСТАВКА😀');
+    assert.equal(insertion.state, 'pending');
+    const decision = await h.command('cmd.project.review.decidePendingRevision', {
+      projectId, sceneId: reviewScene, subjectId: pending.subjectId,
+      expectedSceneSha256: pending.expectedSceneSha256, action: 'accept', revisionId: insertion.id,
+    });
+    assert.equal(decision.receipt?.success, true, JSON.stringify(decision));
+  } else {
+    await readReviewedScene(h, { projectId, book }, hasNotes, hasLedger);
+    assert.equal(fs.existsSync(path.join(book, reviewScene + suffix)), false);
+  }
   await saveReviewedScene(h);
-  const views = await readReviewedScene(h, { projectId, book }, hasNotes);
-  assert.deepEqual(views.revisions.map(row => [row.operation, row.state]), [['insert', 'accepted'], ['delete', 'pending']]);
-  assert.equal(views.canUndo, true);
+  const views = await readReviewedScene(h, { projectId, book }, hasNotes, hasLedger);
+  if (hasLedger) {
+    assert.deepEqual(views.revisions.map(row => [row.operation, row.state]), [['insert', 'accepted'], ['delete', 'pending']]);
+    assert.equal(views.canUndo, true);
+  } else {
+    const receipt = await readVerifiedProjectTransaction({ manifestPath: manifestAt(book), scenePath: path.join(book, reviewScene) });
+    assert.equal(receipt.commentState.afterDigest, sha(fs.readFileSync(path.join(book, reviewComments))));
+  }
   const repeat = views.commentData.threads.find(thread => thread.messages[0].body === 'Именно второй повтор');
   assert.equal(repeat.anchor.paragraphIndex, 3);
   assert.equal(repeat.anchor.selectedText, 'повтор 🧭');
+  if (!hasLedger) assert.equal(repeat.anchor.startUtf16, 18);
   assert.deepEqual(views.commentData.threads.find(thread => thread.messages[0].body === 'Обсуждение вставки')
     .messages.map(message => message.body), ['Обсуждение вставки', 'Ответ к вставке']);
   const marker = json(path.join(book, reviewScene + suffix));
@@ -927,10 +976,13 @@ async function restoreReviewedDonor(root, donor) {
 }
 
 async function runReviewedArchive(root, phase) {
-  const hasNotes = !phase.startsWith('review-docx-comment-only-');
-  const step = phase.slice((hasNotes ? 'review-docx-' : 'review-docx-comment-only-').length);
+  const prefix = ['review-docx-no-ledger-', 'review-docx-comment-only-', 'review-docx-']
+    .find(value => phase.startsWith(value));
+  const step = phase.slice(prefix.length);
+  const hasNotes = prefix === 'review-docx-';
+  const hasLedger = prefix !== 'review-docx-no-ledger-';
   if (step === 'donor') {
-    return createReviewedArchive(root, await openHost('', true), hasNotes);
+    return createReviewedArchive(root, await openHost('', true), hasNotes, hasLedger);
   }
   const donor = json(reviewStateAt(root, 'donor'));
   if (step === 'restore') return restoreReviewedDonor(root, donor);
@@ -966,8 +1018,13 @@ async function runReviewedArchive(root, phase) {
     assert.notEqual(process.pid, copy.pid);
     const h = await openHost(copy.root);
     await openReviewedScene(h, copy);
-    const views = await readReviewedScene(h, copy, hasNotes);
-    assert.deepEqual(views, { ...donor.views, canUndo: false, canRedo: false });
+    const views = await readReviewedScene(h, copy, hasNotes, hasLedger);
+    assert.deepEqual(views, hasLedger ? { ...donor.views, canUndo: false, canRedo: false } : donor.views);
+    if (!hasLedger && step === 'cold') {
+      assert.equal(sha(fs.readFileSync(path.join(copy.book, reviewScene))), donor.hashes[reviewScene]);
+      const source = JSON.parse(fs.readFileSync(path.join(donor.book, reviewComments), 'utf8'));
+      assert.deepEqual(json(path.join(copy.book, reviewComments)), { ...source, projectId: copy.projectId });
+    }
     if (!hasNotes) assert.equal(fs.existsSync(path.join(copy.book, reviewNotes)), false);
     assert.equal(readProvenance(copy.book, donor, copy.projectId), copy.provenance);
     assert.equal(readAnchor(h.root), copy.anchor);
@@ -978,7 +1035,7 @@ async function runReviewedArchive(root, phase) {
     assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
     if (step === 'cold') {
       assert.equal(fs.existsSync(markerPath), false);
-      const unchangedMembers = [reviewScene, reviewComments, ...(hasNotes ? [reviewNotes] : [])];
+      const unchangedMembers = [reviewComments, ...(hasLedger ? [reviewScene] : []), ...(hasNotes ? [reviewNotes] : [])];
       const unchangedHashes = unchangedMembers.map(name => sha(fs.readFileSync(path.join(copy.book, name))));
       await saveReviewedScene(h);
       const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
@@ -988,7 +1045,7 @@ async function runReviewedArchive(root, phase) {
       assert.equal(receipt.sceneDigest, sha(fs.readFileSync(scenePath)));
       assert.equal(receipt.manifestDigest, sha(fs.readFileSync(manifestPath)));
       assert.equal(fs.existsSync(path.join(copy.book, pendingName)), false);
-      assert.deepEqual(await readReviewedScene(h, copy, hasNotes), views);
+      assert.deepEqual(await readReviewedScene(h, copy, hasNotes, hasLedger), views);
       if (!hasNotes) {
         assert.equal(receipt.schemaVersion, 'yalken.project-transaction.commit.v4');
         assert.equal(receipt.commentState.mode, 'SAFE_ANCHOR_REBASE_V1');
@@ -1001,7 +1058,7 @@ async function runReviewedArchive(root, phase) {
       console.log(JSON.stringify({ donorProjectId: donor.projectId, projectId: copy.projectId, documentId: copy.documentId,
         copyPid: copy.pid, savePid: process.pid, recipientTransactionId: receipt.transactionId,
         donorTransactionId: donor.transactionId, threadCount: views.threads.length,
-        hashes, current: sha(views.current), original: sha(views.original) }));
+        hashes, ...(hasLedger ? { current: sha(views.current), original: sha(views.original) } : {}) }));
       fs.writeFileSync(reviewStateAt(root, 'save'), JSON.stringify({ pid: process.pid, hashes }));
     } else {
       const saved = json(reviewStateAt(root, 'save'));
@@ -1060,6 +1117,9 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('No-ledger DOCX Full Archive Copy keeps Review and can Save in a new book',
+    ['review-docx-no-ledger-donor', 'review-docx-no-ledger-copy', 'review-docx-no-ledger-cold',
+      'review-docx-no-ledger-second']);
   archiveTest('Comment-only DOCX Full Archive Copy keeps Review and can Save in a new book',
     ['review-docx-comment-only-donor', 'review-docx-comment-only-copy', 'review-docx-comment-only-cold',
       'review-docx-comment-only-second', 'review-docx-comment-only-unsupported']);

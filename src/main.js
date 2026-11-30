@@ -26001,8 +26001,8 @@ function archiveHasCopyLocalReview({ entries, directories }) {
     && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY');
   if (notes && hasLocalComments) return true;
 
-  // Look only at the single registered scene. Recognize a local v1 review
-  // when one of its receipt or comment files is missing so the planner can refuse it.
+  // Inspect only the bound scene. A v1 ledger identifies the old cohort even
+  // with a missing sidecar. A plain scene needs both local comments and a SAFE receipt.
   const suffix = '.wp201-commit.json';
   if (!hasLocalComments && !entries.some(entry => pathKey(entry.relativePath).endsWith(suffix))) return false;
   const manifest = inspect(entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME), ARCHIVE_COPY_REVIEW_SCENE_BYTES);
@@ -26025,6 +26025,8 @@ function archiveHasCopyLocalReview({ entries, directories }) {
     const parsed = parseObservablePayload(decoder.decode(scene.buffer));
     if (parsed.issue) return false;
     if (parsed.doc?.attrs?.[pendingTextRevisions.KEY]?.schemaVersion === 1) return true;
+    if (hasLocalComments && hasSafeReceipt && parsed.payloadVersion === 3
+      && parsed.doc && !parsed.doc.attrs && !parsed.hasMetaBlock && !parsed.hasCardsBlock) return true;
     return hasSafeReceipt && (pendingTextRevisions.noteProjection(parsed.doc)?.length || 0) > 0;
   } catch {
     return false;
@@ -26107,10 +26109,11 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     const parsed = envelope.parseObservablePayload(text);
     own(!parsed.issue && parsed.doc && !parsed.hasMetaBlock && !parsed.hasCardsBlock);
     const ledger = pendingTextRevisions.readLedger(parsed.doc);
+    const plainScene = ledger === null;
     own(parsed.doc.attrs?.wordUserBookmarks == null && (notes
       ? ledger?.schemaVersion === 3 && ledger.roundUndo.length === 0 && ledger.roundRedo.length === 0
         && ledger.returnReceipts.length === 0
-      : ledger?.schemaVersion === 1));
+      : ledger?.schemaVersion === 1 || (plainScene && parsed.payloadVersion === 3 && !parsed.doc.attrs)));
 
     const commentModel = require('./core/word-comment-authoring-v1.cjs');
     const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');
@@ -26132,6 +26135,7 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
       own(thread.anchor.paragraphIndex === anchor.sceneParagraphIndex
         && Object.keys(thread.anchor).every(key => Object.hasOwn(anchor, key)
           || ['authoritySource', 'sourceChangeId', 'pendingUnionLocator'].includes(key)));
+      if (plainScene) own(anchor.kind === undefined && !Object.hasOwn(thread.anchor, 'pendingUnionLocator'));
       if (thread.anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: parsed.doc, anchor: thread.anchor });
     }
     const points = pendingTextRevisions.noteProjection(parsed.doc);
@@ -26155,21 +26159,25 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
       own(points === null);
     }
 
-    const nextDoc = pendingTextRevisions.bindLedger({ ...ledger, undo: [], redo: [] });
-    const nextScene = envelope.composeObservablePayload({ doc: nextDoc });
-    const checked = envelope.parseObservablePayload(nextScene);
-    const view = pendingTextRevisions.projection(parsed.doc);
     const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    own(!checked.issue && sameValue(pendingTextRevisions.projection(checked.doc), { ...view, canUndo: false, canRedo: false })
-      && sameValue(pendingTextRevisions.noteProjection(checked.doc), points)
-      && sameValue(envelope.canonicalizeDocumentJson(checked.doc), envelope.canonicalizeDocumentJson(nextDoc)));
-    for (const { anchor } of commentState.threads) {
-      if (anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: checked.doc, anchor });
+    const replacements = new Map();
+    if (ledger) {
+      const nextDoc = pendingTextRevisions.bindLedger({ ...ledger, undo: [], redo: [] });
+      const nextScene = envelope.composeObservablePayload({ doc: nextDoc });
+      const checked = envelope.parseObservablePayload(nextScene);
+      const view = pendingTextRevisions.projection(parsed.doc);
+      own(!checked.issue && sameValue(pendingTextRevisions.projection(checked.doc), { ...view, canUndo: false, canRedo: false })
+        && sameValue(pendingTextRevisions.noteProjection(checked.doc), points)
+        && sameValue(envelope.canonicalizeDocumentJson(checked.doc), envelope.canonicalizeDocumentJson(nextDoc)));
+      for (const { anchor } of commentState.threads) {
+        if (anchor.pendingUnionLocator) pendingTextRevisions.readCommentUnionContext({ document: checked.doc, anchor });
+      }
+      replacements.set(scene, nextScene);
     }
     const nextComments = { ...commentState, projectId };
     const commentText = serializeCommentState(nextComments);
-    own(sameValue(commentModel.readState(commentText, projectId), { ...commentState, projectId }));
-    const replacements = new Map([[scene, nextScene], [comments, commentText]]);
+    own(sameValue(commentModel.readState(commentText, projectId), nextComments));
+    replacements.set(comments, commentText);
     if (notes) {
       const nextNotes = { ...noteState, projectId };
       const noteText = JSON.stringify(nextNotes, null, 2) + '\n';
