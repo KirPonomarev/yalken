@@ -21874,7 +21874,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     if (reason) throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
   }
 
-  async function requireCurrentSource() {
+  async function requireCurrentTarget() {
     requireEditorOwner();
     const target = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, resolvedNode.projectId);
     requireEditorOwner();
@@ -21882,23 +21882,24 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       const reason = 'REPLACE_SINGLE_SAFE_STALE_TARGET';
       throw Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
     }
-    const current = await fs.readFile(resolvedNode.nodePath, 'utf8');
-    requireEditorOwner();
-    if (current !== sourceText) {
-      const reason = 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH';
-      throw Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
-    }
+  }
+
+  function staleSource() {
+    const reason = 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH';
+    return Object.assign(new Error(reason), { code: 'E_REPLACE_SINGLE_SAFE_STALE', reason });
   }
 
   let writeResult;
   try {
     writeResult = await queueDiskOperation(async () => {
-      await requireCurrentSource();
+      await requireCurrentTarget();
       if (await markdownIo.readTransactionIntent(resolvedNode.nodePath)) {
         const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
         throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
       }
+      const current = await fs.readFile(resolvedNode.nodePath, 'utf8');
       requireEditorOwner();
+      if (current !== sourceText) throw staleSource();
       let transactionId = '';
       let refusedBeforeRename = false;
       const ownsStagedIntent = intent => Boolean(transactionId) && intent?.corrupt === false
@@ -21913,12 +21914,17 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           },
           async beforeRename() {
             try {
-              await requireCurrentSource();
-              if (!ownsStagedIntent(await markdownIo.readTransactionIntent(resolvedNode.nodePath))) {
+              await requireCurrentTarget();
+              const intent = await markdownIo.readTransactionIntent(resolvedNode.nodePath);
+              requireEditorOwner();
+              // Leave no awaited work between the source check and returning to the rename.
+              const stat = fsSync.statSync(resolvedNode.nodePath);
+              if (!stat.isFile() || stat.size !== Buffer.byteLength(sourceText, 'utf8')
+                || fsSync.readFileSync(resolvedNode.nodePath, 'utf8') !== sourceText) throw staleSource();
+              if (!ownsStagedIntent(intent)) {
                 const reason = 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING';
                 throw Object.assign(new Error(reason), { code: `E_${reason}`, reason });
               }
-              requireEditorOwner();
             } catch (error) {
               refusedBeforeRename = true;
               throw error;

@@ -225,6 +225,32 @@ for (const [label, currentScene, reason] of [
   });
 }
 
+test('a scene edited during the transaction ownership read is not replaced', async t => {
+  const { host, scenePath, payload, sends } = await fixture(t);
+  const markdown = await import('../../src/io/markdown/index.mjs');
+  let changed = false;
+  const result = await host.main.handleReplaceSingleSafeCommand(payload, {
+    async loadMarkdownIoModule() {
+      return {
+        ...markdown,
+        async readTransactionIntent(target) {
+          const intent = await markdown.readTransactionIntent(target);
+          if (!changed && intent?.state === 'SNAPSHOT_CREATED') {
+            fs.writeFileSync(scenePath, newer);
+            changed = true;
+          }
+          return intent;
+        },
+      };
+    },
+  });
+  assert.equal(changed, true);
+  assertRefused(result, 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH');
+  assert.equal(await markdown.readTransactionIntent(scenePath), null);
+  assert.equal(coldReadScene(scenePath), newer);
+  assertNoPublication(sends);
+});
+
 test('a dirty draft before the queue blocks replacement without a write or a clean acknowledgement', async t => {
   const { host, scenePath, payload, sends } = await fixture(t);
   const markdown = await import('../../src/io/markdown/index.mjs');
