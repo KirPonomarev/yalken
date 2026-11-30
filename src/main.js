@@ -10,6 +10,7 @@ const os = require('os');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const crypto = require('crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { pathToFileURL, fileURLToPath } = require('url');
 const fileManager = require('./utils/fileManager');
 const backupManager = require('./utils/backupManager');
@@ -40327,12 +40328,76 @@ async function expireProjectWordRoundsBeforeTree(projectRoot, revalidate) {
   return { expiredCount };
 }
 
+function isCleanTreeSplitPreflight() {
+  return !isDirty && !autoSaveInProgress && !activeAutoSavePromise && !activePendingRecording
+    && !treeEditorReplacementFence && !projectArchiveOpenCapture && !isWindowClosing && !isQuitting;
+}
+
+async function refuseCleanLedgerSplit(context, payload, disk) {
+  const snapshot = context.editorSnapshot;
+  if (snapshot.projectId !== payload.projectId || snapshot.documentId !== payload.nodeId
+    || payload.expectedDocumentId !== payload.nodeId || snapshot.generation !== payload.expectedGeneration
+    || (snapshot.treeContentPublicationId || '') !== payload.expectedTreeContentPublicationId
+    || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending
+    || !isDeepStrictEqual(snapshot.bookProfile, context.manifest.bookProfile ?? null)) return;
+
+  const envelope = await loadDocumentContentEnvelopeModule();
+  context.guard();
+  const saved = envelope.parseObservablePayload(disk);
+  const live = envelope.parseObservablePayload(snapshot.content);
+  if (saved.issue || live.issue || !saved.doc || !live.doc || !isDeepStrictEqual(saved.meta, live.meta)
+    || !isDeepStrictEqual(saved.cards, live.cards)) return;
+  // Opening a plain scene envelope can materialize the default metadata block.
+  // That shape is admitted only for this refusal, never as a general Save comparison.
+  if (saved.hasMetaBlock !== live.hasMetaBlock && (saved.hasMetaBlock
+    || !isDeepStrictEqual(live.meta, envelope.createDefaultDocumentMeta()))) return;
+
+  try {
+    const ledger = pendingTextRevisions.readLedger(saved.doc);
+    if (!ledger || !isDeepStrictEqual(ledger, pendingTextRevisions.readLedger(live.doc))) return;
+  } catch {
+    return; // Invalid or unverifiable ledgers stay on the existing command path.
+  }
+  const review = await loadRtkNonTextReturnModule();
+  context.guard();
+  if (!review.commentSceneSnapshotsEqual(userBookmarkModel.materializeInternalLinkSchemaDefaults(saved.doc),
+    userBookmarkModel.materializeInternalLinkSchemaDefaults(live.doc))) return;
+
+  const node = await resolveTreeCohortNode(payload.nodeId, payload.projectId, context);
+  context.guard();
+  if (!['scene', 'chapter-file'].includes(node.kind) || !node.relativePath.startsWith('roman/')
+    || node.nodePath !== context.filePath) return;
+  const manifest = await readRecoverySnapshot(context.manifestPath, context.guard);
+  const scene = await readRecoverySnapshot(node.nodePath, context.guard);
+  if (!manifest.raw?.equals(Buffer.from(context.beforeManifestText)) || !scene.raw?.equals(Buffer.from(disk))) {
+    throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+  }
+  const journal = await readRecoverySnapshot(journalPathFor(context.manifestPath), context.guard);
+  const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+  const intent = await readRecoverySnapshot(buildTransactionIntentPath(node.nodePath), context.guard);
+  if (journal.raw !== null || intent.raw !== null) return;
+  const treeReceipt = await readRecoverySnapshot(treeCommitPathFor(context.manifestPath), context.guard);
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath: context.manifestPath, projectId: payload.projectId });
+  context.guard();
+  if (tree.treeRevision !== payload.expectedTreeRevision) return;
+
+  await assertTreeTopologySelection(context, payload, node, true);
+  const latest = await requestEditorSnapshot(2500, null, null, false, true);
+  context.guard();
+  if (!isDeepStrictEqual(latest, snapshot)) throw treeCohortError('E_TREE_TOPOLOGY_SELECTION_STALE');
+  for (const proof of [manifest, scene, journal, intent, treeReceipt]) assertRecoverySnapshot(proof);
+  context.guard();
+  throw treeCohortError('E_TREE_TOPOLOGY_PENDING_UNSUPPORTED');
+}
+
 async function captureTreeMutationContext(commandId, payload) {
   userBookmarkCapability(commandId);
   const projectRoot = getProjectRootPath(), projectName = currentProjectName || DEFAULT_PROJECT_NAME;
   const owner = activeStage10ApplicationBootstrap, subject = currentLifecycleSubjectId();
   const session = commentAuthoringSessionId, filePath = currentFilePath;
   const manifestPath = getProjectManifestPath(projectName);
+  const splitWindow = commandId === 'cmd.project.tree.splitScene' && isCleanTreeSplitPreflight() ? mainWindow : null;
+  const splitGeneration = lastSignaledEditGeneration;
   const admission = await readProjectManifestRawAtPath(manifestPath);
   if (admission.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION || admission.manifest.projectId !== payload.projectId) throw treeCohortError('E_TREE_COHORT_PROJECT_READ_ONLY');
   if (activePendingRecording) throw treeCohortError('RECORDING_STOP_BEFORE_TREE_MUTATION');
@@ -40344,6 +40409,20 @@ async function captureTreeMutationContext(commandId, payload) {
     if (subject !== currentLifecycleSubjectId() || session !== commentAuthoringSessionId
       || owner !== activeStage10ApplicationBootstrap || filePath !== currentFilePath
       || !Number.isSafeInteger(snapshot.generation) || lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+    if (splitWindow && isCleanTreeSplitPreflight() && splitGeneration === lastSignaledEditGeneration
+      && snapshot.generation === splitGeneration) {
+      const guard = () => {
+        userBookmarkCapability(commandId);
+        if (splitWindow !== mainWindow || splitWindow.isDestroyed() || !isCleanTreeSplitPreflight()
+          || projectRoot !== getProjectRootPath() || projectName !== (currentProjectName || DEFAULT_PROJECT_NAME)
+          || owner !== activeStage10ApplicationBootstrap || subject !== currentLifecycleSubjectId()
+          || session !== commentAuthoringSessionId || filePath !== currentFilePath
+          || splitGeneration !== lastSignaledEditGeneration) throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+      };
+      guard();
+      await refuseCleanLedgerSplit({ projectRoot, manifestPath, manifest: admission.manifest,
+        beforeManifestText: admission.raw, filePath, guard, editorSnapshot: snapshot }, payload, disk);
+    }
     // A clean PM view may materialize only pinned schema defaults. Such a
     // readback must not create a new commit and invalidate exact tree Undo.
     let cleanSame = snapshot.content === disk;
