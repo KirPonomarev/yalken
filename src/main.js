@@ -14376,6 +14376,7 @@ async function handleDocxImportSafeCreateCommandSurface(payload = {}) {
         }, label),
         operationLabel: 'safe create DOCX import transaction',
         assertPublication: assertImportCurrent,
+        bindSceneReservation: bindProjectScenePathReservation,
         captureTreeCohortInventory: typeof captureTreeCohortInventory === 'function' ? captureTreeCohortInventory : undefined,
         transactionAuthority: docxImportTransactionAuthority,
         importRequestNonce: requestId,
@@ -15301,7 +15302,7 @@ async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
         const sceneKey = toProjectTreeBindingKey(projectRoot, entry.path), folderKey = toProjectTreeBindingKey(projectRoot, path.dirname(entry.path));
         if (nodes.some(node => node.bindingKey === sceneKey || node.bindingKey === folderKey
           && (node.kind !== 'chapter-folder' || node.present !== true))) throw Error('TXT_IMPORT_IDENTITY_BINDING_CONFLICT');
-        const result = await writeFlowSceneBatchAtomic(batch, { ...options, beforeActivate: async event => {
+        const result = await writeAvailableFlowSceneBatch(batch, { ...options, beforeActivate: async event => {
           guard(); await lease.assertOwned(); guard(); await options.beforeActivate(event); guard();
         } });
         guard();
@@ -16146,8 +16147,11 @@ function getInternalCommandSurfaceKernel() {
   internalCommandSurfaceKernel = createCommandSurfaceKernel({
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_RECOVER_MISSING_INTEGRITY_ANCHOR]: handleMissingIntegrityAnchorRecovery,
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_OPEN]: async () => {
-      await ensureCleanAction(handleOpen);
-      return { ok: true };
+      let result;
+      await ensureCleanAction(async () => { result = await handleOpen(); });
+      return result?.error === 'E_TREE_SCENE_PATH_RESERVED' ? { ok: false, error: {
+        code: result.error, reason: result.error,
+      } } : { ok: true };
     },
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_SAVE]: async () => {
       const saved = await handleSave();
@@ -23131,6 +23135,8 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
       if (!initial.ok) return initial;
       guard();
       const scenePath = await allocateConvertedNoteScenePath(context.projectRoot, initial.binding.title);
+      const reservation = await bindProjectScenePathReservation(scenePath);
+      reservation.assertAvailable();
       const latest = await readTarget();
       if (!latest.ok) return latest;
       const { note, binding } = latest;
@@ -23144,7 +23150,7 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
 
       const body = typeof note.body === 'string' ? note.body : '';
       guard();
-      const sceneWrite = await fileManager.writeFileAtomic(scenePath, body);
+      const sceneWrite = await publishAvailableSceneFile(scenePath, body, reservation, guard);
       if (sceneWrite?.success !== true) return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
       publishedScene = { sceneId, title: binding.title, contentHash: computeHash(body) };
       const written = await writeProjectNotesDocument(context, latest.current, recorded.document, NOTES_CONVERT_SCENE_COMMAND_ID, {
@@ -23169,6 +23175,7 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
   } catch (error) {
     if (publishedScene) return fail('NOTES_CONVERT_PROVENANCE_WRITE_FAILED', { sceneCreated: true, scene: publishedScene });
     if (error?.code === 'E_NOTES_PROJECT_STALE') return fail('NOTES_PROJECT_STALE');
+    if (error?.code === 'E_TREE_SCENE_PATH_RESERVED') return fail('TREE_SCENE_PATH_RESERVED');
     return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
   }
 }
@@ -23191,6 +23198,93 @@ async function resolveProjectBindingForFile(filePath) {
     manifest,
     manifestRaw,
   };
+}
+
+// File and Save As can target a different book in the managed library.
+async function bindProjectScenePathReservation(filePath) {
+  const unrestricted = { scoped: false, isReserved: () => false, assertAvailable() {} };
+  if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return unrestricted;
+  let projectRoot = getProjectRootPath();
+  let target = filePath;
+  if (!isPathInside(projectRoot, target)) {
+    let libraryRoot = fileManager.getDocumentsPath();
+    if (!isPathInside(libraryRoot, target)) {
+      // The file capability already has a physical containment rule for native
+      // spellings outside the lexical library root.
+      const { resolveWithinCapabilityRoots } = require('./core/io/path-capability-v1.cjs');
+      const physical = resolveWithinCapabilityRoots(target, [libraryRoot, projectRoot]);
+      if (!physical.ok) return unrestricted;
+      target = physical.canonicalPath;
+      libraryRoot = physical.root;
+      if (physical.root !== fsSync.realpathSync(fileManager.getDocumentsPath())) projectRoot = physical.root;
+    }
+    if (!isPathInside(projectRoot, target)) {
+      const parts = path.relative(libraryRoot, target).split(path.sep);
+      const inContainer = ['archived', 'trash'].includes(parts[0]?.normalize('NFC').toLowerCase())
+        && parts[2]?.normalize('NFC').toLowerCase() === 'roman';
+      projectRoot = path.join(libraryRoot, ...parts.slice(0, inContainer ? 2 : 1));
+    }
+  }
+  const relative = path.relative(projectRoot, target).split(path.sep).join('/');
+  const key = relative.normalize('NFC').toLowerCase();
+  if (!key.startsWith('roman/') || !key.endsWith('.txt')) return unrestricted;
+  const identity = await loadProjectTreeIdentityModule();
+  const manifestPath = path.join(projectRoot, PROJECT_MANIFEST_FILENAME);
+  let observed;
+  const readBinding = () => {
+    const before = recoveryPhysicalIdentity(manifestPath);
+    if (observed?.key === before.key) return observed;
+    let manifest = null;
+    if (before.exists) {
+      const raw = fsSync.readFileSync(manifestPath);
+      if (recoveryPhysicalIdentity(manifestPath).key !== before.key) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+      manifest = JSON.parse(recoveryText(raw));
+    }
+    observed = { key: before.key, parent: before.parent, projectId: manifest?.projectId,
+      paths: identity.readProjectTreeTrashReservations(manifest?.treeIdentity) };
+    return observed;
+  };
+  const bound = readBinding();
+  const isReserved = () => {
+    const current = readBinding();
+    if (current.parent !== bound.parent || current.projectId !== bound.projectId) {
+      throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+    }
+    return current.paths.has(key);
+  };
+  return { scoped: true, isReserved, assertAvailable() {
+    if (isReserved()) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+  } };
+}
+
+async function writeAvailableFlowSceneBatch(batch, options) {
+  const entries = Array.isArray(batch?.entries) ? batch.entries : [];
+  const reservations = await Promise.all(entries.map(entry => bindProjectScenePathReservation(entry.path)));
+  if (reservations.some(reservation => reservation.isReserved())) {
+    return { ok: false, error: { code: 'E_TREE_SCENE_PATH_RESERVED', reason: 'tree_scene_path_reserved' } };
+  }
+  return writeFlowSceneBatchAtomic(batch, { ...options, beforeActivate: async event => {
+    await options?.beforeActivate?.(event);
+    reservations[event.index].assertAvailable();
+  } });
+}
+
+async function publishAvailableSceneFile(filePath, content, reservation, assertCurrent) {
+  assertCurrent();
+  reservation.assertAvailable();
+  if (!reservation.scoped) return fileManager.writeFileAtomic(filePath, content);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  assertCurrent();
+  reservation.assertAvailable();
+  await durableSaveTransaction({ filePath, content, revision: 0, fsAdapter: { ...fs,
+    rename(from, to) {
+      assertCurrent();
+      reservation.assertAvailable();
+      if (fsSync.existsSync(to)) throw treeCohortError('E_TREE_COHORT_TARGET_EXISTS');
+      return fs.rename(from, to);
+    },
+  } });
+  return { success: true };
 }
 
 function getProjectRelativeFilePath(filePath, manifestPath) {
@@ -23371,12 +23465,15 @@ async function collectProjectTextFiles(rootPath, output = []) {
 }
 
 async function resolveProjectContinueTarget(projectBinding, settings = {}) {
+  const identity = await loadProjectTreeIdentityModule();
+  const reservations = identity.readProjectTreeTrashReservations(projectBinding.manifest?.treeIdentity);
+  const available = relative => !reservations.has(identity.projectTreeTrashReservationKey(relative));
   const continuity = readSessionContinuityV1(settings);
   const record = continuity.ok ? continuity.record : null;
   const relative = record?.projectId === projectBinding.projectId
     ? record.documentRelativePath
     : '';
-  if (relative && isEligibleProjectDocumentRelativePath(relative)) {
+  if (relative && isEligibleProjectDocumentRelativePath(relative) && available(relative)) {
     const candidatePath = joinPathSegmentsWithinRoot(projectBinding.projectRoot, relative.split('/'), {
       resolveSymlinks: false,
     });
@@ -23394,8 +23491,9 @@ async function resolveProjectContinueTarget(projectBinding, settings = {}) {
     resolveSymlinks: false,
   });
   const files = await collectProjectTextFiles(romanRoot);
-  return files[0]
-    ? { filePath: files[0], source: 'first-scene' }
+  const first = files.find(file => available(path.relative(projectBinding.projectRoot, file).split(path.sep).join('/')));
+  return first
+    ? { filePath: first, source: 'first-scene' }
     : { filePath: '', source: 'none' };
 }
 
@@ -23422,14 +23520,19 @@ async function openProjectDocumentFile(filePath, options = {}) {
   const previousFilePath = currentFilePath;
   const rememberSelection = Boolean(options.continuitySettings);
   let source = null;
+  let assertAvailable = () => {};
   const assertCurrent = expectedFile => {
     if (typeof options.assertCurrent === 'function') options.assertCurrent(expectedFile);
+    assertAvailable();
     if (source) assertRecoverySnapshot(source);
   };
   assertCurrent(previousFilePath);
   if (!filePath || !isAllowedFilePath(filePath)) {
     return makeProjectLifecycleError('E_PROJECT_OPEN_PATH_NOT_ALLOWED', 'PROJECT_OPEN_PATH_NOT_ALLOWED');
   }
+  const reservation = await bindProjectScenePathReservation(filePath);
+  reservation.assertAvailable();
+  assertAvailable = reservation.assertAvailable;
   if (rememberSelection) source = await readRecoverySnapshot(filePath, () => assertCurrent(previousFilePath));
   const fileResult = await fileManager.readFile(filePath);
   assertCurrent(previousFilePath);
@@ -23474,6 +23577,7 @@ async function openProjectDocumentFile(filePath, options = {}) {
   }
   if (typeof options.beforeEditorPublication === 'function') {
     const commitPublication = await options.beforeEditorPublication();
+    assertAvailable();
     commitPublication();
   }
   if (rememberedSelection && (editorPayload.documentId !== rememberedSelection.documentId
@@ -25706,9 +25810,12 @@ async function resolveLastOpenedFilePath(settings) {
         });
         if ((candidatePath === projectBinding.projectRoot || isPathInside(projectBinding.projectRoot, candidatePath))
           && await fileExists(candidatePath)) {
-          return candidatePath;
+          const reservation = await bindProjectScenePathReservation(candidatePath);
+          return reservation.isReserved() ? null : candidatePath;
         }
-      } catch {}
+      } catch (error) {
+        if (error?.code?.startsWith('E_TREE_TRASH_')) throw error;
+      }
     }
   }
 
@@ -25720,7 +25827,9 @@ async function resolveLastOpenedFilePath(settings) {
     && !isEligibleProjectDocumentRelativePath(path.relative(boundProjectRoot, fallbackPath).split(path.sep).join('/'))) {
     return null;
   }
-  return fallbackPath || null;
+  if (!fallbackPath) return null;
+  const fallbackReservation = await bindProjectScenePathReservation(fallbackPath);
+  return fallbackReservation.isReserved() ? null : fallbackPath;
 }
 
 // Путь к файлу настроек
@@ -26473,6 +26582,8 @@ async function prepareWordMediaReturnResources(doc, manifestPath) {
 
 async function commitWriterProjectSnapshot(filePath, content, revision, bookProfile, operationLabel, options = {}) {
   try {
+    const reservation = await bindProjectScenePathReservation(filePath);
+    reservation.assertAvailable();
     const capturedContent = content;
     let bookmarkSubjectId = null, bookmarkSessionId = null;
     const recordingPort = commitWriterProjectSnapshot.recordingPort;
@@ -26510,11 +26621,13 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
         executors: {
           [SAVE_AUTHORITY_ROUTES.DURABLE_SAVE_V1]: async () => {
             if (typeof options.beforeScenePublish === 'function') await options.beforeScenePublish();
+            reservation.assertAvailable();
             return durableSaveTransaction({ filePath, content, revision,
-              ...(typeof options.beforeScenePublish === 'function' ? { fsAdapter: { ...fs,
+              ...(reservation.scoped || typeof options.beforeScenePublish === 'function' ? { fsAdapter: { ...fs,
                 rename: (...args) => {
-                  const admission = options.beforeScenePublish();
-                  return admission && typeof admission.then === 'function' ? admission.then(() => fs.rename(...args)) : fs.rename(...args);
+                  const publish = () => { reservation.assertAvailable(); return fs.rename(...args); };
+                  const admission = options.beforeScenePublish?.();
+                  return admission && typeof admission.then === 'function' ? admission.then(publish) : publish();
                 },
               } } : {}),
             });
@@ -26530,6 +26643,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
       executeGateway: async () => {
         const authority = await getMainProjectManifestAuthority();
         const executeUnderLease = async (lease) => {
+          reservation.assertAvailable();
           let prepared = initialBinding;
           let assertRetryCurrent;
           const verifyManifestContinuation = (request) =>
@@ -26541,6 +26655,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
               throw error;
             }
             if (assertRetryCurrent) await assertRetryCurrent();
+            reservation.assertAvailable();
             return authority.commitManifestText({
               projectId: initialBinding.projectId,
               ...(lease ? { lease } : {}),
@@ -26813,7 +26928,14 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             if (typeof options.beforeScenePublish === 'function') await options.beforeScenePublish();
             if (mediaReturnPublication) mediaReturnPublication.savedContent = content;
           }
+          reservation.assertAvailable();
           const receipt = await commitProjectTransaction({
+            ...(reservation.scoped ? { fsAdapter: { ...fs,
+              rename(from, to) {
+                if (to === filePath) reservation.assertAvailable();
+                return fs.rename(from, to);
+              },
+            } } : {}),
             ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
             ...(commentState ? { commentState } : {}),
             ...(noteState ? { noteState } : {}),
@@ -30573,7 +30695,7 @@ async function syncReviewExactTextApplyEditorFromMainState(request = {}) {
 function mapMarkdownErrorCode(inputCode, inputReason) {
   const code = typeof inputCode === 'string' ? inputCode : '';
   const reason = typeof inputReason === 'string' ? inputReason : '';
-  if (code.startsWith('MDV1_')) return code;
+  if (code.startsWith('MDV1_') || code === 'E_TREE_SCENE_PATH_RESERVED') return code;
   if (code.startsWith('E_IO_')) return code;
   if (code === 'E_MD_LIMIT_SIZE') return 'MDV1_INPUT_TOO_LARGE';
   if (code === 'E_MD_LIMIT_DEPTH' || code === 'E_MD_LIMIT_NODES' || code === 'E_MD_LIMIT_TIMEOUT') {
@@ -34139,7 +34261,7 @@ async function handleImportMarkdownV1(payloadRaw) {
           reservedTopLevelRomanNames: [...ROMAN_SECTION_FILENAME_SET],
           queueDiskOperation,
           operationLabel: 'safe create import scene batch',
-          writeBatchAtomic: writeFlowSceneBatchAtomic,
+          writeBatchAtomic: writeAvailableFlowSceneBatch,
         },
       );
       if (safeCreateResult.ok) {
@@ -35111,10 +35233,20 @@ async function getFlowBatchGuard(projectRoot) {
   };
 }
 
-async function buildFlowStableNodeIdMap(projectName = DEFAULT_PROJECT_NAME) {
+async function buildFlowStableNodeIdMap(projectName, romanRoot) {
   const manifestPath = getProjectManifestPath(projectName);
   const manifestRecord = await readProjectManifest(projectName);
   const manifest = manifestRecord ? manifestRecord.manifest : null;
+  const identityModule = await loadProjectTreeIdentityModule();
+  omitReservedRomanLeaves(romanRoot, path.dirname(manifestPath), identityModule, manifest?.treeIdentity);
+  const witness = manifestRecord && recoveryPhysicalIdentity(manifestPath);
+  const assertManifestCurrent = (compareBytes = false) => {
+    if (witness && (recoveryPhysicalIdentity(manifestPath).key !== witness.key
+      || (compareBytes && fsSync.readFileSync(manifestPath, 'utf8') !== manifestRecord.raw))) {
+      throw treeCohortError('M7_FLOW_CONTEXT_STALE');
+    }
+  };
+  assertManifestCurrent(true);
   const nodes = manifest && manifest.treeIdentity && manifest.treeIdentity.nodes
     && typeof manifest.treeIdentity.nodes === 'object'
     && !Array.isArray(manifest.treeIdentity.nodes)
@@ -35132,7 +35264,7 @@ async function buildFlowStableNodeIdMap(projectName = DEFAULT_PROJECT_NAME) {
       nodeIdsByBindingKey.set(record.bindingKey, nodeId);
     }
   }
-  return { manifestPath, nodeIdsByBindingKey };
+  return { manifestPath, nodeIdsByBindingKey, assertManifestCurrent };
 }
 
 function buildFlowSceneReadDescriptor(node, identity) {
@@ -35187,13 +35319,13 @@ async function handleFlowOpenV1() {
       });
     }
     const romanRoot = await buildRomanTree(projectName);
+    const flowIdentity = await buildFlowStableNodeIdMap(projectName, romanRoot);
     assertCurrent();
     const flowNodes = collectFlowEditableNodes(romanRoot, []);
-    const flowIdentity = await buildFlowStableNodeIdMap(projectName);
-    assertCurrent();
 
     const scenes = [];
     for (const node of flowNodes) {
+      flowIdentity.assertManifestCurrent();
       const descriptor = buildFlowSceneReadDescriptor(node, flowIdentity);
       const filePath = descriptor.path;
       let content = '';
@@ -35226,6 +35358,7 @@ async function handleFlowOpenV1() {
     }
 
     assertCurrent();
+    flowIdentity.assertManifestCurrent(true);
     return {
       ok: 1,
       scenes,
@@ -35278,19 +35411,9 @@ async function handleFlowSaveV1(payloadRaw) {
         staleMarkers: batchGuard.staleMarkers,
       });
     }
-    let source;
-    if (projectName === DEFAULT_PROJECT_NAME) {
-      const romanRoot = await buildRomanTree();
-      assertCurrent();
-      const flowIdentity = await buildFlowStableNodeIdMap();
-      source = { romanRoot, flowIdentity };
-    } else {
-      const romanRoot = await buildRomanTree(projectName);
-      assertCurrent();
-      source = { romanRoot, flowIdentity: await buildFlowStableNodeIdMap(projectName) };
-    }
+    const romanRoot = await buildRomanTree(projectName);
+    const flowIdentity = await buildFlowStableNodeIdMap(projectName, romanRoot);
     assertCurrent();
-    const { romanRoot, flowIdentity } = source;
     const allowedNodes = collectFlowEditableNodes(romanRoot, []);
     const allowed = new Map(allowedNodes.map((item) => [item.path, item]));
 
@@ -35341,6 +35464,7 @@ async function handleFlowSaveV1(payloadRaw) {
         });
       }
       let currentContent = '';
+      flowIdentity.assertManifestCurrent();
       try {
         currentContent = await fs.readFile(safeScenePath, 'utf8');
       } catch (error) {
@@ -35401,17 +35525,19 @@ async function handleFlowSaveV1(payloadRaw) {
         })) return makeFlowModeError(FLOW_SAVE_V1_CHANNEL, 'M7_FLOW_SNAPSHOT_MISMATCH', 'flow_save_snapshot_mismatch');
       assertCurrent();
     }
-    const writeBatch = () => writeFlowSceneBatchAtomic({ projectRoot, entries: normalizedScenes }, bookAuthoring ? {
+    const writeBatch = () => writeAvailableFlowSceneBatch({ projectRoot, entries: normalizedScenes }, bookAuthoring ? {
       durableReceipt: { revision: generation, authoringContent: snapshot.content }, beforeActivate: () => assertCurrent(),
     } : { beforeActivate: () => assertCurrent() });
     const writeResult = await queueDiskOperation(
       async () => {
         assertCurrent();
         for (const scene of normalizedScenes) {
+          flowIdentity.assertManifestCurrent();
           const raw = await fs.readFile(scene.path, 'utf8'); assertCurrent();
           if (computeHash(normalizeFlowTextInput(raw)) !== scene.baselineHash) throw Error('FLOW_BATCH_SOURCE_BASELINE_CHANGED');
         }
         const guard = await getFlowBatchGuard(projectRoot); assertCurrent();
+        flowIdentity.assertManifestCurrent(true);
         if (guard.hasBlockingBatchState) throw Error('M7_FLOW_BATCH_STALE');
         return writeBatch();
       },
@@ -35783,11 +35909,26 @@ async function createProjectTreeMoveRecovery(manifestPath, projectRoot, sourceTe
   return recovery;
 }
 
+function omitReservedRomanLeaves(root, projectRoot, identity, registry) {
+  const reserved = identity.readProjectTreeTrashReservations(registry);
+  if (reserved.size === 0 || !root) return;
+  const filter = node => {
+    if (!Array.isArray(node.children)) return;
+    node.children = node.children.filter(child => {
+      const binding = getProjectTreeIdentityBindingKey(child, projectRoot);
+      return !binding.startsWith('file:') || !reserved.has(identity.projectTreeTrashReservationKey(binding.slice(5)));
+    });
+    node.children.forEach(filter);
+  };
+  filter(root);
+}
+
 async function reconcileProjectTreeIdentities(roots, projectName = currentProjectName || DEFAULT_PROJECT_NAME) {
-  const { manifestPath, manifest } = await ensureProjectManifest(projectName);
+  const { manifestPath, manifest, manifestRaw } = await ensureProjectManifest(projectName);
   const projectRoot = path.dirname(manifestPath);
-  const descriptors = collectProjectTreeIdentityDescriptors(roots, projectRoot);
   const identityModule = await loadProjectTreeIdentityModule();
+  omitReservedRomanLeaves(roots.find(root => root.kind === 'roman-tab-root'), projectRoot, identityModule, manifest.treeIdentity);
+  const descriptors = collectProjectTreeIdentityDescriptors(roots, projectRoot);
   const result = identityModule.reconcileProjectTreeIdentity({
     projectId: manifest.projectId,
     registry: manifest.treeIdentity,
@@ -35800,12 +35941,11 @@ async function reconcileProjectTreeIdentities(roots, projectName = currentProjec
     throw error;
   }
   if (result.changed) {
-    const sourceText = await fs.readFile(manifestPath, 'utf8');
     const nextManifest = {
       ...manifest,
       treeIdentity: result.value,
     };
-    await persistProjectTreeIdentityMigration(manifestPath, projectRoot, sourceText, nextManifest);
+    await persistProjectTreeIdentityMigration(manifestPath, projectRoot, manifestRaw, nextManifest);
   }
   annotateProjectTreeIdentities(Object.values(roots), projectRoot, result.bindings);
   return {
@@ -35950,8 +36090,9 @@ async function buildProjectTreeRootsWithIdentitiesReadOnly() {
     materials: await buildMaterialsTree(activeProjectName),
     reference: await buildReferenceTree(activeProjectName),
   };
-  const descriptors = collectProjectTreeIdentityDescriptors(Object.values(roots), projectRoot);
   const identityModule = await loadProjectTreeIdentityModule();
+  omitReservedRomanLeaves(roots.roman, projectRoot, identityModule, manifest.treeIdentity);
+  const descriptors = collectProjectTreeIdentityDescriptors(Object.values(roots), projectRoot);
   const result = identityModule.reconcileProjectTreeIdentity({
     projectId: manifest.projectId,
     registry: manifest.treeIdentity,
@@ -36006,6 +36147,9 @@ async function resolveProjectTreeNodeIdentity(nodeId, expectedProjectId = '', bi
   }
   const projectRoot = path.dirname(manifestPath);
   const relativePath = record.bindingKey.slice('file:'.length);
+  if (identityModule.readProjectTreeTrashReservations(normalized.value).has(identityModule.projectTreeTrashReservationKey(relativePath))) {
+    throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+  }
   const nodePath = joinPathSegmentsWithinRoot(projectRoot, relativePath.split('/'), {
     resolveSymlinks: false,
   });
@@ -36080,6 +36224,8 @@ async function resolveProjectTreeSceneIdentity(sceneId, expectedProjectId = '') 
     error.code = 'E_PATH_BOUNDARY_VIOLATION';
     throw error;
   }
+  const reservation = await bindProjectScenePathReservation(pathGuard.payload.path);
+  reservation.assertAvailable();
   const identity = await upsertProjectTreeIdentityForPath(pathGuard.payload.path, 'scene');
   return {
     projectId: manifest.projectId,
@@ -36179,13 +36325,16 @@ function getResolvedTreeDocumentTarget(resolvedNode) {
 }
 
 async function upsertProjectTreeIdentityForPath(candidatePath, kind) {
-  const { manifestPath, manifest } = await ensureProjectManifest(currentProjectName || DEFAULT_PROJECT_NAME);
+  const { manifestPath, manifest, manifestRaw } = await ensureProjectManifest(currentProjectName || DEFAULT_PROJECT_NAME);
   const projectRoot = path.dirname(manifestPath);
   const identityModule = await loadProjectTreeIdentityModule();
+  const bindingKey = toProjectTreeBindingKey(projectRoot, candidatePath);
+  if (bindingKey && identityModule.readProjectTreeTrashReservations(manifest.treeIdentity)
+    .has(identityModule.projectTreeTrashReservationKey(bindingKey.slice(5)))) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
   const result = identityModule.upsertProjectTreeIdentityNode({
     projectId: manifest.projectId,
     registry: manifest.treeIdentity,
-    bindingKey: toProjectTreeBindingKey(projectRoot, candidatePath),
+    bindingKey,
     kind,
   });
   if (!result.ok) {
@@ -36194,11 +36343,10 @@ async function upsertProjectTreeIdentityForPath(candidatePath, kind) {
     throw error;
   }
   if (result.changed) {
-    const sourceText = await fs.readFile(manifestPath, 'utf8');
     await persistProjectTreeIdentityMigration(
       manifestPath,
       projectRoot,
-      sourceText,
+      manifestRaw,
       { ...manifest, treeIdentity: result.value },
     );
   }
@@ -36824,7 +36972,8 @@ async function buildTreeMovePlan(nodePath, targetParentPath, targetIndex, bindin
 async function openLastFile(ownerWindow = mainWindow, isCurrent = () => Boolean(ownerWindow && mainWindow === ownerWindow && !ownerWindow.isDestroyed()), sourceBinding = null, onEmpty = null, startupGuard = null) {
   const windowCurrent = isCurrent, effectGuard = sourceBinding?.contextGuard || startupGuard || captureRecoveryEffect('cmd.project.open');
   const sources = [];
-  const guard = () => { if (!windowCurrent()) throw recoveryFailure(); effectGuard(); sourceBinding?.guard(); sources.forEach(assertRecoverySnapshot); };
+  let assertAvailable = () => {};
+  const guard = () => { if (!windowCurrent()) throw recoveryFailure(); effectGuard(); sourceBinding?.guard(); sources.forEach(assertRecoverySnapshot); assertAvailable(); };
   const report = () => showRecoveryFailure(ownerWindow, windowCurrent, () => effectGuard(false));
   const noFile = () => { guard(); if (onEmpty) onEmpty(); return 'noFile'; };
   isCurrent = () => { try { guard(); return true; } catch { report(); return false; } };
@@ -36839,6 +36988,9 @@ async function openLastFile(ownerWindow = mainWindow, isCurrent = () => Boolean(
   if (!isCurrent()) return 'stale';
   if (!lastFilePath) return noFile();
   if (!isAllowedFilePath(lastFilePath)) throw recoveryFailure('E_RECOVERY_PATH');
+  const reservation = await bindProjectScenePathReservation(lastFilePath);
+  if (reservation.isReserved()) return noFile();
+  assertAvailable = reservation.assertAvailable;
 
   const exists = await fileExists(lastFilePath);
   if (!isCurrent()) return 'stale';
@@ -38537,6 +38689,7 @@ async function handleUiOpenDocumentCommand(payload) {
   const context = captureDocxImportPreviewContext();
   let meaningSourceGuard = () => {};
   let associationSourceGuard = () => {}, associationSelection = null;
+  let assertAvailable = () => {};
   const guard = () => {
     userBookmarkCapability('cmd.project.document.open');
     if (mainWindow !== window || window.isDestroyed() || window.webContents !== contents || contents.isDestroyed()
@@ -38547,6 +38700,7 @@ async function handleUiOpenDocumentCommand(payload) {
     }
     meaningSourceGuard();
     associationSourceGuard();
+    assertAvailable();
   };
   try {
     guard();
@@ -38585,6 +38739,9 @@ async function handleUiOpenDocumentCommand(payload) {
     const documentPathGuard = sanitizePayloadWithinProjectRoot({ path: documentTarget.filePath }, ['path']);
     if (!documentPathGuard.ok || !documentPathGuard.payload) return documentPathGuard.error;
     const filePath = documentPathGuard.payload.path;
+    const reservation = await bindProjectScenePathReservation(filePath);
+    assertAvailable = reservation.assertAvailable;
+    guard();
 
     const canProceed = await confirmDiscardChanges();
     if (!canProceed) return { ok: false, cancelled: true };
@@ -38770,76 +38927,78 @@ async function handleUiCreateNodeCommand(payload) {
   const name = typeof safePayload.name === 'string' ? safePayload.name : '';
   const safeName = sanitizeFilename(name);
 
-  const createWithPrefix = async (baseName, isFile) => {
-    const entries = await readDirectoryEntries(parentPath);
-    const nextIndex = entries.length + 1;
-    const prefixed = formatPrefixedName(baseName, nextIndex);
-    const finalName = isFile ? `${prefixed}.txt` : prefixed;
-    const targetPath = joinPathSegmentsWithinRoot(parentPath, [finalName], { resolveSymlinks: false });
-    if (await fileExists(targetPath)) {
-      return { ok: false, error: 'Файл уже существует' };
+  const owner = activeStage10ApplicationBootstrap, window = mainWindow;
+  const assertCurrent = () => {
+    if (getProjectRootPath() !== parentNode.projectRoot || owner !== activeStage10ApplicationBootstrap || window !== mainWindow) {
+      throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
     }
-    if (isFile) {
-      const result = await fileManager.writeFileAtomic(targetPath, '');
-      if (!result.success) {
-        return { ok: false, error: result.error || 'Failed to create file' };
-      }
-      return { ok: true, targetPath };
-    }
-    await fs.mkdir(targetPath, { recursive: true });
-    return { ok: true, targetPath };
   };
-
-  const createWithoutPrefix = async (baseName, isFile) => {
-    const finalName = isFile ? `${baseName}.txt` : baseName;
+  const createTarget = async (baseName, isFile, usePrefix) => {
+    const entries = usePrefix ? await readDirectoryEntries(parentPath) : [];
+    const prefix = usePrefix ? formatPrefixedName(baseName, entries.length + 1) : baseName;
+    const finalName = isFile ? `${prefix}.txt` : prefix;
     const targetPath = joinPathSegmentsWithinRoot(parentPath, [finalName], { resolveSymlinks: false });
-    if (await fileExists(targetPath)) {
-      return { ok: false, error: 'Файл уже существует' };
-    }
-    if (isFile) {
-      const result = await fileManager.writeFileAtomic(targetPath, '');
-      if (!result.success) {
-        return { ok: false, error: result.error || 'Failed to create file' };
-      }
-      return { ok: true, targetPath };
-    }
-    await fs.mkdir(targetPath, { recursive: true });
-    return { ok: true, targetPath };
-  };
-
-  let createResult;
-  if (kind === 'part') {
-    createResult = await createWithPrefix(safeName || 'Новая часть', false);
-  } else if (kind === 'chapter-file') {
-    createResult = await createWithPrefix(safeName || 'Новая глава', true);
-  } else if (kind === 'chapter-folder') {
-    createResult = await createWithPrefix(safeName || 'Новая глава', false);
-  } else if (kind === 'scene') {
-    createResult = await createWithPrefix(safeName || 'Новая сцена', true);
-  } else if (kind === 'folder') {
-    createResult = await createWithoutPrefix(safeName || 'Новая папка', false);
-  } else if (kind === 'file') {
-    createResult = await createWithoutPrefix(safeName || 'Новый документ', true);
-  } else {
-    return { ok: false, error: 'Unknown node kind' };
-  }
-  if (!createResult || createResult.ok !== true || !createResult.targetPath) return createResult;
-  try {
-    const identity = await upsertProjectTreeIdentityForPath(createResult.targetPath, kind);
-    return { ok: true, nodeId: identity.nodeId };
-  } catch (error) {
     try {
-      await fs.rm(createResult.targetPath, { recursive: true, force: true });
-    } catch (rollbackError) {
-      logDevError('create node identity rollback', rollbackError);
+      const reservation = await bindProjectScenePathReservation(targetPath);
+      reservation.assertAvailable();
+      if (await fileExists(targetPath)) return { ok: false, error: 'Файл уже существует' };
+      if (isFile) {
+        const result = await publishAvailableSceneFile(targetPath, '', reservation, assertCurrent);
+        if (!result.success) return { ok: false, error: result.error || 'Failed to create file' };
+      } else {
+        assertCurrent();
+        reservation.assertAvailable();
+        await fs.mkdir(targetPath, { recursive: true });
+      }
+      return { ok: true, targetPath };
+    } catch (error) {
+      return { ok: false, error: error?.code || error?.message || 'Failed to create file' };
     }
-    return {
-      ok: false,
-      error: error && typeof error.code === 'string'
-        ? error.code
-        : 'PROJECT_TREE_IDENTITY_UPSERT_FAILED',
-    };
-  }
+  };
+  const createWithPrefix = (baseName, isFile) => createTarget(baseName, isFile, true);
+  const createWithoutPrefix = (baseName, isFile) => createTarget(baseName, isFile, false);
+
+  return queueDiskOperation(async () => {
+    assertCurrent();
+    const targetParent = await resolveProjectTreeNodeIdentity(parentNode.nodeId, parentNode.projectId);
+    assertCurrent();
+    if (targetParent.nodePath !== parentNode.nodePath || targetParent.kind !== parentNode.kind) {
+      return { ok: false, error: 'E_TREE_COHORT_CONTEXT_STALE' };
+    }
+    let createResult;
+    if (kind === 'part') {
+      createResult = await createWithPrefix(safeName || 'Новая часть', false);
+    } else if (kind === 'chapter-file') {
+      createResult = await createWithPrefix(safeName || 'Новая глава', true);
+    } else if (kind === 'chapter-folder') {
+      createResult = await createWithPrefix(safeName || 'Новая глава', false);
+    } else if (kind === 'scene') {
+      createResult = await createWithPrefix(safeName || 'Новая сцена', true);
+    } else if (kind === 'folder') {
+      createResult = await createWithoutPrefix(safeName || 'Новая папка', false);
+    } else if (kind === 'file') {
+      createResult = await createWithoutPrefix(safeName || 'Новый документ', true);
+    } else {
+      return { ok: false, error: 'Unknown node kind' };
+    }
+    if (!createResult || createResult.ok !== true || !createResult.targetPath) return createResult;
+    try {
+      const identity = await upsertProjectTreeIdentityForPath(createResult.targetPath, kind);
+      return { ok: true, nodeId: identity.nodeId };
+    } catch (error) {
+      try {
+        await fs.rm(createResult.targetPath, { recursive: true, force: true });
+      } catch (rollbackError) {
+        logDevError('create node identity rollback', rollbackError);
+      }
+      return {
+        ok: false,
+        error: error && typeof error.code === 'string'
+          ? error.code
+          : 'PROJECT_TREE_IDENTITY_UPSERT_FAILED',
+      };
+    }
+  }, 'create tree node');
 }
 
 guardedHandle('ui:create-node', async (_, payload) => {
@@ -38891,8 +39050,10 @@ async function readTreeCohortPath(root, relativePath, allowDirectory = false, op
   return { bytes };
 }
 
-async function captureTreeCohortInventory(projectRoot, transactionRoot = projectRoot) {
+async function captureTreeCohortInventory(projectRoot, transactionRoot = projectRoot, treeIdentity) {
   const inventory = [], scenePaths = [];
+  const identity = treeIdentity ? await loadProjectTreeIdentityModule() : null;
+  const reserved = identity?.readProjectTreeTrashReservations(treeIdentity);
   let byteCount = 0;
   const add = (relativePath, role, data) => {
     byteCount += data?.bytes?.length || 0;
@@ -38900,6 +39061,16 @@ async function captureTreeCohortInventory(projectRoot, transactionRoot = project
     inventory.push({ relativePath, role, contentBase64: data?.directory ? null : data.bytes.toString('base64') });
   };
   const visit = async relativePath => {
+    if (reserved?.size) {
+      const ownerPath = identity.projectTreeTrashCompanionOwner(relativePath);
+      const reservation = reserved.get(identity.projectTreeTrashReservationKey(ownerPath));
+      if (reservation) {
+        if (relativePath !== reservation.marker.relativePath) throw treeCohortError('E_TREE_COHORT_FOREIGN_ENTRY');
+        const stat = await fs.lstat(path.join(projectRoot, relativePath));
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw treeCohortError('E_TREE_COHORT_FOREIGN_ENTRY');
+        return;
+      }
+    }
     const data = await readTreeCohortPath(projectRoot, relativePath, true);
     if (data.directory) {
       add(relativePath, 'directory', data);
@@ -39241,7 +39412,8 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
         const state = await readVerifiedProjectTreeMutation({ manifestPath: context.manifestPath, projectId: payload.projectId });
         context.guard();
         if (payload.expectedTreeRevision !== undefined && payload.expectedTreeRevision !== state.treeRevision) throw treeCohortError('E_TREE_REVISION_CAS');
-        const inventory = await captureTreeCohortInventory(context.projectRoot, path.dirname(state.transactionManifestPath || context.manifestPath));
+        const inventory = await captureTreeCohortInventory(context.projectRoot,
+          path.dirname(state.transactionManifestPath || context.manifestPath), JSON.parse(beforeManifestText).treeIdentity);
         const activeBeforeContent = context.filePath && isPathInside(context.projectRoot, context.filePath)
           ? await fs.readFile(context.filePath, 'utf8') : null;
         const cohort = await loadProjectTreeCohortModule();
@@ -39260,6 +39432,7 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
             ...(request.topology ? { topology: request.topology } : {}), now: new Date().toISOString() });
         context.guard();
         if (plan.changed === false) return { ok: true, nodeId: payload.nodeId, moved: false, changed: false };
+        cohort.assertTreeCohortTargetsUnreserved(plan);
         const expired = await expireProjectWordRoundsBeforeTree(context.projectRoot, context.guard);
         context.guard();
         const backup = await backupManager.createBackup(context.manifestPath, beforeManifestText, { basePath: context.projectRoot });
@@ -40020,6 +40193,9 @@ async function handleNew() {
 }
 
 async function handleOpen() {
+  const windowAtOpen = mainWindow, ownerAtOpen = activeStage10ApplicationBootstrap;
+  const sessionAtOpen = commentAuthoringSessionId, generationAtOpen = lastSignaledEditGeneration;
+  const currentAtOpen = currentFilePath;
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Открыть файл',
     defaultPath: fileManager.getDocumentsPath(),
@@ -40036,27 +40212,48 @@ async function handleOpen() {
       updateStatus('Ошибка');
       return makeAllowlistReject('FILE_OPEN_PATH_NOT_ALLOWED', filePath);
     }
+    const reservation = await bindProjectScenePathReservation(filePath);
+    const assertOpen = (expectedCurrent = currentAtOpen) => {
+      if (reservation.scoped && (mainWindow !== windowAtOpen || activeStage10ApplicationBootstrap !== ownerAtOpen
+        || commentAuthoringSessionId !== sessionAtOpen || lastSignaledEditGeneration !== generationAtOpen
+        || currentFilePath !== expectedCurrent)) throw recoveryFailure('E_PROJECT_DOCUMENT_OPEN_STALE');
+      reservation.assertAvailable();
+    };
     try {
+      assertOpen();
       await recoverWriterProjectTransactionForFile(filePath);
+      assertOpen();
     } catch (error) {
       logDevError('handleOpen:projectTransactionRecovery', error);
       updateStatus('Ошибка');
       return { ok: false, error: error && error.code ? error.code : 'PROJECT_TRANSACTION_RECOVERY_FAILED' };
     }
     const fileResult = await fileManager.readFile(filePath);
+    try { assertOpen(); }
+    catch (error) { return { ok: false, error: error.code || 'E_PROJECT_DOCUMENT_OPEN_FAILED' }; }
 
     if (fileResult.success) {
-      currentFilePath = filePath;
-      await saveLastFile();
       const context = getDocumentContextFromPath(filePath);
       const documentIdentity = await getProjectDocumentIdentityPayload(filePath);
-      sendEditorText(await attachProjectIdToEditorPayload({
+      const publication = await attachProjectIdToEditorPayload({
         content: fileResult.content,
         title: context.title,
         ...documentIdentity,
         kind: context.kind,
         metaEnabled: context.metaEnabled
-      }, filePath));
+      }, filePath);
+      try { assertOpen(); }
+      catch (error) { return { ok: false, error: error.code || 'E_PROJECT_DOCUMENT_OPEN_FAILED' }; }
+      const previousFilePath = currentFilePath;
+      currentFilePath = filePath;
+      try {
+        await saveLastFile({ beforeWrite: () => assertOpen(filePath) });
+        assertOpen(filePath);
+      } catch (error) {
+        if (currentFilePath === filePath) currentFilePath = previousFilePath;
+        return { ok: false, error: error.code || 'E_PROJECT_DOCUMENT_OPEN_FAILED' };
+      }
+      sendEditorText(publication);
       setDirtyState(false);
       const contentHash = computeHash(fileResult.content);
       lastAutosaveHash = contentHash;
@@ -40695,7 +40892,8 @@ async function handleTreeRecoveredCopySaveAs() {
         if (state.treeRevision !== fence.treeRevision || !(fence.sourceNodeId ? ['split', 'merge', 'undo', 'copy'] : ['undo', 'copy']).includes(state.receipt?.kind)) throw treeCohortError('E_TREE_RECOVERY_BINDING');
         const node = await resolveTreeCohortNode(fence.documentId, fence.projectId, { projectRoot: fence.projectRoot, manifestPath, manifest: raw.manifest });
         guard();
-        const inventory = await captureTreeCohortInventory(fence.projectRoot, path.dirname(state.transactionManifestPath || manifestPath));
+        const inventory = await captureTreeCohortInventory(fence.projectRoot,
+          path.dirname(state.transactionManifestPath || manifestPath), raw.manifest.treeIdentity);
         guard();
         const cohort = await loadProjectTreeCohortModule();
         guard();
@@ -40708,6 +40906,7 @@ async function handleTreeRecoveredCopySaveAs() {
             ...(admission.sourceImage === 'after' ? { sourceImage: 'after' } : {}),
             workingContent: snapshot.content }, now: new Date().toISOString() });
         guard();
+        cohort.assertTreeCohortTargetsUnreserved(plan);
         await expireProjectWordRoundsBeforeTree(fence.projectRoot, guard);
         guard();
         const request = { manifestPath, revision: admission.generation, treeCohort: plan, revalidate: guard,

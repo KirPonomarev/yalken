@@ -1,7 +1,11 @@
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { planProjectTreeIdentityCohort, normalizeProjectTreeIdentity, createDeterministicTreeNodeId } from './projectTreeIdentity.mjs';
+import {
+  planProjectTreeIdentityCohort, normalizeProjectTreeIdentity, createDeterministicTreeNodeId,
+  projectTreeTrashReservationKey, projectTreeTrashCompanionOwner, readProjectTreeTrashReservations,
+  PROJECT_TREE_SCENE_PATH_RESERVATION,
+} from './projectTreeIdentity.mjs';
 import envelope from './document-content-envelope-v1.cjs';
 import bookmarks from './word-user-bookmarks-v1.cjs';
 import pending from './word-pending-text-revisions-v1.cjs';
@@ -1003,6 +1007,7 @@ export function planProjectDocxImportCohort(input) {
   if(!directories.some(x=>x.relativePath==='roman/Imported'))directories.push({relativePath:'roman/Imported',before:false,after:true});
   const plan={mode:TREE_COHORT_MODE,kind:'word-generic-import',projectId:input.projectId,operationId:input.operationId,expectedTreeRevision:input.expectedTreeRevision,changed:true,code:'TREE_COHORT_READY',
     beforeManifestText:input.beforeManifestText,manifestText,entries:entries.sort((a,b)=>a.relativePath.localeCompare(b.relativePath)),directories,affectedScenes,pathBindings:[],identityMap:{nodes:{},scenes:{},notes:{},bookmarks:{},threads:{},messages:{}},importReceipt:receipt,input:clone(input)};
+  assertTreeCohortTargetsUnreserved(plan);
   plan.planDigest=sha(stable(plan));need(Buffer.byteLength(stable(plan))<=TREE_COHORT_LIMITS.bytes,'E_TREE_COHORT_BUDGET');return frozen(plan);
 }
 
@@ -1013,8 +1018,9 @@ function hasExactTrashFields(value, fields) {
 
 function planSceneTrash(input) {
   const continuedMarkerFormat = input?.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V2';
+  const reservationFormat = input?.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V3';
   need(hasExactTrashFields(input, 'beforeManifestText,expectedTreeRevision,inventory,manifestPath,now,operationId,projectId,schemaVersion,source')
-    && (input.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V1' || continuedMarkerFormat)
+    && (input.schemaVersion === 'PROJECT_TREE_SCENE_TRASH_V1' || continuedMarkerFormat || reservationFormat)
     && typeof input.projectId === 'string' && input.projectId.length > 0 && input.projectId.length <= 128
     && typeof input.operationId === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.operationId)
     && typeof input.manifestPath === 'string' && path.isAbsolute(input.manifestPath)
@@ -1057,9 +1063,9 @@ function planSceneTrash(input) {
     && record.manifestPath === input.manifestPath && record.scenePath === physicalScene
     && typeof record.transactionId === 'string' && /^[a-f0-9]{64}$/u.test(record.transactionId)
     && record.sceneDigest === sha(text(scene.contentBase64))
-    && (continuedMarkerFormat
+    && (continuedMarkerFormat || reservationFormat
       ? typeof record.manifestDigest === 'string' && /^[a-f0-9]{64}$/u.test(record.manifestDigest)
-        && record.manifestDigest !== currentManifestDigest
+        && (reservationFormat || record.manifestDigest !== currentManifestDigest)
       : record.manifestDigest === currentManifestDigest)
     && Number.isSafeInteger(record.revision) && record.revision >= 0, 'E_TREE_TRASH_MARKER');
   const backupDirectory = `backups/${sha(physicalScene)}`;
@@ -1082,7 +1088,13 @@ function planSceneTrash(input) {
   }
   const tag = `virtual:trashed:${source.nodeId}`;
   need(!Object.values(registry.value.nodes).some(existing => existing.bindingKey === tag), 'E_TREE_TRASH_SOURCE');
-  registry.value.nodes[source.nodeId] = { ...node, present: false, bindingKey: tag };
+  registry.value.nodes[source.nodeId] = {
+    ...node, present: false, bindingKey: tag,
+    ...(reservationFormat ? { trashReservation: {
+      schemaVersion: PROJECT_TREE_SCENE_PATH_RESERVATION, relativePath: relative,
+    } } : {}),
+  };
+  if (reservationFormat) readProjectTreeTrashReservations(registry.value);
   const afterManifest = applyFreeEditProDataInvalidation({ ...manifest, treeIdentity: registry.value }, {
     deletedSceneIds: [relative], staleReason: 'FREE_SCENE_DELETED', nowIso: input.now,
   }).manifest;
@@ -1101,6 +1113,48 @@ function planSceneTrash(input) {
   plan.planDigest = sha(stable(plan));
   need(Buffer.byteLength(stable(plan)) <= TREE_COHORT_LIMITS.bytes, 'E_TREE_COHORT_BUDGET');
   return frozen(plan);
+}
+
+function treeCohortAffectedPaths(plan) {
+  return [
+    ...(plan.pathBindings || []).flatMap(binding => [binding.fromRelativePath, binding.toRelativePath]),
+    ...(plan.affectedScenes || []).flatMap(scene => [scene.from, scene.to]),
+    ...plan.directories.filter(directory => directory.before !== directory.after).map(directory => directory.relativePath),
+  ].filter(value => typeof value === 'string').map(projectTreeTrashReservationKey);
+}
+
+export function assertTreeCohortTargetsUnreserved(plan) {
+  const manifest = JSON.parse(plan.beforeManifestText);
+  const reserved = readProjectTreeTrashReservations(manifest.treeIdentity);
+  if (reserved.size === 0) return;
+  const affected = treeCohortAffectedPaths(plan);
+  for (const reservedPath of reserved.keys()) {
+    need(!affected.some(target => matches(reservedPath, target)), 'E_TREE_SCENE_PATH_RESERVED');
+  }
+  for (const entry of plan.entries) {
+    const owner = projectTreeTrashCompanionOwner(entry.relativePath);
+    need(!reserved.has(projectTreeTrashReservationKey(owner)), 'E_TREE_SCENE_PATH_RESERVED');
+  }
+}
+
+// Reserved occupants are external to an otherwise complete unchanged roster.
+// They are neither inventoried content nor replaceable transaction resources.
+export function unclaimedTreeReservationLeaves(plan) {
+  const before = JSON.parse(plan.beforeManifestText);
+  const after = JSON.parse(plan.manifestText);
+  if (before.projectId !== plan.projectId || after.projectId !== plan.projectId) return new Set();
+  const initial = readProjectTreeTrashReservations(before.treeIdentity);
+  if (initial.size === 0) return new Set();
+  const final = readProjectTreeTrashReservations(after.treeIdentity);
+  const affected = treeCohortAffectedPaths(plan);
+  const claimed = new Set([...plan.entries, ...plan.directories]
+    .map(entry => projectTreeTrashReservationKey(projectTreeTrashCompanionOwner(entry.relativePath))));
+  return new Set([...initial].flatMap(([key, value]) => {
+    const retained = final.get(key);
+    if (retained?.nodeId !== value.nodeId || JSON.stringify(retained.marker) !== JSON.stringify(value.marker)
+      || claimed.has(key) || affected.some(target => matches(key, target))) return [];
+    return [value.marker.relativePath];
+  }));
 }
 
 export function validateProjectTreeCohort(plan) {

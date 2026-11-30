@@ -1561,7 +1561,9 @@ async function applyDocxNovelImportInLease(input, options, validated) {
   if(typeof options.captureTreeCohortInventory!=='function') throw Error('E_DOCX_NOVEL_INVENTORY_REQUIRED');
   await options.assertPublication();
   const current=await readVerifiedProjectTreeMutation({manifestPath,projectId,fsAdapter:options.fsAdapter}); await options.assertPublication();
-  const captured=await options.captureTreeCohortInventory(projectRoot,path.dirname(current.transactionManifestPath||manifestPath)); await options.assertPublication();
+  const captured = await options.captureTreeCohortInventory(projectRoot,
+    path.dirname(current.transactionManifestPath || manifestPath), JSON.parse(options.manifestRaw).treeIdentity);
+  await options.assertPublication();
   const model=await import('../core/project-tree-cohort-v1.mjs');
   const media=new Map();
   for(const entry of validated.value.entries) {
@@ -1624,6 +1626,8 @@ async function applyDocxImportSafeCreateInLease(input = {}, options = {}, novelV
       'docx_import_safe_create_scene_path_forbidden',
     );
   }
+  const reservation = options.bindSceneReservation ? await options.bindSceneReservation(targetPath) : null;
+  reservation?.assertAvailable();
   const acceptedAttempt = importAttemptFromPlan(validated, projectId, operationNonce);
   const previousAttempt = await readDocxImportAttempt({ projectRoot, projectId });
   if (previousAttempt.record?.requestId === operationNonce) {
@@ -1659,6 +1663,7 @@ async function applyDocxImportSafeCreateInLease(input = {}, options = {}, novelV
       manifestPath: options.manifestPath,
     });
     if (!receiptValidation.ok) return receiptValidation;
+    reservation?.assertAvailable();
     await retainDocxImportAttempt(acceptedAttempt, options);
     return {
       ok: true,
@@ -1799,7 +1804,9 @@ async function applyDocxImportSafeCreateInLease(input = {}, options = {}, novelV
   };
 
   const receiptPath = buildReceiptStorePath(projectRoot, importOperationId);
+  reservation?.assertAvailable();
   await retainDocxImportAttempt(acceptedAttempt, options);
+  reservation?.assertAvailable();
   await commitProjectTransaction({ scenePath: targetPath, sceneContent: normalizedEntry.content,
     expectedSceneContent: null, manifestPath: options.manifestPath, manifestContent,
     expectedManifestContent: options.manifestRaw, revision: options.lease.fencingGeneration,
@@ -1866,10 +1873,17 @@ async function applyDocxImportSafeCreate(input = {}, options = {}) {
       };
       await assertPublication();
       if (await fs.readFile(options.manifestPath, 'utf8') !== options.manifestRaw) throw Error('DOCX_SAFE_CREATE_MANIFEST_CAS');
+      let reservedTarget, sceneReservation;
+      const bindSceneReservation = options.bindSceneReservation && (async targetPath => {
+        sceneReservation = await options.bindSceneReservation(targetPath);
+        reservedTarget = targetPath;
+        return sceneReservation;
+      });
       const fsAdapter = new Proxy(fs, { get(target, key) {
         if (typeof target[key] !== 'function') return target[key];
         return async (...args) => {
           if (['open', 'rename', 'link', 'unlink', 'mkdir'].includes(key)) await assertPublication();
+          if ((key === 'rename' || key === 'link') && args[1] === reservedTarget) sceneReservation?.assertAvailable();
           return target[key](...args);
         };
       } });
@@ -1895,11 +1909,14 @@ async function applyDocxImportSafeCreate(input = {}, options = {}) {
       const manifestRaw = await fs.readFile(options.manifestPath, 'utf8');
       if (JSON.parse(manifestRaw).projectId !== options.projectId) throw Error('DOCX_SAFE_CREATE_PROJECT_IDENTITY_MISMATCH');
       const result = await applyDocxImportSafeCreateInLease(ownedInput, { ...options, manifestRaw, lease,
-        publishManifest, verifyManifestContinuation, fsAdapter, assertPublication }, novelValidation);
+        publishManifest, verifyManifestContinuation, fsAdapter, assertPublication, bindSceneReservation }, novelValidation);
       await assertPublication();
       return result;
     })), options.operationLabel || 'safe create DOCX import transaction');
   } catch (error) {
+    if (error?.code === 'E_TREE_SCENE_PATH_RESERVED') {
+      return buildError(error.code, 'tree_scene_path_reserved');
+    }
     return buildError('DOCX_SAFE_CREATE_WRITE_FAIL', 'docx_import_safe_create_write_failed', {
       messageCode: /^[A-Z][A-Z0-9_]{1,95}$/.test(error?.code || error?.message || '')
         ? (error.code || error.message) : 'WRITE_EXCEPTION',

@@ -2,6 +2,7 @@ import { sha256Hex } from './browser-safe-hash.mjs';
 
 export const PROJECT_TREE_IDENTITY_SCHEMA_VERSION = 1;
 export const PROJECT_TREE_IDENTITY_PREFIX = 'tree-node-';
+export const PROJECT_TREE_SCENE_PATH_RESERVATION = 'PROJECT_TREE_SCENE_PATH_RESERVATION_V1';
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -72,6 +73,46 @@ export function createDeterministicTreeNodeId(projectId, bindingKey) {
   return `${PROJECT_TREE_IDENTITY_PREFIX}${digest.slice(0, 32)}`;
 }
 
+export function projectTreeTrashReservationKey(relativePath) {
+  return relativePath.normalize('NFC').toLowerCase();
+}
+
+export function projectTreeTrashCompanionOwner(relativePath) {
+  return relativePath
+    .replace(/(\.txt)\.(?:wp201-commit|commit)\.json$/iu, '$1')
+    .replace(/(^|\/)\.([^/]+\.txt)\.bak\.\d{13}$/iu, '$1$2');
+}
+
+function isValidTrashReservation(nodeId, node) {
+  const marker = node.trashReservation;
+  if (!isPlainObject(marker) || Object.keys(marker).sort().join(',') !== 'relativePath,schemaVersion'
+    || marker.schemaVersion !== PROJECT_TREE_SCENE_PATH_RESERVATION
+    || !/^tree-node-[a-f0-9]{32}$/u.test(nodeId)
+    || node.present !== false || node.kind !== 'scene' || node.bindingKey !== `virtual:trashed:${nodeId}`) {
+    return false;
+  }
+  const relative = marker.relativePath;
+  if (typeof relative !== 'string' || relative.length > 1019 || !relative.startsWith('roman/')
+    || !relative.endsWith('.txt') || relative !== relative.normalize('NFC')
+    || normalizeTreeBindingKey(`file:${relative}`) !== `file:${relative}`) return false;
+  const segments = relative.split('/');
+  return segments.length >= 3 && segments.every(segment => !segment.startsWith('.'));
+}
+
+// The registry supplies a negative restriction only. It never resolves a node
+// to an openable file and needs neither the latest mutation nor a live parent.
+export function readProjectTreeTrashReservations(registry) {
+  const nodes = Object.values(registry?.nodes || {});
+  if (!nodes.some(node => isPlainObject(node) && Object.hasOwn(node, 'trashReservation'))) return new Map();
+  const checked = normalizeProjectTreeIdentity(registry);
+  if (!checked.ok) throw Object.assign(Error(checked.error.reason), { code: checked.error.code });
+  return new Map(Object.entries(checked.value.nodes)
+    .filter(([, node]) => Object.hasOwn(node, 'trashReservation'))
+    .map(([nodeId, node]) => [
+      projectTreeTrashReservationKey(node.trashReservation.relativePath), { nodeId, marker: node.trashReservation },
+    ]));
+}
+
 export function normalizeProjectTreeIdentity(source = {}) {
   if (source === undefined || source === null) {
     return {
@@ -116,6 +157,7 @@ export function normalizeProjectTreeIdentity(source = {}) {
   value.schemaVersion = PROJECT_TREE_IDENTITY_SCHEMA_VERSION;
   value.nodes = {};
   const bindingOwners = new Map();
+  const reservedPaths = new Set();
 
   for (const [rawNodeId, rawNode] of Object.entries(source.nodes || {}).sort(([a], [b]) => a.localeCompare(b))) {
     const nodeId = normalizeNodeId(rawNodeId);
@@ -149,6 +191,16 @@ export function normalizeProjectTreeIdentity(source = {}) {
           { bindingKey, nodeIds: [bindingOwners.get(bindingKey), nodeId] },
         ),
       };
+    }
+    if (Object.hasOwn(rawNode, 'trashReservation')) {
+      const valid = rawNodeId === nodeId && isValidTrashReservation(nodeId, rawNode);
+      const key = valid ? projectTreeTrashReservationKey(rawNode.trashReservation.relativePath) : '';
+      if (!valid || reservedPaths.has(key)) return {
+        ok: false,
+        value: null,
+        error: makeError('E_TREE_TRASH_RESERVATION_INVALID', 'TREE_TRASH_RESERVATION_INVALID', { nodeId }),
+      };
+      reservedPaths.add(key);
     }
     bindingOwners.set(bindingKey, nodeId);
     value.nodes[nodeId] = {

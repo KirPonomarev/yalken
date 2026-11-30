@@ -25,7 +25,8 @@ assert.equal(harness.split(pendingLoad).length, 2);
 const shim = new Module(harnessPath, module);
 shim.filename = harnessPath;
 shim.paths = Module._nodeModulePaths(path.dirname(harnessPath));
-shim._compile(harness.replace(pendingLoad, 'h.url = url.href; return Promise.resolve();'), harnessPath);
+shim._compile(harness.replace(pendingLoad, 'h.url = url.href; return Promise.resolve();')
+  .replace("  const mainPath = path.resolve('src/main.js')", "  h.dialog = electron.dialog; const mainPath = path.resolve('src/main.js')"), harnessPath);
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -70,7 +71,7 @@ async function openedBook(t, version = 1) {
   };
   await save('Original scene 📚 Café', 1);
   let beforeSibling;
-  if (version === 2) {
+  if (version >= 2) {
     beforeSibling = fs.readFileSync(manifestPath, 'utf8');
     neighbor = await createNeighbor();
   }
@@ -83,7 +84,7 @@ async function openedBook(t, version = 1) {
   const neighborPath = path.join(book, manifest.treeIdentity.nodes[neighborId].bindingKey.slice(5));
   const scenePath = path.join(book, relativePath);
   const markerPath = commitPathFor(scenePath);
-  if (version === 2) {
+  if (version >= 2) {
     const prior = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
     assert.equal(prior.manifestDigest, sha(beforeSibling));
     assert.notEqual(prior.manifestDigest, sha(manifestText));
@@ -97,7 +98,7 @@ async function openedBook(t, version = 1) {
     });
     assert.equal(verified.transactionId, prior.transactionId);
   }
-  return { root: host.root, invoke, ok, tree, projectId, nodeId, chapter, book, manifestPath, manifestText,
+  return { host, root: host.root, invoke, ok, tree, projectId, nodeId, chapter, book, manifestPath, manifestText,
     relativePath, neighborId, neighborPath, scenePath, markerPath, save };
 }
 
@@ -119,7 +120,10 @@ async function modeledTrash(book, version = 1) {
   const operationId = 'tree-fixture-trash';
   const after = JSON.parse(manifestText);
   after.treeIdentity.nodes[nodeId] = { ...after.treeIdentity.nodes[nodeId],
-    present: false, bindingKey: `virtual:trashed:${nodeId}` };
+    present: false, bindingKey: `virtual:trashed:${nodeId}`,
+    ...(version === 3 ? { trashReservation: {
+      schemaVersion: 'PROJECT_TREE_SCENE_PATH_RESERVATION_V1', relativePath,
+    } } : {}) };
   const trashRelativePath = `trash/${operationId}_${path.basename(relativePath)}`;
   const snapshotRelativePath = `${path.posix.dirname(relativePath)}/.${path.posix.basename(relativePath)}.bak.1796037630000`;
   const inventory = [
@@ -140,7 +144,7 @@ async function modeledTrash(book, version = 1) {
     ].sort((left, right) => left.relativePath.localeCompare(right.relativePath)),
     directories: [], affectedScenes: [], pathBindings: [],
     identityMap: { nodes: {}, scenes: {}, notes: {}, bookmarks: {}, threads: {}, messages: {} },
-    input: { schemaVersion: version === 1 ? 'PROJECT_TREE_SCENE_TRASH_V1' : 'PROJECT_TREE_SCENE_TRASH_V2', projectId, operationId, manifestPath,
+    input: { schemaVersion: `PROJECT_TREE_SCENE_TRASH_V${version}`, projectId, operationId, manifestPath,
       expectedTreeRevision: 0, beforeManifestText: manifestText, source: { nodeId, parentNodeId: book.chapter.nodeId, relativePath },
       inventory, now: retirementTime },
   };
@@ -220,7 +224,7 @@ function runColdMain(book) {
   return JSON.parse(child.stdout);
 }
 
-for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [2, 'inverse']]) {
+for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [2, 'inverse'], [3, 'forward'], [3, 'inverse']]) {
   test(`Terminal Trash V${version} ${kind} keeps Navigator and ordinary neighbor Save available without admitting Undo`, async t => {
     const book = await openedBook(t, version);
     const originalMarker = fs.readFileSync(book.markerPath);
@@ -240,7 +244,7 @@ for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [
     assert.equal(cold.documentId, book.neighborId);
     assert.equal(cold.mutation.id, terminal.receipt.transactionId);
     assert.equal(cold.mutation.canUndo, false);
-    if (version === 2) {
+    if (version >= 2) {
       const beforeUndo = bookBytes(book);
       const undo = await book.invoke('cmd.project.tree.undoLastMutation', {
         projectId: book.projectId, expectedTreeRevision: projection.treeRevision, mutationId: projection.lastMutation.id,
@@ -254,7 +258,7 @@ for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [
       assert.equal(retiredOpen.ok, false);
       assert.deepEqual(bookBytes(book), before);
     }
-    if (kind === 'inverse' && version === 2) {
+    if (kind === 'inverse' && version >= 2) {
       await book.ok('cmd.project.document.open', { projectId: book.projectId, nodeId: book.nodeId });
       assert.deepEqual(fs.readFileSync(book.markerPath), originalMarker);
     }
@@ -265,7 +269,7 @@ for (const [version, kind] of [[1, 'forward'], [1, 'inverse'], [2, 'forward'], [
     assert.equal(fs.readFileSync(terminal.receiptPath, 'utf8'), terminal.receiptText);
     if (kind === 'inverse') {
       assert.equal(fs.readFileSync(packets.forward.packetPath, 'utf8'), packets.forward.packetText);
-      if (version === 2) assert.deepEqual(fs.readFileSync(book.markerPath), originalMarker);
+      if (version >= 2) assert.deepEqual(fs.readFileSync(book.markerPath), originalMarker);
     }
     const afterSave = JSON.parse(fs.readFileSync(book.manifestPath, 'utf8'));
     const owner = afterSave.treeIdentity.nodes[book.nodeId];
@@ -309,7 +313,7 @@ async function checkMarkedRefusals(t, version) {
   }
 }
 
-for (const version of [1, 2]) {
+for (const version of [1, 2, 3]) {
   test(`Both V${version} marked phases refuse capable Core write and pending recovery before any effect`, t =>
     checkMarkedRefusals(t, version));
 }
@@ -366,7 +370,7 @@ test('V2 rejects non-continued, malformed and foreign markers and a resealed inv
   assert.throws(() => validateProjectTreeCohort(v1.forward.plan), { code: 'E_TREE_TRASH_MARKER' });
   const unknownVersion = structuredClone(forward.plan);
   delete unknownVersion.planDigest;
-  unknownVersion.input.schemaVersion = 'PROJECT_TREE_SCENE_TRASH_V3';
+  unknownVersion.input.schemaVersion = 'PROJECT_TREE_SCENE_TRASH_V4';
   assert.throws(() => validateProjectTreeCohort(sealedPlan(unknownVersion, book.manifestPath).plan),
     { code: 'E_TREE_TRASH_INPUT' });
   installModeledTerminal(book, forward);
@@ -404,4 +408,256 @@ test('V2 rejects non-continued, malformed and foreign markers and a resealed inv
   await assert.rejects(readVerifiedProjectTreeMutation({ projectId: book.projectId, manifestPath: book.manifestPath }),
     { code: 'E_TREE_COHORT_PLAN_MISMATCH' });
   assert.deepEqual(bookBytes(book), before);
+});
+
+test('Reserved V3 leaf refuses ordinary Create and path-based adoption while an occupied slot leaves Navigator healthy', async t => {
+  const book = await openedBook(t, 3);
+  const original = fs.readFileSync(book.scenePath);
+  const { forward, trashRelativePath } = await modeledTrash(book, 3);
+  installModeledTerminal(book, forward);
+
+  const beforeCreate = bookBytes(book);
+  const expectedName = path.basename(book.scenePath, '.txt');
+  for (const name of [expectedName, expectedName.toUpperCase()]) {
+    const create = await book.invoke('cmd.project.tree.createNode', {
+      projectId: book.projectId, parentNodeId: book.chapter.nodeId, kind: 'file', name,
+    });
+    assert.equal(create.ok, false, JSON.stringify(create));
+    assert.match(JSON.stringify(create), /E_TREE_SCENE_PATH_RESERVED/);
+    assert.deepEqual(bookBytes(book), beforeCreate);
+  }
+
+  fs.writeFileSync(book.scenePath, original, { flag: 'wx' });
+  const occupied = bookBytes(book);
+  const tree = await book.tree();
+  assert.equal(tree.ok, true, JSON.stringify(tree));
+  assert.equal(tree.lastMutation.canUndo, false);
+  const chapter = tree.root.children.find(node => node.kind === 'roman-root').children
+    .find(node => node.nodeId === book.chapter.nodeId);
+  assert.deepEqual(chapter.children.map(node => node.nodeId), [book.neighborId]);
+
+  const priorEditor = book.host.editor;
+  const adopted = await book.invoke('cmd.project.document.open', {
+    projectId: book.projectId, sceneId: book.relativePath,
+  });
+  assert.equal(adopted.ok, false, JSON.stringify(adopted));
+  assert.match(JSON.stringify(adopted), /E_TREE_SCENE_PATH_RESERVED/);
+  book.host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [book.scenePath] });
+  const fileOpen = await book.host.handlers.get('file:open')(book.host.event(), { intent: 'open' });
+  assert.equal(fileOpen.ok, false, JSON.stringify(fileOpen));
+  assert.match(JSON.stringify(fileOpen), /E_TREE_SCENE_PATH_RESERVED/);
+  assert.deepEqual(book.host.editor, priorEditor);
+  assert.deepEqual(bookBytes(book), occupied);
+  assert.deepEqual(fs.readFileSync(book.scenePath), original);
+  assert.deepEqual(fs.readFileSync(path.join(book.book, trashRelativePath)), original);
+
+  const flowPort = require('node:fs/promises');
+  const priorRead = flowPort.readFile;
+  let forbiddenFlowReads = 0;
+  try {
+    flowPort.readFile = async (target, ...args) => {
+      if (target === book.scenePath) forbiddenFlowReads += 1;
+      return priorRead(target, ...args);
+    };
+    const flow = await book.host.handlers.get('m:cmd:project:flow:open:v1')(book.host.event());
+    assert.equal(flow.ok, 1, JSON.stringify(flow));
+    assert.ok(flow.scenes.some(scene => scene.nodeId === book.neighborId));
+    assert.ok(!flow.scenes.some(scene => scene.sceneId === book.relativePath));
+    const flowSave = await book.host.handlers.get('m:cmd:project:flow:save:v1')(book.host.event(), {
+      scenes: [{ path: book.scenePath, sceneId: book.relativePath, baselineHash: sha(original), content: 'A stale edit' }],
+    });
+    assert.equal(flowSave.ok, 0, JSON.stringify(flowSave));
+    assert.equal(flowSave.error.code, 'M7_FLOW_PATH_FORBIDDEN');
+    assert.equal(forbiddenFlowReads, 0);
+  } finally { flowPort.readFile = priorRead; }
+  assert.deepEqual(book.host.editor, priorEditor);
+  assert.deepEqual(bookBytes(book), occupied);
+
+  const ancestor = await book.invoke('cmd.project.tree.renameNode', {
+    projectId: book.projectId, nodeId: book.chapter.nodeId, name: 'Do not adopt the reserved subtree',
+    expectedTreeRevision: tree.treeRevision,
+  });
+  assert.equal(ancestor.ok, false, JSON.stringify(ancestor));
+  assert.match(JSON.stringify(ancestor), /E_TREE_SCENE_PATH_RESERVED/);
+  assert.deepEqual(bookBytes(book), occupied);
+
+  const neighborRename = {
+    projectId: book.projectId, nodeId: book.neighborId, name: 'Neighbor after reservation',
+    expectedTreeRevision: tree.treeRevision,
+  };
+  // A reservation can leave one regular external leaf in place. It cannot
+  // make a link to the parked scene into an authorized roster member.
+  fs.unlinkSync(book.scenePath);
+  fs.symlinkSync(path.join(book.book, trashRelativePath), book.scenePath);
+  const unsafe = await book.invoke('cmd.project.tree.renameNode', neighborRename);
+  assert.equal(unsafe.ok, false, JSON.stringify(unsafe));
+  assert.match(JSON.stringify(unsafe), /E_TREE_COHORT_FOREIGN_ENTRY/);
+  assert.equal(fs.lstatSync(book.scenePath).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(forward.receiptPath, 'utf8'), forward.receiptText);
+  fs.unlinkSync(book.scenePath);
+  fs.writeFileSync(book.scenePath, original, { flag: 'wx' });
+  assert.deepEqual(bookBytes(book), occupied);
+
+  const caseAlias = path.join(path.dirname(book.scenePath), path.basename(book.scenePath).toUpperCase());
+  const sidecar = commitPathFor(book.scenePath);
+  fs.writeFileSync(sidecar, '{"external":true}\n', { flag: 'wx' });
+  const filePort = require('node:fs/promises');
+  const read = filePort.readFile;
+  let foreignReads = 0;
+  try {
+    filePort.readFile = async (target, ...args) => {
+      if ([caseAlias, sidecar].includes(target)) foreignReads += 1;
+      return read(target, ...args);
+    };
+    const foreignSidecar = await book.invoke('cmd.project.tree.renameNode', neighborRename);
+    assert.equal(foreignSidecar.ok, false, JSON.stringify(foreignSidecar));
+    assert.match(JSON.stringify(foreignSidecar), /E_TREE_COHORT_FOREIGN_ENTRY/);
+    assert.equal(fs.readFileSync(sidecar, 'utf8'), '{"external":true}\n');
+    fs.unlinkSync(sidecar);
+    fs.renameSync(book.scenePath, caseAlias);
+    const alias = await book.invoke('cmd.project.tree.renameNode', neighborRename);
+    assert.equal(alias.ok, false, JSON.stringify(alias));
+    assert.match(JSON.stringify(alias), /E_TREE_COHORT_FOREIGN_ENTRY/);
+    assert.equal(foreignReads, 0);
+    fs.renameSync(caseAlias, book.scenePath);
+  } finally { filePort.readFile = read; }
+  assert.deepEqual(bookBytes(book), occupied);
+
+  const renamed = await book.ok('cmd.project.tree.renameNode', neighborRename);
+  assert.equal(renamed.nodeId, book.neighborId);
+  const cold = runColdMain(book);
+  assert.equal(cold.ok, true, JSON.stringify(cold));
+  assert.equal(cold.documentId, book.neighborId);
+  assert.deepEqual(fs.readFileSync(book.scenePath), original);
+  assert.equal(fs.existsSync(commitPathFor(book.scenePath)), false);
+  assert.deepEqual(fs.readFileSync(path.join(book.book, trashRelativePath)), original);
+  assert.deepEqual(JSON.parse(fs.readFileSync(book.manifestPath)).treeIdentity.nodes[book.nodeId].trashReservation, {
+    schemaVersion: 'PROJECT_TREE_SCENE_PATH_RESERVATION_V1', relativePath: book.relativePath,
+  });
+});
+
+test('File and Save As cannot adopt the reserved leaf in an inactive book', async t => {
+  const book = await openedBook(t, 3);
+  const source = fs.readFileSync(book.scenePath);
+  const { forward } = await modeledTrash(book, 3);
+  installModeledTerminal(book, forward);
+  const active = await book.ok('cmd.project.lifecycle.create', { projectName: 'Independent Writer book' });
+  assert.notEqual(active.projectId, book.projectId);
+  const physicalBefore = bookBytes(book);
+  const draft = 'A newer draft in a different book 🖋️';
+  const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(draft) });
+  book.host.editor = { ...book.host.editor, content, plainText: draft, generation: 2 };
+  const dirty = await book.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation: 2 });
+  assert.equal(dirty.ok, true);
+  book.host.dialog.showSaveDialog = async () => ({ canceled: false, filePath: book.scenePath });
+  const saved = await book.invoke('cmd.project.saveAs');
+  assert.equal(saved.ok, false, JSON.stringify(saved));
+  assert.equal(book.host.editor.content, content);
+  assert.deepEqual(bookBytes(book), physicalBefore);
+
+  await book.ok('cmd.project.save');
+  fs.writeFileSync(book.scenePath, source, { flag: 'wx' });
+  const before = bookBytes(book);
+  book.host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [book.scenePath] });
+  const opened = await book.host.handlers.get('file:open')(book.host.event(), { intent: 'open' });
+  assert.equal(opened.ok, false, JSON.stringify(opened));
+  assert.match(JSON.stringify(opened), /E_TREE_SCENE_PATH_RESERVED/);
+  assert.equal(book.host.editor.projectId, active.projectId);
+  assert.equal(book.host.editor.content, content);
+  assert.deepEqual(bookBytes(book), before);
+});
+
+test('Generic DOCX accepts an ordinary import and refuses a derived reserved path before an attempt', async t => {
+  const book = await openedBook(t);
+  const { buildImportOperationId, validateDocxImportPreviewPlan } = require('../../src/utils/docxImportSafeCreate.js');
+  const source = path.join(book.root, 'Synthetic scene.docx');
+  const { buildStoredZip } = require('../../src/export/docx/docxMinBuilder.js');
+  const beforeDocx = buildStoredZip([
+    { name: '[Content_Types].xml', data: '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>' },
+    { name: '_rels/.rels', data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>' },
+    { name: 'word/document.xml', data: '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>A synthetic book paragraph.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>' },
+  ]);
+  fs.writeFileSync(source, beforeDocx);
+  book.host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] });
+  const contentPreview = await book.ok('cmd.project.docx.previewLocalFile', { requestId: 'synthetic-docx-content-preview' });
+  assert.equal(contentPreview.contentPreviewOk, true, JSON.stringify(contentPreview));
+  const preview = await book.ok('cmd.project.docx.previewImportPlan', {
+    requestId: 'synthetic-docx-content-preview', docxContentPreviewRef: contentPreview.docxContentPreviewRef,
+  });
+  assert.equal(preview.importPreviewOk, true, JSON.stringify(preview));
+  const plan = preview.docxImportPreviewPlan;
+  const { ok: valid, value } = validateDocxImportPreviewPlan(plan);
+  assert.equal(valid, true);
+  assert.notEqual(plan.candidateCreatePlan.sceneStrategy, 'word-novel-root-partitions');
+  const accepted = await book.ok('cmd.project.docx.importSafeCreate', {
+    requestId: 'synthetic-docx-ordinary-create', docxImportPreviewRef: preview.docxImportPreviewRef,
+  });
+  assert.equal(accepted.created, true, JSON.stringify(accepted));
+  const manifest = JSON.parse(fs.readFileSync(book.manifestPath));
+  const createdNode = accepted.publicSceneLocator.nodeId;
+  const createdRelative = manifest.treeIdentity.nodes[createdNode].bindingKey.slice(5);
+  const acceptedSuffix = accepted.importOperationId.replace(/^docx-import-op-/u, '').slice(0, 8);
+  assert.ok(createdRelative.endsWith(' ' + acceptedSuffix + '.txt'), createdRelative);
+  const requestId = 'synthetic-docx-reserved-create';
+  const refusedOperation = buildImportOperationId({
+    projectId: book.projectId, operationNonce: requestId, previewHash: value.previewHash,
+    sourceArtifactSha256: value.sourceArtifactSha256,
+    candidateContentSha256: value.entry.candidateContentSha256, sceneId: value.entry.sceneId,
+  });
+  const refusedSuffix = refusedOperation.replace(/^docx-import-op-/u, '').slice(0, 8);
+  const reserved = createdRelative.slice(0, -12) + refusedSuffix + '.txt';
+  const retired = 'tree-node-' + sha('synthetic prior retired DOCX scene').slice(0, 32);
+  manifest.treeIdentity.nodes[retired] = {
+    present: false, kind: 'scene', bindingKey: 'virtual:trashed:' + retired,
+    trashReservation: { schemaVersion: 'PROJECT_TREE_SCENE_PATH_RESERVATION_V1', relativePath: reserved },
+  };
+  fs.writeFileSync(book.manifestPath, sourceBytes(manifest));
+  const raw = bookBytes(book);
+  const denied = await book.invoke('cmd.project.docx.importSafeCreate', {
+    requestId, docxImportPreviewRef: preview.docxImportPreviewRef,
+  });
+  assert.equal(denied.ok, false, JSON.stringify(denied));
+  assert.match(JSON.stringify(denied), /E_TREE_SCENE_PATH_RESERVED/);
+  assert.equal(fs.existsSync(path.join(book.book, reserved)), false);
+  assert.deepEqual(bookBytes(book), raw);
+  assert.deepEqual(fs.readFileSync(source), beforeDocx);
+});
+
+test('Native File and Save As recognize reserved paths under both managed library containers', async t => {
+  const book = await openedBook(t, 3);
+  const source = fs.readFileSync(book.scenePath);
+  const { forward } = await modeledTrash(book, 3);
+  installModeledTerminal(book, forward);
+  const active = await book.ok('cmd.project.lifecycle.create', { projectName: 'Healthy active book' });
+  const parent = path.dirname(book.book);
+  let location = book.book;
+  const editor = book.host.editor;
+
+  for (const [container, libraryStatus] of [['archived', 'archived'], ['trash', 'trashed']]) {
+    const containerRoot = path.join(parent, container);
+    fs.mkdirSync(containerRoot, { recursive: true });
+    const relocated = path.join(containerRoot, path.basename(book.book));
+    // Exercise a synthetic book already at a supported nested library location.
+    fs.renameSync(location, relocated);
+    location = relocated;
+    const library = await book.host.invoke('ui:workspace-query-bridge', 'query.projectLibrary', {});
+    assert.equal(library.ok, true, JSON.stringify(library));
+    const rows = library.entries ?? library.projects;
+    assert.ok(rows.some(row => row.projectId === book.projectId && row.status === libraryStatus), JSON.stringify(rows));
+    const target = path.join(location, book.relativePath);
+    const bytesBefore = bookBytes({ book: location });
+    book.host.dialog.showSaveDialog = async () => ({ canceled: false, filePath: target });
+    const deniedSave = await book.invoke('cmd.project.saveAs');
+    assert.equal(deniedSave.ok, false, JSON.stringify(deniedSave));
+    assert.deepEqual(bookBytes({ book: location }), bytesBefore);
+    fs.writeFileSync(target, source, { flag: 'wx' });
+    book.host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [target] });
+    const deniedOpen = await book.host.handlers.get('file:open')(book.host.event(), { intent: 'open' });
+    assert.equal(deniedOpen.ok, false, JSON.stringify(deniedOpen));
+    assert.match(JSON.stringify(deniedOpen), /E_TREE_SCENE_PATH_RESERVED/);
+    assert.deepEqual(fs.readFileSync(target), source);
+    assert.equal(book.host.editor.projectId, active.projectId);
+    assert.deepEqual(book.host.editor, editor);
+    fs.unlinkSync(target);
+  }
 });

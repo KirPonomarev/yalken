@@ -2304,6 +2304,7 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
     if (requireSide) treeNeed(actual === entry[`${requireSide}Base64`], 'E_TREE_COHORT_CAS');
     observed.push(actual);
   }
+  let unclaimedReservations;
   for (const directory of packet.plan.directories) {
     const absolute = treeAbsolute(manifestPath, directory.relativePath);
     const present = await treeDirectoryState(absolute, manifestPath, fsAdapter);
@@ -2314,7 +2315,16 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
       .filter(relative => path.posix.dirname(relative) === directory.relativePath).map(relative => path.posix.basename(relative)));
     // backups also contains project-wide manual/recovery histories outside
     // this cohort; only owned path-hash folders are enumerated and mutated.
-    if (directory.relativePath !== 'backups') for (const name of await fsAdapter.readdir(absolute)) treeNeed(allowed.has(name), 'E_TREE_COHORT_FOREIGN_ENTRY');
+    if (directory.relativePath === 'backups') continue;
+    for (const name of await fsAdapter.readdir(absolute)) {
+      if (allowed.has(name)) continue;
+      treeNeed(directory.before && directory.after, 'E_TREE_COHORT_FOREIGN_ENTRY');
+      unclaimedReservations ??= (await treeModel()).unclaimedTreeReservationLeaves(packet.plan);
+      const relative = directory.relativePath + '/' + name;
+      treeNeed(unclaimedReservations.has(relative), 'E_TREE_COHORT_FOREIGN_ENTRY');
+      const leaf = await fsAdapter.lstat(treeAbsolute(manifestPath, relative));
+      treeNeed(leaf.isFile() && !leaf.isSymbolicLink() && leaf.nlink === 1, 'E_TREE_COHORT_FOREIGN_ENTRY');
+    }
   }
   const manifest = await readOptionalText(manifestPath, fsAdapter);
   treeNeed(manifest === packet.plan.beforeManifestText || manifest === packet.plan.manifestText, 'E_TREE_COHORT_MANIFEST_CAS');
