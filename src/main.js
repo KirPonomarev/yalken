@@ -17857,6 +17857,7 @@ async function writeNotesOrSettingsThroughAtomicGateway({
   projectId,
   operationLabel,
   beforeWrite,
+  beforeNotesPublish,
   inDiskOperation = false,
 }) {
   const request = {
@@ -17885,7 +17886,26 @@ async function writeNotesOrSettingsThroughAtomicGateway({
         observeGateway,
         executeGateway: async ({ authorityIdentity }) => {
           if (beforeWrite) await beforeWrite();
-          const result = await fileManager.writeFileAtomic(filePath, content);
+          let result;
+          if (beforeNotesPublish) {
+            let refusal;
+            const fsAdapter = { ...fs, rename: async (from, to) => {
+              try {
+                await beforeNotesPublish();
+              } catch (error) {
+                refusal = error;
+                throw error;
+              }
+              return fs.rename(from, to);
+            } };
+            try {
+              result = await durableSaveTransaction({ filePath, content, fsAdapter });
+            } catch (error) {
+              throw refusal || error;
+            }
+          } else {
+            result = await fileManager.writeFileAtomic(filePath, content);
+          }
           return {
             ...result,
             targetRole: authorityIdentity.targetRole,
@@ -17991,33 +18011,30 @@ async function migrateProjectNotesStorage(options = {}) {
 }
 
 async function getProjectNotesContext(payload = {}, options = {}) {
-  if (options.readOnlyActive !== true) {
-    const { manifestPath, manifest } = await ensureProjectManifest(DEFAULT_PROJECT_NAME);
-    const expectedProjectId = normalizeStableProjectId(payload.projectId);
-    if (expectedProjectId && expectedProjectId !== manifest.projectId) {
-      return { ok: false, code: 'E_NOTES_PROJECT_MISMATCH', reason: 'NOTES_PROJECT_MISMATCH' };
-    }
-    return { ok: true, projectRoot: path.dirname(manifestPath), projectId: manifest.projectId,
-      notesStorage: await loadNotesStorageModule() };
-  }
   const projectName = currentProjectName;
   const projectRoot = getProjectRootPath();
   const owner = activeStage10ApplicationBootstrap;
   const lifecycle = currentLifecycleSubjectId();
   const session = commentAuthoringSessionId;
+  const window = mainWindow;
   const refusal = reason => ({ ok: false, code: `E_${reason}`, reason });
   if (typeof projectName !== 'string' || !projectName.trim()) return refusal('NOTES_PROJECT_REQUIRED');
   const isCurrent = () => projectName === currentProjectName && projectRoot === getProjectRootPath()
     && owner === activeStage10ApplicationBootstrap && lifecycle === currentLifecycleSubjectId()
     && session === commentAuthoringSessionId;
+  const isMutationCurrent = () => isCurrent() && window === mainWindow
+    && (!window || !window.isDestroyed() && !window.webContents.isDestroyed());
+  const canUseContext = options.readOnlyActive === true ? isCurrent : isMutationCurrent;
   // Context lookup cannot create a default project or normalize its manifest on disk.
   const record = await readProjectManifest(projectName);
-  if (!isCurrent()) return refusal('NOTES_PROJECT_STALE');
+  if (!canUseContext()) return refusal('NOTES_PROJECT_STALE');
   const manifest = record?.manifest;
   if (!manifest || record.sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION
     || !normalizeStableProjectId(manifest.projectId)) return refusal('NOTES_PROJECT_BINDING_INVALID');
   const expectedProjectId = normalizeStableProjectId(payload.projectId);
-  if (expectedProjectId && expectedProjectId !== manifest.projectId) {
+  const malformedProjectId = options.readOnlyActive !== true && payload.projectId !== undefined
+    && payload.projectId !== '' && !expectedProjectId;
+  if (malformedProjectId || (expectedProjectId && expectedProjectId !== manifest.projectId)) {
     return {
       ok: false,
       code: 'E_NOTES_PROJECT_MISMATCH',
@@ -18025,12 +18042,18 @@ async function getProjectNotesContext(payload = {}, options = {}) {
     };
   }
   const notesStorage = await loadNotesStorageModule();
-  if (!isCurrent()) return refusal('NOTES_PROJECT_STALE');
+  if (!canUseContext()) return refusal('NOTES_PROJECT_STALE');
   return {
     ok: true,
     projectRoot,
     projectId: manifest.projectId,
     notesStorage,
+    ...(options.readOnlyActive !== true ? {
+      isCurrent: isMutationCurrent,
+      manifestPath: getProjectManifestPath(projectName),
+      manifest,
+      manifestRaw: record.raw,
+    } : {}),
   };
 }
 
@@ -18074,12 +18097,15 @@ async function writeProjectNotesDocument(context, current, document, commandId, 
     notesPath,
     sourceText: beforeText,
     writeRecoveryFileAtomic: (targetPath, content) => (options.inDiskOperation ? operation => operation() : queueDiskOperation)(
-      () => backupManager.writeReceiptOrBackupThroughAtomicGateway({
-        targetPath,
-        content,
-        targetRole: backupManager.ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.NOTES_RECOVERY_SNAPSHOT,
-        subjectDigest: computeHash(`notes-recovery:${context.projectId}`),
-      }),
+      async () => {
+        if (options.beforeNotesRecoveryWrite) await options.beforeNotesRecoveryWrite();
+        return backupManager.writeReceiptOrBackupThroughAtomicGateway({
+          targetPath,
+          content,
+          targetRole: backupManager.ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.NOTES_RECOVERY_SNAPSHOT,
+          subjectDigest: computeHash(`notes-recovery:${context.projectId}`),
+        });
+      },
       'save project notes command recovery snapshot',
     ),
     now,
@@ -18127,9 +18153,13 @@ async function writeProjectNotesDocument(context, current, document, commandId, 
     projectId: context.projectId,
     operationLabel: 'save project notes command',
     beforeWrite: options.beforeWrite,
+    beforeNotesPublish: options.beforeNotesPublish,
     inDiskOperation: options.inDiskOperation === true,
   });
   if (!writeResult || writeResult.success !== true) {
+    if (options.beforeNotesPublish && ['E_NOTES_PROJECT_STALE', 'E_NOTES_REVISION_STALE'].includes(writeResult?.code)) {
+      return makeNotesCommandError(commandId, writeResult.code, writeResult.code.slice(2));
+    }
     return makeNotesCommandError(
       commandId,
       'E_NOTES_STORAGE_WRITE_FAILED',
@@ -18154,12 +18184,13 @@ function buildNotesMutationReceipt({ commandId, mutation, result, recovery }) {
   };
 }
 
-async function runNotesMutationCommand(commandId, payload = {}, mutationInput = {}, options = {}) {
-  const context = await getProjectNotesContext(payload);
+async function runNotesMutationCommand(commandId, payload = {}, mutationInput = {}, options = {}, boundContext) {
+  const context = boundContext || await getProjectNotesContext(payload);
   if (!context.ok) {
     return makeNotesCommandError(commandId, context.code, context.reason);
   }
   const read = await readProjectNotesDocument(context, options);
+  if (!context.isCurrent()) return makeNotesCommandError(commandId, 'E_NOTES_PROJECT_STALE', 'NOTES_PROJECT_STALE');
   if (!read.ok) {
     return makeNotesCommandError(commandId, read.code, read.reason);
   }
@@ -18171,27 +18202,57 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
     ...mutationInput,
     noteId: typeof payload.noteId === 'string' ? payload.noteId : mutationInput.noteId,
   };
-  const result = context.notesStorage.applyNotesMutation(read.current.document, mutation, {
-    projectId: context.projectId,
-    ...(typeof options.now === 'function' ? { now: options.now } : {}),
-  });
-  if (!result.ok) {
-    return makeNotesCommandError(commandId, result.code, result.reason);
-  }
-  const written = await writeProjectNotesDocument(context, read.current, result.document, commandId, options);
-  if (!written.ok) {
-    return written;
-  }
-  return {
-    ok: true,
-    note: result.note,
-    receipt: buildNotesMutationReceipt({
-      commandId,
-      mutation,
-      result,
-      recovery: written.recovery,
-    }),
+  const guard = () => {
+    if (!context.isCurrent()) throw Object.assign(Error('NOTES_PROJECT_STALE'), { code: 'E_NOTES_PROJECT_STALE' });
+    userBookmarkCapability(commandId);
   };
+  try {
+    return await queueDiskOperation(async () => {
+      guard();
+      const current = await readProjectNotesDocument(context, options);
+      guard();
+      if (!current.ok) return makeNotesCommandError(commandId, current.code, current.reason);
+      if (current.current.document.notes.some(note => note.id === mutation.noteId && note.manuscript)) {
+        return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
+      }
+      const result = context.notesStorage.applyNotesMutation(current.current.document, mutation, {
+        projectId: context.projectId,
+        ...(typeof options.now === 'function' ? { now: options.now } : {}),
+      });
+      if (!result.ok) return makeNotesCommandError(commandId, result.code, result.reason);
+      const beforeEffects = async () => {
+        guard();
+        const [manifestRaw, latest] = await Promise.all([
+          fs.readFile(context.manifestPath, 'utf8'), readProjectNotesDocument(context, options),
+        ]);
+        guard();
+        if (manifestRaw !== context.manifestRaw || !latest.ok || latest.current.sourceText !== current.current.sourceText) {
+          throw Object.assign(Error('NOTES_REVISION_STALE'), { code: 'E_NOTES_REVISION_STALE' });
+        }
+      };
+      await beforeEffects();
+      const written = await writeProjectNotesDocument(context, current.current, result.document, commandId, {
+        ...options,
+        inDiskOperation: true,
+        beforeNotesRecoveryWrite: beforeEffects,
+        beforeNotesPublish: beforeEffects,
+        beforeWrite: async () => {
+          if (typeof options.beforeWrite === 'function') await options.beforeWrite();
+          await beforeEffects();
+        },
+      });
+      if (!written.ok) return written;
+      return { ok: true, note: result.note, receipt: buildNotesMutationReceipt({ commandId, mutation, result, recovery: written.recovery }) };
+    }, 'ordinary notes mutation');
+  } catch (error) {
+    if (['E_NOTES_PROJECT_STALE', 'E_NOTES_REVISION_STALE'].includes(error?.code)) {
+      return makeNotesCommandError(commandId, error.code, error.code.slice(2));
+    }
+    if (error?.message === 'USER_BOOKMARK_CAPABILITY_DENIED') {
+      return makeNotesCommandError(commandId, 'E_USER_BOOKMARK_CAPABILITY_DENIED', 'USER_BOOKMARK_CAPABILITY_DENIED');
+    }
+    return makeNotesCommandError(commandId, 'E_NOTES_STORAGE_WRITE_FAILED', 'NOTES_STORAGE_WRITE_FAILED');
+  }
 }
 
 async function runManuscriptNotesMutation(commandId, payload, mutationInput, context, options = {}) {
@@ -22934,11 +22995,12 @@ async function handleNotesAttachToSceneCommand(payload = {}, options = {}) {
   const nodeId = typeof payload.nodeId === 'string' ? payload.nodeId : '';
   let resolved = null;
   try {
-    resolved = await resolveProjectTreeNodeIdentity(nodeId, context.projectId);
+    resolved = await resolveProjectTreeNodeIdentity(nodeId, context.projectId, context);
   } catch {
     resolved = null;
   }
-  if (!resolved || resolved.ok === false || resolved.kind !== 'scene') {
+  if (!context.isCurrent()) return makeNotesCommandError(NOTES_ATTACH_SCENE_COMMAND_ID, 'E_NOTES_PROJECT_STALE', 'NOTES_PROJECT_STALE');
+  if (!resolved || resolved.projectRoot !== context.projectRoot || resolved.kind !== 'scene') {
     return makeNotesCommandError(
       NOTES_ATTACH_SCENE_COMMAND_ID,
       'E_NOTES_SCENE_NODE_INVALID',
@@ -22957,7 +23019,7 @@ async function handleNotesAttachToSceneCommand(payload = {}, options = {}) {
     op: 'attachToScene',
     sceneId,
     nodeId,
-  }, options);
+  }, options, context);
 }
 
 async function allocateConvertedNoteScenePath(projectRoot, title) {
@@ -35763,14 +35825,14 @@ async function buildProjectTreeRootsWithIdentitiesReadOnly() {
   };
 }
 
-async function resolveProjectTreeNodeIdentity(nodeId, expectedProjectId = '') {
+async function resolveProjectTreeNodeIdentity(nodeId, expectedProjectId = '', binding) {
   const normalizedNodeId = typeof nodeId === 'string' ? nodeId.trim() : '';
   if (!/^tree-node-[a-f0-9]{32}$/u.test(normalizedNodeId)) {
     const error = new Error('TREE_NODE_ID_INVALID');
     error.code = 'E_TREE_NODE_ID_INVALID';
     throw error;
   }
-  const { manifestPath, manifest, manifestRaw } = await ensureProjectManifest(currentProjectName || DEFAULT_PROJECT_NAME);
+  const { manifestPath, manifest, manifestRaw } = binding || await ensureProjectManifest(currentProjectName || DEFAULT_PROJECT_NAME);
   const normalizedExpectedProjectId = typeof expectedProjectId === 'string' ? expectedProjectId.trim() : '';
   if (normalizedExpectedProjectId && normalizedExpectedProjectId !== manifest.projectId) {
     const error = new Error('TREE_NODE_PROJECT_MISMATCH');
