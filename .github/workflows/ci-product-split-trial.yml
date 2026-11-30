@@ -1,0 +1,419 @@
+name: Product test split trial
+
+on:
+  push:
+    branches: [codex/ci-product-test-split-trial-20261130]
+
+permissions:
+  contents: read
+
+env:
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+defaults:
+  run:
+    working-directory: product
+
+jobs:
+  baseline:
+    name: Trial stock full tests and package
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Run product tests
+        run: npm test
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE
+
+  split_a:
+    name: Trial split group A
+    needs: [baseline]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Run the stock npm pretest step
+        run: npm run pretest
+      - name: Run product test group A
+        run: node ../control/scripts/ci-product-split-trial.mjs run a
+
+  split_b:
+    name: Trial split group B
+    needs: [baseline]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Run the stock npm pretest step
+        run: npm run pretest
+      - name: Run product test group B
+        run: node ../control/scripts/ci-product-split-trial.mjs run b
+
+  split_package:
+    name: Trial split package and verifier
+    needs: [split_a, split_b]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE
+
+  negative_stock:
+    name: Trial control stock expected failure
+    needs: [split_package]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Inject one failing test in the disposable checkout
+        run: node ../control/scripts/ci-product-split-trial.mjs inject
+      - name: Run product tests
+        run: npm test
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE
+
+  negative_a:
+    name: Trial control split A expected failure
+    needs: [split_package]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Inject one failing test in the disposable checkout
+        run: node ../control/scripts/ci-product-split-trial.mjs inject
+      - name: Run the stock npm pretest step
+        run: npm run pretest
+      - name: Run product test group A
+        run: node ../control/scripts/ci-product-split-trial.mjs run a negative
+
+  negative_b:
+    name: Trial control split B
+    needs: [split_package]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Run the stock npm pretest step
+        run: npm run pretest
+      - name: Run product test group B
+        run: node ../control/scripts/ci-product-split-trial.mjs run b
+
+  negative_package:
+    name: Trial control split package expected skip
+    needs: [negative_a, negative_b]
+    if: ${{ github.event.repository.private == false && github.repository == 'KirPonomarev/yalken' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trial controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout exact product revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 05bc0a0a63788a36ec0674befc7e4f445840f9ce
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: product/.node-version
+          package-manager-cache: false
+      - name: Verify exact test selection and product revision
+        run: node ../control/scripts/ci-product-split-trial.mjs validate
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE
