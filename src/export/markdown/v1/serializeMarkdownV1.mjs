@@ -60,16 +60,19 @@ function appendInitialLosses(report, sceneModel) {
 
 function escapeParagraphBlockSyntax(value) {
   return normalizeText(value).split('\n').map((line) => {
-    if (/^\\/u.test(line)) return line;
-    if (/^\d+\.\s/u.test(line)) return line.replace(/^(\d+)\./u, '$1\\.');
+    const content = line.trimStart();
+    const indent = line.slice(0, line.length - content.length);
+    if (/^\d+\.(?:\s|$)/u.test(content)) {
+      return indent + content.replace(/^(\d+)\./u, '$1\\.');
+    }
     if (
-      /^#{1,6}\s/u.test(line)
-      || /^[-+*]\s/u.test(line)
-      || /^>\s?/u.test(line)
-      || /^`{3,}/u.test(line)
-      || /^(?:-{3,}|\*{3,}|_{3,})\s*$/u.test(line)
+      /^#{1,6}\s/u.test(content)
+      || /^[-+*](?:\s|$)/u.test(content)
+      || /^>/u.test(content)
+      || /^`{3,}/u.test(content)
+      || /^(?:-{3,}|\*{3,}|_{3,})\s*$/u.test(content)
     ) {
-      return `\\${line}`;
+      return `${indent}\\${content}`;
     }
     return line;
   }).join('\n');
