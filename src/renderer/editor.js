@@ -8718,62 +8718,150 @@ function getProjectArchiveImportBridgeValue(result) {
 }
 
 function summarizeProjectArchiveImportPreview(value) {
-  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  const manifest = source.archiveManifest && typeof source.archiveManifest === 'object' && !Array.isArray(source.archiveManifest)
-    ? source.archiveManifest
+  const manifest = value.archiveManifest && typeof value.archiveManifest === 'object'
+    ? value.archiveManifest
     : {};
   const projectName = typeof manifest.projectName === 'string' && manifest.projectName.trim()
     ? manifest.projectName.trim()
-    : 'Project';
+    : 'Проект';
   const fileCount = Number.isInteger(manifest.fileCount) ? manifest.fileCount : 0;
   const byteCount = Number.isInteger(manifest.byteCount) ? manifest.byteCount : 0;
-  const mode = source.restoreAvailable === true ? 'restore' : 'copy';
-  return `Archive: ${projectName}. Files: ${fileCount}. Bytes: ${byteCount}. Mode: ${mode}.`;
+  return `Архив «${projectName}». Файлов: ${fileCount}. Байт: ${byteCount}.`;
 }
 
-async function handleProjectArchiveImportUiPath() {
-  const requestId = `project-archive-import-${Date.now()}`;
-  updateStatusText('Preparing project archive preview');
-  const previewBridgeResult = await invokePreloadUiCommandBridge(
-    COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1,
-    { requestId },
-  );
-  const previewValue = getProjectArchiveImportBridgeValue(previewBridgeResult);
-  if (!previewValue || previewValue.preview !== true) {
-    updateStatusText('Project archive preview unavailable');
-    return;
+let pendingProjectArchiveImport = null;
+
+function invalidateProjectArchiveImport() {
+  if (!pendingProjectArchiveImport) return;
+  pendingProjectArchiveImport.invalidated = true;
+  pendingProjectArchiveImport.cancelChoice?.();
+}
+
+function chooseProjectArchiveImportMode(preview, attempt, isCurrent) {
+  if (isLinkDialogOpen() || activeNumberingDialog) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal__content';
+    dialog.style.width = 'min(360px, calc(100vw - 48px))';
+    dialog.style.maxHeight = 'calc(100vh - 48px)';
+    dialog.style.overflow = 'auto';
+    dialog.style.border = '1px solid var(--toolbar-control-border)';
+    const title = document.createElement('h2');
+    title.id = 'archive-import-mode-title';
+    title.className = 'modal__title';
+    title.textContent = 'Импорт архива проекта';
+    dialog.setAttribute('aria-labelledby', title.id);
+    const description = document.createElement('div');
+    description.id = 'archive-import-mode-description';
+    dialog.setAttribute('aria-describedby', description.id);
+    const describe = text => {
+      const line = document.createElement('p');
+      line.textContent = text;
+      description.append(line);
+    };
+    const canRestore = preview.restoreAvailable === true && preview.collision !== true;
+    const canCopy = preview.copyAvailable === true;
+    describe(summarizeProjectArchiveImportPreview(preview));
+    if (canRestore) {
+      describe('Восстановление сохраняет ID книги. При восстановлении в другом профиле повторное открытие может быть недоступно.');
+    } else if (preview.collision === true) {
+      describe('В библиотеке уже есть книга с таким ID.');
+    }
+    if (canCopy) describe('У копии будет новый ID.');
+    if (!canRestore && !canCopy) describe('Для этого архива нет доступных действий.');
+
+    const actions = document.createElement('div');
+    actions.className = 'modal__actions';
+    actions.style.flexWrap = 'wrap';
+    const finish = (mode, returnFocus = true) => {
+      if (!attempt.cancelChoice) return;
+      attempt.cancelChoice = null;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      if (returnFocus && isCurrent()) {
+        const trigger = attempt.focusTarget;
+        if (trigger instanceof HTMLElement && trigger !== document.body && trigger.isConnected
+          && !trigger.disabled && trigger.getClientRects().length) {
+          trigger.focus({ preventScroll: true });
+        } else if (editor?.getClientRects().length) {
+          focusEditorSurface('current');
+        } else {
+          const openDocument = document.querySelector('[data-action="left-open-doc"]');
+          if (openDocument?.getClientRects().length) openDocument.focus({ preventScroll: true });
+        }
+      }
+      resolve(mode);
+    };
+    const button = (label, mode) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = 'modal__button';
+      element.textContent = label;
+      element.addEventListener('click', () => finish(mode));
+      actions.append(element);
+      return element;
+    };
+    const cancel = button('Отмена', null);
+    if (canRestore) button('Восстановить', 'restore');
+    if (canCopy) button('Создать копию', 'copy');
+    dialog.append(title, description, actions);
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+    dialog.addEventListener('cancel', event => { event.preventDefault(); finish(null); });
+    dialog.addEventListener('close', () => finish(null));
+    attempt.cancelChoice = () => finish(null, false);
+    document.body.append(dialog);
+    try {
+      dialog.showModal();
+      cancel.focus({ preventScroll: true });
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function handleProjectArchiveImportUiPath(focusTarget) {
+  if (pendingProjectArchiveImport) return;
+  const requestId = `project-archive-import-${crypto.randomUUID()}`;
+  const attempt = { projectId: currentProjectId, documentId: currentDocumentId, generation: localEditGeneration,
+    focusTarget, invalidated: false, cancelChoice: null };
+  pendingProjectArchiveImport = attempt;
+  const isCurrent = () => pendingProjectArchiveImport === attempt && !attempt.invalidated && attempt.projectId === currentProjectId
+    && attempt.documentId === currentDocumentId && attempt.generation === localEditGeneration;
+  try {
+    updateStatusText('Preparing project archive preview');
+    const previewBridgeResult = await invokePreloadUiCommandBridge(COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1, { requestId });
+    if (!isCurrent()) return;
+    const previewValue = getProjectArchiveImportBridgeValue(previewBridgeResult);
+    if (previewValue.canceled === true || previewValue.cancelled === true) {
+      updateStatusText('Project archive import cancelled');
+      return;
+    }
+    if (previewValue.preview !== true) {
+      updateStatusText('Project archive preview unavailable');
+      return;
+    }
+    const mode = await chooseProjectArchiveImportMode(previewValue, attempt, isCurrent);
+    if (!isCurrent()) return;
+    if (!mode) {
+      updateStatusText('Project archive import cancelled');
+      return;
+    }
+    updateStatusText('Importing project archive');
+    const importBridgeResult = await invokePreloadUiCommandBridge(
+      COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1,
+      { confirmed: true, requestId, mode, openAfterImport: true },
+    );
+    const importValue = getProjectArchiveImportBridgeValue(importBridgeResult);
+    if (importValue.imported === true) {
+      const importedMode = typeof importValue.mode === 'string' ? importValue.mode : mode;
+      updateStatusText(`Project archive imported: ${importedMode}`);
+      await refreshProjectLibraryModal();
+      return;
+    }
+    updateStatusText('Project archive import failed');
+  } finally {
+    pendingProjectArchiveImport = null;
   }
-  if (previewValue.canceled === true || previewValue.cancelled === true) {
-    updateStatusText('Project archive import cancelled');
-    return;
-  }
-  const mode = previewValue.restoreAvailable === true ? 'restore' : 'copy';
-  const previewSummary = summarizeProjectArchiveImportPreview(previewValue);
-  const confirmed = typeof window.confirm === 'function'
-    ? window.confirm(`${previewSummary}\n\nImport project archive?`)
-    : false;
-  if (!confirmed) {
-    updateStatusText('Project archive preview ready');
-    return;
-  }
-  updateStatusText('Importing project archive');
-  const importBridgeResult = await invokePreloadUiCommandBridge(
-    COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1,
-    {
-      confirmed: true,
-      requestId,
-      mode,
-      openAfterImport: true,
-    },
-  );
-  const importValue = getProjectArchiveImportBridgeValue(importBridgeResult);
-  if (importValue.imported === true) {
-    const importedMode = typeof importValue.mode === 'string' ? importValue.mode : mode;
-    updateStatusText(`Project archive imported: ${importedMode}`);
-    await refreshProjectLibraryModal();
-    return;
-  }
-  updateStatusText('Project archive import failed');
 }
 
 async function handleMarkdownImportUiPath() {
@@ -24966,6 +25054,7 @@ function closeImportSurfaceModal() {
 
 function runImportSurfaceFormat(format) {
   const normalizedFormat = typeof format === 'string' ? format.trim().toLowerCase() : '';
+  const archiveFocusTarget = normalizedFormat === 'archive' ? document.activeElement : null;
   closeImportSurfaceModal();
   if (normalizedFormat === 'docx') {
     return openDocxImportPreviewFlow();
@@ -24977,7 +25066,7 @@ function runImportSurfaceFormat(format) {
     return handleMarkdownImportUiPath();
   }
   if (normalizedFormat === 'archive') {
-    return handleProjectArchiveImportUiPath();
+    return handleProjectArchiveImportUiPath(archiveFocusTarget);
   }
   updateStatusText('Import format unavailable');
   return undefined;
@@ -29814,6 +29903,7 @@ if (window.electronAPI) {
         || typeof payload.kind !== 'string' || !payload.kind)) return;
     treeDetachedOrigin = null;
     cancelLinkDialog();
+    invalidateProjectArchiveImport();
     const content = typeof payload === 'string' ? payload : payload?.content || '';
     const title = typeof payload === 'object' && payload ? payload.title : '';
     const hasDocumentId = typeof payload === 'object' && payload && Object.prototype.hasOwnProperty.call(payload, 'documentId');
