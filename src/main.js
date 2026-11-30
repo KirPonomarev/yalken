@@ -25979,25 +25979,54 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
   return inherited;
 }
 
+// Match the saved-scene budget used by comment anchor verification. A v4
+// marker has only fixed identity/digest metadata and two local path strings.
+const ARCHIVE_COPY_REVIEW_SCENE_BYTES = 32 * 1024 * 1024;
+const ARCHIVE_COPY_REVIEW_MARKER_BYTES = 64 * 1024;
+
 function archiveHasCopyLocalReview({ entries, directories }) {
   const notesName = 'notes.craftsman.json';
   const commentsName = '.yalken/word-review/non-text-return-state.v1.json';
   const pathKey = name => name.normalize('NFC').toLowerCase();
   const notes = [...entries, ...directories].some(entry => pathKey(entry.relativePath) === notesName);
-  const comments = entries.find(entry => pathKey(entry.relativePath) === commentsName);
-  const inspect = entry => {
-    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.buffer)); }
-    catch { return null; }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const inspect = (entry, maxBytes) => {
+    if (!entry || entry.buffer.length > maxBytes) return null;
+    try { return JSON.parse(decoder.decode(entry.buffer)); } catch { return null; }
   };
-  const local = comments ? inspect(comments) : null;
-  if (Array.isArray(local?.threads)
-    && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY')) return true;
-  return notes && entries.some(entry => {
-    if (!pathKey(entry.relativePath).endsWith('.wp201-commit.json')) return false;
-    const record = inspect(entry);
-    return record?.schemaVersion === 'yalken.project-transaction.commit.v4'
-      && record.commentState?.mode === 'SAFE_ANCHOR_REBASE_V1';
-  });
+  if (notes) {
+    const comments = entries.find(entry => pathKey(entry.relativePath) === commentsName);
+    const { COMMENT_CAPACITY } = require('./core/word-comment-body-v1.cjs');
+    const local = inspect(comments, COMMENT_CAPACITY.stateBytes);
+    if (Array.isArray(local?.threads)
+      && local.threads.some(thread => thread?.anchor?.authoritySource === 'GENERIC_IMPORT_LOCAL_IDENTITY')) return true;
+  }
+
+  // When a sidecar is missing, look only at the receipt of the single live
+  // registered scene. Comment-only imports legitimately have no note points.
+  const suffix = '.wp201-commit.json';
+  if (!entries.some(entry => pathKey(entry.relativePath).endsWith(suffix))) return false;
+  const manifest = inspect(entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME), ARCHIVE_COPY_REVIEW_SCENE_BYTES);
+  const nodes = manifest?.treeIdentity?.nodes;
+  if (!isPlainObjectValue(nodes)) return false;
+  const scenes = Object.values(nodes).filter(node => node?.present && node.kind === 'scene'
+    && typeof node.bindingKey === 'string' && node.bindingKey.startsWith('file:roman/'));
+  if (scenes.length !== 1) return false;
+  const sceneName = scenes[0].bindingKey.slice('file:'.length);
+  const marker = entries.find(entry => pathKey(entry.relativePath) === pathKey(sceneName + suffix));
+  const record = inspect(marker, ARCHIVE_COPY_REVIEW_MARKER_BYTES);
+  if (record?.schemaVersion !== 'yalken.project-transaction.commit.v4'
+    || record.commentState?.mode !== 'SAFE_ANCHOR_REBASE_V1') return false;
+  if (notes) return true;
+  const scene = entries.find(entry => entry.relativePath === sceneName);
+  if (!scene || scene.buffer.length > ARCHIVE_COPY_REVIEW_SCENE_BYTES) return false;
+  try {
+    const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
+    const parsed = parseObservablePayload(decoder.decode(scene.buffer));
+    return !parsed.issue && (pendingTextRevisions.noteProjection(parsed.doc)?.length || 0) > 0;
+  } catch {
+    return false;
+  }
 }
 
 async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, projectId) {
@@ -26029,6 +26058,10 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     if (reserved.has(pathKey(inherited))) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION');
     const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
     const notes = byPath.get(notesName), comments = byPath.get(commentsName);
+    const { COMMENT_CAPACITY, serializeCommentState } = require('./core/word-comment-body-v1.cjs');
+    own(donor && donor.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES && receipt.buffer.length <= ARCHIVE_COPY_REVIEW_MARKER_BYTES
+      && notes && notes.buffer.length <= 4 * manuscriptNoteModel.LIMITS.bytes
+      && comments && comments.buffer.length <= COMMENT_CAPACITY.stateBytes);
     const manifest = parse(donor);
     const manifestFields = ['createdAtUtc', 'lastCommandId', 'projectId', 'projectName', 'schemaVersion', 'treeIdentity', 'proDataInvalidation'];
     own(manifest.projectId === sourceProjectId && manifest.schemaVersion === PROJECT_MANIFEST_SCHEMA_VERSION
@@ -26039,8 +26072,8 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     own(scenes.length === 1);
     const sceneName = scenes[0].bindingKey.slice('file:'.length);
     const scene = byPath.get(sceneName);
-    own(scenes[0].bindingKey.startsWith('file:roman/') && scene && receipt.relativePath === sceneName + commitSuffix);
-    own(notes && comments);
+    own(scenes[0].bindingKey.startsWith('file:roman/') && scene && scene.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES
+      && receipt.relativePath === sceneName + commitSuffix);
     const sessionName = '.stage10-local/product-session.v2.json';
     const storeName = '.stage10-local/command-receipt-authority-store.v2.json';
     const supported = new Set([donor.relativePath, sceneName, receipt.relativePath, commentsName, notesName, sessionName, storeName]);
@@ -26068,7 +26101,6 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
       && ledger.returnReceipts.length === 0 && parsed.doc.attrs?.wordUserBookmarks == null);
 
     const commentModel = require('./core/word-comment-authoring-v1.cjs');
-    const { serializeCommentState } = require('./core/word-comment-body-v1.cjs');
     const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');
     const commentState = commentModel.readState(decode(comments.buffer), sourceProjectId);
     const noteState = manuscriptNoteModel.validateManuscriptDocument(parse(notes), sourceProjectId);
