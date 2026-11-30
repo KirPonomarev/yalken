@@ -26080,6 +26080,28 @@ async function archiveCopyHasUnsupportedSplitHistory({ entries, directories }, p
 const ARCHIVE_COPY_REVIEW_SCENE_BYTES = 32 * 1024 * 1024;
 const ARCHIVE_COPY_REVIEW_MARKER_BYTES = 64 * 1024;
 
+function archiveCopySynopsisPrefix(envelope, parsed, buffer) {
+  if (!parsed.hasMetaBlock || !parsed.meta.synopsis) return null;
+  const prefix = Buffer.from(envelope.composeMetaBlock(true, parsed.meta) + '\n\n');
+  return buffer.subarray(0, prefix.length).equals(prefix) ? prefix : null;
+}
+
+function readArchiveCopySynopsisBackups(entries, verified, scene, prefix) {
+  // The verified paths are archived logical names, never filesystem inputs.
+  const sceneBucket = 'backups/' + computeHash(verified.scenePath);
+  const sceneFiles = entries.filter(entry => entry.relativePath.startsWith(sceneBucket + '/'));
+  if (sceneFiles.length !== 2) return null;
+  const companion = sceneFiles.find(entry => entry.relativePath === sceneBucket + '/meta.json');
+  if (!companion) return null;
+  const body = sceneFiles.find(entry => entry !== companion);
+  const baseName = path.basename(verified.scenePath);
+  const name = body.relativePath.slice(sceneBucket.length + 1);
+  if (!/^\d{13}_$/u.test(name.slice(0, 14)) || name.slice(14) !== baseName) return null;
+  const metadata = Buffer.from(JSON.stringify({ originalPath: verified.scenePath, baseName }, null, 2));
+  if (!companion.buffer.equals(metadata) || !body.buffer.equals(scene.buffer.subarray(prefix.length))) return null;
+  return { sceneBucket, body, companion };
+}
+
 function archiveHasCopyLocalReview({ entries, directories }) {
   const notesName = 'notes.craftsman.json';
   const commentsName = '.yalken/word-review/non-text-return-state.v1.json';
@@ -26116,12 +26138,13 @@ function archiveHasCopyLocalReview({ entries, directories }) {
   const scene = entries.find(entry => entry.relativePath === sceneName);
   if (!scene || scene.buffer.length > ARCHIVE_COPY_REVIEW_SCENE_BYTES) return false;
   try {
-    const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
-    const parsed = parseObservablePayload(decoder.decode(scene.buffer));
+    const envelope = require('./core/document-content-envelope-v1.cjs');
+    const parsed = envelope.parseObservablePayload(decoder.decode(scene.buffer));
     if (parsed.issue) return false;
     if (parsed.doc?.attrs?.[pendingTextRevisions.KEY]?.schemaVersion === 1) return true;
     if (hasLocalComments && hasSafeReceipt && parsed.payloadVersion === 3
-      && parsed.doc && !parsed.doc.attrs && !parsed.hasMetaBlock && !parsed.hasCardsBlock) return true;
+      && parsed.doc && !parsed.doc.attrs && !parsed.hasCardsBlock
+      && (!parsed.hasMetaBlock || archiveCopySynopsisPrefix(envelope, parsed, scene.buffer))) return true;
     return hasSafeReceipt && (pendingTextRevisions.noteProjection(parsed.doc)?.length || 0) > 0;
   } catch {
     return false;
@@ -26176,8 +26199,6 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     const sessionName = '.stage10-local/product-session.v2.json';
     const storeName = '.stage10-local/command-receipt-authority-store.v2.json';
     const supported = new Set([donor.relativePath, sceneName, receipt.relativePath, commentsName, notesName, sessionName, storeName]);
-    own(entries.every(({ relativePath }) => supported.has(relativePath)
-      || /^backups\/[a-f0-9]{64}\/(?:\d+_project\.craftsman\.json|meta\.json)$/u.test(relativePath)));
     own(directories.every(({ relativePath }) => !/^\.(?:yalken|stage10-local)(?:\/|$)/iu.test(relativePath)
       || ['.yalken', '.yalken/word-review', '.stage10-local'].includes(relativePath)));
     own(parse(byPath.get(sessionName)).projectId === sourceProjectId && parse(byPath.get(storeName)).projectId === sourceProjectId);
@@ -26202,13 +26223,30 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
     const text = decode(scene.buffer);
     const envelope = require('./core/document-content-envelope-v1.cjs');
     const parsed = envelope.parseObservablePayload(text);
-    own(!parsed.issue && parsed.doc && !parsed.hasMetaBlock && !parsed.hasCardsBlock);
+    own(!parsed.issue && parsed.doc && !parsed.hasCardsBlock);
     const ledger = pendingTextRevisions.readLedger(parsed.doc);
     const plainScene = ledger === null;
     own(parsed.doc.attrs?.wordUserBookmarks == null && (notes
       ? ledger?.schemaVersion === 3 && ledger.roundUndo.length === 0 && ledger.roundRedo.length === 0
         && ledger.returnReceipts.length === 0
       : ledger?.schemaVersion === 1 || (plainScene && parsed.payloadVersion === 3 && !parsed.doc.attrs)));
+
+    let manifestBackupBucket;
+    if (parsed.hasMetaBlock) {
+      own(!notes && plainScene && parsed.payloadVersion === 3 && !parsed.doc.attrs);
+      const prefix = archiveCopySynopsisPrefix(envelope, parsed, scene.buffer);
+      own(prefix);
+      const backup = readArchiveCopySynopsisBackups(entries, verified, scene, prefix);
+      own(backup);
+      supported.add(backup.body.relativePath);
+      supported.add(backup.companion.relativePath);
+      manifestBackupBucket = 'backups/' + computeHash(verified.manifestPath);
+      own(directories.every(({ relativePath }) => !/^backups(?:\/|$)/iu.test(relativePath)
+        || ['backups', manifestBackupBucket, backup.sceneBucket].includes(relativePath)));
+    }
+    own(entries.every(({ relativePath }) => supported.has(relativePath)
+      || (/^backups\/[a-f0-9]{64}\/(?:\d+_project\.craftsman\.json|meta\.json)$/u.test(relativePath)
+        && (!manifestBackupBucket || relativePath.startsWith(manifestBackupBucket + '/')))));
 
     const commentModel = require('./core/word-comment-authoring-v1.cjs');
     const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');

@@ -841,7 +841,57 @@ async function writeReviewedDocxFixture(fixture, hasNotes, hasLedger) {
   fs.writeFileSync(fixture, output);
 }
 
-async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true) {
+const reviewSynopsis = 'Синопсис у маяка 🧭';
+
+async function readSynopsisInspector(h, { projectId, documentId, book }, expectedSynopsis) {
+  const view = await h.host.invoke('ui:workspace-query-bridge', 'query.metadataInspector',
+    { projectId, nodeId: documentId });
+  assert.equal(view.state, 'ready', JSON.stringify(view));
+  assert.equal(view.context.projectId, projectId);
+  assert.equal(view.context.nodeId, documentId);
+  assert.equal(view.contentHash, sha(fs.readFileSync(path.join(book, reviewScene))));
+  assert.equal(view.metadata.synopsis, expectedSynopsis);
+  return view;
+}
+
+async function writeReviewedSynopsis(h, subject) {
+  const { projectId, documentId, book } = subject;
+  const scenePath = path.join(book, reviewScene);
+  const sceneBefore = fs.readFileSync(scenePath);
+  const commentsBefore = fs.readFileSync(path.join(book, reviewComments));
+  const { composeMetaBlock, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  const before = parseObservablePayload(sceneBefore.toString('utf8'));
+  assert.equal(before.hasMetaBlock, false);
+  assert.equal(before.hasCardsBlock, false);
+  assert.equal(before.doc.attrs, undefined);
+  const inspector = await readSynopsisInspector(h, subject, '');
+  const metadata = { ...inspector.metadata, synopsis: reviewSynopsis };
+  const update = await h.command('cmd.project.metadata.update',
+    { projectId, nodeId: documentId, baselineHash: inspector.contentHash, metadata });
+  assert.equal(update.updated, true, JSON.stringify(update));
+  assert.equal(update.receipt.contentHashBefore, sha(sceneBefore));
+  assert.equal(update.receipt.recovery.snapshotHashMatchesInput, true);
+  const sceneAfter = fs.readFileSync(scenePath);
+  assert.deepEqual(sceneAfter, Buffer.concat([Buffer.from(composeMetaBlock(true, metadata) + '\n\n'), sceneBefore]));
+  assert.equal(update.receipt.contentHashAfter, sha(sceneAfter));
+  assert.deepEqual(fs.readFileSync(path.join(book, reviewComments)), commentsBefore);
+  const receipt = await readVerifiedProjectTransaction({ manifestPath: manifestAt(book), scenePath });
+  assert.equal(receipt.sceneDigest, sha(sceneAfter));
+  assert.equal(receipt.commentState.afterDigest, sha(commentsBefore));
+  const bucket = path.join('backups', sha(receipt.scenePath));
+  const [backup, companion] = fs.readdirSync(path.join(book, bucket)).sort();
+  assert.match(backup.slice(0, 14), /^\d{13}_$/u);
+  assert.equal(backup.slice(14), path.basename(scenePath));
+  assert.equal(companion, 'meta.json');
+  assert.equal(fs.readdirSync(path.join(book, bucket)).length, 2);
+  const bodyName = path.join(bucket, backup), metaName = path.join(bucket, companion);
+  assert.deepEqual(fs.readFileSync(path.join(book, bodyName)), sceneBefore);
+  assert.deepEqual(fs.readFileSync(path.join(book, metaName)),
+    Buffer.from(JSON.stringify({ originalPath: receipt.scenePath, baseName: path.basename(scenePath) }, null, 2)));
+  return { bodyName, metaName };
+}
+
+async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true, hasSynopsis = false) {
   const fixture = path.join(root, 'original.docx');
   await writeReviewedDocxFixture(fixture, hasNotes, hasLedger);
   const fixtureSha = sha(fs.readFileSync(fixture));
@@ -875,7 +925,9 @@ async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true)
     await readReviewedScene(h, { projectId, book }, hasNotes, hasLedger);
     assert.equal(fs.existsSync(path.join(book, reviewScene + suffix)), false);
   }
-  await saveReviewedScene(h);
+  let synopsisBackup = null;
+  if (hasSynopsis) synopsisBackup = await writeReviewedSynopsis(h, { projectId, documentId, book });
+  else await saveReviewedScene(h);
   const views = await readReviewedScene(h, { projectId, book }, hasNotes, hasLedger);
   if (hasLedger) {
     assert.deepEqual(views.revisions.map(row => [row.operation, row.state]), [['insert', 'accepted'], ['delete', 'pending']]);
@@ -916,6 +968,7 @@ async function createReviewedArchive(root, h, hasNotes = true, hasLedger = true)
   fs.writeFileSync(reviewStateAt(root, 'donor'), JSON.stringify({
     projectId, documentId, book, root: h.root, archive, archiveSha: exported.archiveSha256,
     fixture, fixtureSha, views, hashes, transactionId: marker.transactionId,
+    ...(hasSynopsis ? { synopsisBackup } : {}),
   }));
 }
 
@@ -926,6 +979,59 @@ async function importReviewedArchive(h, archive, mode, requestId, openAfterImpor
   assert.ok(preview.archiveManifest.projectId);
   return h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
     openAfterImport, projectName: copyName });
+}
+
+async function rejectSynopsisBackupArchives(root, h, donor) {
+  const { bodyName, metaName } = donor.synopsisBackup;
+  const books = fs.readdirSync(h.library).sort();
+  const profile = path.join(h.root, 'userData');
+  const profileEntries = fs.readdirSync(profile).sort();
+  const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  let journalWrites = 0;
+  storage.writeFileAtomic = function(file, content) {
+    if (file === journal) journalWrites++;
+    return write.call(this, file, content);
+  };
+  const variants = {
+    'wrong-owner': book => {
+      const file = path.join(book, metaName);
+      const meta = json(file);
+      meta.originalPath = path.join(root, path.basename(meta.originalPath));
+      fs.writeFileSync(file, JSON.stringify(meta, null, 2));
+    },
+    'wrong-bucket': book => {
+      const folder = path.join(book, path.dirname(metaName));
+      fs.renameSync(folder, path.join(path.dirname(folder), 'f'.repeat(64)));
+    },
+    'wrong-body': book => fs.appendFileSync(path.join(book, bodyName), '\n'),
+    'missing-companion': book => fs.unlinkSync(path.join(book, metaName)),
+    'missing-body': book => fs.unlinkSync(path.join(book, bodyName)),
+    'extra-backup': book => {
+      const duplicate = path.join(path.dirname(bodyName), '1780000000000_' + path.basename(reviewScene));
+      fs.copyFileSync(path.join(book, bodyName), path.join(book, duplicate), fs.constants.COPYFILE_EXCL);
+    },
+  };
+  try {
+    for (const [id, mutate] of Object.entries(variants)) {
+      const book = path.join(root, id);
+      fs.cpSync(donor.book, book, { recursive: true });
+      mutate(book);
+      const archive = archiveAt(root, id);
+      const { buffer } = await buildProjectArchiveBuffer(book);
+      fs.writeFileSync(archive, buffer);
+      const wire = await importReviewedArchive(h, archive, 'copy', id);
+      assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED', JSON.stringify({ id, wire }));
+      assert.equal(journalWrites, 0);
+      assert.deepEqual(fs.readdirSync(h.library).sort(), books);
+      assert.deepEqual(fs.readdirSync(profile).sort(), profileEntries);
+      assert.equal(fs.existsSync(journal), false);
+      assert.deepEqual(fs.readFileSync(archive), buffer);
+    }
+  } finally {
+    storage.writeFileAtomic = write;
+  }
+  console.log(JSON.stringify({ invalidSynopsisBackups: Object.keys(variants), journalWrites }));
 }
 
 async function rejectMixedReviewedArchives(root, h, donor, hasNotes = true) {
@@ -1093,19 +1199,21 @@ async function restoreReviewedDonor(root, donor) {
 }
 
 async function runReviewedArchive(root, phase) {
-  const prefix = ['review-docx-no-ledger-', 'review-docx-comment-only-', 'review-docx-']
+  const prefix = ['review-docx-synopsis-', 'review-docx-no-ledger-', 'review-docx-comment-only-', 'review-docx-']
     .find(value => phase.startsWith(value));
   const step = phase.slice(prefix.length);
+  const hasSynopsis = prefix === 'review-docx-synopsis-';
   const hasNotes = prefix === 'review-docx-';
-  const hasLedger = prefix !== 'review-docx-no-ledger-';
+  const hasLedger = !hasSynopsis && prefix !== 'review-docx-no-ledger-';
   if (step === 'donor') {
-    return createReviewedArchive(root, await openHost('', true), hasNotes, hasLedger);
+    return createReviewedArchive(root, await openHost('', true), hasNotes, hasLedger, hasSynopsis);
   }
   const donor = json(reviewStateAt(root, 'donor'));
   if (step === 'restore') return restoreReviewedDonor(root, donor);
   const unchanged = inputGuard(donor, donor.archive);
   if (step === 'unsupported') {
-    await rejectMixedReviewedArchives(root, await openHost(), donor, hasNotes);
+    if (hasSynopsis) await rejectSynopsisBackupArchives(root, await openHost(), donor);
+    else await rejectMixedReviewedArchives(root, await openHost(), donor, hasNotes);
   } else if (step === 'staging-drift') {
     await refuseChangedReviewedStaging(await openHost(), donor);
   } else if (step === 'source-drift') {
@@ -1141,6 +1249,12 @@ async function runReviewedArchive(root, phase) {
       assert.equal(sha(fs.readFileSync(path.join(copy.book, reviewScene))), donor.hashes[reviewScene]);
       const source = JSON.parse(fs.readFileSync(path.join(donor.book, reviewComments), 'utf8'));
       assert.deepEqual(json(path.join(copy.book, reviewComments)), { ...source, projectId: copy.projectId });
+    }
+    if (hasSynopsis) {
+      await readSynopsisInspector(h, copy, reviewSynopsis);
+      for (const filename of Object.values(donor.synopsisBackup)) {
+        assert.deepEqual(fs.readFileSync(path.join(copy.book, filename)), fs.readFileSync(path.join(donor.book, filename)));
+      }
     }
     if (!hasNotes) assert.equal(fs.existsSync(path.join(copy.book, reviewNotes)), false);
     assert.equal(readProvenance(copy.book, donor, copy.projectId), copy.provenance);
@@ -1237,6 +1351,9 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('No-ledger DOCX Full Archive Copy keeps an authored synopsis and Review in a new book',
+    ['review-docx-synopsis-donor', 'review-docx-synopsis-copy', 'review-docx-synopsis-cold',
+      'review-docx-synopsis-second', 'review-docx-synopsis-unsupported']);
   archiveTest('No-ledger DOCX Full Archive Copy keeps Review and can Save in a new book',
     ['review-docx-no-ledger-donor', 'review-docx-no-ledger-copy', 'review-docx-no-ledger-cold',
       'review-docx-no-ledger-second']);
