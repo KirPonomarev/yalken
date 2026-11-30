@@ -7,7 +7,9 @@ const Module = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { journalPathFor, readVerifiedProjectTreeMutation } = require('../../src/core/project-transaction-v1.cjs');
+const { journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
+  require('../../src/core/project-transaction-v1.cjs');
+const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 
 const all = 'cmd.project.exportAllScenesTxtV1';
 const selected = 'cmd.project.exportSelectedScenesTxtV1';
@@ -26,7 +28,7 @@ function bookBytes(book) {
   }));
 }
 
-async function fixture(t) {
+async function fixture(t, { initialContent = first, initialDoc } = {}) {
   const filename = require.resolve('../support/atlas-reader-main.cjs');
   const harness = new Module(filename, module);
   harness.filename = filename;
@@ -60,18 +62,19 @@ async function fixture(t) {
     assert.equal(result.ok, true, JSON.stringify({ id, result }));
     return result.value;
   }
-  async function edit(content) {
+  async function edit(content, doc) {
     const generation = host.editor.generation + 1;
-    host.editor = { ...host.editor, content, plainText: content, generation };
+    const plainText = doc ? parseObservablePayload(content).text : content;
+    host.editor = { ...host.editor, content, plainText, generation, ...(doc ? { doc } : {}) };
     const signal = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
     assert.equal(signal.ok, true, JSON.stringify(signal));
   }
-  async function save(content) {
-    await edit(content);
+  async function save(content, doc) {
+    await edit(content, doc);
     return ok('cmd.project.save');
   }
   const { projectId, documentId } = await ok('cmd.project.lifecycle.create', { projectName: initialBookName });
-  await save(first);
+  await save(initialContent, initialDoc);
   const book = path.join(host.documents, 'craftsman', initialBookName), manifest = path.join(book, manifestName);
   const binding = id => manifestOf(manifest).treeIdentity.nodes[id];
   const relative = id => binding(id).bindingKey.slice('file:'.length);
@@ -176,6 +179,91 @@ async function exportFromNavigatorSelection(f, nodeId, name, text) {
   assert.deepEqual(bookBytes(f.book), before);
   return payload;
 }
+
+test('Current TXT exports only the saved scene after cross-chapter Move and stable-ID Open', async t => {
+  const title = 'Cafe\u0301 🧭';
+  const paragraph = 'Маршрут שלום. 👩🏽‍💻';
+  const doc = { type: 'doc', content: [
+    { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: title }] },
+    { type: 'paragraph', content: [
+      { type: 'text', text: 'Маршрут ' },
+      { type: 'text', text: 'שלום', marks: [{ type: 'bold' }] },
+      { type: 'text', text: '. 👩🏽‍💻' },
+    ] },
+  ] };
+  const draft = composeObservablePayload({ doc });
+  const expected = Buffer.from(title + '\n' + paragraph, 'utf8');
+  const f = await fixture(t, { initialContent: draft, initialDoc: doc });
+  const current = 'cmd.project.exportCurrentSceneTxtV1';
+  const lastPath = f.sceneFile(f.documentId);
+  const original = fs.readFileSync(lastPath);
+  const saved = await readVerifiedProjectTransaction({ manifestPath: f.manifest, scenePath: lastPath });
+  assert.equal(saved.scenePath, lastPath);
+  assert.deepEqual(original, Buffer.from(draft, 'utf8'));
+  const { nodeId: sibling } = await f.create(f.chapter.nodeId, 'scene', 'Соседняя сцена');
+  const siblingBefore = fs.readFileSync(f.sceneFile(sibling));
+  const { nodeId: destination } = await f.create(f.origin.nodeId, 'chapter-folder', 'Новая глава');
+  const { treeRevision } = await f.navigator();
+  const moved = await f.ok('cmd.project.tree.moveNode', { projectId: f.projectId, nodeId: f.documentId,
+    targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: treeRevision });
+  assert.equal(moved.nodeId, f.documentId);
+  assert.equal(moved.treeRevision, treeRevision + 1);
+  assert.equal(f.binding(f.documentId).kind, 'scene');
+  assert.equal(path.posix.dirname(f.relative(f.documentId)), f.relative(destination));
+  assert.equal(fs.existsSync(lastPath), false);
+  assert.deepEqual(fs.readFileSync(f.sceneFile(f.documentId)), original);
+  assert.deepEqual(fs.readFileSync(f.sceneFile(sibling)), siblingBefore);
+  await f.open(f.documentId);
+  assert.equal(f.host.editor.projectId, f.projectId);
+  assert.equal(f.host.editor.content, original.toString('utf8'));
+
+  const outPath = path.join(f.external, 'current-moved.txt');
+  const expectedDefault = path.join(f.host.documents, 'craftsman', path.basename(f.sceneFile(f.documentId)));
+  const before = bookBytes(f.book);
+  const defaults = [];
+  f.dialog.showSaveDialog = async (_window, options) => {
+    defaults.push(options.defaultPath);
+    return { canceled: false, filePath: outPath };
+  };
+  const response = await f.call(current);
+  t.diagnostic(JSON.stringify({ result: response, picks: defaults.length, targetExists: fs.existsSync(outPath) }));
+  assert.deepEqual(bookBytes(f.book), before);
+  if (!response.ok) {
+    assert.equal(defaults.length, 0);
+    assert.equal(fs.existsSync(outPath), false);
+  }
+  assert.equal(response.ok, true, JSON.stringify(response));
+  assert.equal(response.value.exported, true);
+  assert.deepEqual(defaults, [expectedDefault]);
+  const fd = fs.openSync(outPath, 'r');
+  try {
+    assert.deepEqual(fs.readFileSync(fd), expected);
+    assert.equal(response.value.bytesWritten, expected.length);
+    assert.equal(fs.readSync(fd, Buffer.alloc(1), 0, 1, null), 0);
+  } finally { fs.closeSync(fd); }
+
+  const heldTarget = path.join(f.external, 'current-picked-before-tree-change.txt');
+  const priorTarget = Buffer.from('Selected existing export.');
+  fs.writeFileSync(heldTarget, priorTarget, { flag: 'wx' });
+  let beforeRefusal;
+  f.dialog.showSaveDialog = async (_window, options) => {
+    defaults.push(options.defaultPath);
+    // Stand in for a pending transaction that appears while the picker is open.
+    fs.writeFileSync(journalPathFor(f.manifest), '{}', { flag: 'wx' });
+    beforeRefusal = bookBytes(f.book);
+    return { canceled: false, filePath: heldTarget };
+  };
+  const refused = await f.call(current);
+  t.diagnostic(JSON.stringify({ stale: refused }));
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.equal(refused.value?.error?.code, 'E_EXPORT_CURRENT_SCENE_TXT_SOURCE_UNAVAILABLE');
+  assert.equal(refused.value?.error?.reason, 'txt_context_stale');
+  assert.deepEqual(defaults, [expectedDefault, expectedDefault]);
+  assert.deepEqual(fs.readdirSync(f.external).sort(), [outPath, heldTarget].map(file => path.basename(file)).sort());
+  assert.deepEqual(fs.readFileSync(heldTarget), priorTarget);
+  assert.deepEqual(fs.readFileSync(outPath), expected);
+  assert.deepEqual(bookBytes(f.book), beforeRefusal);
+});
 
 test('All TXT and the Selected chooser follow the same canonical scene order after a cross-chapter Move', async t => {
   const f = await fixture(t);

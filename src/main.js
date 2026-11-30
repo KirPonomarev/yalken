@@ -32766,9 +32766,9 @@ function buildMarkdownExportDefaultPath(payload) {
   return normalizeMarkdownExportPath(defaultBase);
 }
 
-function buildCurrentSceneTxtExportDefaultPath() {
-  const defaultBaseName = typeof currentFilePath === 'string' && currentFilePath.trim()
-    ? path.basename(currentFilePath)
+function buildCurrentSceneTxtExportDefaultPath(filePath = currentFilePath) {
+  const defaultBaseName = typeof filePath === 'string' && filePath.trim()
+    ? path.basename(filePath)
     : 'scene.txt';
   return normalizeCurrentSceneTxtExportPath(path.join(fileManager.getDocumentsPath(), defaultBaseName));
 }
@@ -32861,7 +32861,7 @@ async function showOpenDialogWithAutonomousPath(windowRef, options = {}, envKey 
   return { canceled: false, filePaths: [filePath] };
 }
 
-async function resolveCurrentSceneTxtExportPath(payload) {
+async function resolveCurrentSceneTxtExportPath(payload, capturedFilePath) {
   const fromPayload = normalizeCurrentSceneTxtExportPath(payload.outPath);
   if (fromPayload) {
     return { canceled: false, outPath: fromPayload };
@@ -32878,7 +32878,7 @@ async function resolveCurrentSceneTxtExportPath(payload) {
 
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Экспорт TXT текущей сцены',
-    defaultPath: buildCurrentSceneTxtExportDefaultPath(),
+    defaultPath: buildCurrentSceneTxtExportDefaultPath(capturedFilePath),
     filters: [
       { name: 'Plain Text', extensions: ['txt'] },
       { name: 'Все файлы', extensions: ['*'] },
@@ -34207,6 +34207,82 @@ async function renderPdfBufferFromHtml(html) {
   }
 }
 
+async function captureCurrentSceneTxtTreeSource(filePath, documentContext) {
+  const projectRoot = getProjectRootPath();
+  const relative = path.relative(projectRoot, filePath);
+  const parts = relative.split(path.sep);
+  const manifestPath = getProjectManifestPath();
+  const owner = activeStage10ApplicationBootstrap, projectId = owner?.getProjectId?.();
+  const unavailable = () => Error('Current file is not a saved scene');
+  if (documentContext?.kind !== 'chapter-file' || parts.length !== 3 || parts[0] !== PROJECT_SUBFOLDERS.roman
+    || parts.some(part => part.startsWith('.')) || !normalizeStableProjectId(projectId)) throw unavailable();
+
+  const context = recoveryContext(), subject = currentLifecycleSubjectId(), generation = lastSignaledEditGeneration;
+  const stale = () => Object.assign(Error('TXT_CONTEXT_STALE'), { reason: 'txt_context_stale' });
+  const assertContext = () => {
+    if (!context[0] || context[0].isDestroyed() || !context[1] || context[1].isDestroyed()
+      || recoveryContext().some((value, index) => value !== context[index])
+      || currentFilePath !== filePath || currentLifecycleSubjectId() !== subject || lastSignaledEditGeneration !== generation
+      || owner.getProjectId() !== projectId || isDirty || autoSaveInProgress || projectArchiveOpenCapture || isWindowClosing || isQuitting) {
+      throw stale();
+    }
+    userBookmarkCapability(EXPORT_CURRENT_SCENE_TXT_COMMAND_ID);
+  };
+  const manifestSource = await readRecoverySnapshot(manifestPath, assertContext);
+  const sceneSource = await readRecoverySnapshot(filePath, assertContext);
+  const manifest = JSON.parse(recoveryText(manifestSource.raw));
+  const content = recoveryText(sceneSource.raw);
+  if (!isPlainObjectValue(manifest) || manifest.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
+    || manifest.projectId !== projectId) throw unavailable();
+
+  const index = await buildCanonicalRomanExportSceneIndex(manifest);
+  const key = toProjectTreeBindingKey(projectRoot, filePath);
+  const chapterKey = toProjectTreeBindingKey(projectRoot, path.dirname(filePath));
+  const scene = index.byBinding.get(key), chapter = index.byBinding.get(chapterKey);
+  const physicalKey = binding => index.reservationKey(binding.slice('file:'.length));
+  const scenePathKey = physicalKey(key), chapterPathKey = physicalKey(chapterKey);
+  const hasAlias = Array.from(index.byBinding.keys()).some(binding => binding.startsWith('file:')
+    && (binding !== key && physicalKey(binding) === scenePathKey
+      || binding !== chapterKey && physicalKey(binding) === chapterPathKey));
+  if (scene?.present !== true || scene.kind !== 'scene' || chapter?.present !== true || chapter.kind !== 'chapter-folder'
+    || index.reserved.has(scenePathKey) || hasAlias) throw unavailable();
+
+  const treeMarker = await readRecoverySnapshot(treeCommitPathFor(manifestPath), assertContext);
+  const pending = await readRecoverySnapshot(journalPathFor(manifestPath), assertContext);
+  if (!treeMarker.raw || pending.raw !== null) throw unavailable();
+  const readTree = () => readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  const treeStamp = ({ treeRevision, receipt }) =>
+    receipt ? JSON.stringify([treeRevision, receipt.transactionId, receipt.packetDigest]) : null;
+  const { treeRevision, receipt } = await readTree();
+  if (!receipt) throw unavailable();
+  const stamp = treeStamp({ treeRevision, receipt });
+  const packetPath = recoveryPacketPathFor(manifestPath, receipt.transactionId);
+  const packet = recoveryPhysicalIdentity(packetPath);
+  if (!packet.exists) throw unavailable();
+
+  const assertCaptureCurrent = () => {
+    try {
+      assertContext();
+      // Keep this check synchronous so target validation still leads straight into the writer.
+      for (const source of [manifestSource, sceneSource, treeMarker, pending]) assertRecoverySnapshot(source);
+      if (recoveryPhysicalIdentity(packetPath).key !== packet.key) throw stale();
+    } catch {
+      throw stale();
+    }
+  };
+  const assertCapture = async () => {
+    try {
+      assertContext();
+      if (treeStamp(await readTree()) !== stamp) throw stale();
+    } catch {
+      throw stale();
+    }
+    assertCaptureCurrent();
+  };
+  assertCaptureCurrent();
+  return { filePath, projectRoot, content, assertCapture, assertCaptureCurrent };
+}
+
 async function readCurrentSceneTxtExportSource() {
   if (isDirty || autoSaveInProgress) {
     throw new Error('Unsaved current scene state cannot be used as TXT export source');
@@ -34219,11 +34295,10 @@ async function readCurrentSceneTxtExportSource() {
   }
 
   const documentContext = getDocumentContextFromPath(currentFilePath);
-  if (!documentContext || documentContext.kind !== 'scene') {
-    throw new Error('Current file is not a saved scene');
-  }
-
+  const captured = documentContext?.kind === 'scene' ? null
+    : await captureCurrentSceneTxtTreeSource(currentFilePath, documentContext);
   const editorSnapshot = await readCanonicalExportSnapshot({});
+  if (captured && editorSnapshot.content !== captured.content) throw Error('Current saved scene changed during TXT capture');
   const envelopeModule = await loadDocumentContentEnvelopeModule();
   const parsed = envelopeModule.parseObservablePayload(editorSnapshot.content || '');
   if (!parsed || typeof parsed.text !== 'string') {
@@ -34238,9 +34313,10 @@ async function readCurrentSceneTxtExportSource() {
   }
 
   return {
-    currentFilePath,
-    projectRoot: getProjectRootPath(),
+    currentFilePath: captured?.filePath ?? currentFilePath,
+    projectRoot: captured?.projectRoot ?? getProjectRootPath(),
     content: parsed.text,
+    ...(captured ? { assertCapture: captured.assertCapture, assertCaptureCurrent: captured.assertCaptureCurrent } : {}),
   };
 }
 
@@ -34303,10 +34379,14 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
     );
   }
 
+  const staleSource = () => makeTypedCurrentSceneTxtExportError(
+    'E_EXPORT_CURRENT_SCENE_TXT_SOURCE_UNAVAILABLE', 'txt_context_stale');
   let resolvedPath;
   try {
-    resolvedPath = await resolveCurrentSceneTxtExportPath(payload);
+    if (source.assertCapture) await source.assertCapture();
+    resolvedPath = await resolveCurrentSceneTxtExportPath(payload, source.assertCapture ? source.currentFilePath : undefined);
   } catch (error) {
+    if (error?.reason === 'txt_context_stale') return staleSource();
     return makeTypedCurrentSceneTxtExportError(
       'E_EXPORT_CURRENT_SCENE_TXT_DIALOG_FAILED',
       'save_dialog_failed',
@@ -34345,6 +34425,7 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
   }
   let physicalTargetState;
   try {
+    if (source.assertCapture) await source.assertCapture();
     physicalTargetState = await validateTxtExportPhysicalTargetPath(outPath, {
       pathRequiredCode: 'E_EXPORT_CURRENT_SCENE_TXT_PATH_REQUIRED',
       targetForbiddenCode: 'E_EXPORT_CURRENT_SCENE_TXT_TARGET_FORBIDDEN',
@@ -34355,7 +34436,9 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
         ? [source.currentFilePath]
         : [],
     });
+    source.assertCaptureCurrent?.();
   } catch (error) {
+    if (error?.reason === 'txt_context_stale') return staleSource();
     return makeTypedCurrentSceneTxtExportError(
       'E_EXPORT_CURRENT_SCENE_TXT_TARGET_VALIDATE_FAILED',
       'export_target_validate_failed',
@@ -34369,6 +34452,7 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
   try {
     const writeResult = await queueDiskOperation(
       async () => {
+        if (source.assertCapture) await source.assertCapture();
         const target = await validateTxtExportPhysicalTargetPath(outPath, {
           pathRequiredCode: 'E_EXPORT_CURRENT_SCENE_TXT_PATH_REQUIRED',
           targetForbiddenCode: 'E_EXPORT_CURRENT_SCENE_TXT_TARGET_FORBIDDEN',
@@ -34384,6 +34468,7 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
           error.reason = target.reason;
           throw error;
         }
+        source.assertCaptureCurrent?.();
         return fileManager.writeFileAtomic(outPath, source.content);
       },
       'export current scene txt',
@@ -34406,6 +34491,7 @@ async function handleExportCurrentSceneTxt(payloadRaw = {}) {
       bytesWritten: Buffer.byteLength(source.content, 'utf8'),
     };
   } catch (error) {
+    if (error?.reason === 'txt_context_stale') return staleSource();
     if (typeof error?.reason === 'string') {
       return makeTypedCurrentSceneTxtExportError(
         'E_EXPORT_CURRENT_SCENE_TXT_TARGET_FORBIDDEN',
