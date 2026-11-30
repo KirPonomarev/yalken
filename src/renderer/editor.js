@@ -26687,6 +26687,47 @@ function closeDocxImportPreviewModal() {
   invalidateDocxImportAttempt();
 }
 
+function captureDocxCancelEditor() {
+  if (!editor || currentMode !== 'write' || !currentProjectId || !currentDocumentId
+    || !['scene', 'chapter-file'].includes(currentDocumentKind)) return null;
+  const projectId = currentProjectId, documentId = currentDocumentId;
+  const publicationId = currentTreeContentPublicationId;
+  const leftTab = currentLeftTab, rightTab = currentRightTab;
+  const view = isTiptapMode && !primaryTiptapEditor?.isDestroyed ? primaryTiptapEditor?.view : null;
+  const surface = isTiptapMode ? view?.dom : editor;
+  // Ordinary opens can leave the tree publication ID empty. The mounted
+  // content distinguishes a reopened scene from the draft that launched this preview.
+  const content = isTiptapMode ? view?.state.doc : surface?.firstChild;
+  if (!content) return null;
+  const isCurrent = () => currentMode === 'write' && projectId === currentProjectId && documentId === currentDocumentId
+    && publicationId === currentTreeContentPublicationId && leftTab === currentLeftTab && rightTab === currentRightTab
+    && !flowModeState.active && !fullEnvironmentComposing && !legacyCompositionActive
+    && !isLinkDialogOpen() && !activeNumberingDialog && editorPanel?.classList.contains('active')
+    && surface.isConnected && surface.isContentEditable && surface.getClientRects().length > 0
+    && (isTiptapMode ? !primaryTiptapEditor.isDestroyed && primaryTiptapEditor.isEditable
+      && primaryTiptapEditor.view === view && view.dom === surface && view.state.doc === content
+      : editor === surface && surface.firstChild === content);
+  return isCurrent() ? isCurrent : null;
+}
+
+function cancelDocxImportPreviewFromControl(event) {
+  const attempt = pendingDocxImportAttempt;
+  const button = event.currentTarget;
+  const active = document.activeElement;
+  const ownsCancel = attempt?.phase === 'ready' && button.tagName === 'BUTTON' && !button.disabled
+    && button.isConnected && button.getClientRects().length > 0 && docxImportPreviewModal?.hidden === false
+    && docxImportPreviewModal.contains(button)
+    && (button.contains(active) || active === document.body && event.detail > 0 && button.contains(event.target))
+    && document.hasFocus() && attempt.isCancelEditorCurrent?.()
+    && !Array.from(document.querySelectorAll('dialog[open], .modal:not([hidden])'))
+      .some(modal => modal !== docxImportPreviewModal);
+  closeDocxImportPreviewModal();
+  if (!ownsCancel || pendingDocxImportAttempt || !docxImportPreviewModal.hidden || !document.hasFocus()
+    || !attempt.isCancelEditorCurrent() || document.querySelector('dialog[open], .modal:not([hidden])')) return;
+  const latestFocus = document.activeElement;
+  if (latestFocus === active || latestFocus === document.body) focusEditorSurface('current', { immediate: true });
+}
+
 function invalidateDocxImportAttempt() {
   pendingDocxImportAttempt = null;
   pendingDocxImportPreviewValue = null;
@@ -26726,7 +26767,8 @@ function openDocxImportPreviewModal(value) {
 async function openDocxImportPreviewFlow() {
   if (['previewing', 'accepting', 'opening'].includes(pendingDocxImportAttempt?.phase)) return;
   invalidateDocxImportAttempt();
-  const attempt = { requestId: 'docx-import-' + crypto.randomUUID(), projectId: currentProjectId, phase: 'previewing' };
+  const attempt = { requestId: 'docx-import-' + crypto.randomUUID(), projectId: currentProjectId, phase: 'previewing',
+    isCancelEditorCurrent: captureDocxCancelEditor() };
   pendingDocxImportAttempt = attempt;
   updateStatusText('Preparing DOCX import preview');
   if (docxImportPreviewMessage) docxImportPreviewMessage.textContent = 'Preparing manuscript. You can cancel before creating a project.';
@@ -29862,7 +29904,7 @@ importSurfaceFormatButtons.forEach((button) => {
   });
 });
 docxImportPreviewCancelButtons.forEach((button) => {
-  button.addEventListener('click', () => closeDocxImportPreviewModal());
+  button.addEventListener('click', cancelDocxImportPreviewFromControl);
 });
 docxImportPreviewConfirmButtons.forEach((button) => {
   button.addEventListener('click', () => {
