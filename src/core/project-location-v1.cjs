@@ -103,7 +103,7 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
       }
       return target;
     }
-    function makeAdapter(translate) {
+    function makeAdapter(translate, replace) {
       const mapped = {};
       for (const name of ['readFile', 'writeFile', 'lstat', 'stat', 'readdir', 'access', 'open', 'mkdir', 'unlink', 'rmdir']) {
         mapped[name] = async (target, ...args) => {
@@ -117,6 +117,7 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
         const a = await checkPath(translate(from)), b = await checkPath(translate(to));
         need(a !== physicalRoot && b !== physicalRoot && a !== bindingPath && b !== bindingPath, 'E_PROJECT_LOCATION_BOUNDARY');
         await assertCurrent();
+        if (name === 'rename' && replace) return replace(fsAdapter, a, b, ...args);
         return fsAdapter[name](a, b, ...args);
       };
       mapped.realpath = async target => toLogical(await fsAdapter.realpath(await checkPath(translate(target))));
@@ -127,11 +128,12 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
       };
       return Object.freeze(mapped);
     }
-    const logicalAdapter = makeAdapter(toPhysical), physicalAdapter = makeAdapter(target => { within(physicalRoot, target); return target; });
+    const physicalPath = target => { within(physicalRoot, target); return target; };
+    const logicalAdapter = makeAdapter(toPhysical), physicalAdapter = makeAdapter(physicalPath);
     const location = Object.freeze({ bound: true, record, manifestPath: record.logicalManifestPath,
       physicalManifestPath: manifestPath, physicalRoot, logicalRoot, bindingText: disk.text,
       toPhysical, toLogical, assertCurrent, fsAdapter: logicalAdapter, physicalAdapter });
-    adapters.set(logicalAdapter, location);
+    adapters.set(logicalAdapter, { location, guardPhysicalReplace: replace => makeAdapter(physicalPath, replace) });
     await assertCurrent();
     return location;
   }
@@ -144,9 +146,18 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
 
   // The save coordinator's cleanup uses physical filenames. Keep that contract;
   // only the transaction's stored payloads retain their logical namespace.
-  function bindDurableSave(operation, options) {
-    const location = adapters.get(options.fsAdapter);
-    return operation(location ? { ...options, filePath: location.toPhysical(options.filePath), fsAdapter: location.physicalAdapter } : options);
+  function bindDurableSave(operation, options, replace) {
+    const binding = adapters.get(options.fsAdapter);
+    if (binding) {
+      const { location } = binding;
+      return operation({ ...options, filePath: location.toPhysical(options.filePath),
+        fsAdapter: replace ? binding.guardPhysicalReplace(replace) : location.physicalAdapter });
+    }
+    if (!replace) return operation(options);
+    const adapter = options.fsAdapter;
+    return operation({ ...options, fsAdapter: {
+      ...adapter, rename: (from, to, ...args) => replace(adapter, from, to, ...args),
+    } });
   }
 
   function physicalRecord(record, location) {

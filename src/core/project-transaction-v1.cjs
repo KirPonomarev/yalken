@@ -870,7 +870,7 @@ async function publishManifestExact({ publishManifest, manifestPath, expectedTex
   }
 }
 
-async function publishSceneExact({ scenePath, expectedText, nextText, revision, fsAdapter = fsp }) {
+async function publishSceneExact({ scenePath, expectedText, nextText, revision, fsAdapter = fsp, verifyBeforeRename = false }) {
   const current = await readOptionalText(scenePath, fsAdapter);
   if (current !== expectedText) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
@@ -879,7 +879,34 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
     await removeDurably(scenePath, fsAdapter);
     return;
   }
-  await durableSaveTransaction({ filePath: scenePath, content: nextText, revision, fsAdapter });
+  const save = { filePath: scenePath, content: nextText, revision, fsAdapter };
+  if (!verifyBeforeRename) {
+    await durableSaveTransaction(save);
+    return;
+  }
+
+  const expected = expectedText === null ? null : Buffer.from(expectedText);
+  let conflict;
+  try {
+    await bindDurableSave(savePhysicalTransaction, save, async (adapter, from, to, ...args) => {
+      let observed;
+      try {
+        observed = await adapter.readFile(to);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+        observed = null;
+      }
+      if (expected === null ? observed !== null : !Buffer.isBuffer(observed) || !observed.equals(expected)) {
+        conflict = new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
+        throw conflict;
+      }
+      return adapter.rename(from, to, ...args);
+    });
+  } catch (error) {
+    // The physical saver has already handled its temporary file on refusal.
+    if (conflict && error?.code === 'E_SAVE_ATOMIC_PUBLISH') throw conflict;
+    throw error;
+  }
 }
 
 async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, fsAdapter = fsp }) {
@@ -1332,6 +1359,7 @@ async function commitProjectTransaction({
     nextText: after.scene,
     revision,
     fsAdapter,
+    verifyBeforeRename: true,
   });
 
   if (novelAuthoring) await revalidate();
