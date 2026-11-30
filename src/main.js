@@ -22530,52 +22530,158 @@ async function handleReplaceMassApplyCommand(payload = {}, options = {}) {
   };
 }
 
-async function handleReplaceMassRollbackCommand(payload = {}) {
+async function handleReplaceMassRollbackCommand(payload = {}, options = {}) {
   const receiptId = isPlainObjectValue(payload) && typeof payload.receiptId === 'string' ? payload.receiptId.trim() : '';
-  if (!receiptId || !lastReplaceMassReceipt || lastReplaceMassReceipt.receipt.receiptId !== receiptId) {
+  const receiptRecord = lastReplaceMassReceipt;
+  if (!receiptId || !receiptRecord || receiptRecord.receipt.receiptId !== receiptId) {
     return makeReplaceMassError('E_REPLACE_MASS_ROLLBACK_RECEIPT_NOT_FOUND', 'REPLACE_MASS_ROLLBACK_RECEIPT_NOT_FOUND');
   }
-  const appliedWrites = [];
-  for (const record of lastReplaceMassReceipt.sceneRecords) {
-    let resolvedNode;
-    try {
-      resolvedNode = await resolveProjectTreeNodeIdentity(record.nodeId, lastReplaceMassReceipt.receipt.projectId);
-    } catch {
-      return makeReplaceMassError(
-        'E_REPLACE_MASS_ROLLBACK_SOURCE_UNRESOLVED',
-        'REPLACE_MASS_ROLLBACK_SOURCE_UNRESOLVED',
-        { nodeId: record.nodeId },
-      );
-    }
-    if (resolvedNode.nodePath !== record.nodePath || resolvedNode.kind !== 'scene') {
-      return makeReplaceMassError(
-        'E_REPLACE_MASS_ROLLBACK_SOURCE_MISMATCH',
-        'REPLACE_MASS_ROLLBACK_SOURCE_MISMATCH',
-        { nodeId: record.nodeId },
-      );
-    }
-    appliedWrites.push({
-      sceneRecord: {
-        nodeId: record.nodeId,
-        nodePath: record.nodePath,
-        kind: record.kind,
-        sourceText: '',
-      },
-      writeResult: { snapshotPath: record.snapshotPath },
-    });
+
+  const ownerWindow = mainWindow;
+  const projectContext = captureDocxImportPreviewContext();
+  const subjectId = currentLifecycleSubjectId();
+  const sessionId = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration;
+  const ownerIsCurrent = () => mainWindow === ownerWindow
+    && captureDocxImportPreviewContext() === projectContext && currentLifecycleSubjectId() === subjectId
+    && commentAuthoringSessionId === sessionId && lastSignaledEditGeneration === generation
+    && !isDirty && !autoSaveInProgress;
+
+  function rollbackError(reason, nodeId) {
+    return Object.assign(new Error(reason), { code: `E_${reason}`, reason, ...(nodeId ? { details: { nodeId } } : {}) });
   }
-  const rollback = await queueDiskOperation(
-    () => rollbackReplaceMassWrites(appliedWrites),
-    'replace mass rollback receipt',
-  );
-  const ok = rollback.every((entry) => entry.ok === true);
-  if (ok) lastReplaceMassReceipt = null;
-  return {
-    ok,
-    rolledBack: ok,
-    receiptId,
-    rollback,
-  };
+
+  function requireRollbackOwner() {
+    if (isDirty || autoSaveInProgress) throw rollbackError('REPLACE_MASS_ROLLBACK_DIRTY_EDITOR_BLOCKED');
+    if (!ownerIsCurrent() || lastReplaceMassReceipt !== receiptRecord) {
+      throw rollbackError('REPLACE_MASS_ROLLBACK_STALE_CONTEXT');
+    }
+  }
+
+  async function requireRollbackTarget(record) {
+    let target;
+    try {
+      target = await resolveProjectTreeNodeIdentity(record.nodeId, receiptRecord.receipt.projectId);
+    } catch {
+      throw rollbackError('REPLACE_MASS_ROLLBACK_SOURCE_UNRESOLVED', record.nodeId);
+    }
+    requireRollbackOwner();
+    if (target.nodePath !== record.nodePath || target.kind !== 'scene') {
+      throw rollbackError('REPLACE_MASS_ROLLBACK_SOURCE_MISMATCH', record.nodeId);
+    }
+    return target;
+  }
+
+  try {
+    requireRollbackOwner();
+    const markdownIo = typeof options.loadMarkdownIoModule === 'function'
+      ? await options.loadMarkdownIoModule() : await loadMarkdownIoModule();
+    return await queueDiskOperation(async () => {
+      requireRollbackOwner();
+      const hashesByNode = new Map(receiptRecord.receipt.scenes.map(scene => [scene.nodeId, scene]));
+      const candidates = [];
+      for (const record of receiptRecord.sceneRecords) {
+        const target = await requireRollbackTarget(record);
+        const hashes = hashesByNode.get(record.nodeId);
+        if (!hashes || !record.snapshotPath) throw rollbackError('REPLACE_MASS_ROLLBACK_STALE_SNAPSHOT', record.nodeId);
+        if (await markdownIo.readTransactionIntent(record.nodePath)) {
+          throw rollbackError('REPLACE_MASS_ROLLBACK_RECOVERY_PENDING', record.nodeId);
+        }
+        const [current, snapshot] = await Promise.all([
+          fs.readFile(record.nodePath, 'utf8'), fs.readFile(record.snapshotPath, 'utf8'),
+        ]);
+        requireRollbackOwner();
+        if (computeHash(snapshot) !== hashes.contentHashBefore) {
+          throw rollbackError('REPLACE_MASS_ROLLBACK_STALE_SNAPSHOT', record.nodeId);
+        }
+        const alreadyRestored = current === snapshot;
+        if (!alreadyRestored && computeHash(current) !== hashes.contentHashAfter) {
+          throw rollbackError('REPLACE_MASS_ROLLBACK_STALE_SOURCE_HASH', record.nodeId);
+        }
+        candidates.push({ record, target, current, snapshot, alreadyRestored, hashBefore: hashes.contentHashBefore });
+      }
+
+      const rollback = [];
+      let activeRestore = null;
+      let failure;
+      for (const candidate of candidates.reverse()) {
+        const { record, current, snapshot, alreadyRestored, hashBefore } = candidate;
+        const entry = { nodeId: record.nodeId, snapshotPath: record.snapshotPath };
+        let renameAdmitted = false;
+        let durablyRestored = false;
+        try {
+          requireRollbackOwner();
+          const requireScenePreimage = async (forRename = false) => {
+            await requireRollbackTarget(record);
+            if (await markdownIo.readTransactionIntent(record.nodePath)) {
+              throw rollbackError('REPLACE_MASS_ROLLBACK_RECOVERY_PENDING', record.nodeId);
+            }
+            requireRollbackOwner();
+            const stat = fsSync.statSync(record.nodePath);
+            if (!stat.isFile() || stat.size !== Buffer.byteLength(current, 'utf8')
+              || fsSync.readFileSync(record.nodePath, 'utf8') !== current) {
+              throw rollbackError('REPLACE_MASS_ROLLBACK_STALE_SOURCE_HASH', record.nodeId);
+            }
+            renameAdmitted = forRename;
+          };
+          if (alreadyRestored) {
+            await requireScenePreimage();
+          } else {
+            const write = await markdownIo.atomicWriteFile(record.nodePath, snapshot, {
+              beforeRename: () => requireScenePreimage(true),
+              afterRename: () => { durablyRestored = true; },
+            });
+            if (write?.ok !== 1 && write?.ok !== true) {
+              throw rollbackError('REPLACE_MASS_ROLLBACK_WRITE_FAILED', record.nodeId);
+            }
+          }
+          if (record.nodePath === currentFilePath) activeRestore = candidate;
+          rollback.push({ ...entry, ok: true, alreadyRestored, contentHashAfterRollback: hashBefore });
+        } catch (error) {
+          failure = error;
+          const matchesSnapshotOnDisk = renameAdmitted
+            && await fs.readFile(record.nodePath, 'utf8').catch(() => null) === snapshot;
+          rollback.push({
+            ...entry, ok: false, reason: error?.code || 'ROLLBACK_WRITE_FAILED', durablyRestored, matchesSnapshotOnDisk,
+          });
+          break;
+        }
+      }
+
+      if (activeRestore && ownerIsCurrent() && lastReplaceMassReceipt === receiptRecord) {
+        const { record, target, snapshot, hashBefore } = activeRestore;
+        try {
+          const editorPayload = await attachProjectIdToEditorPayload({
+            content: snapshot, title: getDocumentContextFromPath(record.nodePath).title,
+            documentId: record.nodeId, kind: target.kind, metaEnabled: false,
+          }, record.nodePath);
+          const bytes = await fs.readFile(record.nodePath, 'utf8');
+          if (ownerIsCurrent() && lastReplaceMassReceipt === receiptRecord && record.nodePath === currentFilePath
+            && editorPayload.projectId === receiptRecord.receipt.projectId && bytes === snapshot) {
+            lastAutosaveHash = hashBefore;
+            backupHashes.set(record.nodePath, hashBefore);
+            sendEditorText(editorPayload);
+            setDirtyState(false);
+          }
+        } catch (error) {
+          logDevError('replace mass rollback: editor publication', error);
+        }
+      }
+
+      if (failure) {
+        const partial = rollback.some(entry => entry.durablyRestored || entry.matchesSnapshotOnDisk
+          || (entry.ok && !entry.alreadyRestored));
+        const reason = partial ? 'REPLACE_MASS_ROLLBACK_PARTIAL'
+          : failure.reason?.startsWith('REPLACE_MASS_ROLLBACK_') ? failure.reason : 'REPLACE_MASS_ROLLBACK_WRITE_FAILED';
+        return { ...makeReplaceMassError(`E_${reason}`, reason), rolledBack: false, receiptId, rollback };
+      }
+      if (lastReplaceMassReceipt === receiptRecord) lastReplaceMassReceipt = null;
+      return { ok: true, rolledBack: true, receiptId, rollback };
+    }, 'replace mass rollback receipt');
+  } catch (error) {
+    const reason = error?.reason || 'REPLACE_MASS_ROLLBACK_WRITE_FAILED';
+    return makeReplaceMassError(error?.code || `E_${reason}`, reason, error?.details);
+  }
 }
 
 async function handleNotesCreateCommand(payload = {}, options = {}) {
