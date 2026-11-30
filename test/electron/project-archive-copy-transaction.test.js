@@ -9,6 +9,10 @@ const path = require('node:path');
 const Module = require('node:module');
 const test = require('node:test');
 const openMain = require('../support/atlas-reader-main.cjs');
+const {
+  readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, recoveryPacketPathFor, treeCommitPathFor,
+} = require('../../src/core/project-transaction-v1.cjs');
+const { buildProjectArchiveBuffer } = require('../../src/export/archive/projectArchiveExportHandler.js');
 
 const donorName = 'Synthetic Archive Donor';
 const copyName = 'Synthetic Archive Copy';
@@ -25,7 +29,21 @@ const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const manifestAt = book => path.join(book, manifestName);
 const archiveAt = (root, name) => path.join(root, name + '.zip');
 
-async function openHost(coldRoot = '') {
+function loadSettledEditorShim() {
+  const filename = require.resolve('../support/atlas-reader-main.cjs');
+  const shim = new Module(filename, module);
+  shim.filename = filename;
+  shim.paths = Module._nodeModulePaths(path.dirname(filename));
+  const pending = 'h.url = url.href; return new Promise(() => {});';
+  const ready = "if (channel === 'editor:snapshot-request')";
+  const source = fs.readFileSync(filename, 'utf8');
+  for (const literal of [pending, ready]) assert.equal(source.split(literal).length, 2, literal);
+  shim._compile(source.replace(pending, 'h.url = url.href; return Promise.resolve();').replace(ready,
+    "if (channel === 'set-dirty') { h.startupNotice = true; h.notifyStartup?.(); }\n        " + ready), filename);
+  return shim.exports;
+}
+
+async function openHost(coldRoot = '', settleEditor = false) {
   const originalRequire = Module.prototype.require;
   let host, dialog;
   try {
@@ -40,13 +58,20 @@ async function openHost(coldRoot = '') {
       }
       return value;
     };
-    host = await openMain({ after() {}, diagnostic() {} });
+    const open = settleEditor ? loadSettledEditorShim() : openMain;
+    host = await open({ after() {}, diagnostic() {} });
   } finally {
     Module.prototype.require = originalRequire;
   }
   const root = coldRoot || host.root;
   const library = path.join(root, 'Documents', 'craftsman');
   if (coldRoot) require('../../src/utils/fileManager.js').getDocumentsPath = () => library;
+  if (settleEditor && !host.startupNotice) {
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Synthetic editor startup did not finish')), 5000);
+      host.notifyStartup = () => { clearTimeout(timeout); resolve(); };
+    });
+  }
   const call = (id, payload) => host.invoke('ui:command-bridge', id, payload);
   async function command(id, payload) {
     const result = await call(id, payload);
@@ -228,19 +253,198 @@ async function coldSave(root, h, donor, copy) {
     provenanceSha256: copy.provenance, anchorSha256: copy.anchor }));
 }
 
+function sceneById(node, id) {
+  if (!node) return null;
+  if (node.nodeId === id) return node;
+  for (const child of node.children || []) {
+    const match = sceneById(child, id);
+    if (match) return match;
+  }
+  return null;
+}
+
+const archiveHistoryName = hash => '.yalken-wp201.inherited-' + hash + '.json';
+const mixedAliasDocument = 'materials/Other.txt';
+const mixedAliasReceipt = 'materials/Other.txt.WP201-COMMIT.JSON';
+const pendingAlias = pendingName.toUpperCase();
+
+async function createRenameArchives(root, h) {
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
+  await h.save(beforeText);
+  const book = path.join(h.library, donorName), manifest = manifestAt(book);
+  const readTree = () => h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const before = await readTree();
+  assert.equal(before.ok, true);
+  assert.equal(before.treeRevision, 0);
+  const original = json(manifest).treeIdentity.nodes[documentId].bindingKey.slice('file:'.length);
+  const rename = await h.command('cmd.project.tree.renameNode', {
+    projectId, nodeId: documentId, name: 'Северный переход', expectedTreeRevision: before.treeRevision,
+  });
+  assert.equal(rename.treeRevision, 1);
+  assert.equal(rename.nodeId, documentId);
+  const scene = json(manifest).treeIdentity.nodes[documentId].bindingKey.slice('file:'.length);
+  assert.notEqual(scene, original);
+  assert.equal(fs.existsSync(path.join(book, original)), false);
+  assert.equal(fs.readFileSync(path.join(book, scene), 'utf8'), beforeText);
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
+  assert.equal(tree.receipt.kind, 'rename');
+  assert.equal(tree.lastMutation.canUndo, true);
+  const packet = path.relative(book, recoveryPacketPathFor(manifest, tree.receipt.transactionId));
+  const files = [path.basename(treeCommitPathFor(manifest)), packet, scene + suffix];
+  const records = Object.fromEntries(files.map(file => [file, sha(fs.readFileSync(path.join(book, file)))]));
+  const filePath = archiveAt(root, 'rename');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+  const exported = await h.command('cmd.project.exportFullArchiveV1', { requestId: 'rename', confirmed: true });
+  assert.equal(exported.publication.writeHandleClosed, true);
+  assert.equal(exported.archiveSha256, sha(fs.readFileSync(filePath)));
+
+  // Negative fixtures have valid archive CRC and manifest digests. Only the
+  // enclosed tree/scene proof changes, and never in the registered donor.
+  const clone = path.join(root, 'altered-synthetic-input');
+  for (const [variant, member, mutate] of [
+    ['rename-corrupt', packet, raw => JSON.stringify({ ...JSON.parse(raw), revision: 99 })],
+    ['rename-digest', scene, () => 'Different archived scene bytes'],
+    ['rename-foreign', files[0], raw => JSON.stringify({ ...JSON.parse(raw), projectId: 'foreign-project' })],
+    ['rename-unknown', files[0], raw => JSON.stringify({ ...JSON.parse(raw), futureField: true })],
+    ['rename-pending', pendingName, () => JSON.stringify({ schemaVersion: 'yalken.project-transaction.journal.v1' })],
+    ['rename-pending-alias', pendingAlias, () => '{"pending":true}'],
+    ['rename-mixed-alias', mixedAliasReceipt, () => '{"historical":true}'],
+    ['rename-mixed', path.join(path.dirname(packet), 'wp201-' + 'a'.repeat(64) + '.json'), () => '{}'],
+    ['rename-collision', archiveHistoryName(records[packet]).toUpperCase(), () => 'Existing attachment'],
+  ]) {
+    fs.cpSync(book, clone, { recursive: true });
+    const target = path.join(clone, member);
+    if (variant === 'rename-mixed-alias') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(path.join(clone, mixedAliasDocument), 'Separate document');
+    }
+    const raw = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+    fs.writeFileSync(target, mutate(raw));
+    const built = await buildProjectArchiveBuffer(clone);
+    fs.writeFileSync(archiveAt(root, variant), built.buffer);
+    fs.rmSync(clone, { recursive: true, force: true });
+  }
+  fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
+    projectId, documentId, book, scene, records,
+  }));
+}
+
+async function copyRenameArchive(root, phase, h, donor) {
+  const restore = phase === 'rename-restore';
+  const sameArchive = phase === 'rename' || restore;
+  const filePath = archiveAt(root, sameArchive ? 'rename' : phase), unchanged = inputGuard(donor, filePath);
+  assert.deepEqual(fs.readdirSync(h.library), []);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
+  const request = { requestId: phase, mode: restore ? 'restore' : 'copy' };
+  await h.command('cmd.project.importFullArchiveV1', request);
+  const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false, projectName: copyName });
+  if (phase === 'rename-collision') {
+    assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION', JSON.stringify(wire));
+    assert.deepEqual(fs.readdirSync(h.library), []);
+    unchanged();
+    return;
+  }
+
+  assert.equal(wire.ok, true, JSON.stringify(wire));
+  assert.equal(wire.value.publication.readbackVerified, true);
+  const { projectId } = wire.value;
+  const book = path.join(h.library, fs.readdirSync(h.library).find(name => fs.existsSync(manifestAt(path.join(h.library, name)))));
+  const manifest = manifestAt(book);
+  assert.equal(json(manifest).treeIdentity.nodes[donor.documentId].bindingKey, 'file:' + donor.scene);
+  if (restore) {
+    assert.equal(projectId, donor.projectId);
+    assert.deepEqual(fs.readFileSync(manifest), fs.readFileSync(manifestAt(donor.book)));
+    for (const [file, hash] of Object.entries(donor.records)) {
+      assert.equal(sha(fs.readFileSync(path.join(book, file))), hash);
+      assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
+    }
+    assert.equal((await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId })).treeRevision, 1);
+  } else if (phase !== 'rename') {
+    for (const [file, hash] of Object.entries(donor.records)) {
+      const bytes = fs.readFileSync(path.join(book, file));
+      assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
+      assert.equal(fs.existsSync(path.join(book, archiveHistoryName(sha(bytes)))), false);
+    }
+    if (phase === 'rename-pending-alias') {
+      assert.equal(fs.readFileSync(path.join(book, pendingAlias), 'utf8'), '{"pending":true}');
+    }
+    if (phase === 'rename-mixed-alias') {
+      assert.equal(fs.readFileSync(path.join(book, mixedAliasDocument), 'utf8'), 'Separate document');
+      assert.equal(fs.readFileSync(path.join(book, mixedAliasReceipt), 'utf8'), '{"historical":true}');
+    }
+  } else {
+    assert.notEqual(projectId, donor.projectId);
+    assert.equal(json(manifest).copiedFromProjectId, donor.projectId);
+    assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), beforeText);
+    fs.writeFileSync(path.join(root, 'copy.json'), JSON.stringify({
+      pid: process.pid, root: h.root, projectId, book, provenance: readProvenance(book, donor, projectId),
+    }));
+  }
+  unchanged();
+}
+
+async function coldRenameSave(root, h, donor, copy) {
+  const unchanged = inputGuard(donor, archiveAt(root, 'rename'));
+  assert.notEqual(process.pid, copy.pid);
+  const { projectId } = copy, nodeId = donor.documentId, manifestPath = manifestAt(copy.book);
+  const scenePath = path.join(copy.book, donor.scene);
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(opened.stage10Bootstrap?.ok, true);
+  const navigator = await h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const document = await h.command('cmd.project.document.open', { projectId, nodeId });
+  assert.equal(document.documentId, nodeId);
+  assert.equal(h.host.editor.content, beforeText);
+  // Record both failure surfaces on the baseline. An ordinary direct command
+  // only follows the stable ID already opened by the recipient lifecycle.
+  const save = await h.save(afterText).catch(error => ({ error: error.message }));
+  assert.equal(navigator.ok, true, JSON.stringify({ navigator, save }));
+  assert.equal(save.ok, true, JSON.stringify(save));
+  assert.equal(navigator.projectId, projectId);
+  assert.equal(navigator.treeRevision, 0);
+  assert.equal(navigator.lastMutation, null);
+  assert.ok(sceneById(navigator.root, nodeId));
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), afterText);
+  const firstSave = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.equal(firstSave.schemaVersion, 'yalken.project-transaction.commit.v1');
+  assert.equal(firstSave.scenePath, scenePath);
+  assert.equal(firstSave.manifestPath, manifestPath);
+  assert.equal(firstSave.manifestDigest, sha(fs.readFileSync(manifestPath)));
+  assert.equal(firstSave.sceneDigest, sha(fs.readFileSync(scenePath)));
+  for (const [file, hash] of Object.entries(donor.records)) {
+    if (file !== donor.scene + suffix) assert.equal(fs.existsSync(path.join(copy.book, file)), false);
+    assert.equal(sha(fs.readFileSync(path.join(copy.book, archiveHistoryName(hash)))), hash);
+  }
+  const own = await h.command('cmd.project.tree.renameNode', {
+    projectId, nodeId, name: 'Маршрут копии', expectedTreeRevision: 0,
+  });
+  assert.equal(own.treeRevision, 1);
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.equal(tree.receipt.projectId, projectId);
+  assert.equal(tree.receipt.kind, 'rename');
+  assert.equal(tree.lastMutation.canUndo, true);
+  for (const hash of Object.values(donor.records)) assert.equal(sha(fs.readFileSync(path.join(copy.book, archiveHistoryName(hash)))), hash);
+  assert.equal(readProvenance(copy.book, donor, projectId), copy.provenance);
+  unchanged();
+  console.log(JSON.stringify({ sourceProjectId: donor.projectId, projectId, nodeId, copyPid: copy.pid, coldPid: process.pid,
+    firstSave: firstSave.sceneDigest, recipientTreeRevision: tree.treeRevision, inheritedHashes: Object.values(donor.records) }));
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
-    const copy = phase === 'cold-save' ? json(path.join(root, 'copy.json')) : null;
-    const h = await openHost(copy?.root);
+    const copy = ['cold-save', 'rename-cold'].includes(phase) ? json(path.join(root, 'copy.json')) : null;
+    const h = await openHost(copy?.root, phase === 'rename-cold');
     if (phase === 'donor') return createArchives(root, h);
+    if (phase === 'rename-donor') return createRenameArchives(root, h);
     const donor = json(path.join(root, 'donor.json'));
+    if (phase === 'rename-cold') return coldRenameSave(root, h, donor, copy);
+    if (phase.startsWith('rename')) return copyRenameArchive(root, phase, h, donor);
     if (copy) return coldSave(root, h, donor, copy);
     return copyArchive(root, phase, h, donor);
   }
   run().catch(error => { console.error(error); process.exitCode = 1; });
 } else {
-  test('Full Archive Copy keeps donor history and saves the copied scene after cold Open', {
+  const archiveTest = (title, phases) => test(title, {
     skip: process.platform !== 'darwin' && 'Archive Copy uses the macOS directory publisher',
   }, t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-copy-'));
@@ -250,7 +454,7 @@ if (process.argv[2] === '--archive-copy-phase') {
       }
       fs.rmSync(root, { recursive: true, force: true });
     });
-    for (const phase of ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']) {
+    for (const phase of phases) {
       const child = spawnSync(process.execPath, [__filename, '--archive-copy-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });
@@ -259,4 +463,9 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('Full Archive Copy keeps donor history and saves the copied scene after cold Open',
+    ['donor', 'ordinary', 'cold-save', 'unsupported', 'pending', 'manuscript-intent', 'collision']);
+  archiveTest('Full Archive Copy retires only verified ordinary Rename history before cold Navigator and Save',
+    ['rename-donor', 'rename', 'rename-cold', 'rename-restore', 'rename-corrupt', 'rename-digest', 'rename-foreign',
+      'rename-unknown', 'rename-pending', 'rename-mixed-alias', 'rename-pending-alias', 'rename-mixed', 'rename-collision']);
 }
