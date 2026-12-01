@@ -197,6 +197,8 @@ async function createHarness({ host, projectId = 'fixture-book', documentId = 'f
     PROJECT_SEARCH_QUERY_ID: 'query.projectSearch', WORKSPACE_QUERY_ID_SET: new Set(['query.projectSearch']),
     localEditGeneration: 1, lastAckedGeneration: 1, localDirty: false, autoSaveTimerId: null, plainTextBuffer: baseline,
     centralSheetStripPendingStructuralInput: false, nowMs: () => now, getPlainText: draftText,
+    statusElement: { textContent: 'Готово', style: { visibility: '' } },
+    initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
     syncPlainTextBufferFromEditorDom() {
       ctx.plainTextBuffer = draftText();
       host.editor = { ...host.editor, content: draftText(), plainText: draftText(), generation: ctx.localEditGeneration + 1 };
@@ -206,7 +208,7 @@ async function createHarness({ host, projectId = 'fixture-book', documentId = 'f
     hideManualMapPlanWorkspace: pass, hideWriterHomeSurface: pass, hideAuthoringSurfacesSurface: pass, hideNotesWorkspace: pass,
     showAuthoringSurfacesSurface: pass, updateMetaVisibility: pass, noteFullEnvironmentFormChanged: pass,
     syncVisibleAuthoringSurfacesSurface: pass, updateSaveStateText: pass, updatePerfHintText: pass,
-    updateInspectorSnapshot: pass, scheduleWordCountRefresh: pass, updateStatusText: pass,
+    updateInspectorSnapshot: pass, scheduleWordCountRefresh: pass,
     setConfiguratorOpen(open) { priorityCalls.push(['configurator', open]); ctx.configuratorPanel.hidden = !open; },
     setLeftRailOverlayOpen(open) { priorityCalls.push(['left-overlay', open]); ctx.leftRailOverlayOpen = open; },
     setRightRailOverlayOpen(open) { priorityCalls.push(['right-overlay', open]); ctx.rightRailOverlayOpen = open; },
@@ -230,6 +232,7 @@ async function createHarness({ host, projectId = 'fixture-book', documentId = 'f
     between('function showEditorPanelFor(', 'function collapseSelection('),
     between('function focusEditorSurface(', 'function normalizeProjectId('),
     between('async function invokeWorkspaceQueryBridge(', 'function resolveSceneFromImportResult('),
+    between('function updateStatusText(', 'function presentPeriodicBackupStatus('),
     between('function scheduleAutoSave(', 'function normalizeFontWeightPreset('),
     between('function handleTiptapDocumentUpdate(', 'if (isTiptapMode) {\n  editor.addEventListener('),
     between("if (leftRailHeader) {\n  leftRailHeader.addEventListener('click'", 'if (notesCaptureForm) {'),

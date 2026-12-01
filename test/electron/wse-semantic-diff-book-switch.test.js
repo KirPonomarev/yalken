@@ -56,6 +56,8 @@ function ledgerRenderer(initial, source, model) {
     atlasContinuityRevisionView: 'semanticDiff',
     atlasContinuityLedgerExplicitOpen: true,
     atlasContinuityAuthorDraft: { entityId: 'anna' },
+    statusElement: { textContent: 'Готово', style: { visibility: '' } },
+    initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
     currentProjectId: source.projectId,
     currentDocumentId: source.sceneId,
     currentDocumentKind: 'scene',
@@ -86,6 +88,7 @@ function ledgerRenderer(initial, source, model) {
   ]) env[name] = () => {};
 
   const functions = [
+    'updateStatusText', 'clearPeriodicBackupStatus',
     'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication',
     'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
