@@ -43,6 +43,11 @@
       "severity": "WARN"
     },
     {
+      "code": "E_TXT_IMPORT_SAFE_CREATE_PROJECT_BINDING_FAILED",
+      "userMessage": "Не удалось подтвердить книгу для импорта TXT. Откройте нужную книгу и повторите импорт.",
+      "severity": "WARN"
+    },
+    {
       "code": "E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE",
       "userMessage": "Файл DOCX превышает 16 МиБ. Выберите файл меньшего размера.",
       "severity": "WARN"

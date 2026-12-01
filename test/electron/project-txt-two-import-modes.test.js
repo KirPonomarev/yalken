@@ -18,6 +18,7 @@ const currentName = 'Synthetic TXT Current Book';
 const neighbourName = 'Synthetic TXT Neighbour';
 const manifestName = 'project.craftsman.json';
 const previewId = 'cmd.project.txt.previewLocalFile';
+const confirmId = 'cmd.project.txt.importSafeCreate';
 const createId = 'cmd.project.lifecycle.create';
 const openId = 'cmd.project.lifecycle.open';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -89,7 +90,7 @@ function sourceBetween(source, start, end) {
   return source.slice(a, b);
 }
 
-async function fixture(t, inputName = sourceName, interceptPreview = null) {
+async function fixture(t, inputName = sourceName, interceptPreview = null, interceptConfirm = null) {
   let electron;
   const originalRequire = Module.prototype.require;
   let host;
@@ -112,7 +113,9 @@ async function fixture(t, inputName = sourceName, interceptPreview = null) {
   const trace = [];
   const call = async (id, payload) => {
     const packet = plain(payload ?? {});
-    const intercepted = id === previewId ? await interceptPreview?.(packet) : undefined;
+    let intercepted;
+    if (id === previewId) intercepted = await interceptPreview?.(packet);
+    if (id === confirmId) intercepted = await interceptConfirm?.(packet);
     const wire = intercepted ?? await host.invoke('ui:command-bridge', id, packet);
     trace.push({ id, payload: packet, wire });
     return wire;
@@ -366,6 +369,120 @@ test('both TXT previews explain unsupported encoding and keep a newer status on 
     details: { encoding: 'utf16le' },
     notice: 'Сохраните файл в UTF‑8 и выберите его снова.',
   }));
+
+test('TXT Confirm explains a book binding refusal only while it owns the status', async t => {
+  const reason = 'TXT_IMPORT_SAFE_CREATE_PROJECT_BINDING_FAILED';
+  const notice = 'Не удалось подтвердить книгу для импорта TXT. Откройте нужную книгу и повторите импорт.';
+  // Case 238 verifies the real Main refusal. This response models the direct bridge envelope.
+  const wire = { ok: false, reason, value: { ok: false, error: {
+    code: 'E_' + reason, op: confirmId, reason,
+  } } };
+  let reply = () => structuredClone(wire);
+  const h = await fixture(t, sourceName, null, () => reply());
+  const { context: ui, host } = h;
+  const draft = 'Несохранённая сцена о маяке 🪶';
+  host.editor = { ...host.editor, content: draft, plainText: draft, generation: host.editor.generation + 1,
+    selectionRange: { start: 4, end: 9 } };
+  const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', {
+    state: true, generation: host.editor.generation,
+  });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  ui.localDirty = true;
+  ui.localEditGeneration = host.editor.generation;
+
+  const events = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function (channel, payload) {
+    if (channel === 'editor:set-text' || payload?.ack) events.push(plain({ channel, payload }));
+    return send.call(this, channel, payload);
+  };
+  const status = () => [ui.statusElement.textContent, ui.statusElement.style.visibility, ui.heldCommandStatusMessage];
+  const editorState = () => plain({ editor: host.editor, dirty: ui.localDirty, generation: ui.localEditGeneration,
+    projectId: ui.currentProjectId, documentId: ui.currentDocumentId, epoch: ui.atlasPublicationEpoch });
+  const dialogs = [];
+  ui.window.confirm = () => { dialogs.push(status()); return true; };
+  const run = () => ui.runImportSurfaceFormat('txt');
+  async function deferConfirm() {
+    const entered = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    reply = () => { entered.resolve(); return pending.promise; };
+    const running = run();
+    await Promise.race([entered.promise, running.then(() => assert.fail('Confirm did not reach the deferred reply'))]);
+    return async () => {
+      pending.resolve(structuredClone(wire));
+      await running;
+      reply = () => structuredClone(wire);
+    };
+  }
+
+  const before = { editor: editorState(), disk: h.state(), source: sha(fs.readFileSync(h.sourceFile)) };
+  const traceStart = h.trace.length;
+  await run();
+  const refused = { status: status(), editor: editorState() };
+
+  const releaseRetry = await deferConfirm();
+  const retryProgress = status();
+  ui.updateStatusText('');
+  await releaseRetry();
+  const retry = { status: status(), editor: editorState() };
+
+  const genericReason = 'TXT_IMPORT_SAFE_CREATE_FAILED';
+  const genericWire = { ok: false, reason: genericReason, value: { ok: false, error: {
+    code: 'E_' + genericReason, op: confirmId, reason: genericReason,
+  } } };
+  reply = () => structuredClone(genericWire);
+  await run();
+  const generic = { status: status(), editor: editorState() };
+
+  const releaseCleared = await deferConfirm();
+  const beforeClear = { status: status(), editor: editorState() };
+  ui.updateStatusText('', { clear: true });
+  const afterClear = { status: status(), editor: editorState() };
+  const clearedMessageCount = h.messages.length;
+  await releaseCleared();
+  const afterClearedResult = { status: status(), editor: editorState(),
+    lateStatusWrites: h.messages.length - clearedMessageCount };
+
+  const releasePriorScene = await deferConfirm();
+  // Change the renderer owner without dispatching a product Open in this presentation check.
+  const neighbour = readJson(path.join(h.neighbour, manifestName));
+  const [nextDocumentId] = Object.entries(neighbour.treeIdentity.nodes).find(([, node]) => node.kind === 'scene' && node.present);
+  const nextDraft = 'Несохранённый текст соседней сцены 🌱';
+  ui.currentProjectId = neighbour.projectId;
+  ui.currentDocumentId = nextDocumentId;
+  ui.atlasPublicationEpoch++;
+  ui.localEditGeneration++;
+  host.editor = { ...host.editor, projectId: neighbour.projectId, documentId: nextDocumentId,
+    content: nextDraft, plainText: nextDraft, generation: ui.localEditGeneration, selectionRange: { start: 6, end: 11 } };
+  ui.updateStatusText('Статус новой сцены', { visible: true });
+  const newer = { status: status(), editor: editorState() };
+  const newerMessageCount = h.messages.length;
+  await releasePriorScene();
+  const afterPriorSceneResult = { status: status(), editor: editorState(),
+    lateStatusWrites: h.messages.length - newerMessageCount };
+  const after = { disk: h.state(), source: sha(fs.readFileSync(h.sourceFile)) };
+  const trace = h.trace.slice(traceStart);
+  const sides = { before, refused, retryProgress, retry, generic, beforeClear, afterClear, afterClearedResult,
+    newer, afterPriorSceneResult, after, dialogs, commands: trace.map(row => row.id),
+    refusedReplies: trace.filter(row => row.id === confirmId).map(row => row.wire), events, picks: h.pickerCount() };
+  t.diagnostic('TXT_CONFIRM_PRESENTATION ' + JSON.stringify(sides));
+
+  assert.deepEqual(refused, { status: [notice, 'visible', true], editor: before.editor });
+  assert.deepEqual(dialogs[1], refused.status);
+  assert.deepEqual(retryProgress, ['Importing TXT', '', false]);
+  assert.deepEqual(retry, refused);
+  assert.deepEqual(generic, { status: ['Операция не выполнена', 'visible', true], editor: before.editor });
+  assert.deepEqual(beforeClear.status, ['Importing TXT', '', false]);
+  assert.deepEqual(afterClear, beforeClear);
+  assert.deepEqual(afterClearedResult, { ...afterClear, lateStatusWrites: 0 });
+  assert.deepEqual(afterPriorSceneResult, { ...newer, lateStatusWrites: 0 });
+  assert.deepEqual(after, { disk: before.disk, source: before.source });
+  assert.deepEqual(sides.commands, Array.from({ length: 5 }, () => [previewId, confirmId]).flat());
+  assert.deepEqual(sides.refusedReplies, [wire, wire, genericWire, wire, wire]);
+  assert.equal(dialogs.length, 5);
+  assert.deepEqual(events, []);
+  assert.equal(sides.picks, 5);
+});
 
 test('TXT into an open named book adds one scene and auto-opens it without a default book', async t => {
   const h = await fixture(t);
