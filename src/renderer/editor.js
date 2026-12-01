@@ -26763,13 +26763,25 @@ function isCurrentDocxImportAttempt(attempt) {
   return true;
 }
 
-function openDocxImportPreviewModal(value) {
+function isMalformedDocxPackagePreview(value) {
+  const localPreview = value?.localFilePreview;
+  const report = localPreview?.docxContentPreviewReport;
+  return value?.target === 'new-project'
+    && value.newProjectPreview?.ok === false
+    && localPreview?.status === 'blocked'
+    && localPreview.code === 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_CONTENT_BLOCKED'
+    && report?.ok === false
+    && report.code === 'DOCX_CONTENT_PREVIEW_PREFLIGHT_BLOCKED'
+    && report.reason === 'STAGE02_PACKAGE_MALFORMED';
+}
+
+function openDocxImportPreviewModal(value, message) {
   if (docxImportPreviewModal) docxImportPreviewModal.ariaBusy = 'false';
   const plan = getDocxImportPreviewPlanFromValue(value);
   pendingDocxImportPreviewValue = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   pendingDocxImportPreviewPlan = plan;
   if (docxImportPreviewMessage) {
-    docxImportPreviewMessage.textContent = summarizeDocxImportPreview(value);
+    docxImportPreviewMessage.textContent = message ?? summarizeDocxImportPreview(value);
   }
   if (docxImportPreviewLoss) {
     docxImportPreviewLoss.value = summarizeDocxImportLoss(value);
@@ -26815,10 +26827,19 @@ async function openDocxImportPreviewFlow() {
       updateStatusText('DOCX import preview unavailable');
       return;
     }
+    const malformedPackage = isMalformedDocxPackagePreview(result.value);
+    if (malformedPackage && !isCurrentPresentation()) {
+      invalidateDocxImportAttempt();
+      return;
+    }
     attempt.requestId = effectiveRequestId;
     attempt.phase = 'ready';
-    openDocxImportPreviewModal(result.value);
-    updateStatusText('DOCX import preview ready');
+    const message = malformedPackage
+      ? 'The selected file could not be read as a DOCX. Close this preview and choose a valid DOCX file. No project was created. The original file is unchanged.'
+      : undefined;
+    openDocxImportPreviewModal(result.value, message);
+    updateStatusText(malformedPackage ? 'Could not read the selected DOCX.' : 'DOCX import preview ready',
+      { visible: malformedPackage });
   } catch {
     if (!isCurrentDocxImportAttempt(attempt)) return;
     invalidateDocxImportAttempt();

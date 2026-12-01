@@ -141,6 +141,182 @@ async function setup(t, mockCreateFailures = [], invokeLocalPreview = null) {
   };
 }
 
+test('malformed DOCX Preview explains the blocked file without replacing a newer scene status', async t => {
+  // Exact registered Main reply from the harmless 30-byte non-ZIP input on #74.
+  // This case replays the reply and never opens a picker for malformed bytes.
+  const wire = {
+    "ok": true,
+    "value": {
+      "ok": true,
+      "requestId": "docx-import-11f1e974-fd16-411a-9518-632635f4f567",
+      "commandId": "cmd.project.docx.previewLocalFile",
+      "commandOk": true,
+      "schemaVersion": "revision-bridge.docx-import-local-file-preview.v1",
+      "type": "docx.import.localFilePreview",
+      "status": "blocked",
+      "code": "DOCX_IMPORT_LOCAL_FILE_PREVIEW_CONTENT_BLOCKED",
+      "reason": "DOCX_CONTENT_PREVIEW_PREFLIGHT_BLOCKED",
+      "decision": "blocked",
+      "writeEffects": false,
+      "contentPreviewOk": false,
+      "importPreviewOk": false,
+      "docxContentPreviewReport": {
+        "ok": false,
+        "schemaVersion": "revision-bridge.docx-content-preview.v1",
+        "type": "docxContentPreviewReport",
+        "status": "rejected",
+        "code": "DOCX_CONTENT_PREVIEW_PREFLIGHT_BLOCKED",
+        "reason": "STAGE02_PACKAGE_MALFORMED",
+        "decision": "blocked",
+        "diagnostics": [
+          {
+            "code": "DOCX_CONTENT_PREVIEW_PREFLIGHT_BLOCKED",
+            "severity": "error",
+            "message": "content preview blocked before semantic pass by DOCX intake preflight",
+            "sourceCode": "STAGE02_PACKAGE_MALFORMED"
+          }
+        ],
+        "evidence": [
+          {
+            "kind": "preflight",
+            "sourceCode": "STAGE02_PACKAGE_MALFORMED"
+          }
+        ],
+        "budgets": {
+          "maxMainDocumentBytes": 33554432,
+          "maxParagraphs": 64000,
+          "maxTextChars": 5000000,
+          "maxDiagnostics": 200
+        },
+        "preflightSummary": {
+          "status": "rejected",
+          "decision": "quarantined",
+          "code": "STAGE02_PACKAGE_MALFORMED",
+          "reason": "STAGE02_PACKAGE_MALFORMED",
+          "gatePass": false,
+          "packageClassification": "unavailable",
+          "partPolicyDecision": "unavailable",
+          "parserCandidateOnly": false
+        },
+        "contentPreview": null,
+        "sourceArtifactSha256": null,
+        "carrierIgnored": null,
+        "parse": {
+          "attempted": false,
+          "completed": false
+        }
+      },
+      "docxImportPreviewPlan": null
+    }
+  };
+  const previewOp = wire.value.commandId;
+  let respond = () => structuredClone(wire);
+  const fixture = await setup(t, [], () => respond());
+  const { context, host, button, bridgeRequests, createRequests, library } = fixture;
+  const draft = 'Несохранённая глава о береге 🪶';
+  host.editor = { ...host.editor, content: draft, plainText: draft, generation: host.editor.generation + 1,
+    selectionRange: { start: 4, end: 9 } };
+  const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', {
+    state: true, generation: host.editor.generation,
+  });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+
+  const statusElement = { textContent: 'Готово', style: { visibility: '' } };
+  Object.assign(context, {
+    crypto: { randomUUID: () => wire.value.requestId.slice('docx-import-'.length) },
+    statusElement, initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
+    uiErrorMapDoc: require('../../src/runtime-governance/renderer/ui-errors.json'),
+  });
+  vm.runInContext([
+    sourceBetween('const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='),
+    sourceBetween('function sanitizeUiErrorMap(', 'async function invokePreloadUiCommandBridge('),
+    sourceBetween('function updateStatusText(', 'function holdInitialDocumentFailure('),
+    sourceBetween('function openSimpleModal(', 'function filterCommandPaletteEntries('),
+    sourceBetween('function summarizeDocxImportPreview(', 'function closeDocxImportPreviewModal('),
+  ].join('\n'), context);
+  const dispatch = context.dispatchUiCommand;
+  const replies = [];
+  context.dispatchUiCommand = async (id, payload, options) => {
+    const result = await dispatch(id, payload, options);
+    replies.push(structuredClone({ id, payload, result }));
+    return result;
+  };
+
+  const events = [];
+  const originalSend = host.window.webContents.send;
+  host.window.webContents.send = function(channel, payload) {
+    if (channel === 'editor:set-text' || channel === 'editor:selection' || channel === 'set-dirty') {
+      events.push(structuredClone({ channel, payload }));
+    }
+    return originalSend.call(this, channel, payload);
+  };
+  const observe = () => ({
+    message: context.docxImportPreviewMessage.textContent,
+    status: [statusElement.textContent, statusElement.style.visibility],
+    hidden: context.docxImportPreviewModal.hidden,
+    busy: context.docxImportPreviewModal.ariaBusy,
+    createDisabled: button.disabled,
+    hasPlan: context.pendingDocxImportPreviewPlan !== null,
+  });
+  const physical = () => ({ editor: structuredClone(host.editor), library: inventory(library) });
+  const before = physical();
+
+  await context.openDocxImportPreviewFlow();
+  const blocked = observe();
+
+  const quarantined = structuredClone(wire);
+  const contentReport = quarantined.value.docxContentPreviewReport;
+  const unrelatedReason = 'STAGE02_PACKAGE_QUARANTINED';
+  contentReport.reason = unrelatedReason;
+  contentReport.preflightSummary.code = contentReport.preflightSummary.reason = unrelatedReason;
+  contentReport.diagnostics[0].sourceCode = contentReport.evidence[0].sourceCode = unrelatedReason;
+  respond = () => quarantined;
+  await context.openDocxImportPreviewFlow();
+  const otherBlocked = observe();
+
+  const pending = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  respond = () => { entered.resolve(); return pending.promise; };
+  const late = context.openDocxImportPreviewFlow();
+  await Promise.race([entered.promise, late.then(() => assert.fail('Preview did not reach the deferred reply'))]);
+  context.currentDocumentId = 'newer-scene';
+  context.atlasPublicationEpoch++;
+  context.updateStatusText('Любая более свежая строка статуса', { visible: true });
+  const preparingMessage = context.docxImportPreviewMessage.textContent;
+  pending.resolve(structuredClone(wire));
+  await late;
+  const afterLate = observe();
+  const after = physical();
+
+  t.diagnostic(JSON.stringify({ blocked, otherBlocked, afterLate, before, after, events, bridgeRequests,
+    createRequests, picks: fixture.picks, replies }));
+
+  assert.deepEqual(after, before);
+  assert.deepEqual(events, []);
+  assert.deepEqual(createRequests, []);
+  assert.equal(fixture.picks, 0);
+  assert.deepEqual(bridgeRequests, Array.from({ length: 3 }, () => ({ commandId: previewOp, action: undefined })));
+  assert.deepEqual(replies.map(row => row.payload.requestId), Array(3).fill(wire.value.requestId));
+  assert.deepEqual(replies.map(row => row.result.value.localFilePreview), [wire.value, quarantined.value, wire.value]);
+  assert.deepEqual(replies.map(row => row.result.value.newProjectPreview), Array(3).fill({ ok: false }));
+  fixture.assertNoWrites();
+
+  assert.deepEqual(otherBlocked, {
+    message: 'This document cannot be preserved by the supported import profile. No project was created; the original file is unchanged.',
+    status: ['DOCX import preview ready', ''], hidden: false, busy: 'false', createDisabled: true, hasPlan: false,
+  });
+  assert.deepEqual({ blocked, afterLate }, {
+    blocked: {
+      message: 'The selected file could not be read as a DOCX. Close this preview and choose a valid DOCX file. No project was created. The original file is unchanged.',
+      status: ['Could not read the selected DOCX.', 'visible'], hidden: false, busy: 'false', createDisabled: true, hasPlan: false,
+    },
+    afterLate: {
+      message: preparingMessage, status: ['Любая более свежая строка статуса', 'visible'],
+      hidden: true, busy: 'false', createDisabled: true, hasPlan: false,
+    },
+  });
+});
+
 test('oversize DOCX Preview explains the limit without replacing a newer scene status', async t => {
   const previewOp = 'cmd.project.docx.previewLocalFile';
   const sizeReason = 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE';
