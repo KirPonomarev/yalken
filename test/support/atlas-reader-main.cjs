@@ -36,6 +36,7 @@ async function selectedKnowledgeActualMain(t) {
     dialog: { showMessageBox: async () => ({ response: 0 }), showOpenDialog: async () => ({ canceled: true }), showSaveDialog: async () => ({ canceled: true }) },
     ipcMain: { on: (id, fn) => h.listeners.set(id, fn), handle: (id, fn) => h.handlers.set(id, fn) },
     session: { defaultSession: { webRequest: { onHeadersReceived() {} } } } };
+  h.dialog = electron.dialog;
   const mainPath = path.resolve('src/main.js'), managerPath = path.resolve('src/utils/fileManager.js'), load = Module._load;
   delete require.cache[managerPath];
   try {

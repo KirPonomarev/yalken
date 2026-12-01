@@ -45248,7 +45248,17 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
           ? result.nextCoreState.data.lastCommandId
           : Number(binding.manifest?.lastCommandId || 0),
       };
-      const nextText = JSON.stringify(nextManifest, null, 2);
+      const preservesSvgManifest = commandId === 'manualMap.export.imagePdf'
+        && portability?.externalArtifactMutation?.format === 'svg';
+      if (preservesSvgManifest && (
+        !isDeepStrictEqual(nextProject.manualMaps, binding.coreState.data.projects[binding.projectId].manualMaps)
+        || result.nextCoreState.data.lastCommandId !== binding.coreState.data.lastCommandId
+      )) {
+        const error = new Error('MANUAL_MAP_SVG_PROJECT_TRUTH_CHANGED');
+        error.code = 'E_MANUAL_MAP_SVG_PROJECT_TRUTH_CHANGED';
+        throw error;
+      }
+      const nextText = preservesSvgManifest ? rawRecord.raw : JSON.stringify(nextManifest, null, 2);
       return {
         schemaVersion: 'yalken.stage10.projectTruthMutation.v1',
         projectId: binding.projectId,
