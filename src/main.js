@@ -20227,7 +20227,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '') {
   };
 }
 
-async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler) {
+async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphRequest) {
   const languageAnalysisRequested = payload?.analyzeLanguage === true && queryId === ATLAS_CURRENT_SCENE_QUERY_ID;
   const languageContext = languageAnalysisRequested ? [mainWindow, activeStage10ApplicationBootstrap, getProjectRootPath(),
     app.getPath('userData'), currentLifecycleSubjectId(), commentAuthoringSessionId, lastSignaledEditGeneration,
@@ -20263,6 +20263,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler) {
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId);
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
+    graphRequest?.assertCurrent();
   } catch (error) {
     return {
       ok: false,
@@ -20285,6 +20286,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler) {
   const requestKey = computeHash(JSON.stringify(canonicalizeComparableValue({ queryId, payload,
     ...(diagnosticsPolicy ? { diagnosticsPolicyHash } : {}),
     ...(pulseSnapshot ? { pulseHash, historyHeadDigest } : {}),
+    ...(graphRequest ? { graphRequestGeneration: graphRequest.generation } : {}),
     // Explicit analysis must revalidate resources and current ownership; a
     // retained result from another lifecycle cannot satisfy a new request.
     ...(languageAnalysisRequested ? { languageRequestNonce: crypto.randomBytes(16).toString('hex') } : {}),
@@ -20296,6 +20298,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler) {
     requestKey,
     sourceRevision: source.sourceRevision,
     dependencyKeys,
+    ...(graphRequest ? { retain: false } : {}),
     run: async ({ signal, jobId, sourceRevision }) => {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
@@ -20305,9 +20308,11 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler) {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       return result;
     },
-    getCurrentRevision: async () => (
-      await readAtlasAnalyticsSourceRecord(source.projectId)
-    ).sourceRevision,
+    getCurrentRevision: async () => {
+      const latest = await readAtlasAnalyticsSourceRecord(source.projectId);
+      graphRequest?.assertCurrent();
+      return latest.sourceRevision;
+    },
   });
   if (!languageContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' } };
   if (!authoredContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_AUTHORED_ASSOCIATION_CONTEXT_REVOKED' } };
@@ -21144,7 +21149,8 @@ async function handleWorkspaceAtlasGlobalCompositeGraphQuery(payload = {}) {
             },
             readCoreState: buildProductCoreStateForCurrentProject,
             // Payload validation and explicit intent precede the shared scheduler.
-            schedule: (safePayload, read) => runScheduledAtlasAnalyticsQuery(ATLAS_GLOBAL_COMPOSITE_GRAPH_QUERY_ID, safePayload, read),
+            schedule: (safePayload, read, graphRequest) =>
+              runScheduledAtlasAnalyticsQuery(ATLAS_GLOBAL_COMPOSITE_GRAPH_QUERY_ID, safePayload, read, graphRequest),
           });
         }).catch(error => { atlasGlobalCompositeQueryPromise = null; throw error; });
     }
