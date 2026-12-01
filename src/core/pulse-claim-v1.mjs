@@ -124,7 +124,7 @@ export function buildPulseClaim({ historyProjection, currentIdentity, privacySta
   return freeze({ ...payload, projectionDigest: hashCanonicalValue(payload) });
 }
 
-export async function readPulseClaimProjection(directory, { rowLimit = 32 } = {}) {
+export async function readPulseClaimProjection(directory, { rowLimit = 32, includeConsentWhenHistoryUnavailable = false } = {}) {
   boundedRowLimit(rowLimit);
   const privacyState = readPulsePrivacyStateSnapshot(directory);
   const currentPrivacy = projection => {
@@ -136,7 +136,23 @@ export async function readPulseClaimProjection(directory, { rowLimit = 32 } = {}
     const payload = baseProjection('OPTED_OUT');
     return currentPrivacy(payload);
   }
-  const { ledgerSnapshot, explanation } = await readPulsePrivacyExplanationSnapshot(directory);
+  const assertCurrentPrivacy = () => {
+    const latest = readPulsePrivacyStateSnapshot(directory);
+    if (latest.revision !== privacyState.revision || latest.stateDigest !== privacyState.stateDigest) fail('E_WP806_PRIVACY_STALE');
+  };
+  let history;
+  try {
+    history = await readPulsePrivacyExplanationSnapshot(directory);
+  } catch (error) {
+    if (includeConsentWhenHistoryUnavailable !== true) throw error;
+    assertCurrentPrivacy();
+    return currentPrivacy({
+      ...baseProjection('OPTED_IN'),
+      state: 'unavailable',
+      unavailableReason: typeof error?.code === 'string' ? error.code : 'PULSE_CLAIM_READ_FAILED',
+    });
+  }
+  const { ledgerSnapshot, explanation } = history;
   const generation = ledgerSnapshot.entries.at(-1)?.receipt?.generation ?? 0;
   const currentIdentity = {
     ledgerSequence: ledgerSnapshot.sequence,
@@ -156,8 +172,7 @@ export async function readPulseClaimProjection(directory, { rowLimit = 32 } = {}
     },
     currentIdentity,
   });
-  const latestPrivacy = readPulsePrivacyStateSnapshot(directory);
-  if (latestPrivacy.revision !== privacyState.revision || latestPrivacy.stateDigest !== privacyState.stateDigest) fail('E_WP806_PRIVACY_STALE');
+  assertCurrentPrivacy();
   const measured = buildPulseClaim({ historyProjection, currentIdentity, privacyState }, { rowLimit });
   const correctionReview = {
     schemaVersion: 'yalken.r24.pulseAuthorCorrectionReview.v1',

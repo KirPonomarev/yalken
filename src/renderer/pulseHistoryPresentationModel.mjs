@@ -33,8 +33,11 @@ function metric(value) {
 export function normalizePulseHistoryPresentation(source = {}) {
   const projection = object(source);
   const privacy = object(projection.privacy);
-  const summary = object(projection.summary);
-  const rawRows = Array.isArray(projection.rows) ? projection.rows.slice(0, 64) : [];
+  const state = ['ready', 'degraded', 'empty', 'optedOut', 'unavailable', 'loading'].includes(projection.state)
+    ? projection.state : 'unavailable';
+  const hasHistory = ['ready', 'degraded', 'empty'].includes(state);
+  const summary = hasHistory ? object(projection.summary) : {};
+  const rawRows = hasHistory && Array.isArray(projection.rows) ? projection.rows.slice(0, 64) : [];
   const rows = rawRows.map((raw) => {
     const row = object(raw);
     return {
@@ -44,14 +47,14 @@ export function normalizePulseHistoryPresentation(source = {}) {
       metrics: Object.entries(FIELD_LABELS).map(([id, fieldLabel]) => ({ id, fieldLabel, ...metric(row[id]) })),
     };
   });
-  const state = ['ready', 'degraded', 'empty', 'optedOut', 'unavailable', 'loading'].includes(projection.state)
-    ? projection.state : 'unavailable';
-  const currentPrivacy = !['unavailable', 'loading'].includes(state)
+  const currentPrivacy = (hasHistory
+    || (state === 'optedOut' && privacy.collectionStatus === 'OPTED_OUT')
+    || (projection.state === 'unavailable' && privacy.collectionStatus === 'OPTED_IN'))
     && ['OPTED_IN', 'OPTED_OUT'].includes(privacy.collectionStatus)
     && Number.isSafeInteger(privacy.revision) && privacy.revision >= 0
     && typeof privacy.stateDigest === 'string' && /^[a-f0-9]{64}$/u.test(privacy.stateDigest);
   const review = object(projection.correctionReview), identity = object(review.identity);
-  const validCorrectionIdentity = currentPrivacy && privacy.collectionStatus === 'OPTED_IN'
+  const validCorrectionIdentity = hasHistory && currentPrivacy && privacy.collectionStatus === 'OPTED_IN'
     && review.schemaVersion === 'yalken.r24.pulseAuthorCorrectionReview.v1'
     && identity.privacyRevision === privacy.revision && identity.privacyStateDigest === privacy.stateDigest
     && ['ledgerSequence', 'correctionSequence'].every(key => Number.isSafeInteger(identity[key]) && identity[key] >= 0 && identity[key] <= 4096)
@@ -70,11 +73,12 @@ export function normalizePulseHistoryPresentation(source = {}) {
   const visibleRows = Math.min(count(summary.visibleRows), rows.length);
   const omittedRows = count(summary.omittedRows);
   const statusText = state === 'optedOut'
-    ? 'Writing history is off. Local history remains unread.'
+    ? (currentPrivacy ? 'Writing history is off. Local history remains unread.' : 'Writing history is unavailable.')
     : state === 'empty'
       ? 'No local aggregate history has been recorded.'
       : state === 'unavailable'
-        ? (typeof projection.unavailableReason === 'string' && projection.unavailableReason) || 'Writing history is unavailable.'
+        ? currentPrivacy ? 'Writing history is unavailable. Collection consent is on.'
+          : (typeof projection.unavailableReason === 'string' && projection.unavailableReason) || 'Writing history is unavailable.'
         : state === 'loading'
           ? 'Writing history is loading after explicit open.'
           : `${visibleRows} of ${totalRows} revisions shown · ${count(summary.recordedFields)} complete · ${count(summary.partialFields)} partial · ${count(summary.notRecordedFields)} not recorded`;
@@ -82,7 +86,7 @@ export function normalizePulseHistoryPresentation(source = {}) {
     schemaVersion: typeof projection.schemaVersion === 'string' ? projection.schemaVersion : 'yalken.r24.pulseClaim.v1',
     state,
     statusText,
-    privacyStatus: privacy.collectionStatus === 'OPTED_IN' ? 'OPTED_IN' : 'OPTED_OUT',
+    privacyStatus: currentPrivacy ? privacy.collectionStatus : 'UNKNOWN',
     privacyRevision: currentPrivacy ? privacy.revision : null,
     privacyStateDigest: currentPrivacy ? privacy.stateDigest : '',
     correctionIdentity,
