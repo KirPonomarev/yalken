@@ -13,7 +13,10 @@ const {
   commitProjectTransaction, readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, recoveryPacketPathFor,
   treeCommitPathFor, verifyArchivedPlainProjectSave,
 } = require('../../src/core/project-transaction-v1.cjs');
-const { buildProjectArchiveBuffer, buildZipArchive } = require('../../src/export/archive/projectArchiveExportHandler.js');
+const {
+  ARCHIVE_MANIFEST_PATH, ARCHIVE_MANIFEST_PATH_V3, ARCHIVE_SCHEMA_VERSION, ARCHIVE_SCHEMA_VERSION_V2,
+  buildProjectArchiveBuffer, buildZipArchive, readProjectArchivePayload,
+} = require('../../src/export/archive/projectArchiveExportHandler.js');
 
 const donorName = 'Synthetic Archive Donor';
 const copyName = 'Synthetic Archive Copy';
@@ -1303,6 +1306,225 @@ async function runReviewedArchive(root, phase) {
   assert.equal(donor.archiveSha, sha(fs.readFileSync(donor.archive)));
 }
 
+const graphArchivePaths = [
+  'atlas/atlas-export-ir-readable-json.json',
+  'atlas/atlas-graph-package-json.json',
+  'atlas/atlas-loss-report-json.json',
+];
+
+function graphEntryRows(attachments) {
+  return attachments.map(({ buffer, ...row }) => ({ ...row, size: buffer.length, sha256: sha(buffer) }));
+}
+
+function graphArchiveWithAttachments(archive, attachments) {
+  const { entries, directories, manifest } = archive;
+  const graphManifest = { ...manifest, atlasGraphPackageEntries: graphEntryRows(attachments) };
+  return buildZipArchive([
+    { archivePath: ARCHIVE_MANIFEST_PATH_V3, buffer: Buffer.from(JSON.stringify(graphManifest, null, 2) + '\n') },
+    ...entries,
+    ...directories.map(row => ({ ...row, buffer: Buffer.alloc(0) })),
+    ...attachments,
+  ]);
+}
+
+async function checkGraphArchiveCodec(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-archive-codec-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const projectId = 'c04-codec-book';
+  const emptyAtlas = { schemaVersion: 'atlas.author.v1', entities: {}, decisions: {} };
+  const manifestBytes = Buffer.from(JSON.stringify({ projectId, projectName: 'C04 codec', atlas: emptyAtlas }));
+  fs.writeFileSync(manifestAt(root), manifestBytes);
+  fs.mkdirSync(path.join(root, 'roman'));
+  fs.writeFileSync(path.join(root, 'roman', 'C04.txt'), beforeText);
+  const { buildAtlasGraphPackage } = await import('../../src/export/atlas/v1/atlasGraphPackageV1.mjs');
+  const graph = buildAtlasGraphPackage({ projectId, coreState: { data: { projects: {
+    [projectId]: { id: projectId, title: 'C04 codec', atlas: emptyAtlas, snapshotRevision: 'c04-codec-r1' },
+  } } } });
+  assert.equal(graph.ok, true, JSON.stringify(graph));
+  const ordinary = await buildProjectArchiveBuffer(root);
+  const v2 = readProjectArchivePayload(ordinary.buffer);
+  assert.equal(v2.manifest.schemaVersion, ARCHIVE_SCHEMA_VERSION_V2);
+  assert.equal(v2.graphAttachments, undefined);
+  const archive = await buildProjectArchiveBuffer(root, { graphPackage: graph.value });
+  const v3 = readProjectArchivePayload(archive.buffer);
+  assert.equal(v3.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.deepEqual(v3.graphAttachments.map(row => row.archivePath), graphArchivePaths);
+  assert.deepEqual(v3.entries, v2.entries);
+  assert.deepEqual(v3.directories, v2.directories);
+  assert.equal(v3.entryCount, v2.entryCount);
+  assert.equal(v3.attachmentCount, 3);
+  assert.equal(v3.attachmentByteCount, v3.graphAttachments.reduce((sum, row) => sum + row.buffer.length, 0));
+  assert.equal(v3.zipEntryCount, v3.entryCount + 4);
+  assert.deepEqual(v3.manifest.atlasGraphPackageEntries, graphEntryRows(v3.graphAttachments));
+  assert.throws(() => readProjectArchivePayload(graphArchiveWithAttachments(v3, v3.graphAttachments.slice(0, 2))),
+    { code: 'E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', reason: 'archive_graph_attachment_roster' });
+
+  const profile = await import('../../src/core/pdf-archive-review-profile-v1.mjs');
+  const identity = { projectId, entityId: projectId, generation: 1, sourceRevision: 'c04-codec-r1' };
+  const model = profile.createProjectArchiveProfile({ identity, entries: [{ relativePath: manifestName, bytes: manifestBytes }] });
+  assert.equal(model.ok, true, JSON.stringify(model));
+  const v1 = profile.serializeProjectArchiveProfile({ envelope: model.value, expectedIdentity: identity });
+  assert.equal(v1.ok, true, JSON.stringify(v1));
+  assert.equal(v1.manifest.schemaVersion, ARCHIVE_SCHEMA_VERSION);
+  assert.deepEqual(readProjectArchivePayload(v1.bytes).entries[0].buffer, manifestBytes);
+  assert.equal(profile.parseProjectArchiveProfile({ bytes: v1.bytes, identity }).ok, true);
+  assert.equal(profile.parseProjectArchiveProfile({ bytes: ordinary.buffer, identity }).ok, false);
+  assert.equal(profile.parseProjectArchiveProfile({ bytes: archive.buffer, identity }).ok, false);
+  const doubleManifest = buildZipArchive([
+    ...v3.entries,
+    ...v3.directories.map(row => ({ ...row, buffer: Buffer.alloc(0) })),
+    ...v3.graphAttachments,
+    { archivePath: ARCHIVE_MANIFEST_PATH_V3, buffer: Buffer.from(JSON.stringify(v3.manifest)) },
+    { archivePath: ARCHIVE_MANIFEST_PATH, buffer: Buffer.from(JSON.stringify(v1.manifest)) },
+  ]);
+  assert.throws(() => readProjectArchivePayload(doubleManifest),
+    { code: 'E_PROJECT_ARCHIVE_SCHEMA_UNSUPPORTED', reason: 'archive_manifest_conflict' });
+}
+
+function removeArchiveCopyFixture(root) {
+  for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) fs.chmodSync(path.join(entry.parentPath, entry.name), 0o700);
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+async function checkGraphArchiveFullArchivePreview(t) {
+  const h = await openHost();
+  t.after(() => removeArchiveCopyFixture(h.root));
+  const projectName = 'Synthetic C04 Graph Archive';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const book = path.join(h.library, projectName);
+  const archiveManifest = manifestAt(book);
+  async function exportZip(requestId) {
+    const filePath = archiveAt(h.root, requestId);
+    h.dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+    const result = await h.command('cmd.project.exportFullArchiveV1', { requestId, confirmed: true });
+    const bytes = fs.readFileSync(filePath);
+    assert.equal(result.archiveSha256, sha(bytes));
+    assert.equal(result.publication.writeHandleClosed, true);
+    return { filePath, bytes, payload: readProjectArchivePayload(bytes) };
+  }
+  async function previewZip(filePath, requestId, mode = 'copy') {
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
+    return h.call('cmd.project.importFullArchiveV1', { requestId, mode });
+  }
+  const original = fs.readFileSync(archiveManifest);
+  const source = JSON.parse(original);
+  assert.equal(Object.hasOwn(source, 'atlas'), false);
+  assert.equal((await exportZip('c04-absent')).payload.manifest.schemaVersion, ARCHIVE_SCHEMA_VERSION_V2);
+  try {
+    const atlas = { schemaVersion: 'atlas.author.v1', entities: {}, decisions: {} };
+    fs.writeFileSync(archiveManifest, JSON.stringify({ ...source, atlas }));
+    const empty = await exportZip('c04-empty');
+    assert.equal(empty.payload.attachmentCount, 3);
+    const emptyPreview = await previewZip(empty.filePath, 'c04-empty-preview');
+    assert.equal(emptyPreview.value?.graphPackagePreview?.previewOnly, true, JSON.stringify(emptyPreview));
+
+    fs.writeFileSync(archiveManifest, JSON.stringify({ ...source, atlas: { ...atlas, entities: [] } }));
+    const malformedPath = archiveAt(h.root, 'c04-malformed');
+    h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: malformedPath });
+    const failure = await h.call('cmd.project.exportFullArchiveV1', { requestId: 'c04-malformed', confirmed: true });
+    assert.equal(failure.value?.error?.code, 'E_PROJECT_ARCHIVE_ATLAS_AUTHOR_DATA_INVALID', JSON.stringify(failure));
+    assert.equal(fs.existsSync(malformedPath), false);
+  } finally {
+    fs.writeFileSync(archiveManifest, original);
+  }
+
+  await h.save(beforeText);
+  await h.command('atlas.entity.create', { projectId, editorMode: 'tiptap', entityId: 'lena', name: 'Лена', entityKind: 'character' });
+  const sceneQuery = () => h.host.invoke('ui:workspace-query-bridge', 'query.atlasCurrentScene', { projectId, nodeId: documentId });
+  const mention = (await sceneQuery()).atlasCurrentScene.mentions.find(row => row.entityId === 'lena');
+  assert.ok(mention);
+  await h.command('atlas.mention.confirm', {
+    projectId, editorMode: 'tiptap', sceneId: documentId, entityId: 'lena',
+    mentionId: mention.mentionId, evidenceAnchor: mention.evidenceAnchor,
+  });
+  const confirmed = (await sceneQuery()).atlasCurrentScene.mentions.find(row => row.entityId === 'lena');
+  assert.equal(confirmed?.trustState, 'AUTHOR_CONFIRMED');
+  assert.ok(confirmed.decisionId);
+  const authorBytes = fs.readFileSync(archiveManifest);
+  const zipped = await exportZip('c04-authored');
+  const { payload } = zipped;
+  assert.equal(payload.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.deepEqual(payload.graphAttachments.map(row => row.archivePath), graphArchivePaths);
+  assert.deepEqual(payload.entries.find(row => row.relativePath === manifestName).buffer, authorBytes);
+  const [readable, graph, loss] = payload.graphAttachments.map(row => JSON.parse(row.buffer));
+  assert.deepEqual(readable, graph.readableJsonPacket);
+  assert.deepEqual(loss, graph.lossReport);
+  assert.equal(readable.exportIr.authorData.entities.lena.name, 'Лена');
+  assert.ok(readable.exportIr.authorData.decisions[confirmed.decisionId]);
+  assert.equal(graph.derivedData.persistedAsTruth, false);
+
+  const observed = archiveFixtureRoster(h.root);
+  const preview = await previewZip(zipped.filePath, 'c04-authored-preview');
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.equal(preview.value.preview, true);
+  assert.equal(preview.value.imported, false);
+  assert.equal(preview.value.archiveManifest.projectId, projectId);
+  assert.equal(preview.value.archiveManifest.archiveSha256, sha(zipped.bytes));
+  const proof = preview.value.graphPackagePreview;
+  assert.deepEqual(Object.keys(proof).sort(), [
+    'attachmentCount', 'lossReportHash', 'packageHash', 'previewOnly', 'projectId', 'proofHash',
+    'readableJsonPackageHash', 'rebuildProofHash',
+  ].sort());
+  assert.equal(proof.projectId, projectId);
+  assert.equal(proof.packageHash, graph.packageHash);
+  assert.equal(proof.previewOnly, true);
+  assert.equal(proof.attachmentCount, 3);
+  assert.deepEqual(archiveFixtureRoster(h.root), observed);
+
+  await h.save(afterText);
+  const later = await exportZip('c04-later-same-project');
+  assert.equal(later.payload.manifest.project.projectId, projectId);
+  const laterPreview = await previewZip(later.filePath, 'c04-later-preview');
+  assert.equal(laterPreview.ok, true, JSON.stringify(laterPreview));
+  assert.notEqual(laterPreview.value.graphPackagePreview.packageHash, proof.packageHash);
+  const mismatch = 'E_PROJECT_ARCHIVE_GRAPH_PACKAGE_MISMATCH';
+  const originalRows = payload.graphAttachments;
+  for (const [requestId, attachments, errorCode] of [
+    ['c04-partial', originalRows.slice(0, 2), 'E_PROJECT_ARCHIVE_MANIFEST_CORRUPT'],
+    ['c04-mismatched', [later.payload.graphAttachments[0], ...originalRows.slice(1)], mismatch],
+    ['c04-other-revision', later.payload.graphAttachments, mismatch],
+  ]) {
+    const fixture = archiveAt(h.root, requestId);
+    fs.writeFileSync(fixture, graphArchiveWithAttachments(payload, attachments));
+    const before = archiveFixtureRoster(h.root);
+    const failure = await previewZip(fixture, requestId);
+    assert.equal(failure.value?.error?.code, errorCode, JSON.stringify(failure));
+    assert.deepEqual(archiveFixtureRoster(h.root), before);
+  }
+
+  const copyRequest = { requestId: 'c04-copy' };
+  const copyPreview = await previewZip(zipped.filePath, copyRequest.requestId);
+  assert.equal(copyPreview.value.copyAvailable, true);
+  const copied = await h.command('cmd.project.importFullArchiveV1', {
+    ...copyRequest, mode: 'copy', confirmed: true, openAfterImport: false, projectName: 'Synthetic C04 Graph Copy',
+  });
+  assert.notEqual(copied.projectId, projectId);
+  const copiedBook = projectById(h.library, copied.projectId);
+  assert.equal(json(manifestAt(copiedBook)).atlas.entities.lena.name, 'Лена');
+  assert.equal(fs.existsSync(path.join(copiedBook, 'atlas')), false);
+
+  fs.renameSync(book, path.join(h.root, 'c04-parked-donor'));
+  const restoreRequest = { requestId: 'c04-restore' };
+  const restoredPreview = await previewZip(zipped.filePath, restoreRequest.requestId, 'restore');
+  assert.equal(restoredPreview.value.restoreAvailable, true);
+  const restored = await h.command('cmd.project.importFullArchiveV1', {
+    ...restoreRequest, mode: 'restore', confirmed: true, openAfterImport: false, restoreToLibrary: true,
+  });
+  assert.equal(restored.projectId, projectId);
+  const restoredBook = projectById(h.library, projectId);
+  assert.deepEqual(fs.readFileSync(manifestAt(restoredBook)), authorBytes);
+  assert.equal(fs.existsSync(path.join(restoredBook, 'atlas')), false);
+  t.diagnostic(JSON.stringify({
+    projectId, documentId, archiveSha256: sha(zipped.bytes), projectManifestSha256: sha(authorBytes),
+    archiveBytes: zipped.bytes.length, attachmentRows: graphEntryRows(payload.graphAttachments),
+    decisionId: confirmed.decisionId, proofHash: proof.proofHash,
+    rejected: ['partial', 'mismatched', 'same-project-other-revision'],
+    copyProjectId: copied.projectId, restoredProjectId: restored.projectId,
+  }));
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
@@ -1332,16 +1554,14 @@ if (process.argv[2] === '--archive-copy-phase') {
   }
   run().catch(error => { console.error(error); process.exitCode = 1; });
 } else {
+  test('Full Archive Graph codec keeps V1 and V2 and verifies the physical V3 roster', checkGraphArchiveCodec);
+  test('Full Archive delivers three snapshot-bound Atlas entries to ordinary Preview', checkGraphArchiveFullArchivePreview);
+
   const archiveTest = (title, phases) => test(title, {
     skip: process.platform !== 'darwin' && 'Archive Copy uses the macOS directory publisher',
   }, t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-copy-'));
-    t.after(() => {
-      for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
-        if (entry.isDirectory()) fs.chmodSync(path.join(entry.parentPath, entry.name), 0o700);
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-    });
+    t.after(() => removeArchiveCopyFixture(root));
     for (const phase of phases) {
       const child = spawnSync(process.execPath, [__filename, '--archive-copy-phase', root, phase], {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,

@@ -12,6 +12,13 @@ const ARCHIVE_MANIFEST_PATH = 'yalken-archive-manifest.v1.json';
 // Only the physical-snapshot writer below selects the new topology carrier.
 const ARCHIVE_SCHEMA_VERSION_V2 = 'yalken-project-archive.v2';
 const ARCHIVE_MANIFEST_PATH_V2 = 'yalken-archive-manifest.v2.json';
+const ARCHIVE_SCHEMA_VERSION_V3 = 'yalken-project-archive.v3';
+const ARCHIVE_MANIFEST_PATH_V3 = 'yalken-archive-manifest.v3.json';
+const ATLAS_GRAPH_ENTRY_IDS = [
+  'atlas-export-ir-readable-json',
+  'atlas-graph-package-json',
+  'atlas-loss-report-json',
+];
 const ARCHIVE_MAX_BYTES = 256 * 1024 * 1024;
 const PROJECT_ARCHIVE_ROOT = 'project';
 const PROJECT_MANIFEST_FILENAME = 'project.craftsman.json';
@@ -268,6 +275,22 @@ function buildArchiveManifest(files, directories, manifest, options = {}) {
   };
 }
 
+function atlasGraphEntryPath(entryId) {
+  return `atlas/${entryId}.json`;
+}
+
+function serializeAtlasGraphArchiveEntries(graphPackage) {
+  const values = [graphPackage?.readableJsonPacket, graphPackage, graphPackage?.lossReport];
+  if (!values.every(isPlainObject)) {
+    throw createArchiveError('E_PROJECT_ARCHIVE_GRAPH_PACKAGE_INVALID', 'archive_graph_package_invalid');
+  }
+  return ATLAS_GRAPH_ENTRY_IDS.map((entryId, index) => {
+    const buffer = Buffer.from(JSON.stringify(values[index], null, 2) + '\n');
+    return { entryId, archivePath: atlasGraphEntryPath(entryId), type: 'file',
+      size: buffer.length, sha256: sha256Buffer(buffer), buffer };
+  });
+}
+
 function makeZipEntry(archivePath, buffer, type = 'file') {
   const directory = type === 'directory';
   if (!['file', 'directory'].includes(type) || directory && !archivePath.endsWith('/')) {
@@ -457,28 +480,35 @@ function readZipStoredEntries(buffer) {
 }
 
 function readArchiveManifest(entries) {
-  if (entries.has(ARCHIVE_MANIFEST_PATH) && entries.has(ARCHIVE_MANIFEST_PATH_V2)) {
-    throw createArchiveError('E_PROJECT_ARCHIVE_SCHEMA_UNSUPPORTED', 'archive_manifest_conflict');
-  }
-  const manifestPath = entries.has(ARCHIVE_MANIFEST_PATH_V2) ? ARCHIVE_MANIFEST_PATH_V2 : ARCHIVE_MANIFEST_PATH;
+  const manifests = [
+    [ARCHIVE_MANIFEST_PATH, ARCHIVE_SCHEMA_VERSION],
+    [ARCHIVE_MANIFEST_PATH_V2, ARCHIVE_SCHEMA_VERSION_V2],
+    [ARCHIVE_MANIFEST_PATH_V3, ARCHIVE_SCHEMA_VERSION_V3],
+  ].filter(([name]) => entries.has(name));
+  if (manifests.length > 1) throw createArchiveError('E_PROJECT_ARCHIVE_SCHEMA_UNSUPPORTED', 'archive_manifest_conflict');
+  if (manifests.length === 0) throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_MISSING', 'archive_manifest_missing');
+  const [manifestPath, schemaVersion] = manifests[0];
   const bytes = entries.get(manifestPath);
-  if (!bytes) throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_MISSING', 'archive_manifest_missing');
   let manifest;
   try { manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
   catch { throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', 'archive_manifest_corrupt'); }
-  if (!isPlainObject(manifest) || manifest.schemaVersion !== (manifestPath === ARCHIVE_MANIFEST_PATH_V2 ? ARCHIVE_SCHEMA_VERSION_V2 : ARCHIVE_SCHEMA_VERSION)) {
+  if (!isPlainObject(manifest) || manifest.schemaVersion !== schemaVersion) {
     throw createArchiveError('E_PROJECT_ARCHIVE_SCHEMA_UNSUPPORTED', 'archive_schema_unsupported');
   }
-  if (manifestPath === ARCHIVE_MANIFEST_PATH_V2 && !bytes.equals(Buffer.from(JSON.stringify(manifest, null, 2) + '\n'))) {
+  if (schemaVersion !== ARCHIVE_SCHEMA_VERSION && !bytes.equals(Buffer.from(JSON.stringify(manifest, null, 2) + '\n'))) {
     throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', 'archive_manifest_noncanonical');
   }
   return manifest;
 }
 
-function readV2Payload(buffer, entries, types, manifest) {
+function readTopologyPayload(buffer, entries, types, manifest) {
   const invalid = reason => { throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', reason); };
-  const exact = (value, keys) => isPlainObject(value) && Object.keys(value).sort().join(',') === keys.slice().sort().join(',');
-  if (!exact(manifest, ['schemaVersion', 'archiveKind', 'createdAtUtc', 'project', 'source', 'entries', 'directories'])
+  const exact = (value, keys) => isPlainObject(value) && Object.keys(value).length === keys.length
+    && keys.every(key => Object.hasOwn(value, key));
+  const hasGraph = manifest.schemaVersion === ARCHIVE_SCHEMA_VERSION_V3;
+  const keys = ['schemaVersion', 'archiveKind', 'createdAtUtc', 'project', 'source', 'entries', 'directories'];
+  if (hasGraph) keys.push('atlasGraphPackageEntries');
+  if (!exact(manifest, keys)
     || manifest.archiveKind !== 'full-project' || typeof manifest.createdAtUtc !== 'string'
     || !exact(manifest.project, ['projectId', 'projectName', 'manifestSha256'])
     || typeof manifest.project.projectId !== 'string' || !manifest.project.projectId || manifest.project.projectId.length > 256
@@ -487,8 +517,22 @@ function readV2Payload(buffer, entries, types, manifest) {
     || manifest.source.localOnly !== true || manifest.source.networkRequired !== false
     || manifest.source.pathlessReceipt !== true || manifest.source.sourceProjectMutated !== false
     || !Array.isArray(manifest.entries) || !manifest.entries.length || !Array.isArray(manifest.directories)) invalid('archive_manifest_shape');
-  if (manifest.entries.length + manifest.directories.length + 1 !== entries.size) invalid('archive_roster_mismatch');
-  const register = archivePathRegistry(), declared = new Set([ARCHIVE_MANIFEST_PATH_V2]);
+  const graphRows = hasGraph ? manifest.atlasGraphPackageEntries : [];
+  if (!Array.isArray(graphRows) || (hasGraph && graphRows.length !== ATLAS_GRAPH_ENTRY_IDS.length)) {
+    invalid('archive_graph_attachment_roster');
+  }
+  if (manifest.entries.length + manifest.directories.length + graphRows.length + 1 !== entries.size) invalid('archive_roster_mismatch');
+  const register = archivePathRegistry();
+  const declared = new Set([hasGraph ? ARCHIVE_MANIFEST_PATH_V3 : ARCHIVE_MANIFEST_PATH_V2]);
+  const checkedFile = (entry, missing) => {
+    const data = entries.get(entry.archivePath);
+    if (types.get(entry.archivePath) !== 'file' || !data) invalid(missing);
+    if (data.length !== entry.size || sha256Buffer(data) !== entry.sha256) {
+      throw createArchiveError('E_PROJECT_ARCHIVE_CHECKSUM_MISMATCH', 'archive_checksum_mismatch');
+    }
+    declared.add(entry.archivePath);
+    return Buffer.from(data);
+  };
   const directories = manifest.directories.map(row => {
     if (!exact(row, ['type', 'relativePath', 'archivePath']) || row.type !== 'directory') invalid('archive_directory_shape');
     const relativePath = normalizeArchivePath(row.relativePath);
@@ -502,13 +546,16 @@ function readV2Payload(buffer, entries, types, manifest) {
       || !Number.isSafeInteger(row.size) || row.size < 0 || row.size > 0xffffffff || !/^[a-f0-9]{64}$/u.test(row.sha256)) invalid('archive_file_shape');
     const relativePath = normalizeArchivePath(row.relativePath), archivePath = register(row.archivePath, 'file');
     if (archivePath !== `${PROJECT_ARCHIVE_ROOT}/${relativePath}`) invalid('archive_file_path');
-    const data = entries.get(archivePath);
-    if (types.get(archivePath) !== 'file' || !data) invalid('archive_file_missing');
-    if (data.length !== row.size || sha256Buffer(data) !== row.sha256) {
-      throw createArchiveError('E_PROJECT_ARCHIVE_CHECKSUM_MISMATCH', 'archive_checksum_mismatch');
-    }
-    declared.add(archivePath);
-    return { ...row, buffer: Buffer.from(data) };
+    return { ...row, buffer: checkedFile(row, 'archive_file_missing') };
+  });
+  const graphAttachments = graphRows.map((row, index) => {
+    const entryId = ATLAS_GRAPH_ENTRY_IDS[index];
+    if (!exact(row, ['entryId', 'archivePath', 'type', 'size', 'sha256']) || row.entryId !== entryId
+      || row.archivePath !== atlasGraphEntryPath(entryId) || row.type !== 'file'
+      || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > ARCHIVE_MAX_BYTES
+      || !/^[a-f0-9]{64}$/u.test(row.sha256)) invalid('archive_graph_attachment_shape');
+    register(row.archivePath, 'file');
+    return { ...row, buffer: checkedFile(row, 'archive_graph_attachment_missing') };
   });
   const directoryNames = new Set(directories.map(row => row.relativePath));
   for (const row of [...directories, ...files]) {
@@ -524,16 +571,23 @@ function readV2Payload(buffer, entries, types, manifest) {
   if (project?.projectId !== manifest.project.projectId || (typeof project.projectName === 'string' ? project.projectName : '') !== manifest.project.projectName) invalid('archive_project_manifest_binding');
   return { ok: true, manifest, entries: files, directories, directoryCoverage: 'COMPLETE_PHYSICAL_ROSTER',
     entryCount: files.length + directories.length, fileCount: files.length, directoryCount: directories.length,
-    archiveSha256: sha256Buffer(buffer), byteCount: files.reduce((sum, row) => sum + row.size, 0) };
+    archiveSha256: sha256Buffer(buffer), byteCount: files.reduce((sum, row) => sum + row.size, 0),
+    ...(hasGraph ? { graphAttachments, ...graphArchiveCounts(graphAttachments, entries.size) } : {}) };
+}
+
+function graphArchiveCounts(attachments, zipEntryCount) {
+  return { attachmentCount: attachments.length,
+    attachmentByteCount: attachments.reduce((sum, row) => sum + row.size, 0), zipEntryCount };
 }
 
 function verifyProjectArchiveBuffer(buffer) {
   const { entries, types } = readZipStoredEntries(buffer);
   const parsed = readArchiveManifest(entries);
-  if (parsed.schemaVersion === ARCHIVE_SCHEMA_VERSION_V2) {
-    const payload = readV2Payload(buffer, entries, types, parsed);
+  if (parsed.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
+    const payload = readTopologyPayload(buffer, entries, types, parsed);
     return { ok: true, manifest: parsed, entryCount: payload.entryCount, directoryCount: payload.directoryCount,
-      fileCount: payload.fileCount, archiveSha256: payload.archiveSha256 };
+      fileCount: payload.fileCount, archiveSha256: payload.archiveSha256,
+      ...(payload.graphAttachments ? graphArchiveCounts(payload.graphAttachments, payload.zipEntryCount) : {}) };
   }
   // Deliberately preserve the historical V1 verification envelope. Strict
   // extraction is readProjectArchivePayload; WP704 distinguishes the two.
@@ -572,7 +626,7 @@ function verifyProjectArchiveBuffer(buffer) {
 function readProjectArchivePayload(buffer) {
   const { entries, types } = readZipStoredEntries(buffer);
   const parsed = readArchiveManifest(entries);
-  if (parsed.schemaVersion === ARCHIVE_SCHEMA_VERSION_V2) return readV2Payload(buffer, entries, types, parsed);
+  if (parsed.schemaVersion !== ARCHIVE_SCHEMA_VERSION) return readTopologyPayload(buffer, entries, types, parsed);
   const manifestBuffer = entries.get(ARCHIVE_MANIFEST_PATH);
   if (!manifestBuffer) {
     throw createArchiveError('E_PROJECT_ARCHIVE_MANIFEST_MISSING', 'archive_manifest_missing');
@@ -645,11 +699,17 @@ function buildProjectArchiveFromSnapshot(snapshot, options = {}) {
   const source = sealedSources.get(snapshot);
   if (!source) throw createArchiveError('E_PROJECT_ARCHIVE_SNAPSHOT_REQUIRED', 'project_archive_owned_snapshot_required');
   const projectManifest = readManifestFile(source.files);
+  const graphAttachments = options.graphPackage === undefined
+    ? [] : serializeAtlasGraphArchiveEntries(options.graphPackage);
   const archiveManifest = buildArchiveManifest(source.files, source.directories, projectManifest, options);
+  if (graphAttachments.length) {
+    archiveManifest.schemaVersion = ARCHIVE_SCHEMA_VERSION_V3;
+    archiveManifest.atlasGraphPackageEntries = graphAttachments.map(({ buffer, ...row }) => row);
+  }
   const archiveManifestBuffer = Buffer.from(`${JSON.stringify(archiveManifest, null, 2)}\n`, 'utf8');
   const zipEntries = [
     {
-      archivePath: ARCHIVE_MANIFEST_PATH_V2,
+      archivePath: graphAttachments.length ? ARCHIVE_MANIFEST_PATH_V3 : ARCHIVE_MANIFEST_PATH_V2,
       buffer: archiveManifestBuffer,
     },
     ...source.files.map((entry) => ({
@@ -657,6 +717,7 @@ function buildProjectArchiveFromSnapshot(snapshot, options = {}) {
       buffer: entry.buffer,
     })),
     ...source.directories.map(entry => ({ archivePath: entry.archivePath, type: 'directory', buffer: Buffer.alloc(0) })),
+    ...graphAttachments,
   ];
   const archiveBuffer = buildZipArchive(zipEntries);
   const verification = verifyProjectArchiveBuffer(archiveBuffer);
@@ -751,8 +812,10 @@ async function runProjectArchiveExport(payloadRaw = {}, deps = {}) {
     const snapshot = typeof deps.captureProjectArchiveSource === 'function'
       ? await deps.captureProjectArchiveSource(source)
       : await deps.queueDiskOperation(() => collectProjectArchiveSourceEntries(source.projectRoot), 'capture project archive');
+    const graphPackage = await deps.buildArchiveGraphPackage?.(snapshot.files, snapshot.directories, source.projectId);
     const archive = buildProjectArchiveFromSnapshot(snapshot, {
       createdAtUtc: payload.createdAtUtc,
+      graphPackage,
     });
     const writeOperation = async () => {
       const secondTargetCheck = await deps.validateProjectArchiveExportTarget(targetCheck.outPath, source);
@@ -784,6 +847,11 @@ async function runProjectArchiveExport(payloadRaw = {}, deps = {}) {
         directoryCount: archive.directoryCount,
         byteCount: archive.byteCount,
         entryCount: archive.manifest.entries.length + archive.directoryCount,
+        ...(archive.verification.attachmentCount === undefined ? {} : {
+          attachmentCount: archive.verification.attachmentCount,
+          attachmentByteCount: archive.verification.attachmentByteCount,
+          zipEntryCount: archive.verification.zipEntryCount,
+        }),
       },
       sourceProjectMutated: false,
       verified: output.publication?.readbackVerified === true,
@@ -806,6 +874,7 @@ module.exports = {
   ARCHIVE_SCHEMA_VERSION,
   ARCHIVE_SCHEMA_VERSION_V2,
   ARCHIVE_MANIFEST_PATH_V2,
+  ARCHIVE_MANIFEST_PATH_V3,
   buildProjectArchiveBuffer,
   buildProjectArchiveFromSnapshot,
   buildZipArchive,
@@ -814,5 +883,6 @@ module.exports = {
   normalizeArchivePath,
   readProjectArchivePayload,
   runProjectArchiveExport,
+  serializeAtlasGraphArchiveEntries,
   verifyProjectArchiveBuffer,
 };

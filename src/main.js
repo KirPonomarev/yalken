@@ -284,6 +284,7 @@ const {
   collectProjectArchiveSourceEntries,
   readProjectArchivePayload,
   runProjectArchiveExport,
+  serializeAtlasGraphArchiveEntries,
 } = require('./export/archive/projectArchiveExportHandler');
 const { createCommandSurfaceKernel } = require('./command/commandSurfaceKernel');
 const {
@@ -25730,6 +25731,11 @@ function summarizeProjectArchivePayload(payload) {
     byteCount: Number.isSafeInteger(payload?.byteCount) ? payload.byteCount : 0,
     entryCount: Number.isSafeInteger(payload?.entryCount) ? payload.entryCount : 0,
     archiveSha256: typeof payload?.archiveSha256 === 'string' ? payload.archiveSha256 : '',
+    ...(payload?.graphAttachments ? {
+      attachmentCount: payload.attachmentCount,
+      attachmentByteCount: payload.attachmentByteCount,
+      zipEntryCount: payload.zipEntryCount,
+    } : {}),
   };
 }
 
@@ -34111,6 +34117,97 @@ async function captureProjectArchiveSource(source) {
   }, 'capture project archive');
 }
 
+function projectArchiveGraphError(code, reason) {
+  return Object.assign(new Error(reason), { code, reason });
+}
+
+function isArchiveAtlasAuthorData(atlas, knownKeys) {
+  if (!isPlainObjectValue(atlas) || atlas.schemaVersion !== 'atlas.author.v1') return false;
+  const hasRecordFields = (value, names) => isPlainObjectValue(value)
+    && names.every(name => !Object.hasOwn(value, name) || isPlainObjectValue(value[name]));
+  const special = new Set(['schemaVersion', 'languageTags', 'continuityFactLedgers']);
+  if (!hasRecordFields(atlas, knownKeys.filter(key => !special.has(key)))) return false;
+  if (Object.hasOwn(atlas, 'languageTags')) {
+    const tags = atlas.languageTags;
+    if (!hasRecordFields(tags, ['scenes', 'blocks', 'ranges'])
+      || (Object.hasOwn(tags, 'project') && tags.project !== null && !isPlainObjectValue(tags.project))
+      || (Object.hasOwn(tags, 'schemaVersion') && tags.schemaVersion !== 'atlas.languageTags.v1')) return false;
+  }
+  return !Object.hasOwn(atlas, 'continuityFactLedgers')
+    || hasRecordFields(atlas.continuityFactLedgers, ['location', 'knowledge', 'object', 'promise']);
+}
+
+async function buildProjectArchiveGraphPackage(entries, directories, projectId) {
+  const manifestEntry = entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME);
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestEntry?.buffer));
+  } catch {
+    throw projectArchiveGraphError('E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', 'archive_project_manifest_invalid');
+  }
+  if (!isPlainObjectValue(manifest) || !projectId || manifest.projectId !== projectId) {
+    throw projectArchiveGraphError('E_PROJECT_ARCHIVE_MANIFEST_CORRUPT', 'archive_project_manifest_binding');
+  }
+  if (!Object.hasOwn(manifest, 'atlas')) return undefined;
+  const { ATLAS_EXPORT_KNOWN_AUTHOR_DATA_KEYS } = await import('./export/atlas/v1/atlasExportIrTypes.mjs');
+  if (!isArchiveAtlasAuthorData(manifest.atlas, ATLAS_EXPORT_KNOWN_AUTHOR_DATA_KEYS)
+    || (Object.hasOwn(manifest, 'unknownFields') && !isPlainObjectValue(manifest.unknownFields))) {
+    throw projectArchiveGraphError('E_PROJECT_ARCHIVE_ATLAS_AUTHOR_DATA_INVALID', 'archive_atlas_author_data_invalid');
+  }
+  const { hashCanonicalValue } = await import('./derived/deriveView.mjs');
+  const { buildAtlasGraphPackage } = await import('./export/atlas/v1/atlasGraphPackageV1.mjs');
+  const snapshotRevision = hashCanonicalValue({
+    manifestSha256: manifestEntry.sha256,
+    files: entries.map(entry => [entry.relativePath, entry.size, entry.sha256])
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+    directories: directories.map(entry => entry.relativePath).sort(),
+  });
+  const project = {
+    id: projectId,
+    title: manifest.projectName,
+    atlas: manifest.atlas,
+    snapshotRevision,
+    ...(Object.hasOwn(manifest, 'unknownFields') ? { unknownFields: manifest.unknownFields } : {}),
+  };
+  const result = buildAtlasGraphPackage({ projectId, coreState: { data: { projects: { [projectId]: project } } } });
+  if (!result.ok) {
+    throw projectArchiveGraphError(result.error.code, result.error.reason);
+  }
+  return result.value;
+}
+
+async function validateProjectArchiveGraphAttachments(payload) {
+  const projectId = payload.manifest.project.projectId;
+  const mismatch = () => projectArchiveGraphError(
+    'E_PROJECT_ARCHIVE_GRAPH_PACKAGE_MISMATCH', 'archive_graph_package_snapshot_mismatch',
+  );
+  const graphPackage = await buildProjectArchiveGraphPackage(payload.entries, payload.directories, projectId);
+  if (!graphPackage) throw mismatch();
+  const expected = serializeAtlasGraphArchiveEntries(graphPackage);
+  const attachments = payload.graphAttachments;
+  if (!attachments.every((entry, index) => entry.entryId === expected[index].entryId
+    && entry.buffer.equals(expected[index].buffer))) throw mismatch();
+
+  const { validateAtlasGraphPackageRepeatImport } = await import('./import/atlas/v1/atlasGraphPackageRepeatImport.mjs');
+  const packet = attachments.find(entry => entry.entryId === 'atlas-graph-package-json');
+  const verified = validateAtlasGraphPackageRepeatImport({ graphPackageJson: packet.buffer.toString('utf8') });
+  if (!verified.ok) {
+    throw projectArchiveGraphError(verified.error.code, verified.error.reason);
+  }
+  const proof = verified.value;
+  if (proof.projectId !== projectId || proof.restoredProjectPatch.projectId !== projectId) throw mismatch();
+  return {
+    projectId,
+    packageHash: proof.packageHash,
+    readableJsonPackageHash: proof.readableJsonPackageHash,
+    lossReportHash: proof.lossReportHash,
+    rebuildProofHash: proof.rebuildProofHash,
+    proofHash: proof.proofHash,
+    attachmentCount: payload.attachmentCount,
+    previewOnly: true,
+  };
+}
+
 async function readProjectArchiveImportSource(archivePath) {
   const currentProjectRoot = getProjectRootPath();
   return readExternalFileBounded(archivePath, {
@@ -35110,6 +35207,7 @@ async function handleExportProjectArchive(payloadRaw = {}) {
     validateProjectArchiveExportTarget,
     readProjectArchiveExportSource,
     captureProjectArchiveSource,
+    buildArchiveGraphPackage: buildProjectArchiveGraphPackage,
     queueDiskOperation,
     writeBufferAtomic,
     updateStatus,
@@ -35291,9 +35389,12 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     );
   }
 
-  let archivePayload;
+  let archivePayload, graphPackagePreview;
   try {
     archivePayload = readProjectArchivePayload(loaded.bytes);
+    if (archivePayload.graphAttachments) {
+      graphPackagePreview = await validateProjectArchiveGraphAttachments(archivePayload);
+    }
   } catch (error) {
     return makeTypedProjectArchiveImportError(
       typeof error?.code === 'string' ? error.code : 'E_PROJECT_ARCHIVE_IMPORT_INVALID',
@@ -35364,6 +35465,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       collision,
       restoreAvailable: !collision,
       copyAvailable,
+      ...(graphPackagePreview ? { graphPackagePreview } : {}),
       authority: {
         pathsExposed: false,
         networkRequired: false,
