@@ -17,6 +17,53 @@ function ranges(result) {
   return result.results.map(({ preview: { from, to, matchText } }) => [from, to, matchText]);
 }
 
+test('search reports the source limit independently of the result limit', async t => {
+  const needle = 'BOUNDARY_NEEDLE';
+  const options = { caseSensitive: true, limit: 8 };
+  const inside = `${'a'.repeat(262128)} ${needle}${'b'.repeat(17)}`;
+  const outside = `${'a'.repeat(262144)} ${needle}!`;
+  const exactAfterLineEndingNormalization = '\r\n' + inside.slice(1, 262144);
+  const insideRange = [[262129, 262144, needle]];
+  for (const [name, text, searchOptions, state, expectedRanges, sourceTextTruncated, truncated] of [
+    ['hit before the source limit', inside, options, 'ready', insideRange, true, false],
+    ['hit after the source limit', outside, options, 'no-results', [], true, false],
+    ['exact source limit after CRLF normalization', exactAfterLineEndingNormalization, options, 'ready', insideRange, false, false],
+    ['result limit only', `${needle} ${needle}`, { ...options, limit: 1 }, 'ready', [[0, 15, needle]], false, true],
+    ['both limits', inside, { ...options, limit: 1 }, 'ready', insideRange, true, true],
+  ]) {
+    await t.test(name, async () => {
+      const result = await search(text, needle, searchOptions);
+      assert.deepEqual(ranges(result), expectedRanges);
+      assert.equal(result.state, state);
+      assert.equal(result.sourceTextTruncated === true, sourceTextTruncated);
+      assert.equal(result.truncated, truncated);
+    });
+  }
+});
+
+test('whole-word search uses the original neighbor across the source limit', async t => {
+  const needle = 'chapter';
+  const options = { wholeWord: true, caseSensitive: true };
+  const throughLimit = `${'a'.repeat(262136)} ${needle}`;
+  assert.equal(throughLimit.length, 262144);
+  const atLimitRange = [[262137, 262144, needle]];
+  for (const [name, text, expected, partial] of [
+    ['short whole word', 'chapter ', [[0, 7, needle]], false],
+    ['short word suffix', 'chapters ', [], false],
+    ['space just after the source limit', throughLimit + ' ', atLimitRange, true],
+    ['letter just after the source limit', throughLimit + 's', [], true],
+    ['supplementary letter split by the source limit', throughLimit.slice(1) + '𐐀', [], true],
+  ]) {
+    await t.test(name, async () => {
+      const result = await search(text, needle, options);
+      assert.deepEqual(ranges(result), expected);
+      assert.equal(result.state, expected.length ? 'ready' : 'no-results');
+      assert.equal(result.sourceTextTruncated === true, partial);
+      assert.equal(result.truncated, false);
+    });
+  }
+});
+
 test('case-insensitive search returns the original UTF-16 offsets after lowercase expansion', async () => {
   assert.deepEqual(ranges(await search('İ alpha', 'alpha')), [[2, 7, 'alpha']]);
   assert.deepEqual(ranges(await search('İ alpha', 'İ')), [[0, 1, 'İ']]);
@@ -98,6 +145,29 @@ test('ASCII, case-sensitive, and contextual lowercase matching keep their existi
   assert.deepEqual(ranges(await search('İ Alpha alpha', 'alpha', { caseSensitive: true })), [[8, 13, 'alpha']]);
   assert.deepEqual(ranges(await search('İ ΟΣ', 'ος')), [[2, 4, 'ΟΣ']]);
   assert.deepEqual(ranges(await search('ΟΣ', 'οσ')), []);
+});
+
+test('contextual lowercase sees past combining marks at the source limit', async t => {
+  const options = { caseSensitive: false, wholeWord: false };
+  for (const [name, prefixLength, suffix, isFinal] of [
+    ['short final sigma', 3, ' ', true],
+    ['short nonfinal sigma', 3, 'Α', false],
+    ['final sigma at the source limit', 262142, ' ', true],
+    ['nonfinal sigma at the source limit', 262142, 'Α', false],
+  ]) {
+    await t.test(name, async () => {
+      const text = `${' '.repeat(prefixLength)}ΟΣ${'\u0301'.repeat(4)}${suffix}`;
+      const match = [[prefixLength, prefixLength + 2, 'ΟΣ']];
+      const partial = prefixLength === 262142;
+      for (const [query, expected] of [['ος', isFinal ? match : []], ['οσ', isFinal ? [] : match]]) {
+        const result = await search(text, query, options);
+        assert.deepEqual(ranges(result), expected, query);
+        assert.equal(result.state, expected.length ? 'ready' : 'no-results', query);
+        assert.equal(result.truncated, false);
+        assert.equal(result.sourceTextTruncated === true, partial);
+      }
+    });
+  }
 });
 
 test('contextual lowercase width changes map back to the original combining sequence', async t => {

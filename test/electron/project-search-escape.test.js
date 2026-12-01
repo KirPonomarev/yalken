@@ -291,6 +291,99 @@ async function createHarness({ host, projectId = 'fixture-book', documentId = 'f
   };
 }
 
+test('partial project search tells the truth in both areas and preserves the current result', async () => {
+  const dom = mountSyntheticDom(['project', 'search']);
+  const projectId = 'synthetic-limit-book';
+  const documentId = 'synthetic-limit-scene';
+  const needle = 'BOUNDARY_NEEDLE';
+  const sourceHash = 'a'.repeat(64);
+  const hit = {
+    id: 'inside-hit',
+    source: { type: 'document', kind: 'scene', field: 'body', title: 'Начало', nodeId: documentId, contentHash: sourceHash },
+    preview: { text: needle, matchText: needle, from: 262129, to: 262144 },
+  };
+  const reply = (results, sourceTextTruncated = false, truncated = false) => ({
+    ok: true, schemaVersion: 'project-search-read-model.v1', projectId,
+    state: results.length ? 'ready' : 'no-results',
+    results, counts: { total: results.length, returned: results.length, sources: 1 },
+    sourceTextTruncated, truncated,
+  });
+  const late = Promise.withResolvers();
+  const replies = new Map([
+    ['outside', reply([], true)],
+    ['inside', reply([hit], true)],
+    ['complete', reply([])],
+    ['limited', reply([hit], false, true)],
+    ['late', late.promise],
+  ]);
+  const ctx = vm.createContext({
+    ...dom, currentProjectId: projectId, currentDocumentId: documentId,
+    projectSearchScopeSelect: null, projectSearchCaseCheckbox: null, projectSearchWholeWordCheckbox: null,
+    HTMLInputElement: dom.Element, HTMLSelectElement: dom.Element,
+    getNavigatorSelectionDescriptor: () => ({ activeDocumentId: documentId }),
+    PROJECT_SEARCH_QUERY_ID: 'query.projectSearch',
+    invokeWorkspaceQueryBridge(queryId, payload) {
+      assert.equal(queryId, 'query.projectSearch');
+      assert.equal(payload.projectId, projectId);
+      assert.equal(payload.activeNodeId, documentId);
+      assert.ok(replies.has(payload.query), payload.query);
+      return replies.get(payload.query);
+    },
+  });
+  vm.runInContext([
+    between('let projectSearchState = {', 'let sceneHistoryState ='),
+    between('function normalizeProjectSearchReadModel(', 'function scheduleProjectSearchResults('),
+    between('function getReplaceableProjectSearchResults(', 'async function replaceVisibleProjectSearchResults('),
+  ].join('\n'), ctx);
+  const textOf = node => [node.textContent, ...node.children.map(textOf)].filter(Boolean).join('\n');
+  const read = () => ({
+    left: textOf(dom.searchResultsElement),
+    center: textOf(dom.projectSearchResultsElement),
+    status: dom.projectSearchStatusElement.textContent,
+  });
+  const refresh = query => {
+    dom.leftSearchInput.value = query;
+    return ctx.refreshProjectSearchResults(query);
+  };
+  const partialMessage = /поиск выполнен не по всему тексту/iu;
+
+  await refresh('outside');
+  const partialEmpty = read();
+  for (const text of Object.values(partialEmpty)) assert.match(text, partialMessage);
+  assert.match(partialEmpty.center, /в проверенной части/iu);
+
+  await refresh('inside');
+  const partialHit = read();
+  for (const text of Object.values(partialHit)) assert.match(text, partialMessage);
+  assert.match(partialHit.left, /BOUNDARY_NEEDLE/u);
+  assert.match(partialHit.center, /1 из 1 совпадений/u);
+  const eligible = ctx.getReplaceableProjectSearchResults();
+  assert.equal(eligible.length, 1);
+  const replace = ctx.buildReplaceMassResultPayload(eligible[0]);
+  assert.equal(replace.searchResultId, hit.id);
+  assert.equal(replace.source.nodeId, documentId);
+  assert.equal(replace.source.contentHash, sourceHash);
+  assert.equal(replace.expectedText, needle);
+  assert.deepEqual([replace.range.from, replace.range.to], [262129, 262144]);
+
+  const older = refresh('late');
+  await refresh('complete');
+  const complete = read();
+  assert.deepEqual(complete, {
+    left: 'Нет совпадений',
+    center: 'Совпадений нет. Проект не изменялся.',
+    status: '0 совпадений',
+  });
+  late.resolve(reply([], true));
+  await older;
+  assert.deepEqual(read(), complete);
+
+  await refresh('limited');
+  const limited = read();
+  assert.equal(limited.status, 'Показан лимит');
+  for (const text of Object.values(limited)) assert.doesNotMatch(text, partialMessage);
+});
+
 test('Escape returns to the same dirty scene, restores current focus, and the next key edits that draft', async t => {
   const host = await openMain(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
