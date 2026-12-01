@@ -46,7 +46,7 @@ function sourceBetween(start, end) {
   return renderer.slice(first, last);
 }
 
-async function setup(t, mockCreateFailures = []) {
+async function setup(t, mockCreateFailures = [], invokeLocalPreview = null) {
   const realNow = Date.now;
   let clockOffset = 0;
   Date.now = () => realNow() + clockOffset;
@@ -75,7 +75,7 @@ async function setup(t, mockCreateFailures = []) {
   };
 
   const moduleAt = file => import(pathToFileURL(path.resolve('src/renderer/commands', file)).href);
-  const [{ createCommandRegistry }, { createCommandRunner }, { runCommandThroughBus },
+  const [{ createCommandRegistry }, { createCommandRunner }, { COMMAND_BUS_ROUTE, runCommandThroughBus },
     { registerProjectCommands, COMMAND_IDS, EXTRA_COMMAND_IDS }] = await Promise.all([
     moduleAt('registry.mjs'), moduleAt('runCommand.mjs'), moduleAt('commandBusGuard.mjs'), moduleAt('projectCommands.mjs'),
   ]);
@@ -88,6 +88,9 @@ async function setup(t, mockCreateFailures = []) {
     electronAPI: {
       async invokeUiCommandBridge({ commandId, payload }) {
         bridgeRequests.push({ commandId, action: payload.action });
+        if (invokeLocalPreview && commandId === EXTRA_COMMAND_IDS.PROJECT_DOCX_PREVIEW_LOCAL_FILE && payload.action === undefined) {
+          return invokeLocalPreview(() => command(commandId, payload));
+        }
         const accepting = commandId === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_CREATE && payload.action === 'create';
         if (accepting) createRequests.push(payload);
         if (accepting && mockCreateFailures.length > 0) return mockCreateFailures.shift();
@@ -102,8 +105,10 @@ async function setup(t, mockCreateFailures = []) {
   const messages = [];
   const context = vm.createContext({
     crypto: { randomUUID }, COMMAND_IDS, EXTRA_COMMAND_IDS, currentProjectId: originalProjectId,
+    COMMAND_BUS_ROUTE, runCommand: runner, runCommandThroughBus,
     editor: null, isTiptapMode: true, currentDocumentId: host.editor.documentId,
-    currentTreeContentPublicationId: '', currentMode: 'write', currentLeftTab: 'project', currentRightTab: 'inspector',
+    atlasPublicationEpoch: 0, currentTreeContentPublicationId: '',
+    currentMode: 'write', currentLeftTab: 'project', currentRightTab: 'inspector',
     pendingDocxImportAttempt: null, pendingDocxImportPreviewValue: null, pendingDocxImportPreviewPlan: null,
     docxImportPreviewModal: {}, docxImportPreviewMessage: {}, docxImportPreviewLoss: null,
     docxImportPreviewConfirmButtons: [button],
@@ -135,6 +140,106 @@ async function setup(t, mockCreateFailures = []) {
     },
   };
 }
+
+test('oversize DOCX Preview explains the limit without replacing a newer scene status', async t => {
+  const previewOp = 'cmd.project.docx.previewLocalFile';
+  const sizeReason = 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE';
+  // The actual normalized Main reply for a 16,777,217-byte local DOCX Preview.
+  const wire = {
+    ok: false, reason: sizeReason,
+    value: { ok: false, error: {
+      code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE', op: previewOp,
+      reason: sizeReason, details: { maxBytes: 16777216 },
+    } },
+    code: sizeReason,
+  };
+  let respond = () => structuredClone(wire);
+  const fixture = await setup(t, [], runPreview => respond(runPreview));
+  const { context, host, button, bridgeRequests, createRequests } = fixture;
+  const draft = 'Несохранённая глава о береге 🪶';
+  host.editor = { ...host.editor, content: draft, plainText: draft, generation: host.editor.generation + 1,
+    selectionRange: { start: 4, end: 9 } };
+  const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', {
+    state: true, generation: host.editor.generation,
+  });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  const before = structuredClone(host.editor);
+
+  const statusElement = { textContent: 'Готово', style: { visibility: '' } };
+  Object.assign(context, {
+    statusElement, initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
+    uiErrorMapDoc: require('../../src/runtime-governance/renderer/ui-errors.json'),
+  });
+  vm.runInContext([
+    sourceBetween('const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='),
+    sourceBetween('function sanitizeUiErrorMap(', 'async function invokePreloadUiCommandBridge('),
+    sourceBetween('function updateStatusText(', 'function holdInitialDocumentFailure('),
+    sourceBetween('function openSimpleModal(', 'function filterCommandPaletteEntries('),
+  ].join('\n'), context);
+  const actualDispatch = context.dispatchUiCommand;
+  const replies = [];
+  context.dispatchUiCommand = async (...args) => {
+    const result = await actualDispatch(...args);
+    replies.push(structuredClone(result));
+    return result;
+  };
+  const status = () => [statusElement.textContent, statusElement.style.visibility];
+  const assertClosed = () => {
+    assert.equal(context.pendingDocxImportAttempt, null);
+    assert.equal(context.pendingDocxImportPreviewValue, null);
+    assert.equal(context.pendingDocxImportPreviewPlan, null);
+    assert.equal(context.docxImportPreviewModal.hidden, true);
+    assert.equal(context.docxImportPreviewModal.ariaBusy, 'false');
+    assert.equal(button.disabled, true);
+  };
+
+  await context.openDocxImportPreviewFlow();
+  const refused = status();
+  assert.equal(replies[0].ok, false);
+  assert.deepEqual(replies[0].error, wire.value.error);
+  assertClosed();
+  assert.equal(fixture.picks, 0);
+
+  respond = () => ({ ok: false, value: { ok: false, error: {
+    code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FAILED', op: previewOp, reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FAILED',
+  } } });
+  await context.openDocxImportPreviewFlow();
+  assert.deepEqual(status(), ['Операция не выполнена', 'visible']);
+  assertClosed();
+
+  let cancelPicks = 0;
+  host.openDialog = async () => { cancelPicks++; return { canceled: true, filePaths: [] }; };
+  respond = runPreview => runPreview();
+  await context.openDocxImportPreviewFlow();
+  assert.equal(cancelPicks, 1);
+  assert.equal(replies[2].error.code, 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_PICKER_CANCELLED');
+  assert.deepEqual(status(), ['Операция не выполнена', 'visible']);
+  assertClosed();
+
+  const pending = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  respond = () => { entered.resolve(); return pending.promise; };
+  const late = context.openDocxImportPreviewFlow();
+  await Promise.race([entered.promise, late.then(() => assert.fail('Preview did not reach the deferred reply'))]);
+  assert.equal(context.docxImportPreviewModal.hidden, false);
+  assert.equal(context.docxImportPreviewModal.ariaBusy, 'true');
+  context.currentDocumentId = 'another-scene';
+  context.atlasPublicationEpoch++;
+  context.updateStatusText('Любая более свежая строка статуса');
+  pending.resolve(structuredClone(wire));
+  await late;
+  assert.deepEqual(replies[3].error, wire.value.error);
+  assertClosed();
+  assert.deepEqual(bridgeRequests, Array.from({ length: 4 }, () => ({ commandId: previewOp, action: undefined })));
+  assert.deepEqual(createRequests, []);
+  assert.deepEqual(host.editor, before);
+  fixture.assertNoWrites();
+  t.diagnostic(JSON.stringify({ code: wire.value.error.code, refused, afterLate: status(), cancelled: cancelPicks }));
+  assert.deepEqual({ refused, afterLate: status() }, {
+    refused: ['Файл DOCX превышает 16 МиБ. Выберите файл меньшего размера.', 'visible'],
+    afterLate: ['Любая более свежая строка статуса', ''],
+  });
+});
 
 test('DOCX ready Cancel returns the next key to the same dirty draft', async t => {
   const fixture = await setup(t);

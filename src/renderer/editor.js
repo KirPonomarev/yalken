@@ -26785,6 +26785,10 @@ async function openDocxImportPreviewFlow() {
   const attempt = { requestId: 'docx-import-' + crypto.randomUUID(), projectId: currentProjectId, phase: 'previewing',
     isCancelEditorCurrent: captureDocxCancelEditor() };
   pendingDocxImportAttempt = attempt;
+  const documentId = currentDocumentId;
+  const publicationEpoch = atlasPublicationEpoch;
+  const isCurrentPresentation = () => pendingDocxImportAttempt === attempt && currentProjectId === attempt.projectId
+    && currentDocumentId === documentId && atlasPublicationEpoch === publicationEpoch;
   updateStatusText('Preparing DOCX import preview');
   if (docxImportPreviewMessage) docxImportPreviewMessage.textContent = 'Preparing manuscript. You can cancel before creating a project.';
   if (docxImportPreviewLoss) docxImportPreviewLoss.value = '';
@@ -26792,11 +26796,14 @@ async function openDocxImportPreviewFlow() {
   if (docxImportPreviewModal) docxImportPreviewModal.ariaBusy = 'true';
   openSimpleModal(docxImportPreviewModal);
   try {
-    const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, { requestId: attempt.requestId, target: 'new-project' });
+    const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, { requestId: attempt.requestId, target: 'new-project' },
+      { isCurrentPresentation });
     if (!isCurrentDocxImportAttempt(attempt)) return;
     if (!result || result.ok !== true || result.value?.localFilePreview?.status === 'cancelled') {
       invalidateDocxImportAttempt();
-      updateStatusText(result?.value?.localFilePreview?.status === 'cancelled' ? 'DOCX import cancelled' : 'DOCX import preview unavailable');
+      if (result?.error?.code !== 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE') {
+        updateStatusText(result?.value?.localFilePreview?.status === 'cancelled' ? 'DOCX import cancelled' : 'DOCX import preview unavailable');
+      }
       return;
     }
     const effectiveRequestId = result.value?.localFilePreview?.requestId;
