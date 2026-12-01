@@ -851,6 +851,7 @@ let projectSearchState = {
   sequence: 0,
   selectedResultId: '',
   unavailableReason: '',
+  sourceTextTruncated: false,
 };
 let projectSearchRefreshTimer = null;
 let projectSearchFocusFrame = null;
@@ -13515,6 +13516,7 @@ function normalizeProjectSearchReadModel(result, sequence = projectSearchState.s
     unavailableReason: typeof source.unavailableReason === 'string' ? source.unavailableReason : '',
     stale: source.stale === true,
     truncated: source.truncated === true,
+    sourceTextTruncated: (source.state === 'ready' || source.state === 'no-results') && source.sourceTextTruncated === true,
   };
 }
 
@@ -13547,6 +13549,15 @@ function getProjectSearchPayload(query) {
   };
 }
 
+function appendProjectSearchCoverageNotice(container, className) {
+  if (!projectSearchState.sourceTextTruncated) return '';
+  const notice = document.createElement('div');
+  notice.className = className;
+  notice.textContent = 'Поиск выполнен не по всему тексту.';
+  container.appendChild(notice);
+  return notice.textContent;
+}
+
 function renderProjectSearchLeftResults() {
   if (!searchResultsElement) return;
   searchResultsElement.innerHTML = '';
@@ -13565,10 +13576,12 @@ function renderProjectSearchLeftResults() {
     searchResultsElement.appendChild(loading);
     return;
   }
+  const coverage = appendProjectSearchCoverageNotice(searchResultsElement, 'tree__empty');
   if (projectSearchState.results.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'tree__empty';
-    empty.textContent = projectSearchState.state === 'unavailable' ? 'Поиск недоступен' : 'Нет совпадений';
+    empty.textContent = projectSearchState.state === 'unavailable' ? 'Поиск недоступен'
+      : coverage ? 'В проверенной части совпадений нет.' : 'Нет совпадений';
     searchResultsElement.appendChild(empty);
     return;
   }
@@ -13616,12 +13629,14 @@ function renderProjectSearchCentralResults() {
     setProjectSearchStatus('Недоступен');
     return;
   }
+  const coverage = appendProjectSearchCoverageNotice(projectSearchResultsElement, 'project-search-workspace__summary');
   if (projectSearchState.results.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'project-search-workspace__empty';
-    empty.textContent = 'Совпадений нет. Проект не изменялся.';
+    empty.textContent = coverage ? 'В проверенной части совпадений нет. Проект не изменялся.'
+      : 'Совпадений нет. Проект не изменялся.';
     projectSearchResultsElement.appendChild(empty);
-    setProjectSearchStatus('0 совпадений');
+    setProjectSearchStatus(coverage || '0 совпадений');
     return;
   }
   const summary = document.createElement('div');
@@ -13675,7 +13690,8 @@ function renderProjectSearchCentralResults() {
     list.appendChild(item);
   });
   projectSearchResultsElement.appendChild(list);
-  setProjectSearchStatus(projectSearchState.truncated ? 'Показан лимит' : 'Готово');
+  const limit = projectSearchState.truncated ? 'Показан лимит' : '';
+  setProjectSearchStatus([coverage, limit].filter(Boolean).join(' ') || 'Готово');
 }
 
 function renderProjectSearchResults() {
@@ -13691,6 +13707,7 @@ async function refreshProjectSearchResults(query = '') {
     ...projectSearchState,
     state: query.trim() ? 'loading' : 'empty',
     results: [],
+    sourceTextTruncated: false,
     sequence,
   };
   renderProjectSearchResults();
@@ -30438,7 +30455,7 @@ if (window.electronAPI) {
     projectSearchState = { ...projectSearchState,
       state: leftSearchInput?.value.trim() ? 'loading' : 'empty', results: [],
       counts: { total: 0, returned: 0, sources: 0 }, sequence: projectSearchState.sequence + 1,
-      selectedResultId: '', unavailableReason: '', stale: true, truncated: false };
+      selectedResultId: '', unavailableReason: '', stale: true, truncated: false, sourceTextTruncated: false };
     renderProjectSearchResults();
     clearFlowModeState();
     clearPendingMetadataUpdate();
