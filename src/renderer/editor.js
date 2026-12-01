@@ -10714,9 +10714,9 @@ async function openDocumentNode(node, options = {}) {
       return false;
     }
     invalidateAtlasPublications();
-    currentDocumentId = value && typeof value.documentId === 'string'
-      ? value.documentId
-      : documentId;
+    const openedDocumentId = value && typeof value.documentId === 'string' ? value.documentId : documentId;
+    if (openedDocumentId !== currentDocumentId) clearPeriodicBackupStatus();
+    currentDocumentId = openedDocumentId;
     currentDocumentKind = getEffectiveDocumentKind(node);
     metaEnabled = currentDocumentKind === 'scene' || currentDocumentKind === 'chapter-file';
     updateMetaVisibility();
@@ -11530,6 +11530,7 @@ async function loadTree() {
       if (nextProjectId !== currentProjectId) {
         invalidateAtlasPublications();
         invalidateDocxImportAttempt();
+        clearPeriodicBackupStatus();
         currentProjectId = nextProjectId;
         invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
@@ -12356,17 +12357,35 @@ function updateStatusText(text, { visible = false, clear = false } = {}) {
   if (visible || clear) initialDocumentFailureStatus = null;
   if (clear) {
     delete statusElement.txtImportConfirmStatusOwner;
+    delete statusElement.periodicBackupStatusOwner;
     heldCommandStatusMessage = false;
     statusElement.style.visibility = '';
   }
   if (!text || (heldCommandStatusMessage && !visible)) return;
   delete statusElement.txtImportConfirmStatusOwner;
+  delete statusElement.periodicBackupStatusOwner;
   statusElement.textContent = text;
   if (visible) {
     heldCommandStatusMessage = true;
     // This one product message overrides the inherited baseline visibility;
     // developer save/warning/performance siblings remain hidden.
     statusElement.style.visibility = 'visible';
+  }
+}
+
+function clearPeriodicBackupStatus() {
+  if (statusElement?.periodicBackupStatusOwner) updateStatusText('Готово', { clear: true });
+}
+
+function presentPeriodicBackupStatus(status) {
+  if (!statusElement || !currentProjectId || !currentDocumentId
+    || status.projectId !== currentProjectId || status.documentId !== currentDocumentId
+    || status.generation !== localEditGeneration) return;
+  if (status.outcome === 'written') {
+    clearPeriodicBackupStatus();
+  } else if (status.outcome === 'failed' && !heldCommandStatusMessage) {
+    updateStatusText('Не удалось создать резервную копию сцены.', { visible: true });
+    statusElement.periodicBackupStatusOwner = true;
   }
 }
 
@@ -27378,6 +27397,7 @@ function markAsModified() {
   }
 
   localEditGeneration += 1;
+  clearPeriodicBackupStatus();
   localDirty = true;
   const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
   if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
@@ -30281,6 +30301,7 @@ function applyTreeDetachedPublication(payload) {
   // detached its save target; preserve the live buffer for the existing Save As.
   invalidateAtlasPublications();
   treeDetachedOrigin = { projectId: currentProjectId, documentId: currentDocumentId };
+  clearPeriodicBackupStatus();
   currentDocumentId = '';
   currentDocumentTitle = payload.title.trim();
   syncVisibleAuthoringSurfacesSurface();
@@ -30466,6 +30487,7 @@ if (window.electronAPI) {
     currentMetadataBaselineHash = '';
     metadataUpdatePending = false;
     metaEnabled = nextMetaEnabled;
+    if (nextDocumentId !== currentDocumentId || nextProjectId !== currentProjectId) clearPeriodicBackupStatus();
     if (hasDocumentId) {
       currentDocumentId = documentId || null;
     } else if (hasKind || hasProjectId) {
@@ -31033,6 +31055,10 @@ if (isTiptapMode) {
 
 if (window.electronAPI) {
   window.electronAPI.onStatusUpdate((status) => {
+    if (status?.type === 'periodic-scene-backup') {
+      presentPeriodicBackupStatus(status);
+      return;
+    }
     if (status?.type === 'manuscript-notes-published') {
       if (status.projectId !== currentProjectId) return;
       void refreshManuscriptNoteReferences();
