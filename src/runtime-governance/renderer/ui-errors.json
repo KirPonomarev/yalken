@@ -38,6 +38,11 @@
       "severity": "WARN"
     },
     {
+      "code": "E_TXT_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE",
+      "userMessage": "Файл TXT превышает 10 МиБ. Выберите файл меньшего размера.",
+      "severity": "WARN"
+    },
+    {
       "code": "E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE",
       "userMessage": "Файл DOCX превышает 16 МиБ. Выберите файл меньшего размера.",
       "severity": "WARN"

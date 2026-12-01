@@ -26940,14 +26940,18 @@ function summarizeTxtImportPreview(value) {
   return `Ready to create 1 scene from ${sourceName}. Text chars: ${entry.content.length}. Lines: ${lineCount}.`;
 }
 
-const TXT_IMPORT_PREVIEW_ENCODING_ERROR = 'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED';
+const TXT_IMPORT_PREVIEW_NOTICE_CODES = [
+  'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED',
+  'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE',
+];
 let txtImportPreviewStatusOwner = null;
 
 function beginTxtImportPreviewStatus(message) {
   const owner = {};
   txtImportPreviewStatusOwner = owner;
-  const notice = mapCommandErrorToUi({ code: TXT_IMPORT_PREVIEW_ENCODING_ERROR }).userMessage;
-  const clear = heldCommandStatusMessage && statusElement?.textContent === notice;
+  const currentNotice = statusElement?.textContent;
+  const clear = heldCommandStatusMessage && Boolean(currentNotice)
+    && TXT_IMPORT_PREVIEW_NOTICE_CODES.some(code => uiErrorMap.index.get(code)?.userMessage === currentNotice);
   updateStatusText(message, { clear });
   return () => txtImportPreviewStatusOwner === owner && !heldCommandStatusMessage
     && statusElement?.textContent === message;
@@ -27093,7 +27097,7 @@ async function openTxtNewProjectImportFlow(focusTarget) {
     const previewWire = await invokePreloadUiCommandBridge('cmd.project.txt.previewLocalFile', request);
     if (!isCurrent()) return;
     const preview = unwrapBridgeResult(previewWire);
-    if (previewWire?.ok === false && preview?.error?.code === TXT_IMPORT_PREVIEW_ENCODING_ERROR) {
+    if (previewWire?.ok === false && TXT_IMPORT_PREVIEW_NOTICE_CODES.includes(preview?.error?.code)) {
       if (canPresent()) updateStatusText(mapCommandErrorToUi(preview.error).userMessage, { visible: true });
       return;
     }
