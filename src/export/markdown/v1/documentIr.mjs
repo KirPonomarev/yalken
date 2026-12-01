@@ -10,6 +10,7 @@ export const MARKDOWN_DOCUMENT_IR_LOSS_REASON_CODES = Object.freeze({
   NESTED_LIST_DOWNGRADED: 'MDV1_DOCUMENT_NESTED_LIST_DOWNGRADED',
   MULTI_BLOCK_LIST_ITEM_DOWNGRADED: 'MDV1_DOCUMENT_MULTI_BLOCK_LIST_ITEM_DOWNGRADED',
   BLOCK_ATTRIBUTES_DOWNGRADED: 'MDV1_DOCUMENT_BLOCK_ATTRIBUTES_DOWNGRADED',
+  PENDING_REVIEW_OMITTED: 'MDV1_DOCUMENT_PENDING_REVIEW_OMITTED',
   INLINE_HARD_BREAK_DOWNGRADED: 'MDV1_DOCUMENT_INLINE_HARD_BREAK_DOWNGRADED',
   INLINE_TEXT_LINE_BREAK_NORMALIZED: 'MDV1_DOCUMENT_INLINE_TEXT_LINE_BREAK_NORMALIZED',
 });
@@ -375,6 +376,17 @@ export function documentToMarkdownSceneV1(documentModel) {
   }
   const lossReport = createLossReport();
   const blocks = documentModel.content.map((node, index) => documentBlockToSceneBlock(node, index, lossReport));
+  const revisions = documentModel.attrs?.wordPendingRevisions?.revisions;
+  if (Array.isArray(revisions) && revisions.some(revision => revision?.state === 'pending')) {
+    appendDocumentLoss(
+      lossReport,
+      MARKDOWN_DOCUMENT_IR_LOSS_REASON_CODES.PENDING_REVIEW_OMITTED,
+      'document.attrs.wordPendingRevisions',
+      'Markdown is based on the current version. Pending review information is omitted.',
+      'wordPendingRevisions',
+      'DROP',
+    );
+  }
   return {
     kind: 'scene.v1',
     blocks,
