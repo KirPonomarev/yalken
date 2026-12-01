@@ -153,7 +153,9 @@ function buildPromiseFindingsAndOutcomes(facts, sceneOrdinalById) {
   const findings = [];
   const outcomes = [];
   const promises = facts.filter((fact) => fact.ledgerKind === 'promise');
-  for (const items of groupFacts(promises, (fact) => [fact.subjectEntityId, fact.factLabel, fact.factValue].join(':'))) {
+  for (const items of groupFacts(promises, (fact) => JSON.stringify([
+    fact.subjectEntityId, fact.factLabel, fact.factValue,
+  ]))) {
     const states = uniqueSorted(items.map((fact) => fact.promiseState));
     if (states.includes('fulfilled') && states.includes('broken')) {
       findings.push(finding({
