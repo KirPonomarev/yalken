@@ -12,6 +12,7 @@ const PROJECTIONS = Object.freeze({ all: null, atlas: ['atlas.localGraph', 'atla
   map: ['manualMap.graph'], source: ['crossProjection.impactPreview'] });
 const TRUST = ['ALL', 'AUTHOR_CONFIRMED', 'ALGORITHMIC_OBSERVATION', 'UNKNOWN'];
 const PAGE = 24;
+const CONTEXT_STALE = 'E_ATLAS_COMPOSITE_CONTEXT_STALE';
 const denied = code => ({ ok: false, error: { code } });
 
 function validatePayload(payload) {
@@ -107,12 +108,15 @@ export function createAtlasGlobalCompositeQuery({ canRead, captureContext, isCon
     if (!canRead()) return denied('E_ATLAS_COMPOSITE_CAPABILITY_DISABLED');
     const context = captureContext(), generation = ++sequence;
     const current = () => generation === sequence && canRead() && isContextCurrent(context);
-    if (!current()) return denied('E_ATLAS_COMPOSITE_CONTEXT_STALE');
+    if (!current()) return denied(CONTEXT_STALE);
+    const assertCurrent = () => {
+      if (!current()) throw Object.assign(new Error(CONTEXT_STALE), { code: CONTEXT_STALE });
+    };
     try {
       const result = await schedule(safe, async () => {
-        if (!current()) return denied('E_ATLAS_COMPOSITE_CONTEXT_STALE');
+        assertCurrent();
         const source = await readCoreState();
-        if (!current()) return denied('E_ATLAS_COMPOSITE_CONTEXT_STALE');
+        assertCurrent();
         if (source.projectId !== safe.projectId) return denied('E_ATLAS_COMPOSITE_PROJECT_MISMATCH');
         const created = createAtlasGlobalCompositeGraphJob({ coreState: source.coreState, projectId: source.projectId,
           triggerMode: 'explicitOpen', sequence: generation,
@@ -126,11 +130,12 @@ export function createAtlasGlobalCompositeQuery({ canRead, captureContext, isCon
         const accepted = acceptAtlasGlobalCompositeGraphResult({ activeJob: created.value, result: calculated.value,
           currentCoreState: source.coreState });
         if (!accepted.ok) return accepted;
-        if (!current()) return denied('E_ATLAS_COMPOSITE_CONTEXT_STALE');
+        assertCurrent();
         return { ok: true, atlasGlobalCompositeGraph: surface(calculated.value.compositeGraph, safe, created.value.sourceRevision) };
-      });
-      return current() ? result : denied('E_ATLAS_COMPOSITE_CONTEXT_STALE');
+      }, { generation, assertCurrent });
+      return current() ? result : denied(CONTEXT_STALE);
     } catch (error) {
+      if (!current()) return denied(CONTEXT_STALE);
       return denied(typeof error?.code === 'string' ? error.code : 'E_ATLAS_COMPOSITE_READ_FAILED');
     }
   };

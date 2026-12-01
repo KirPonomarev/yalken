@@ -149,6 +149,7 @@ function createAtlasAnalyticsScheduler(options = {}) {
     const sourceRevision = normalizeString(input.sourceRevision);
     const dependencyKeys = sortedUniqueStrings(input.dependencyKeys);
     const run = typeof input.run === 'function' ? input.run : null;
+    const retain = input.retain !== false;
     const getCurrentRevision = typeof input.getCurrentRevision === 'function'
       ? input.getCurrentRevision
       : null;
@@ -161,7 +162,7 @@ function createAtlasAnalyticsScheduler(options = {}) {
     const laneKey = `${projectId}\u0000${queryId}`;
     const cacheKey = `${laneKey}\u0000${requestKey}`;
     const dependencySignature = generationSignature(projectId, dependencyKeys);
-    const retained = retainedByKey.get(cacheKey);
+    const retained = retain ? retainedByKey.get(cacheKey) : undefined;
     if (
       retained
       && retained.sourceRevision === sourceRevision
@@ -248,9 +249,11 @@ function createAtlasAnalyticsScheduler(options = {}) {
         dependencySignature,
         value: cloneJson(value),
       };
-      retainedByKey.delete(cacheKey);
-      retainedByKey.set(cacheKey, retainedValue);
-      evictRetainedOverflow();
+      if (retain) {
+        retainedByKey.delete(cacheKey);
+        retainedByKey.set(cacheKey, retainedValue);
+        evictRetainedOverflow();
+      }
       counters.completed += 1;
       return retainedResult(retainedValue, 'completed');
     }).finally(() => {

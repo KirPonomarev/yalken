@@ -1,11 +1,17 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const crypto = require('node:crypto');
+const { createHash } = crypto;
+const { readFileSync } = require('node:fs');
 const { Session } = require('node:inspector/promises');
 const { test } = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { resolve } = require('node:path');
+const { runInThisContext } = require('node:vm');
+const { createAtlasAnalyticsScheduler } = require('../../src/derived/atlas/atlasAnalyticsScheduler.cjs');
+const { normalizeProjectId } = require('../../src/product/projectIdDomain.cjs');
+const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry.cjs');
 
 const parentResponseSha256 = '90c59093839503b907e1e09babc43cff9e86f2cdf5b462349c66f3c31d61b2a9';
 
@@ -44,6 +50,214 @@ async function fixture({ withEntity = false, beforeRead } = {}) {
   return { state: result.state, projectId, query: (params = {}) => request({ projectId, explicitOpen: true, ...params }),
     calls: () => ({ reads, scheduled }), revoke: () => { allowed = false; }, change: () => { epoch++; } };
 }
+
+const pagedProjectId = 'composite-pages-project';
+const manifestDependency = 'project:' + pagedProjectId + ':manifest';
+
+function sourceRecord(sourceRevision) {
+  return { projectId: pagedProjectId, sourceRevision, dependencyRevisions: { [manifestDependency]: sourceRevision } };
+}
+
+function extractMainFunction(source, name) {
+  const start = source.search(new RegExp('^(?:async )?function ' + name + '\\(', 'm'));
+  const end = source.indexOf('\n}\n', start);
+  assert.ok(start >= 0 && end > start, name);
+  return source.slice(start, end + 2);
+}
+
+function bindGraphSchedule(scheduler, readSource) {
+  const main = readFileSync(resolve(__dirname, '../../src/main.js'), 'utf8');
+  const graph = extractMainFunction(main, 'handleWorkspaceAtlasGlobalCompositeGraphQuery');
+  const schedule = graph.match(/^\s*schedule:\s*(\([^)]*\)\s*=>\s*runScheduledAtlasAnalyticsQuery\([^)]*\)),/m)?.[1];
+  assert.ok(schedule, 'Main Graph schedule callback');
+  const definitions = [
+    ...['ATLAS_GLOBAL_COMPOSITE_GRAPH', 'ATLAS_CURRENT_SCENE', 'ATLAS_MATRICES',
+      'ATLAS_CONTINUITY_LEDGER_SURFACE', 'ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE']
+      .map(name => 'const ' + name + '_QUERY_ID = ' + JSON.stringify(WORKSPACE_QUERY_IDS[name]) + ';'),
+    ...['isPlainObjectValue', 'normalizeStableProjectId', 'canonicalizeComparableValue', 'computeHash',
+      'runScheduledAtlasAnalyticsQuery'].map(name => extractMainFunction(main, name)),
+    'return ' + schedule + ';',
+  ];
+  const bind = runInThisContext(
+    '(function (atlasAnalyticsScheduler, readAtlasAnalyticsSourceRecord, crypto, normalizeProjectId) {\n'
+      + definitions.join('\n') + '\n})',
+  );
+  return bind(scheduler, readSource, crypto, normalizeProjectId);
+}
+
+async function pagedFixture({ readSource = async () => sourceRecord('revision-1'), beforeRead, onSchedule }) {
+  const core = await import('../../src/core/runtime.mjs');
+  const { createAtlasGlobalCompositeQuery } = await import('../../src/main/atlasGlobalCompositeQuery.mjs');
+  const commands = [{ type: core.CORE_COMMAND_IDS.PROJECT_CREATE,
+    payload: { projectId: pagedProjectId, sceneId: 'scene-a', title: 'Composite pages' } }];
+  for (let index = 0; index < 26; index++) {
+    const suffix = String(index).padStart(2, '0');
+    commands.push({
+      type: core.CORE_COMMAND_IDS.IDEA_CREATE,
+      payload: { projectId: pagedProjectId, ideaId: 'idea-' + suffix, title: 'Idea ' + suffix },
+    });
+  }
+  const created = core.applyCoreSequence(core.createInitialCoreState(), commands);
+  assert.equal(created.ok, true, JSON.stringify(created.error));
+
+  const scheduler = createAtlasAnalyticsScheduler({ maxRetainedResults: 1 });
+  const synchronized = [];
+  const requestKeys = [];
+  let reads = 0;
+  const query = createAtlasGlobalCompositeQuery({
+    canRead: () => true,
+    captureContext: () => pagedProjectId,
+    isContextCurrent: context => context === pagedProjectId,
+    readCoreState: async () => {
+      await beforeRead(++reads);
+      return { projectId: pagedProjectId, coreState: created.state };
+    },
+    schedule: bindGraphSchedule({
+      ...scheduler,
+      synchronizeSource(source) {
+        synchronized.push(source.sourceRevision);
+        return scheduler.synchronizeSource(source);
+      },
+      schedule(input) {
+        const result = scheduler.schedule(input);
+        requestKeys.push(input.requestKey);
+        onSchedule?.(requestKeys.length);
+        return result;
+      },
+    }, readSource),
+  });
+  return { scheduler, synchronized, requestKeys,
+    query: offset => query({ projectId: pagedProjectId, projection: 'idea', explicitOpen: true, offset }) };
+}
+
+function assertSecondPage(reply) {
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  const { state, list } = reply.atlasGlobalCompositeGraph;
+  assert.equal(state, 'ready');
+  assert.equal(list.offset, 24);
+  assert.equal(list.total, 26);
+  assert.deepEqual(list.rows.map(row => row.nodeId), ['global:idea:idea-24', 'global:idea:idea-25']);
+}
+
+test('reopening Composite page two uses the new request and preserves the ordinary cache', async () => {
+  const oldAtCore = Promise.withResolvers();
+  const releaseOld = Promise.withResolvers();
+  const newScheduled = Promise.withResolvers();
+  const f = await pagedFixture({
+    async beforeRead(count) {
+      if (count === 2) {
+        oldAtCore.resolve();
+        await releaseOld.promise;
+      }
+    },
+    onSchedule(count) {
+      if (count === 3) newScheduled.resolve();
+    },
+  });
+  const ordinary = {
+    projectId: pagedProjectId,
+    queryId: WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW,
+    requestKey: 'overview',
+    sourceRevision: 'revision-1',
+    dependencyKeys: [manifestDependency],
+    run: async () => ({ value: 'overview' }),
+    getCurrentRevision: async () => 'revision-1',
+  };
+  const seed = await f.scheduler.schedule(ordinary);
+  const first = await f.query(0);
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(first.atlasGlobalCompositeGraph.list.offset, 0);
+  assert.equal(first.atlasGlobalCompositeGraph.list.rows.length, 24);
+
+  const old = f.query(24);
+  await oldAtCore.promise;
+  const [oldJob] = f.scheduler.inspect().activeJobs;
+  const reopened = f.query(24);
+  await newScheduled.promise;
+  releaseOld.resolve();
+  const [stale, current] = await Promise.all([old, reopened]);
+
+  assertSecondPage(current);
+  assert.deepEqual(stale, { ok: false, error: { code: 'E_ATLAS_COMPOSITE_CONTEXT_STALE' } });
+  assert.equal(current.analyticsScheduler.mode, 'completed');
+  assert.notEqual(current.analyticsScheduler.jobId, oldJob.jobId);
+  assert.notEqual(f.requestKeys[1], f.requestKeys[2]);
+  const { retainedJobs, counters } = f.scheduler.inspect();
+  assert.equal(counters.coalesced, 0);
+  assert.equal(counters.cancelled, 1);
+  assert.equal(counters.scheduled, 4);
+  assert.equal(counters.completed, 3);
+  assert.deepEqual(retainedJobs.map(job => job.jobId), [seed.scheduler.jobId]);
+  const hit = await f.scheduler.schedule(ordinary);
+  assert.equal(hit.scheduler.mode, 'retained');
+  assert.equal(hit.scheduler.jobId, seed.scheduler.jobId);
+});
+
+test('a late Composite source record cannot replace the admitted revision', async () => {
+  const oldAtSource = Promise.withResolvers();
+  const releaseOld = Promise.withResolvers();
+  const newAtCore = Promise.withResolvers();
+  const releaseNew = Promise.withResolvers();
+  let sourceReads = 0;
+  const f = await pagedFixture({
+    async readSource() {
+      if (++sourceReads === 1) {
+        oldAtSource.resolve();
+        await releaseOld.promise;
+        return sourceRecord('revision-1');
+      }
+      return sourceRecord('revision-2');
+    },
+    async beforeRead(count) {
+      if (count === 1) {
+        newAtCore.resolve();
+        await releaseNew.promise;
+      }
+    },
+  });
+  const old = f.query(24);
+  await oldAtSource.promise;
+  const reopened = f.query(24);
+  await newAtCore.promise;
+  releaseOld.resolve();
+  const stale = await old;
+  releaseNew.resolve();
+  const current = await reopened;
+
+  assert.deepEqual(f.synchronized, ['revision-2']);
+  assert.equal(f.requestKeys.length, 1);
+  assert.deepEqual(stale, { ok: false, error: { code: 'E_ATLAS_COMPOSITE_CONTEXT_STALE' } });
+  assertSecondPage(current);
+});
+
+test('a non-retained analytics job bypasses a matching retained key without reordering the cache', async () => {
+  const scheduler = createAtlasAnalyticsScheduler({ maxRetainedResults: 2 });
+  const input = {
+    projectId: pagedProjectId,
+    queryId: WORKSPACE_QUERY_IDS.ATLAS_GLOBAL_COMPOSITE_GRAPH,
+    requestKey: 'same-page',
+    sourceRevision: 'revision-1',
+    dependencyKeys: [manifestDependency],
+    run: async () => ({ value: 'old' }),
+    getCurrentRevision: async () => 'revision-1',
+  };
+  const seed = await scheduler.schedule(input);
+  const control = await scheduler.schedule({ ...input, queryId: WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW });
+  const fresh = await scheduler.schedule({ ...input, retain: false, run: async () => ({ value: 'fresh' }) });
+
+  assert.equal(fresh.scheduler.mode, 'completed');
+  assert.deepEqual(fresh.value, { value: 'fresh' });
+  assert.notEqual(fresh.scheduler.jobId, seed.scheduler.jobId);
+  assert.equal(scheduler.inspect().counters.retainedHits, 0);
+  assert.deepEqual(scheduler.inspect().retainedJobs.map(job => job.jobId),
+    [seed.scheduler.jobId, control.scheduler.jobId]);
+  const ordinary = await scheduler.schedule(input);
+  assert.equal(ordinary.scheduler.mode, 'retained');
+  assert.equal(ordinary.scheduler.jobId, seed.scheduler.jobId);
+  assert.deepEqual(ordinary.value, { value: 'old' });
+  assert.deepEqual(scheduler.inspect().retainedJobs.map(job => job.jobId),
+    [control.scheduler.jobId, seed.scheduler.jobId]);
+});
 
 async function measureMentionBuilds(run) {
   const coverage = new Session();
