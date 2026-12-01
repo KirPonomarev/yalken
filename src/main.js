@@ -42300,7 +42300,9 @@ async function runCreateBackup() {
 
   const capturedFile = currentFilePath, capturedRoot = getProjectRootPath(), capturedSession = commentAuthoringSessionId;
   const capturedOwner = activeStage10ApplicationBootstrap;
-  const receiptPath = path.join(capturedRoot, 'project.craftsman.json.wp201-tree-commit.json');
+  const capturedWindow = mainWindow;
+  const manifestPath = path.join(capturedRoot, 'project.craftsman.json');
+  const receiptPath = manifestPath + '.wp201-tree-commit.json';
   const readTreeFence = async () => {
     try { return await fs.readFile(receiptPath, 'utf8'); }
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -42329,7 +42331,6 @@ async function runCreateBackup() {
       if (seeded === undefined && treeFence !== null) {
         // Restarted processes recover deduplication only from the verified
         // durable structural packet, never a filename or renderer assertion.
-        const manifestPath = path.join(capturedRoot, 'project.craftsman.json');
         const projectId = JSON.parse(await fs.readFile(manifestPath, 'utf8')).projectId;
         const state = await require('./main/projectTreeReadPort.cjs').readVerifiedProjectTreeProjection({ manifestPath, projectId,
           sceneId: path.relative(capturedRoot, filePath).split(path.sep).join('/') });
@@ -42354,13 +42355,46 @@ async function runCreateBackup() {
           return backupManager.createBackup(filePath, content, { basePath: getBackupBasePathForFile(filePath) }); },
         'backup current file'
       );
-      if (!result.success) {
-        updateStatus('Ошибка');
-        return;
-      }
+      if (result.success) backupHashes.set(filePath, hash);
 
-      backupHashes.set(filePath, hash);
-      return { success: true };
+      // A late backup outcome must not replace the status of newer authoring.
+      try {
+        const { projectId, documentId, generation } = snapshot;
+        const hasCurrentPresentation = () => capturedWindow === mainWindow && !capturedWindow.isDestroyed()
+          && !capturedWindow.webContents.isDestroyed() && !projectArchiveOpenCapture
+          && lastSignaledEditGeneration === generation;
+        if (hasCurrentPresentation()) {
+          let boundScene = false;
+          if (projectId && projectId === capturedOwner?.getProjectId?.()
+            && typeof documentId === 'string' && documentId && isPathInside(capturedRoot, filePath)) {
+            try {
+              const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+              const binding = manifest.treeIdentity?.nodes?.[documentId];
+              boundScene = manifest.projectId === projectId && binding?.kind === 'scene' && binding.present !== false
+                && binding.bindingKey === toProjectTreeBindingKey(capturedRoot, filePath);
+            } catch (error) {
+              logDevError('periodic backup status scene binding', error);
+            }
+          }
+          await guard();
+          if (hasCurrentPresentation()) {
+            if (boundScene && projectId === capturedOwner.getProjectId()) {
+              updateStatus({
+                type: 'periodic-scene-backup',
+                outcome: result.success ? 'written' : 'failed',
+                projectId,
+                documentId,
+                generation,
+              });
+            } else if (!result.success) {
+              updateStatus('Ошибка');
+            }
+          }
+        }
+      } catch (error) {
+        if (error.code !== 'E_BACKUP_AUTHORING_TARGET_STALE') logDevError('periodic backup status', error);
+      }
+      return result.success ? { success: true } : undefined;
     }
 
     const autosavePath = getAutosavePath();
