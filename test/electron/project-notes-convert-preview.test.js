@@ -161,6 +161,31 @@ function assertConversion(f, value, expectedBody, originalScenes) {
   assert.equal(retained.conversions[0].sceneId, value.scene.sceneId);
 }
 
+function readManifest(f) {
+  return fs.readFileSync(path.join(f.root, 'project.craftsman.json'));
+}
+
+async function assertPersistedSceneBinding(f, scene, beforeManifest) {
+  const manifest = readManifest(f);
+  const projected = await f.host.invoke(queryChannel, 'query.projectTree', { projectId: f.projectId, tab: 'roman' });
+  assert.equal(projected.ok, true, JSON.stringify(projected));
+  assert.equal(projected.projectId, f.projectId);
+  assert.deepEqual(readManifest(f), manifest);
+  const oldNodes = JSON.parse(beforeManifest).treeIdentity.nodes;
+  const nodes = JSON.parse(manifest).treeIdentity.nodes;
+  for (const [id, record] of Object.entries(oldNodes)) assert.deepEqual(nodes[id], record);
+  const key = 'file:' + scene.sceneId;
+  const matches = Object.entries(nodes).filter(([, record]) => record.bindingKey === key);
+  assert.equal(matches.length, 1, key);
+  const [[nodeId, record]] = matches;
+  assert.match(nodeId, /^tree-node-[a-f0-9]{32}$/u);
+  assert.deepEqual(record, { bindingKey: key, kind: 'scene', present: true });
+  function find(node) {
+    return node.nodeId === nodeId ? node : node.children.map(find).find(Boolean);
+  }
+  assert.equal(find(projected.root)?.kind, 'scene');
+}
+
 test('stale Unicode note refused through renderer and registered Main; fresh preview can then convert', async t => {
   const f = await fixture(t);
   const view = await renderer(f, { hold: true });
@@ -198,11 +223,13 @@ test('stale Unicode note refused through renderer and registered Main; fresh pre
   assert.ok(fs.readdirSync(f.recoveryDir).some(file => fs.readFileSync(path.join(f.recoveryDir, file)).equals(originalNotes)));
 
   const fresh = await renderer(f);
+  const manifestBeforeFresh = readManifest(f);
   await fresh.run();
   assert.equal(fresh.calls.length, 2);
   assert.equal(fresh.calls[0].response.value.bodyHash, f.computeNotesHash({ body: freshBody }));
   assert.deepEqual(fresh.calls[1].payload.previewBinding, fresh.calls[0].response.value.previewBinding);
   assertConversion(f, fresh.calls[1].response.value, freshBody, originalScenes);
+  await assertPersistedSceneBinding(f, fresh.calls[1].response.value.scene, manifestBeforeFresh);
   assert.deepEqual(f.readNote(f.unrelated.id), unrelated);
   assert.deepEqual(f.host.editor, active);
 });
@@ -317,6 +344,7 @@ test('a failed provenance write reports the scene already on disk and refreshes 
   const view = await renderer(f);
   const originalScenes = f.scenes();
   const originalNotes = f.rawNotes();
+  const originalManifest = readManifest(f);
   const fileManager = require(path.resolve('src/utils/fileManager.js'));
   const write = fileManager.writeFileAtomic;
   t.mock.method(fileManager, 'writeFileAtomic', (file, ...args) => file === f.notesPath
@@ -334,6 +362,121 @@ test('a failed provenance write reports the scene already on disk and refreshes 
   assert.deepEqual(fs.readFileSync(path.join(f.root, scene.sceneId)), Buffer.from(originalBody));
   assert.equal(f.scenes().length, originalScenes.length + 1);
   assert.deepEqual(f.rawNotes(), originalNotes);
+  await assertPersistedSceneBinding(f, scene, originalManifest);
   assert.equal(view.treeReads(), 1);
   assert.equal(view.statuses.at(-1), 'Сцена создана, но связь с заметкой не сохранена.');
 });
+
+test('a failed identity publication retains the scene and leaves notes provenance untouched', async t => {
+  const f = await fixture(t);
+  const view = await renderer(f);
+  const originalScenes = f.scenes();
+  const originalNotes = f.rawNotes();
+  const originalManifest = readManifest(f);
+  const targetManifest = path.join(f.root, 'project.craftsman.json');
+  const fileManager = require(path.resolve('src/utils/fileManager.js'));
+  const write = fileManager.writeFileAtomic;
+  let bindingAttempts = 0;
+  let notesAttempts = 0;
+  t.mock.method(fileManager, 'writeFileAtomic', (file, ...args) => {
+    if (file === f.notesPath) notesAttempts += 1;
+    if (file === targetManifest) {
+      bindingAttempts += 1;
+      return Promise.resolve({ success: false, error: 'Synthetic identity write refusal' });
+    }
+    return write(file, ...args);
+  });
+
+  await view.run();
+  assert.equal(view.calls.length, 2);
+  const { response } = view.calls[1];
+  assertRefusal(response, 'E_NOTES_CONVERT_IDENTITY_PUBLICATION_FAILED');
+  const { sceneCreated, scene } = response.value.details;
+  assert.equal(sceneCreated, true);
+  assert.equal(bindingAttempts, 1);
+  assert.equal(notesAttempts, 0);
+  assert.equal(scene.contentHash, sha(originalBody));
+  assert.deepEqual(fs.readFileSync(path.join(f.root, scene.sceneId)), Buffer.from(originalBody));
+  assert.equal(f.scenes().length, originalScenes.length + 1);
+  assert.deepEqual(f.rawNotes(), originalNotes);
+  assert.deepEqual(readManifest(f), originalManifest);
+  assert.equal(view.treeReads(), 1);
+  assert.equal(view.statuses.at(-1), 'Сцена создана, но связь с заметкой не сохранена.');
+});
+
+for (const sameNote of [false, true]) {
+  const sourceLabel = sameNote ? 'one note' : 'different notes';
+  test('overlapping confirmations for ' + sourceLabel + ' retain both provenance records and a separate edit',
+    { timeout: 15000 }, async t => {
+      const f = await fixture(t);
+      const { note: third } = await f.success('cmd.project.notes.create', {
+        projectId: f.projectId, scope: 'inbox', title: 'Third synthetic note', body: 'Third note before edit.',
+      });
+      const unrelatedEdit = 'Third note after both confirmations started.';
+      const secondTitle = 'Overlapping second scene';
+      const secondNote = sameNote ? f.note : f.unrelated;
+      const secondKey = { projectId: f.projectId, noteId: secondNote.id, title: secondTitle };
+      const firstPreview = await f.success(convertId, f.key);
+      const secondPreview = await f.success(convertId, secondKey);
+      const beforeManifest = readManifest(f);
+      const originalCount = f.scenes().length;
+      const manifestPath = path.join(f.root, 'project.craftsman.json');
+      const imported = path.join(f.root, 'roman', 'Imported');
+      const firstAtBinding = Promise.withResolvers();
+      const releaseFirst = Promise.withResolvers();
+      const secondScenePublished = Promise.withResolvers();
+      t.after(() => releaseFirst.resolve());
+
+      const readFile = fs.promises.readFile;
+      let held = false;
+      t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+        if (!held && file === manifestPath && f.scenes().some(name => name.endsWith('_' + sceneTitle + '.txt'))) {
+          held = true;
+          firstAtBinding.resolve();
+          await releaseFirst.promise;
+        }
+        return readFile(file, ...args);
+      });
+      const rename = fs.promises.rename;
+      t.mock.method(fs.promises, 'rename', async (from, to, ...args) => {
+        await rename(from, to, ...args);
+        if (path.dirname(to) === imported && path.basename(to).endsWith('_' + secondTitle + '.txt')) {
+          secondScenePublished.resolve();
+        }
+      });
+
+      const first = f.invoke(convertId, { ...f.key, confirmed: true, previewBinding: firstPreview.previewBinding });
+      let second;
+      try {
+        await Promise.race([firstAtBinding.promise, first.then(value => assert.fail(JSON.stringify(value)))]);
+        second = f.invoke(convertId, { ...secondKey, confirmed: true, previewBinding: secondPreview.previewBinding });
+        await Promise.race([secondScenePublished.promise, second.then(value => assert.fail(JSON.stringify(value)))]);
+        assert.equal(f.scenes().length, originalCount + 2);
+        assert.deepEqual(f.readNote(f.note.id).conversions ?? [], []);
+        assert.deepEqual(f.readNote(secondNote.id).conversions ?? [], []);
+        await f.update(third.id, unrelatedEdit);
+      } finally {
+        releaseFirst.resolve();
+      }
+
+      const [firstResult, secondResult] = await Promise.all([first, second]);
+      assert.equal(firstResult.ok, true, JSON.stringify(firstResult));
+      assert.equal(secondResult.ok, true, JSON.stringify(secondResult));
+      const firstScene = firstResult.value.scene;
+      const secondScene = secondResult.value.scene;
+      assert.notEqual(firstScene.sceneId, secondScene.sceneId);
+      if (sameNote) {
+        const both = f.readNote(f.note.id).conversions.map(entry => entry.sceneId);
+        assert.deepEqual(both.sort(), [firstScene.sceneId, secondScene.sceneId].sort());
+      } else {
+        assert.deepEqual(f.readNote(f.note.id).conversions.map(entry => entry.sceneId), [firstScene.sceneId]);
+        assert.deepEqual(f.readNote(secondNote.id).conversions.map(entry => entry.sceneId), [secondScene.sceneId]);
+      }
+      assert.equal(f.readNote(third.id).body, unrelatedEdit);
+      assert.deepEqual(fs.readFileSync(path.join(f.root, firstScene.sceneId)), Buffer.from(originalBody));
+      assert.deepEqual(fs.readFileSync(path.join(f.root, secondScene.sceneId)), Buffer.from(secondNote.body));
+      assert.equal(f.scenes().length, originalCount + 2);
+      await assertPersistedSceneBinding(f, firstScene, beforeManifest);
+      await assertPersistedSceneBinding(f, secondScene, beforeManifest);
+    });
+}

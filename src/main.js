@@ -15284,39 +15284,52 @@ function validateTxtImportSafeCreateCommandResult(commandResult) {
   return { ok: true };
 }
 
-async function publishTxtImportSceneIdentity(binding, targetPath, receipt, lease, guard) {
+async function publishImportedSceneIdentity(binding, targetPath, witness, lease, guard, { errorPrefix, revalidateAtPublish = false }) {
+  const failIdentity = reason => Error(errorPrefix + '_' + reason);
   guard();
   const source = await readRecoverySnapshot(targetPath, guard);
   const assertSource = () => { guard(); assertRecoverySnapshot(source); };
   assertSource();
-  if (source.raw === null || computeHash(source.raw) !== receipt.createdScenes[0].outputHash)
-    throw Error('TXT_IMPORT_CREATED_SOURCE_CHANGED');
+  if (source.raw === null || computeHash(source.raw) !== witness.contentHash)
+    throw failIdentity('CREATED_SOURCE_CHANGED');
   const identity = await loadProjectTreeIdentityModule();
   assertSource();
   const raw = await fs.readFile(binding.manifestPath, 'utf8');
   assertSource();
-  if (raw !== binding.manifestRaw) throw Error('TXT_IMPORT_MANIFEST_CHANGED');
+  if (raw !== binding.manifestRaw) throw failIdentity('MANIFEST_CHANGED');
   const manifest = JSON.parse(raw);
-  if (manifest.projectId !== binding.projectId || receipt.projectId !== binding.projectId)
-    throw Error('TXT_IMPORT_PROJECT_CHANGED');
+  if (manifest.projectId !== binding.projectId || witness.projectId !== binding.projectId)
+    throw failIdentity('PROJECT_CHANGED');
   let registry = manifest.treeIdentity;
   let sceneNodeId = '';
   for (const [candidatePath, kind] of [[path.dirname(targetPath), 'chapter-folder'], [targetPath, 'scene']]) {
     const bindingKey = toProjectTreeBindingKey(binding.projectRoot, candidatePath);
     const existing = Object.values(registry?.nodes || {}).find(node => node.bindingKey === bindingKey);
     if (existing && (kind === 'scene' || existing.kind !== kind || existing.present !== true))
-      throw Error('TXT_IMPORT_IDENTITY_BINDING_CONFLICT');
+      throw failIdentity('IDENTITY_BINDING_CONFLICT');
     const next = identity.upsertProjectTreeIdentityNode({ projectId: manifest.projectId, registry, bindingKey, kind });
-    if (!next.ok) throw Object.assign(Error(next.error?.reason || 'TXT_IMPORT_IDENTITY_INVALID'), { code: next.error?.code });
+    if (!next.ok) {
+      const error = next.error;
+      throw Object.assign(Error(error?.reason || errorPrefix + '_IDENTITY_INVALID'), { code: error?.code });
+    }
     registry = next.value;
     if (kind === 'scene') sceneNodeId = next.nodeId;
   }
-  if (!/^tree-node-[a-f0-9]{32}$/u.test(sceneNodeId)) throw Error('TXT_IMPORT_IDENTITY_INVALID');
+  if (!/^tree-node-[a-f0-9]{32}$/u.test(sceneNodeId)) throw failIdentity('IDENTITY_INVALID');
   assertSource(); await lease.assertOwned(); assertSource();
   await persistProjectTreeIdentityMigration(binding.manifestPath, binding.projectRoot, raw,
-    { ...manifest, treeIdentity: registry }, { lease, assertCurrent: assertSource });
+    { ...manifest, treeIdentity: registry }, {
+      lease, assertCurrent: assertSource,
+      ...(revalidateAtPublish ? { assertBeforePublish: assertSource } : {}),
+    });
   assertSource();
   return { projectId: manifest.projectId, nodeId: sceneNodeId };
+}
+
+async function publishTxtImportSceneIdentity(binding, targetPath, receipt, lease, guard) {
+  return publishImportedSceneIdentity(binding, targetPath, {
+    projectId: receipt.projectId, contentHash: receipt.createdScenes[0].outputHash,
+  }, lease, guard, { errorPrefix: 'TXT_IMPORT' });
 }
 
 async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
@@ -23684,14 +23697,17 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
 
   const capture = () => [mainWindow, activeStage10ApplicationBootstrap, currentProjectName, getProjectRootPath(),
     currentFilePath, currentLifecycleSubjectId(), commentAuthoringSessionId];
+  const projectName = currentProjectName;
   const owner = capture();
   const isCurrent = () => capture().every((value, index) => value === owner[index])
     && (!mainWindow || !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed());
   const context = await getProjectNotesContext(payload, { readOnlyActive: true });
   if (!context.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, context.code, context.reason);
 
+  const readTime = typeof options.now === 'function' ? options.now() : new Date().toISOString();
+  const readOptions = { ...options, now: () => readTime };
   const readTarget = async () => {
-    const read = await readProjectNotesDocument(context, options);
+    const read = await readProjectNotesDocument(context, readOptions);
     if (!isCurrent()) return fail('NOTES_PROJECT_STALE');
     if (!read.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, read.code, read.reason);
     const readModel = context.notesStorage.buildNotesReadModel(read.current.document, {
@@ -23719,9 +23735,34 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
     if (!isCurrent()) throw Object.assign(Error('NOTES_PROJECT_STALE'), { code: 'E_NOTES_PROJECT_STALE' });
     userBookmarkCapability(NOTES_CONVERT_SCENE_COMMAND_ID);
   };
+  const manifestPath = path.join(context.projectRoot, PROJECT_MANIFEST_FILENAME);
+  const { computeNotesHash } = context.notesStorage;
+  const readConversionSource = (current, noteId) => {
+    const note = current.document.notes.find(item => item.id === noteId);
+    if (!note || note.deleted) return null;
+    const { conversions, updatedAtUtc, ...source } = note;
+    return {
+      revision: computeNotesHash(source),
+      provenance: Array.isArray(conversions) ? conversions.filter(isPlainObjectValue) : [],
+      updatedAtUtc,
+    };
+  };
+  const sameConversionSource = (current, expected) => {
+    if (!current || !expected || current.revision !== expected.revision) return false;
+    const { provenance, updatedAtUtc } = current;
+    const preserved = provenance.slice(0, expected.provenance.length);
+    if (computeNotesHash(preserved) !== computeNotesHash(expected.provenance)) return false;
+    // recordConversion appends an entry and sets updatedAtUtc to that entry's timestamp.
+    return updatedAtUtc === (provenance.length > preserved.length
+      ? provenance.at(-1).createdAtUtc : expected.updatedAtUtc);
+  };
+  const applyConversion = (current, mutation) => context.notesStorage.applyNotesMutation(current.document, mutation, {
+    projectId: context.projectId,
+    ...(typeof options.now === 'function' ? { now: options.now } : {}),
+  });
   let publishedScene;
   try {
-    return await queueDiskOperation(async () => {
+    const prepared = await queueDiskOperation(async () => {
       const initial = await readTarget();
       if (!initial.ok) return initial;
       guard();
@@ -23731,27 +23772,93 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
       const latest = await readTarget();
       if (!latest.ok) return latest;
       const { note, binding } = latest;
-      const sceneId = getProjectRelativeFilePath(scenePath, path.join(context.projectRoot, PROJECT_MANIFEST_FILENAME));
+      const sceneId = getProjectRelativeFilePath(scenePath, manifestPath);
       const mutation = { op: 'recordConversion', noteId: note.id, sceneId };
-      const recorded = context.notesStorage.applyNotesMutation(latest.current.document, mutation, {
-        projectId: context.projectId,
-        ...(typeof options.now === 'function' ? { now: options.now } : {}),
-      });
-      if (!recorded.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, recorded.code, recorded.reason);
+      const source = readConversionSource(latest.current, note.id);
+      const admission = applyConversion(latest.current, mutation);
+      if (!admission.ok) return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, admission.code, admission.reason);
 
       const body = typeof note.body === 'string' ? note.body : '';
       guard();
       const sceneWrite = await publishAvailableSceneFile(scenePath, body, reservation, guard);
       if (sceneWrite?.success !== true) return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
       publishedScene = { sceneId, title: binding.title, contentHash: computeHash(body) };
+      return { ok: true, scenePath, reservation, mutation, source };
+    }, 'publish converted note scene');
+    if (!prepared.ok) return prepared;
+
+    const { scenePath, reservation, mutation, source } = prepared;
+    const assertSceneTarget = () => {
+      guard();
+      reservation.assertAvailable();
+    };
+    let locator;
+    try {
+      // The registry lease must neither wait on diskQueue nor be acquired inside it.
+      locator = await enqueueProductCommandTransaction(projectName, async () => {
+        assertSceneTarget();
+        const authority = await getMainProjectManifestAuthority();
+        assertSceneTarget();
+        return authority.withProjectLease(context.projectId, async lease => {
+          assertSceneTarget();
+          const manifest = await readProjectManifestRawAtPath(manifestPath);
+          assertSceneTarget();
+          if (manifest.manifest.projectId !== context.projectId || !Number.isInteger(manifest.sourceSchemaVersion)
+            || manifest.sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION) {
+            throw Error('NOTES_CONVERT_PROJECT_BINDING_CHANGED');
+          }
+          return publishImportedSceneIdentity({
+            projectRoot: context.projectRoot, projectId: context.projectId, manifestPath, manifestRaw: manifest.raw,
+          }, scenePath, { projectId: context.projectId, contentHash: publishedScene.contentHash },
+          lease, assertSceneTarget, { errorPrefix: 'NOTES_CONVERT', revalidateAtPublish: true });
+        });
+      });
+    } catch {
+      return fail('NOTES_CONVERT_IDENTITY_PUBLICATION_FAILED', { sceneCreated: true, scene: publishedScene });
+    }
+
+    return await queueDiskOperation(async () => {
+      const sceneSnapshot = await readRecoverySnapshot(scenePath, assertSceneTarget);
+      if (sceneSnapshot.raw === null || computeHash(sceneSnapshot.raw) !== publishedScene.contentHash) {
+        throw Error('NOTES_CONVERT_CREATED_SOURCE_CHANGED');
+      }
+      const latest = await readProjectNotesDocument(context, readOptions);
+      assertSceneTarget();
+      if (!latest.ok || !sameConversionSource(readConversionSource(latest.current, mutation.noteId), source)) {
+        throw Error('NOTES_CONVERT_SOURCE_CHANGED');
+      }
+      const recorded = applyConversion(latest.current, mutation);
+      if (!recorded.ok) {
+        return makeNotesCommandError(NOTES_CONVERT_SCENE_COMMAND_ID, recorded.code, recorded.reason, {
+          sceneCreated: true, scene: publishedScene,
+        });
+      }
+
+      const assertProvenanceCurrent = async () => {
+        const [raw, manifest] = await Promise.all([
+          fs.readFile(context.notesStorage.getNotesStoragePath(context.projectRoot), 'utf8'),
+          readProjectManifestRawAtPath(manifestPath),
+        ]);
+        assertSceneTarget();
+        assertRecoverySnapshot(sceneSnapshot);
+        const binding = manifest.manifest.treeIdentity?.nodes?.[locator.nodeId];
+        if (manifest.manifest.projectId !== context.projectId || binding?.present !== true
+          || binding.kind !== 'scene' || binding.bindingKey !== toProjectTreeBindingKey(context.projectRoot, scenePath)) {
+          throw Error('NOTES_CONVERT_IDENTITY_CHANGED');
+        }
+        if (raw !== latest.current.sourceText) throw Error('NOTES_CONVERT_SOURCE_CHANGED');
+      };
+      await assertProvenanceCurrent();
       const written = await writeProjectNotesDocument(context, latest.current, recorded.document, NOTES_CONVERT_SCENE_COMMAND_ID, {
         ...options,
         inDiskOperation: true,
+        beforeNotesRecoveryWrite: async () => {
+          if (typeof options.beforeNotesRecoveryWrite === 'function') await options.beforeNotesRecoveryWrite();
+          await assertProvenanceCurrent();
+        },
         beforeWrite: async () => {
           if (typeof options.beforeWrite === 'function') await options.beforeWrite();
-          const raw = await fs.readFile(context.notesStorage.getNotesStoragePath(context.projectRoot), 'utf8');
-          guard();
-          if (raw !== latest.current.sourceText) throw Error('NOTES_CONVERT_SOURCE_CHANGED');
+          await assertProvenanceCurrent();
         },
       });
       if (!written.ok) return { ...written, details: { ...written.details, sceneCreated: true, scene: publishedScene } };
@@ -23762,7 +23869,7 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
         scene: publishedScene,
         receipt: buildNotesMutationReceipt({ commandId: NOTES_CONVERT_SCENE_COMMAND_ID, mutation, result: recorded, recovery: written.recovery }),
       };
-    }, 'convert note to scene');
+    }, 'record converted note scene provenance');
   } catch (error) {
     if (publishedScene) return fail('NOTES_CONVERT_PROVENANCE_WRITE_FAILED', { sceneCreated: true, scene: publishedScene });
     if (error?.code === 'E_NOTES_PROJECT_STALE') return fail('NOTES_PROJECT_STALE');
@@ -27669,6 +27776,7 @@ async function persistProjectManifestAtPath(
     nextText: JSON.stringify(manifest, null, 2),
     label: operationLabel,
     ...(options.lease ? { lease: options.lease } : {}),
+    ...(typeof options.assertBeforePublish === 'function' ? { assertBeforePublish: options.assertBeforePublish } : {}),
   });
 }
 
@@ -37435,6 +37543,7 @@ async function persistProjectTreeIdentityMigration(manifestPath, projectRoot, so
   assertCurrent();
   await persistProjectManifestAtPath(manifestPath, manifest, 'save project tree identity registry', {
     expectedText: sourceText, ...(options.lease ? { lease: options.lease } : {}), assertCurrent,
+    ...(typeof options.assertBeforePublish === 'function' ? { assertBeforePublish: options.assertBeforePublish } : {}),
   });
   assertCurrent();
 }

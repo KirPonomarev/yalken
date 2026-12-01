@@ -213,6 +213,7 @@ export function createMainProjectManifestAuthority(input = {}) {
     expectedText,
     nextText,
     lease = null,
+    assertBeforePublish = () => {},
     label = 'projectManifest',
   }) {
     const projectId = normalizeStage10ProjectId(inputProjectId);
@@ -251,6 +252,7 @@ export function createMainProjectManifestAuthority(input = {}) {
       }
       await proof.assertOwned();
       await location.assertCurrent();
+      assertBeforePublish();
       try {
         if (expectedExists) await replaceText(targetPath, nextText, label);
         else await createTextExclusively(targetPath, nextText);
