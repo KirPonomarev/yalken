@@ -244,12 +244,9 @@ async function fixture(t, inputName = sourceName, interceptPreview = null) {
     context, dom, trace, messages, pickerCount: () => pickerCount };
 }
 
-test('both TXT previews explain unsupported encoding and keep a newer status on retry or late refusal', async t => {
-  const reason = 'TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED';
-  // Exact registered Main reply for UTF-16LE in the new-book lane. The
-  // existing-book lane reaches the same decoder and preserves this error.
+async function checkTxtPreviewNotice(t, { reason, details, notice }) {
   const wire = { ok: false, reason, value: { ok: false, error: {
-    code: 'E_' + reason, op: previewId, reason, details: { encoding: 'utf16le' },
+    code: 'E_' + reason, op: previewId, reason, details,
   } }, code: reason };
   let respond = null;
   const h = await fixture(t, sourceName, payload => respond ? respond(payload) : undefined);
@@ -266,7 +263,6 @@ test('both TXT previews explain unsupported encoding and keep a newer status on 
   const editorBefore = structuredClone(host.editor);
   const traceStart = h.trace.length;
   const status = () => [ui.statusElement.textContent, ui.statusElement.style.visibility];
-  const notice = 'Сохраните файл в UTF‑8 и выберите его снова.';
   const foreign = 'Сохранён статус другой операции';
   const latest = 'Отображается другая сцена';
   const cases = [
@@ -353,8 +349,23 @@ test('both TXT previews explain unsupported encoding and keep a newer status on 
   assert.deepEqual(h.state(), before);
   t.diagnostic(JSON.stringify({ observed, registeredUtf8BomPreviews: h.pickerCount(), noPublication: true }));
   assert.deepEqual(observed, expected);
-});
+}
 
+test('both TXT previews explain the input size limit without clearing another status', t =>
+  checkTxtPreviewNotice(t, {
+    // The registered stable file-size refusal, captured with a 10 MiB + 1 byte input.
+    reason: 'TXT_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE',
+    details: { maxBytes: 10485760 },
+    notice: 'Файл TXT превышает 10 МиБ. Выберите файл меньшего размера.',
+  }));
+
+test('both TXT previews explain unsupported encoding and keep a newer status on retry or late refusal', t =>
+  checkTxtPreviewNotice(t, {
+    // The registered UTF-16LE new-book refusal uses the shared TXT decoder.
+    reason: 'TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED',
+    details: { encoding: 'utf16le' },
+    notice: 'Сохраните файл в UTF‑8 и выберите его снова.',
+  }));
 
 test('TXT into an open named book adds one scene and auto-opens it without a default book', async t => {
   const h = await fixture(t);
