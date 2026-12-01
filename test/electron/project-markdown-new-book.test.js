@@ -1,11 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const Module = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
 const { journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
@@ -104,6 +105,129 @@ async function expectNoLegacyWrite(t, h, effect, op) {
     code: 'MDV1_SECURITY_VIOLATION', op, reason: 'markdown_existing_project_create_not_allowed',
   });
 }
+
+test('oversize Markdown Preview shows a visible actionable refusal and allows a smaller-file retry', async t => {
+  const { COMMAND_BUS_ROUTE } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const h = await fixture(t);
+  const { host } = h;
+  host.editor = { ...host.editor, content: 'Несохранённая строка 🧭',
+    plainText: 'Несохранённая строка 🧭', generation: host.editor.generation + 1 };
+  const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', {
+    state: true, generation: host.editor.generation,
+  });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  const editorBefore = structuredClone(host.editor);
+  const filesBefore = snapshot(host.root);
+
+  const source = fs.readFileSync(path.resolve('src/renderer/editor.js'), 'utf8');
+  const between = (start, end) => {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to > from, start);
+    return source.slice(from, to);
+  };
+  // Literal normalized reply from the registered Preview of a 1,048,577-byte Markdown file.
+  const oversize = {
+    ok: false,
+    reason: 'EXTERNAL_SOURCE_TOO_LARGE',
+    value: { ok: 0, error: {
+      code: 'MDV1_INTERNAL_ERROR', op: previewCommand, reason: 'EXTERNAL_SOURCE_TOO_LARGE',
+    } },
+    code: 'EXTERNAL_SOURCE_TOO_LARGE',
+  };
+  const statusElement = { textContent: 'Готово', style: { visibility: '' } };
+  const status = () => [statusElement.textContent, statusElement.style.visibility];
+  const requests = [];
+  const confirmations = [];
+  const effects = [];
+  let preview = () => structuredClone(oversize);
+  const renderer = vm.createContext({
+    crypto: { randomUUID }, COMMAND_BUS_ROUTE,
+    MARKDOWN_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID: previewCommand,
+    currentProjectId: h.current.projectId, currentDocumentId: host.editor.documentId,
+    pendingMarkdownImportAttempt: null,
+    statusElement, initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
+    window: {
+      electronAPI: { invokeUiCommandBridge({ route, commandId, payload }) {
+        requests.push({ route, commandId, payload: structuredClone(payload) });
+        assert.equal(route, COMMAND_BUS_ROUTE);
+        assert.equal(commandId, previewCommand);
+        assert.match(payload?.requestId, /^markdown-import-/u);
+        return preview(structuredClone(payload));
+      } },
+      confirm(message) { confirmations.push(message); return false; },
+    },
+    EXTRA_COMMAND_IDS: {
+      PROJECT_LIFECYCLE_CREATE: 'cmd.project.lifecycle.create', PROJECT_LIFECYCLE_OPEN: 'cmd.project.lifecycle.open',
+    },
+    async dispatchUiCommand(id) { effects.push(id); return { ok: false }; },
+    loadTree() { effects.push('loadTree'); },
+  });
+  vm.runInContext([
+    between('async function invokePreloadUiCommandBridge(', 'async function invokeWorkspaceQueryBridge('),
+    between('function resolveMarkdownLocalFileBridgeValue(', 'function getProjectArchiveImportBridgeValue('),
+    between('async function handleMarkdownImportUiPath(', 'async function handleMarkdownExportUiPath('),
+    between('function updateStatusText(', 'function holdInitialDocumentFailure('),
+  ].join('\n'), renderer);
+  assert.ok(renderer.currentProjectId && renderer.currentDocumentId);
+
+  await renderer.handleMarkdownImportUiPath();
+  const refused = status();
+  renderer.updateStatusText('An ordinary command status');
+  const held = status();
+  assert.equal(confirmations.length, 0);
+  assert.equal(h.picks(), 0);
+  assert.deepEqual(effects, []);
+
+  let preparing;
+  preview = payload => {
+    preparing = status();
+    return h.call(previewCommand, payload);
+  };
+  await renderer.handleMarkdownImportUiPath();
+  assert.equal(h.picks(), 1);
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /incoming\.md.*Scenes ready: 1\. Losses: 0\./u);
+  assert.deepEqual(status(), ['Markdown import preview ready', '']);
+
+  let cancelledPicks = 0;
+  h.dialog.showOpenDialog = async () => {
+    cancelledPicks++;
+    return { canceled: true, filePaths: [] };
+  };
+  await renderer.handleMarkdownImportUiPath();
+  assert.equal(cancelledPicks, 1);
+  assert.equal(confirmations.length, 1);
+  assert.deepEqual(status(), ['Import Markdown cancelled', '']);
+
+  preview = () => ({ ...structuredClone(oversize), reason: 'EXTERNAL_SOURCE_DENIED' });
+  await renderer.handleMarkdownImportUiPath();
+  assert.deepEqual(status(), ['Import Markdown preview unavailable', '']);
+
+  const late = Promise.withResolvers();
+  preview = () => late.promise;
+  const staleAttempt = renderer.handleMarkdownImportUiPath();
+  assert.equal(requests.length, 5);
+  renderer.currentDocumentId = 'another-scene';
+  renderer.updateStatusText('New scene status', { visible: true });
+  late.resolve(structuredClone(oversize));
+  await staleAttempt;
+  assert.deepEqual(status(), ['New scene status', 'visible']);
+  assert.equal(renderer.pendingMarkdownImportAttempt, null);
+  preview = () => ({ ok: false, reason: 'EXTERNAL_SOURCE_DENIED' });
+  await renderer.handleMarkdownImportUiPath();
+  assert.deepEqual(status(), ['New scene status', 'visible']);
+  assert.equal(requests.length, 6);
+  assert.equal(confirmations.length, 1);
+  assert.deepEqual(effects, []);
+  assert.deepEqual(host.editor, editorBefore);
+  assert.deepEqual(snapshot(host.root), filesBefore);
+  assert.deepEqual({ refused, held, preparing }, {
+    refused: ['Markdown file exceeds 1 MiB. Choose a smaller file.', 'visible'],
+    held: ['Markdown file exceeds 1 MiB. Choose a smaller file.', 'visible'],
+    preparing: ['Preparing Markdown import preview', ''],
+  });
+});
 
 test('Markdown exports the saved scene after it moves across chapters and reopens by stable identity', async t => {
   const h = await openMarkdownHost(t);
