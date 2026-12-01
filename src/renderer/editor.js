@@ -12354,10 +12354,12 @@ function updateStatusText(text, { visible = false, clear = false } = {}) {
   if (!statusElement) return;
   if (visible || clear) initialDocumentFailureStatus = null;
   if (clear) {
+    delete statusElement.txtImportConfirmStatusOwner;
     heldCommandStatusMessage = false;
     statusElement.style.visibility = '';
   }
   if (!text || (heldCommandStatusMessage && !visible)) return;
+  delete statusElement.txtImportConfirmStatusOwner;
   statusElement.textContent = text;
   if (visible) {
     heldCommandStatusMessage = true;
@@ -27015,7 +27017,10 @@ async function openTxtImportPreviewFlow() {
   }
 
   if (!isCurrent()) return;
-  updateStatusText('Importing TXT');
+  const confirmWindow = window;
+  let confirmDocumentId;
+  const confirmStatusOwner = {};
+  let statusPrepared = false;
   const acceptResult = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {
     accept: true,
     localFilePreview,
@@ -27023,6 +27028,18 @@ async function openTxtImportPreviewFlow() {
       || localFilePreview?.sourceSummary
       || null,
     txtImportPreviewPlan: plan,
+  }, {
+    isCurrentPresentation() {
+      return window === confirmWindow && !confirmWindow.closed && isCurrent()
+        && (!statusPrepared || (currentDocumentId === confirmDocumentId
+          && statusElement?.txtImportConfirmStatusOwner === confirmStatusOwner));
+    },
+    prepareStatus() {
+      confirmDocumentId = currentDocumentId;
+      updateStatusText('Importing TXT', { clear: true });
+      if (statusElement) statusElement.txtImportConfirmStatusOwner = confirmStatusOwner;
+      statusPrepared = true;
+    },
   });
   if (currentProjectId !== projectId || acceptResult?.ok !== true) return;
 
