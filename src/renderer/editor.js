@@ -8873,6 +8873,7 @@ async function handleProjectArchiveImportUiPath(focusTarget) {
 
 async function handleMarkdownImportUiPath() {
   if (pendingMarkdownImportAttempt) return;
+  const oversizeStatus = 'Markdown file exceeds 1 MiB. Choose a smaller file.';
   const attempt = { requestId: `markdown-import-${crypto.randomUUID()}`, projectId: currentProjectId,
     documentId: currentDocumentId, phase: 'previewing' };
   pendingMarkdownImportAttempt = attempt;
@@ -8881,10 +8882,16 @@ async function handleMarkdownImportUiPath() {
       || attempt.phase === 'opening' && currentProjectId === attempt.targetProjectId);
   let published = false;
   try {
-    updateStatusText('Preparing Markdown import preview');
+    updateStatusText('Preparing Markdown import preview', {
+      clear: heldCommandStatusMessage && statusElement?.textContent === oversizeStatus,
+    });
     const previewBridgeResult = await invokePreloadUiCommandBridge(
       MARKDOWN_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID, { requestId: attempt.requestId });
     if (!isCurrent()) return;
+    if (previewBridgeResult?.ok === false && previewBridgeResult.reason === 'EXTERNAL_SOURCE_TOO_LARGE') {
+      updateStatusText(oversizeStatus, { visible: true });
+      return;
+    }
     const previewValue = resolveMarkdownLocalFileBridgeValue(previewBridgeResult);
     if (!previewValue) { updateStatusText('Import Markdown preview unavailable'); return; }
     if (previewValue.canceled === true) { updateStatusText('Import Markdown cancelled'); return; }
