@@ -36054,7 +36054,12 @@ async function serializeCapturedMarkdownExportSource(file, bytes) {
 
 function summarizeMarkdownLossReport(lossReport) {
   const items = Array.isArray(lossReport?.items) ? lossReport.items : [];
-  return items.slice(0, 6).map((item) => {
+  const visible = items.slice(0, 6);
+  const reviewIndex = items.findIndex(
+    item => item?.code === 'MDV1_DOCUMENT_PENDING_REVIEW_OMITTED',
+  );
+  if (reviewIndex >= 6) visible[5] = items[reviewIndex];
+  return visible.map((item) => {
     const code = typeof item?.code === 'string' && item.code
       ? item.code
       : typeof item?.reasonCode === 'string' && item.reasonCode

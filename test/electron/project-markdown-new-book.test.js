@@ -8,8 +8,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+const { bindLedger, readLedger } = require('../../src/core/word-pending-text-revisions-v1.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
-const { journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
+const { commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
   require('../../src/core/project-transaction-v1.cjs');
 
 const input = '## Cafe\u0301 🧭\n\nМаршрут **שלום**.\n';
@@ -227,6 +228,180 @@ test('oversize Markdown Preview shows a visible actionable refusal and allows a 
     held: ['Markdown file exceeds 1 MiB. Choose a smaller file.', 'visible'],
     preparing: ['Preparing Markdown import preview', ''],
   });
+});
+
+test('Markdown discloses omitted pending Review before choosing an export file', async t => {
+  const { host, dialog, call, command } = await openMarkdownHost(t);
+  const { projectId, projectName, documentId } = await command('cmd.project.lifecycle.create', {
+    projectName: 'Synthetic Markdown Pending Review',
+  });
+  const book = path.join(host.documents, 'craftsman', projectName);
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  const manifestText = fs.readFileSync(manifestPath, 'utf8');
+  const manifest = JSON.parse(manifestText);
+  assert.equal(manifest.projectId, projectId);
+  const binding = manifest.treeIdentity.nodes[documentId];
+  assert.equal(binding.kind, 'scene');
+  assert.equal(binding.present, true);
+  assert.match(binding.bindingKey, /^file:roman\/Imported\//u);
+  const scenePath = path.join(book, binding.bindingKey.slice('file:'.length));
+
+  const insertion = ' — маяк 🪶';
+  const paragraphs = [
+    'Одинаковая фраза: повтор 🧭.',
+    'До ВСТАВКА😀 после.',
+    'До УДАЛЕНИЕ🧭 после.',
+    'Одинаковая фраза: повтор 🧭.',
+    'Перед сноской.',
+    'Кавычки «точно», Café, Ελληνικά, 中文 и семья 👨‍👩‍👧‍👦.' + insertion,
+  ];
+  const pendingDoc = bindLedger({
+    schemaVersion: 2,
+    source: {
+      type: 'doc',
+      content: paragraphs.map((text, index) => ({
+        type: 'paragraph',
+        attrs: { textAlign: 'center' },
+        content: [{
+          type: 'text',
+          text,
+          ...(index < 4 ? { marks: [{ type: 'highlight', attrs: { color: '#ffff00' } }] } : {}),
+        }],
+      })),
+    },
+    revisions: [{
+      id: 'revision-1', nativeId: '1', operation: 'insert', author: 'Reviewer',
+      date: '', dateUtc: '', paragraphIndex: 5, from: 56, to: 66, state: 'pending', groupId: null,
+    }],
+    undo: [], redo: [], roundUndo: [], roundRedo: [], returnReceipts: [],
+  });
+  const sceneContent = composeObservablePayload({ doc: pendingDoc });
+  const parsed = parseObservablePayload(sceneContent);
+  assert.equal(parsed.issue, null);
+  assert.equal(parsed.text, paragraphs.join('\n'));
+  assert.equal(paragraphs[5].slice(56, 66), insertion);
+  assert.deepEqual(readLedger(parsed.doc).revisions.map(({ operation, state, paragraphIndex, from, to }) =>
+    [operation, state, paragraphIndex, from, to]), [['insert', 'pending', 5, 56, 66]]);
+
+  // Seed the test-owned saved scene; ordinary Save is not a Review authoring command.
+  assert.equal(fs.existsSync(journalPathFor(manifestPath)), false);
+  const committed = await commitProjectTransaction({
+    scenePath,
+    sceneContent,
+    expectedSceneContent: fs.readFileSync(scenePath, 'utf8'),
+    manifestPath,
+    manifestContent: manifestText,
+    expectedManifestContent: manifestText,
+    revision: 1,
+    publishManifest: () => assert.fail('fixture transaction must not publish the unchanged manifest'),
+  });
+  const opened = await command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(opened.opened, true);
+  assert.equal(opened.projectId, projectId);
+  assert.equal(opened.documentId, documentId);
+  assert.equal(host.editor.projectId, projectId);
+  assert.equal(host.editor.documentId, documentId);
+  assert.equal(host.editor.content, sceneContent);
+  const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.equal(receipt.transactionId, committed.transactionId);
+  assert.equal(receipt.sceneDigest, sha256(fs.readFileSync(scenePath)));
+  assert.equal(fs.readFileSync(manifestPath, 'utf8'), manifestText);
+  assert.equal(fs.existsSync(journalPathFor(manifestPath)), false);
+
+  const external = path.join(host.root, 'external');
+  fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external, 'neighbor.md'), 'Keep these bytes.\n', { flag: 'wx' });
+  const output = path.join(external, 'pending-review.md');
+  const expected = Buffer.from(paragraphs.join('\n\n') + '\n', 'utf8');
+  const bookBefore = snapshot(book);
+  const externalBefore = snapshot(external);
+  const editorBefore = JSON.stringify(host.editor);
+  const publications = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function(channel, value) {
+    if (channel === 'editor:set-text' || (channel === 'set-dirty' && value?.ack)) publications.push(channel);
+    return send.call(this, channel, value);
+  };
+
+  const dialogs = [];
+  const picks = [];
+  let response = 1;
+  dialog.showMessageBox = async (window, options) => {
+    dialogs.push({ sameWindow: window === host.window, pickerCount: picks.length, options });
+    return { response };
+  };
+  dialog.showSaveDialog = async (_window, options) => {
+    picks.push(options.defaultPath);
+    return { canceled: false, filePath: output };
+  };
+
+  const exportCommand = 'cmd.project.markdown.exportLocalFile';
+  const canceledWire = await call(exportCommand, { requestId: 'pending-review-cancel' });
+  t.diagnostic(JSON.stringify({ canceledWire, dialogs, picks, publications, outputExists: fs.existsSync(output) }));
+  assert.equal(canceledWire.ok, true, JSON.stringify(canceledWire));
+  const canceled = canceledWire.value;
+  assert.deepEqual(
+    [canceled.canceled, canceled.exported, canceled.bytesWritten, canceled.snapshotCreated, canceled.canonicalSavedSceneSource],
+    [true, false, 0, false, true],
+  );
+  assert.equal(dialogs.length, 1);
+  assert.deepEqual(picks, []);
+  assert.equal(fs.existsSync(output), false);
+  assert.deepEqual(snapshot(book), bookBefore);
+  assert.deepEqual(snapshot(external), externalBefore);
+  assert.equal(JSON.stringify(host.editor), editorBefore);
+  assert.deepEqual(publications, []);
+
+  const reviewCode = 'MDV1_DOCUMENT_PENDING_REVIEW_OMITTED';
+  const message = 'Markdown is based on the current version. Pending review information is omitted.';
+  const { count, items } = canceled.lossReport;
+  assert.equal(count, 11);
+  assert.deepEqual(items.map(item => item.code), [
+    ...Array(6).fill('MDV1_DOCUMENT_BLOCK_ATTRIBUTES_DOWNGRADED'),
+    reviewCode,
+    ...Array(4).fill('MDV1_DOCUMENT_UNSUPPORTED_MARK_DOWNGRADED'),
+  ]);
+  assert.deepEqual(items[6], {
+    kind: 'DOCUMENT_IR_DOWNGRADE', reasonCode: reviewCode, code: reviewCode, severity: 'WARN',
+    action: 'DROP', path: 'document.attrs.wordPendingRevisions', note: message, message,
+    evidence: 'wordPendingRevisions',
+  });
+  const { sameWindow, pickerCount, options } = dialogs[0];
+  assert.equal(sameWindow, true);
+  assert.equal(pickerCount, 0);
+  assert.equal(options.type, 'warning');
+  assert.equal(options.title, 'Markdown export warnings');
+  assert.equal(options.message, 'Markdown export has 11 conversion warnings.');
+  assert.deepEqual(options.buttons, ['Export anyway', 'Cancel']);
+  assert.equal(options.defaultId, 1);
+  assert.equal(options.cancelId, 1);
+  assert.deepEqual(options.detail.split('\n'), [
+    ...items.slice(0, 5).map(item => item.code + ': ' + item.message),
+    reviewCode + ': ' + message,
+  ]);
+
+  response = 0;
+  const continuedWire = await call(exportCommand, { requestId: 'pending-review-continue' });
+  const bytes = fs.existsSync(output) ? fs.readFileSync(output) : null;
+  t.diagnostic(JSON.stringify({
+    continuedWire, dialogs, picks, publications, outputSha256: bytes && sha256(bytes),
+  }));
+  assert.equal(continuedWire.ok, true, JSON.stringify(continuedWire));
+  const continued = continuedWire.value;
+  assert.deepEqual(
+    [continued.canceled, continued.exported, continued.bytesWritten, continued.snapshotCreated, continued.canonicalSavedSceneSource],
+    [false, true, 332, false, true],
+  );
+  assert.deepEqual(continued.lossReport, canceled.lossReport);
+  assert.deepEqual(dialogs, [dialogs[0], dialogs[0]]);
+  assert.deepEqual(picks, [scenePath.slice(0, -path.extname(scenePath).length) + '.md']);
+  assert.deepEqual(bytes, expected);
+  assert.equal(sha256(bytes), 'be008f66edd6ed2c62369e064cce31d20ffaf4a175afbc2e31d34e4fcf972ded');
+  assert.equal(bytes.toString('utf8').split(insertion).length, 2);
+  assert.deepEqual(snapshot(book), bookBefore);
+  assert.deepEqual(snapshot(external).filter(([relative]) => relative !== path.basename(output)), externalBefore);
+  assert.equal(JSON.stringify(host.editor), editorBefore);
+  assert.deepEqual(publications, []);
 });
 
 test('Markdown exports the saved scene after it moves across chapters and reopens by stable identity', async t => {
