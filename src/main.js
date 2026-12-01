@@ -687,6 +687,7 @@ const SCENE_HISTORY_QUERY_ID = WORKSPACE_QUERY_IDS.SCENE_HISTORY;
 const STAGE10_PRODUCT_STATE_QUERY_ID = WORKSPACE_QUERY_IDS.STAGE10_PRODUCT_STATE;
 const RTK_NON_TEXT_RETURN_STATE_QUERY_ID = WORKSPACE_QUERY_IDS.RTK_NON_TEXT_RETURN_STATE;
 const ATLAS_OVERVIEW_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW;
+const ATLAS_SERIES_PORTABILITY_PREVIEW_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_SERIES_PORTABILITY_PREVIEW;
 const ATLAS_ENTITY_DOSSIER_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER;
 const ATLAS_RELATION_DOSSIER_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER;
 const ATLAS_MATRICES_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_MATRICES;
@@ -20828,6 +20829,112 @@ async function handleWorkspaceProjectionInspectorQuery(payload = {}) {
   }
 }
 
+async function handleWorkspaceAtlasSeriesPortabilityPreviewQuery(payload = {}) {
+  const failure = (code, reason) => ({ ok: false, error: { code, reason } });
+  const invalid = () => failure('E_ATLAS_SERIES_PORTABILITY_PREVIEW_INTENT_INVALID', 'PREVIEW_INTENT_INVALID');
+  const mismatch = () => failure('E_ATLAS_SERIES_PORTABILITY_PROJECT_MISMATCH', 'PROJECT_MISMATCH');
+  const stale = reason => failure('E_ATLAS_SERIES_PORTABILITY_PREVIEW_STALE', reason);
+  const unavailable = () => failure('E_ATLAS_SERIES_PORTABILITY_PREVIEW_UNAVAILABLE', 'PREVIEW_UNAVAILABLE');
+  const requestKeys = new Set(['projectId', 'identityLinks', 'seriesId', 'expectedProjectRevisionId']);
+  const linkKeys = new Set(['id', 'localEntityId', 'sharedIdentityId', 'expectedEntityHash']);
+  if (!isPlainObjectValue(payload) || Object.keys(payload).some(key => !requestKeys.has(key))
+    || !Array.isArray(payload.identityLinks) || payload.identityLinks.length === 0) return invalid();
+
+  const normalizeIndexedId = value => {
+    const id = normalizeStableProjectId(value);
+    return Object.hasOwn(Object.prototype, id) ? '' : id;
+  };
+  const projectId = normalizeIndexedId(payload.projectId);
+  const seriesId = normalizeStableProjectId(payload.seriesId);
+  const expectedRevision = payload.expectedProjectRevisionId;
+  if (!projectId || (Object.hasOwn(payload, 'seriesId') && !seriesId)
+    || (Object.hasOwn(payload, 'expectedProjectRevisionId')
+      && (typeof expectedRevision !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(expectedRevision)))) return invalid();
+
+  const identityLinks = [];
+  for (const row of payload.identityLinks) {
+    if (!isPlainObjectValue(row) || Object.keys(row).some(key => !linkKeys.has(key))) return invalid();
+    const id = normalizeIndexedId(row.id);
+    const localEntityId = normalizeIndexedId(row.localEntityId);
+    const sharedIdentityId = normalizeStableProjectId(row.sharedIdentityId);
+    const hasEntityHash = Object.hasOwn(row, 'expectedEntityHash');
+    if (!id || !localEntityId || !sharedIdentityId || (hasEntityHash
+      && (typeof row.expectedEntityHash !== 'string' || !/^[a-f0-9]{64}$/u.test(row.expectedEntityHash)))) return invalid();
+    identityLinks.push({ id, localEntityId, sharedIdentityId, ...(hasEntityHash ? { expectedEntityHash: row.expectedEntityHash } : {}) });
+  }
+
+  const window = mainWindow;
+  const owner = activeStage10ApplicationBootstrap;
+  const root = getProjectRootPath();
+  const subject = currentLifecycleSubjectId();
+  const session = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration;
+  const isCurrent = () => Boolean(window && window === mainWindow && !window.isDestroyed()
+    && !window.webContents.isDestroyed() && owner === activeStage10ApplicationBootstrap
+    && getProjectRootPath() === root && currentLifecycleSubjectId() === subject
+    && commentAuthoringSessionId === session && lastSignaledEditGeneration === generation
+    && evaluateWriterLocalQueryAccess({ profile: getWriterLocalRuntimeProfile(), queryId: ATLAS_SERIES_PORTABILITY_PREVIEW_QUERY_ID }).allowed);
+  const publicationStale = () => stale('PREVIEW_PUBLICATION_STALE');
+  if (!owner || !isCurrent()) return publicationStale();
+  if (owner.getProjectId() !== projectId) return mismatch();
+
+  try {
+    const snapshot = await buildProductCoreStateForCurrentProject();
+    if (!isCurrent()) return publicationStale();
+    if (snapshot.projectId !== projectId || snapshot.projectRoot !== root) return mismatch();
+    const revision = snapshot.coreState.data.projects[projectId].projectRevisionId;
+    if (expectedRevision && expectedRevision !== revision) return stale('PREVIEW_INPUT_REVISION_STALE');
+
+    const { hashCoreState } = await loadCoreRuntimeModule();
+    const { deriveAtlasSeriesPortabilityPreview } = await import('./derived/atlas/deriveAtlasSeriesPortabilityPreview.mjs');
+    const derived = deriveAtlasSeriesPortabilityPreview({
+      coreState: snapshot.coreState,
+      params: { projectId, ...(seriesId ? { seriesId } : {}), identityLinks },
+      capabilitySnapshot: { platformId: 'node', capabilities: { atlasSeriesPortability: isCurrent() } },
+    });
+    if (!isCurrent()) return publicationStale();
+    if (!derived.ok) return unavailable();
+
+    const plan = derived.value;
+    const sourceHash = hashCoreState(snapshot.coreState);
+    if (plan.projectId !== projectId || plan.sourceCoreStateHash !== sourceHash
+      || !/^[a-f0-9]{64}$/u.test(plan.previewHash) || !Array.isArray(plan.collisionReport)) return unavailable();
+
+    const codes = new Set([
+      'IDENTITY_LOCAL_ENTITY_REQUIRED', 'IDENTITY_SHARED_ID_REQUIRED', 'IDENTITY_LOCAL_ENTITY_NOT_FOUND',
+      'IDENTITY_LOCAL_ENTITY_STALE', 'IDENTITY_LINK_ID_ALREADY_EXISTS', 'IDENTITY_LOCAL_COLLISION', 'IDENTITY_SHARED_COLLISION',
+    ]);
+    const intentIds = new Set(identityLinks.map(link => link.id));
+    const collisionReport = [];
+    for (const row of plan.collisionReport) {
+      if (!isPlainObjectValue(row) || !codes.has(row.code) || !intentIds.has(row.subjectId) || row.blocksApply !== true) {
+        return unavailable();
+      }
+      collisionReport.push({ code: row.code, subjectId: row.subjectId, blocksApply: true });
+    }
+
+    const current = await buildProductCoreStateForCurrentProject();
+    if (!isCurrent() || current.projectId !== projectId || current.projectRoot !== root
+      || current.coreState.data.projects[projectId].projectRevisionId !== revision
+      || hashCoreState(current.coreState) !== sourceHash) return publicationStale();
+
+    return {
+      ok: true,
+      atlasSeriesPortabilityPreview: {
+        schemaVersion: 'atlas.seriesPortabilityIdentityPreview.v1',
+        projectId,
+        projectRevisionId: revision,
+        state: plan.state,
+        applyAllowed: plan.applyAllowed,
+        collisionReport,
+        previewHash: plan.previewHash,
+      },
+    };
+  } catch {
+    return isCurrent() ? unavailable() : publicationStale();
+  }
+}
+
 async function handleWorkspaceAtlasOverviewQuery(payload = {}) {
   const safePayload = normalizeAtlasOverviewPayload(payload);
   const overviewModule = await loadAtlasOverviewModule();
@@ -39405,6 +39512,7 @@ const WORKSPACE_QUERY_BRIDGE_HANDLERS = new Map([
   [STAGE10_PRODUCT_STATE_QUERY_ID, handleWorkspaceStage10ProductStateQuery],
   [RTK_NON_TEXT_RETURN_STATE_QUERY_ID, handleWorkspaceRtkNonTextReturnStateQuery],
   [ATLAS_OVERVIEW_QUERY_ID, handleWorkspaceAtlasOverviewQuery],
+  [ATLAS_SERIES_PORTABILITY_PREVIEW_QUERY_ID, handleWorkspaceAtlasSeriesPortabilityPreviewQuery],
   [ATLAS_ENTITY_DOSSIER_QUERY_ID, handleWorkspaceAtlasEntityDossierQuery],
   [ATLAS_RELATION_DOSSIER_QUERY_ID, handleWorkspaceAtlasRelationDossierQuery],
   [ATLAS_MATRICES_QUERY_ID, handleWorkspaceAtlasMatricesQuery],
