@@ -22486,7 +22486,8 @@ let pulseHistoryPending = null;
 
 async function runPulseHistoryCommand(action, button, parent, status, presentation) {
   if (!button.isConnected || button.disabled || pulseHistoryPending || !currentProjectId) return;
-  if (action !== 'reload' && presentation.privacyRevision === null) return;
+  if (action !== 'reload' && (presentation.privacyRevision === null
+    || (presentation.state === 'unavailable' && action !== 'optOut'))) return;
   const publication = captureAtlasPublication(), projectId = currentProjectId, surface = currentAtlasSurface;
   const epoch = atlasContinuityRequestEpoch, restoreFocus = document.activeElement === button;
   const buttons = [...parent.querySelectorAll('[data-pulse-history-action]')].map(node => ({ node, disabled: node.disabled }));
@@ -22676,8 +22677,11 @@ function appendPulseHistory(parent, source) {
   const explanation = document.createElement('p');
   explanation.textContent = 'Локальная история считает сохранения сцен, в которых изменились байты, включая оформление. Это не число разных сцен, слов или усилий. При сбое между сохранением текста и записью истории наблюдение может отсутствовать.';
   section.appendChild(explanation);
-  const action = presentation.privacyStatus === 'OPTED_IN' ? 'optOut' : 'optIn';
-  for (const [id, label] of [[action, action === 'optIn' ? 'Включить локальную историю' : 'Отключить сбор истории'], ['reload', 'Обновить историю']]) {
+  const actions = [];
+  if (presentation.privacyStatus === 'OPTED_IN') actions.push(['optOut', 'Отключить сбор истории']);
+  if (presentation.privacyStatus === 'OPTED_OUT') actions.push(['optIn', 'Включить локальную историю']);
+  actions.push(['reload', 'Обновить историю']);
+  for (const [id, label] of actions) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'right-rail-atlas-action';
     button.textContent = label; button.dataset.pulseHistoryAction = id;
     button.disabled = pending || !currentProjectId || id !== 'reload' && presentation.privacyRevision === null;

@@ -17331,7 +17331,8 @@ function loadPulseClaimModule() {
 async function readPulseContinuityClaim() {
   try {
     const pulseClaimModule = await loadPulseClaimModule();
-    return await pulseClaimModule.readPulseClaimProjection(path.join(app.getPath('userData'), 'pulse'));
+    return await pulseClaimModule.readPulseClaimProjection(path.join(app.getPath('userData'), 'pulse'),
+      { includeConsentWhenHistoryUnavailable: true });
   } catch (error) {
     logDevError('query.pulseClaim', error);
     return makePulseClaimFallback(error && typeof error.code === 'string' ? error.code : 'PULSE_CLAIM_READ_FAILED');
@@ -17380,22 +17381,27 @@ function createPulseLocalHistoryPort(commandId) {
   };
   const controllerFor = async (expected, collectionStatus = null) => {
     guard(); const { privacy, ledger } = await loadPulseLocalHistoryModules(); guard();
+    const revokingConsent = commandId === 'cmd.project.pulse.optOut';
     let ownTransition = null;
     policyCheck = () => {
       const state = privacy.readPulsePrivacyStateSnapshot(directory);
-      if (state.revision === expected.revision && state.stateDigest === expected.stateDigest) return;
+      if (state.revision === expected.revision && state.stateDigest === expected.stateDigest) {
+        if (revokingConsent && state.collectionStatus !== 'OPTED_IN') refuse('E_WP804_COLLECTION_OPT_IN_REQUIRED');
+        return;
+      }
       if (ownTransition && state.revision === expected.revision + 1 && state.collectionStatus === collectionStatus
         && fsSync.readFileSync(path.join(directory, 'pulse-privacy-state.v1.json'), 'utf8') === ownTransition) return;
       refuse('E_PULSE_PRIVACY_STALE');
     };
     guard();
-    // Malformed history cannot be repaired or reinterpreted as empty here.
-    // Valid admitted WP801 intents retain their existing command-path recovery.
-    await ledger.readPulseLedgerSnapshot(directory); guard();
+    // History stays fail-closed. Revocation touches only the consent state.
+    if (!revokingConsent) await ledger.readPulseLedgerSnapshot(directory);
+    guard();
     const saveTransaction = async request => {
       guard();
       const allowed = ['pulse-privacy-state.v1.json', 'pulse-ledger.v1.jsonl', 'pulse-ledger-intents.v1.jsonl', 'pulse-ledger-outbox.v1.jsonl', 'pulse-corrections.v1.jsonl'];
       if (!allowed.some(name => request.filePath === path.join(directory, name))) refuse('E_PULSE_WRITE_TARGET_INVALID');
+      if (revokingConsent && request.filePath !== path.join(directory, 'pulse-privacy-state.v1.json')) refuse('E_PULSE_WRITE_TARGET_INVALID');
       if (commandId === 'cmd.project.pulse.correctMetric') {
         if (request.filePath !== path.join(directory, 'pulse-corrections.v1.jsonl')) refuse('E_PULSE_CORRECTION_WRITE_TARGET_INVALID');
         ownCorrection = request.content;
@@ -19682,7 +19688,7 @@ function makePulseClaimFallback(reason = 'PULSE_CLAIM_UNAVAILABLE') {
     stageId: 'WP-806_PULSE_CLAIM',
     state: 'unavailable',
     unavailableReason: reason,
-    privacy: { collectionStatus: 'OPTED_OUT', aggregateOnly: true },
+    privacy: { aggregateOnly: true },
     historyIdentity: null,
     summary: { totalRows: 0, visibleRows: 0, omittedRows: 0, recordedFields: 0, partialFields: 0, notRecordedFields: 0 },
     rows: [],

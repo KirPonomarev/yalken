@@ -356,3 +356,159 @@ test('Save records one local edit while Flow Save keeps history and rejects a st
   t.diagnostic('Ordinary Save: generation 1, one history row. Flow Save: generation 2, nine files verified. ' +
     'Clean repeat and stale intent: no additional batch, ACK or history row.');
 });
+
+test('Pulse history allows a bound opt-out when the history is unreadable', async t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pulse-opt-out-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const host = openSyntheticMain(t, root);
+  const { readPulsePrivacyStateSnapshot } = await import('../../src/core/pulse-privacy-v1.mjs');
+  const { readPulseLedgerSnapshot } = await import('../../src/core/pulse-ledger-v1.mjs');
+  const { readPulseClaimProjection } = await import('../../src/core/pulse-claim-v1.mjs');
+  const { normalizePulseHistoryPresentation } = await import('../../src/renderer/pulseHistoryPresentationModel.mjs');
+  const { projectId, documentId } = ok(await host.main.handleProjectLifecycleCreateCommand({ projectName: 'Sample book' }));
+  const { nodePath: scene } = await host.main.resolveProjectTreeNodeIdentity(documentId, projectId);
+  const pulse = path.join(host.userData, 'pulse');
+  const stateName = 'pulse-privacy-state.v1.json';
+  const ledger = path.join(pulse, 'pulse-ledger.v1.jsonl');
+  const request = privacy => ({ projectId, expectedPrivacyRevision: privacy.revision,
+    expectedPrivacyStateDigest: privacy.stateDigest });
+  const optOut = 'cmd.project.pulse.optOut';
+  const optIn = 'cmd.project.pulse.optIn';
+  const query = async (extra = {}) => {
+    const response = ok(await host.invoke('ui:workspace-query-bridge', 'query.atlasContinuityLedgerSurface',
+      { projectId, explicitOpen: true, selectedSceneId: documentId, rowLimit: 16, ...extra }));
+    assert.equal(response.atlasContinuityLedgerSurface.projectId, projectId);
+    return response.atlasContinuityLedgerSurface.pulseClaim;
+  };
+  const save = async (generation, content) => {
+    host.editor = { ...host.editor, projectId, documentId, generation, plainText: content, content, flowModeActive: false };
+    ok(await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation }));
+    const from = host.acks.length;
+    host.clickSave();
+    const ack = await nextEvent(host.acks, from, 'ordinary Save needs a new ACK');
+    assert.equal(ack.kind, 'SAVED');
+    assert.equal(ack.savedGeneration, generation);
+    assert.equal(fs.readFileSync(scene, 'utf8'), content);
+    const receipt = JSON.parse(fs.readFileSync(scene + '.wp201-commit.json', 'utf8'));
+    assert.equal(receipt.sceneDigest, digest(content));
+    assert.equal(receipt.revision, generation);
+  };
+
+  const defaultPrivacy = readPulsePrivacyStateSnapshot(pulse);
+  ok(await host.command(optIn, request(defaultPrivacy)));
+  await save(1, 'A saved scene.');
+  assert.equal((await readPulseLedgerSnapshot(pulse)).sequence, 1);
+  const healthy = await query();
+  assert.equal(healthy.rows.length, 1);
+
+  const unrelatedPulse = path.join(root, 'renderer-supplied-pulse');
+  fs.mkdirSync(unrelatedPulse);
+  fs.writeFileSync(path.join(unrelatedPulse, stateName), '{}\n');
+  const unrelatedBefore = snapshotFiles(unrelatedPulse);
+  const redirected = await query({ path: unrelatedPulse, directory: unrelatedPulse, root: unrelatedPulse });
+  assert.deepEqual(redirected.privacy, healthy.privacy);
+  assert.deepEqual(redirected.rows, healthy.rows);
+  assert.deepEqual(snapshotFiles(unrelatedPulse), unrelatedBefore);
+
+  fs.writeFileSync(ledger, '{}\n');
+  const before = snapshotFiles(pulse);
+  await assert.rejects(() => readPulseClaimProjection(pulse), { code: 'E_WP801_LEDGER_CORRUPT' });
+  const unavailable = await query();
+  assert.equal(unavailable.state, 'unavailable');
+  assert.equal(unavailable.unavailableReason, 'E_WP801_LEDGER_CORRUPT');
+  assert.deepEqual(unavailable.privacy, healthy.privacy);
+  assert.deepEqual(unavailable.rows, []);
+  assert.equal(unavailable.correctionReview, undefined);
+  const bound = request(unavailable.privacy);
+  const wrongDigest = (bound.expectedPrivacyStateDigest[0] === '0' ? '1' : '0') + bound.expectedPrivacyStateDigest.slice(1);
+  const stale = await host.command(optOut, { ...bound, expectedPrivacyStateDigest: wrongDigest });
+  assert.equal(stale.reason, 'E_PULSE_PRIVACY_STALE');
+  const denied = await host.command(optIn, bound);
+  assert.equal(denied.reason, 'E_WP801_LEDGER_CORRUPT');
+  const { identity, rows: [measured] } = healthy.correctionReview;
+  const correction = await host.command('cmd.project.pulse.correctMetric', {
+    ...bound, expectedLedgerSequence: identity.ledgerSequence, expectedLedgerHeadDigest: identity.ledgerHeadDigest,
+    expectedCorrectionSequence: identity.correctionSequence, expectedCorrectionHeadDigest: identity.correctionHeadDigest,
+    targetLedgerSequence: measured.ledgerSequence, targetEntryDigest: measured.entryDigest,
+    metricId: 'SCENES_EDITED_COUNT', correctedValue: 2,
+  });
+  assert.equal(correction.reason, 'E_WP801_LEDGER_CORRUPT');
+  assert.deepEqual(snapshotFiles(pulse), before);
+
+  const { context } = await connectFlowRenderer(host, {});
+  const editor = fs.readFileSync(path.join(sourceRoot, 'renderer/editor.js'), 'utf8');
+  function node() {
+    return { children: [], dataset: {}, isConnected: true, disabled: false,
+      appendChild(child) { this.children.push(child); },
+      setAttribute() {},
+      addEventListener(type, receive) { this[type] = receive; } };
+  }
+  let refreshed;
+  Object.assign(context, {
+    document: { createElement: node, activeElement: null },
+    normalizePulseHistoryPresentation, currentProjectId: projectId, currentDocumentId: documentId,
+    atlasPublicationEpoch: 0, currentTreeContentPublicationId: '', localEditGeneration: 1,
+    manualMapDraftOwnership: null, atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
+    currentAtlasSurface: 'continuity', currentRightTab: 'atlas', atlasContinuityRequestEpoch: 0,
+    atlasContinuityLedgerExplicitOpen: true,
+    async refreshAtlasContinuityLedgerSurface() { refreshed = await query(); },
+    renderAtlasContinuityLedgerState() {},
+  });
+  vm.runInContext('let pulseHistoryPending = null;\n' + [
+    'captureAtlasPublication', 'runPulseHistoryCommand', 'appendPulseHistory',
+  ].map(name => rendererFunction(editor, name)).join('\n'), context);
+  function render(claim) {
+    const parent = node();
+    parent.querySelectorAll = () => parent.children[1].children.filter(child => child.dataset.pulseHistoryAction);
+    context.appendPulseHistory(parent, claim);
+    return { buttons: parent.querySelectorAll(), status: parent.children[1].children[0] };
+  }
+
+  const { buttons, status } = render(unavailable);
+  assert.equal(status.textContent, 'Writing history is unavailable. Collection consent is on.');
+  assert.deepEqual(buttons.map(button => button.dataset.pulseHistoryAction), ['optOut', 'reload']);
+  assert.equal(buttons[0].disabled, false);
+  assert.equal(buttons[0].textContent, 'Отключить сбор истории');
+  ok(await buttons[0].click());
+  const after = readPulsePrivacyStateSnapshot(pulse);
+  assert.equal(after.collectionStatus, 'OPTED_OUT');
+  assert.equal(after.revision, bound.expectedPrivacyRevision + 1);
+  assert.equal(refreshed.state, 'optedOut');
+  assert.equal(refreshed.privacy.stateDigest, after.stateDigest);
+  assert.deepEqual(refreshed.rows, []);
+  const forgedHistory = { ...refreshed, rows: healthy.rows, summary: healthy.summary,
+    correctionReview: healthy.correctionReview };
+  const optedOut = normalizePulseHistoryPresentation(forgedHistory);
+  assert.equal(optedOut.privacyStatus, 'OPTED_OUT');
+  assert.equal(optedOut.statusText, 'Writing history is off. Local history remains unread.');
+  assert.deepEqual(optedOut.rows, []);
+  assert.deepEqual([optedOut.totalRows, optedOut.visibleRows, optedOut.omittedRows], [0, 0, 0]);
+  assert.equal(optedOut.correctionIdentity, null);
+  assert.deepEqual(render(forgedHistory).buttons.map(button => button.dataset.pulseHistoryAction), ['optIn', 'reload']);
+  const unverifiedConsent = { ...forgedHistory, privacy: { collectionStatus: 'OPTED_OUT', aggregateOnly: true } };
+  const unverified = normalizePulseHistoryPresentation(unverifiedConsent);
+  assert.equal(unverified.privacyStatus, 'UNKNOWN');
+  assert.equal(unverified.statusText, 'Writing history is unavailable.');
+  assert.deepEqual(unverified.rows, []);
+  assert.equal(unverified.correctionIdentity, null);
+  assert.deepEqual(render(unverifiedConsent).buttons.map(button => button.dataset.pulseHistoryAction), ['reload']);
+  const afterOptOut = snapshotFiles(pulse);
+  assert.notEqual(afterOptOut[stateName], before[stateName]);
+  assert.deepEqual(afterOptOut, { ...before, [stateName]: afterOptOut[stateName] });
+
+  await save(2, 'The edit after opt-out stays in the scene.');
+  assert.deepEqual(snapshotFiles(pulse), afterOptOut);
+  const inactive = await host.command(optOut, request(after));
+  assert.equal(inactive.reason, 'E_WP804_COLLECTION_OPT_IN_REQUIRED');
+  assert.deepEqual(snapshotFiles(pulse), afterOptOut);
+
+  fs.writeFileSync(path.join(pulse, stateName), '{}\n');
+  const damagedConsent = snapshotFiles(pulse);
+  const unknown = await query();
+  assert.equal(unknown.state, 'unavailable');
+  assert.equal(unknown.privacy.collectionStatus, undefined);
+  assert.deepEqual(render(unknown).buttons.map(button => button.dataset.pulseHistoryAction), ['reload']);
+  const rejected = await host.command(optOut, request(after));
+  assert.equal(rejected.reason, 'E_WP804_STATE_SCHEMA');
+  assert.deepEqual(snapshotFiles(pulse), damagedConsent);
+});

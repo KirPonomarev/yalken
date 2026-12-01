@@ -423,9 +423,10 @@ export async function openPulsePrivacyController(directory, {
     async optOut(commandInput) {
       const command = validateCommand(commandInput, 'OPT_OUT');
       return enqueue(async () => {
-        const current = await load();
-        assertPrivacyRevision(command, current.state);
-        const state = nextState(current.state, 'OPTED_OUT', command.requestDigest);
+        const current = readState(files.state);
+        assertPrivacyRevision(command, current);
+        if (current.collectionStatus !== 'OPTED_IN') fail('E_WP804_COLLECTION_OPT_IN_REQUIRED');
+        const state = nextState(current, 'OPTED_OUT', command.requestDigest);
         await persistState(state);
         return cloneFrozen({ status: 'OPTED_OUT', privacyState: state });
       });
