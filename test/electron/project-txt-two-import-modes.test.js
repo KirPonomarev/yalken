@@ -89,7 +89,7 @@ function sourceBetween(source, start, end) {
   return source.slice(a, b);
 }
 
-async function fixture(t, inputName = sourceName) {
+async function fixture(t, inputName = sourceName, interceptPreview = null) {
   let electron;
   const originalRequire = Module.prototype.require;
   let host;
@@ -112,7 +112,8 @@ async function fixture(t, inputName = sourceName) {
   const trace = [];
   const call = async (id, payload) => {
     const packet = plain(payload ?? {});
-    const wire = await host.invoke('ui:command-bridge', id, packet);
+    const intercepted = id === previewId ? await interceptPreview?.(packet) : undefined;
+    const wire = intercepted ?? await host.invoke('ui:command-bridge', id, packet);
     trace.push({ id, payload: packet, wire });
     return wire;
   };
@@ -177,7 +178,7 @@ async function fixture(t, inputName = sourceName) {
   };
 
   const moduleAt = name => import(pathToFileURL(path.resolve('src/renderer/commands', name)).href);
-  const [{ createCommandRegistry }, { createCommandRunner }, { runCommandThroughBus },
+  const [{ createCommandRegistry }, { createCommandRunner }, { COMMAND_BUS_ROUTE, runCommandThroughBus },
     { registerProjectCommands, COMMAND_IDS, EXTRA_COMMAND_IDS }] = await Promise.all([
     moduleAt('registry.mjs'), moduleAt('runCommand.mjs'), moduleAt('commandBusGuard.mjs'), moduleAt('projectCommands.mjs'),
   ]);
@@ -197,17 +198,12 @@ async function fixture(t, inputName = sourceName) {
     localEditGeneration: host.editor.generation, treeRoot: await tree(), atlasPublicationEpoch: 0,
     crypto: { randomUUID }, document: dom.document, HTMLElement: dom.Element, editor: null,
     activeNumberingDialog: null, isLinkDialogOpen: () => false, focusEditorSurface() {},
-    window: { confirm: () => true }, closeImportSurfaceModal() {}, renderTree() {},
-    updateStatusText(text) { messages.push(text); },
-    invokePreloadUiCommandBridge: call,
-    async dispatchUiCommand(id, payload) {
-      const reply = await runCommandThroughBus(runner, id, { ...payload, editorMode: 'tiptap' }, { route: 'command.bus' });
-      if (id === openId && reply.ok && reply.value?.opened) {
-        context.currentProjectId = host.editor.projectId; context.currentDocumentId = host.editor.documentId;
-        context.atlasPublicationEpoch++;
-      }
-      return reply;
-    },
+    COMMAND_BUS_ROUTE, runCommand: runner, runCommandThroughBus, isTiptapMode: true,
+    window: { confirm: () => true, electronAPI: { invokeUiCommandBridge: packet => call(packet.commandId, packet.payload) } },
+    closeImportSurfaceModal() {}, renderTree() {},
+    statusElement: { textContent: 'Готово', style: { visibility: '' } },
+    heldCommandStatusMessage: false, initialDocumentFailureStatus: null,
+    uiErrorMapDoc: require('../../src/runtime-governance/renderer/ui-errors.json'),
     async loadTree() { context.treeRoot = await tree(); },
     async openDocumentNode(node) {
       const reply = await call('cmd.project.document.open', { projectId: context.currentProjectId, nodeId: node.nodeId });
@@ -226,10 +222,139 @@ async function fixture(t, inputName = sourceName) {
     ['function runImportSurfaceFormat(', 'function setExportSurfaceStatus('],
     ['function getTxtImportPreviewPlanFromValue(', 'function summarizeDocxImportPreview('],
     ['function summarizeTxtImportPreview(', 'function applyCollabGate('],
+    ['const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='],
+    ['function sanitizeUiErrorMap(', 'async function invokeWorkspaceQueryBridge('],
+    ['function updateStatusText(', 'function holdInitialDocumentFailure('],
   ]) vm.runInContext(sourceBetween(renderer, start, end), context);
+  const updateStatusText = context.updateStatusText;
+  context.updateStatusText = (message, options) => {
+    messages.push(message);
+    updateStatusText(message, options);
+  };
+  const dispatchUiCommand = context.dispatchUiCommand;
+  context.dispatchUiCommand = async (id, payload, options) => {
+    const reply = await dispatchUiCommand(id, payload, options);
+    if (id === openId && reply.ok && reply.value?.opened) {
+      context.currentProjectId = host.editor.projectId; context.currentDocumentId = host.editor.documentId;
+      context.atlasPublicationEpoch++;
+    }
+    return reply;
+  };
   return { host, call, ok, save, current, library, book, neighbour, sourceFile, sceneAt, state, checkPhysical, checkExport,
     context, dom, trace, messages, pickerCount: () => pickerCount };
 }
+
+test('both TXT previews explain unsupported encoding and keep a newer status on retry or late refusal', async t => {
+  const reason = 'TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED';
+  // Exact registered Main reply for UTF-16LE in the new-book lane. The
+  // existing-book lane reaches the same decoder and preserves this error.
+  const wire = { ok: false, reason, value: { ok: false, error: {
+    code: 'E_' + reason, op: previewId, reason, details: { encoding: 'utf16le' },
+  } }, code: reason };
+  let respond = null;
+  const h = await fixture(t, sourceName, payload => respond ? respond(payload) : undefined);
+  const { context: ui, host } = h;
+  const draft = 'Несохранённая сцена о маяке 🪶';
+  host.editor = { ...host.editor, content: draft, plainText: draft, generation: host.editor.generation + 1,
+    selectionRange: { start: 4, end: 9 } };
+  const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', {
+    state: true, generation: host.editor.generation,
+  });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  ui.localEditGeneration = host.editor.generation;
+  const before = h.state();
+  const editorBefore = structuredClone(host.editor);
+  const traceStart = h.trace.length;
+  const status = () => [ui.statusElement.textContent, ui.statusElement.style.visibility];
+  const notice = 'Сохраните файл в UTF‑8 и выберите его снова.';
+  const foreign = 'Сохранён статус другой операции';
+  const latest = 'Отображается другая сцена';
+  const cases = [
+    { format: 'txt', target: undefined, preparing: 'Preparing TXT import preview', cancelled: 'TXT import preview ready',
+      generic: ['Операция не выполнена', 'visible'] },
+    { format: 'txt-new-project', target: 'new-project', preparing: 'Подготовка предпросмотра TXT', cancelled: 'Импорт TXT отменён',
+      generic: ['Предпросмотр TXT недоступен', ''] },
+  ];
+  const observed = {};
+  const expected = {};
+  let confirmations = 0;
+  for (const { format, target, preparing, cancelled, generic } of cases) {
+    const run = () => ui.runImportSurfaceFormat(format);
+    async function readyAndCancel() {
+      respond = null;
+      let atConfirmation;
+      ui.window.confirm = () => { confirmations++; atConfirmation = status(); return false; };
+      if (target) {
+        const shown = await h.dom.showDuring(run, () => JSON.stringify(h.messages));
+        confirmations++;
+        atConfirmation = status();
+        shown.dialog.listeners.cancel({ preventDefault() {} });
+        await shown.run;
+      } else {
+        await run();
+      }
+      assert.ok(atConfirmation, format);
+      const roundTrip = h.trace.at(-1);
+      assert.equal(roundTrip.id, previewId);
+      assert.equal(roundTrip.payload.target, target);
+      assert.equal(roundTrip.wire.ok, true, JSON.stringify(roundTrip.wire));
+      assert.equal(roundTrip.wire.value.sourceSummary.hasUtf8Bom, true);
+      return { atConfirmation, afterCancel: status() };
+    }
+
+    ui.updateStatusText('Готово', { clear: true });
+    respond = payload => {
+      assert.equal(payload.target, target);
+      return structuredClone(wire);
+    };
+    const confirmationsBefore = confirmations;
+    await run();
+    assert.equal(confirmations, confirmationsBefore);
+    assert.equal(h.trace.at(-1).id, previewId);
+    assert.deepEqual(h.trace.at(-1).wire, wire);
+    const refused = status();
+    const retry = await readyAndCancel();
+
+    ui.updateStatusText(foreign, { visible: true });
+    const protectedRetry = await readyAndCancel();
+
+    ui.updateStatusText('Готово', { clear: true });
+    const other = 'TXT_IMPORT_LOCAL_FILE_PREVIEW_FAILED';
+    respond = () => ({ ok: false, reason: other, value: { ok: false, error: {
+      code: 'E_' + other, op: previewId, reason: other,
+    } }, code: other });
+    await run();
+    assert.deepEqual(status(), generic);
+
+    const pending = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    respond = () => { entered.resolve(); return pending.promise; };
+    const delayed = run();
+    await Promise.race([entered.promise, delayed.then(() => assert.fail('Preview did not reach deferred reply'))]);
+    ui.currentDocumentId = 'newer-scene';
+    ui.atlasPublicationEpoch++;
+    ui.updateStatusText(latest, { clear: true });
+    pending.resolve(structuredClone(wire));
+    await delayed;
+    const afterLate = status();
+    ui.currentDocumentId = h.current.documentId;
+    ui.atlasPublicationEpoch++;
+
+    observed[format] = { refused, retry, protectedRetry, afterLate };
+    expected[format] = { refused: [notice, 'visible'],
+      retry: { atConfirmation: [preparing, ''], afterCancel: [cancelled, ''] },
+      protectedRetry: { atConfirmation: [foreign, 'visible'], afterCancel: [foreign, 'visible'] },
+      afterLate: [latest, ''] };
+  }
+  assert.equal(confirmations, 4);
+  assert.deepEqual(h.trace.slice(traceStart).map(row => row.id), Array(10).fill(previewId));
+  assert.equal(h.pickerCount(), 4);
+  assert.deepEqual(host.editor, editorBefore);
+  assert.deepEqual(h.state(), before);
+  t.diagnostic(JSON.stringify({ observed, registeredUtf8BomPreviews: h.pickerCount(), noPublication: true }));
+  assert.deepEqual(observed, expected);
+});
+
 
 test('TXT into an open named book adds one scene and auto-opens it without a default book', async t => {
   const h = await fixture(t);

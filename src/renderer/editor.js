@@ -8225,7 +8225,10 @@ function withEditorModeCommandPayload(payload = {}) {
 
 async function dispatchUiCommand(commandId, payload = {}, options = {}) {
   const ownsPresentation = () => !options.isCurrentPresentation || options.isCurrentPresentation();
-  if (ownsPresentation()) updateStatusText('', { clear: true });
+  if (ownsPresentation()) {
+    if (options.prepareStatus) options.prepareStatus();
+    else updateStatusText('', { clear: true });
+  }
   const result = await runCommandThroughBus(runCommand, commandId, withEditorModeCommandPayload(payload), {
     route: COMMAND_BUS_ROUTE,
   });
@@ -26937,12 +26940,29 @@ function summarizeTxtImportPreview(value) {
   return `Ready to create 1 scene from ${sourceName}. Text chars: ${entry.content.length}. Lines: ${lineCount}.`;
 }
 
+const TXT_IMPORT_PREVIEW_ENCODING_ERROR = 'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_ENCODING_UNSUPPORTED';
+let txtImportPreviewStatusOwner = null;
+
+function beginTxtImportPreviewStatus(message) {
+  const owner = {};
+  txtImportPreviewStatusOwner = owner;
+  const notice = mapCommandErrorToUi({ code: TXT_IMPORT_PREVIEW_ENCODING_ERROR }).userMessage;
+  const clear = heldCommandStatusMessage && statusElement?.textContent === notice;
+  updateStatusText(message, { clear });
+  return () => txtImportPreviewStatusOwner === owner && !heldCommandStatusMessage
+    && statusElement?.textContent === message;
+}
+
 async function openTxtImportPreviewFlow() {
   const projectId = currentProjectId;
   const publicationEpoch = atlasPublicationEpoch;
   const isCurrent = () => currentProjectId === projectId && atlasPublicationEpoch === publicationEpoch;
-  updateStatusText('Preparing TXT import preview');
-  const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1);
+  let ownsStatus = () => true;
+  const canPresent = () => isCurrent() && ownsStatus();
+  const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {}, {
+    isCurrentPresentation: canPresent,
+    prepareStatus() { ownsStatus = beginTxtImportPreviewStatus('Preparing TXT import preview'); },
+  });
   if (!isCurrent() || result?.ok !== true) return;
   const previewValue = result.value && typeof result.value === 'object' && !Array.isArray(result.value)
     ? result.value
@@ -26951,12 +26971,12 @@ async function openTxtImportPreviewFlow() {
     ? previewValue.localFilePreview
     : null;
   if (localFilePreview && localFilePreview.status === 'cancelled') {
-    updateStatusText('TXT import cancelled');
+    if (canPresent()) updateStatusText('TXT import cancelled');
     return;
   }
   const plan = getTxtImportPreviewPlanFromValue(previewValue);
   if (!plan || plan.ok !== true) {
-    updateStatusText('TXT import preview unavailable');
+    if (canPresent()) updateStatusText('TXT import preview unavailable');
     return;
   }
 
@@ -26965,7 +26985,7 @@ async function openTxtImportPreviewFlow() {
     ? window.confirm(`${previewSummary}\n\nCreate imported TXT scene?`)
     : true;
   if (!confirmed) {
-    updateStatusText('TXT import preview ready');
+    if (canPresent()) updateStatusText('TXT import preview ready');
     return;
   }
 
@@ -27068,13 +27088,17 @@ async function openTxtNewProjectImportFlow(focusTarget) {
     && localEditGeneration === attempt.generation;
   let published = false;
   try {
-    updateStatusText('Подготовка предпросмотра TXT');
+    const canPresent = beginTxtImportPreviewStatus('Подготовка предпросмотра TXT');
     const request = { requestId: attempt.requestId, target: 'new-project' };
     const previewWire = await invokePreloadUiCommandBridge('cmd.project.txt.previewLocalFile', request);
     if (!isCurrent()) return;
     const preview = unwrapBridgeResult(previewWire);
+    if (previewWire?.ok === false && preview?.error?.code === TXT_IMPORT_PREVIEW_ENCODING_ERROR) {
+      if (canPresent()) updateStatusText(mapCommandErrorToUi(preview.error).userMessage, { visible: true });
+      return;
+    }
     if (previewWire?.ok === true && preview?.status === 'cancelled') {
-      updateStatusText('Импорт TXT отменён');
+      if (canPresent()) updateStatusText('Импорт TXT отменён');
       return;
     }
     const summary = preview?.sourceSummary;
@@ -27082,7 +27106,7 @@ async function openTxtNewProjectImportFlow(focusTarget) {
       || preview.writeEffects !== false || preview.requestId !== attempt.requestId
       || !/^txp_[a-f0-9]{24}$/u.test(preview.txtImportPreviewRef ?? '')
       || typeof summary?.sourceName !== 'string' || !Number.isSafeInteger(summary.lineCount)) {
-      updateStatusText('Предпросмотр TXT недоступен');
+      if (canPresent()) updateStatusText('Предпросмотр TXT недоступен');
       return;
     }
     const confirmed = await confirmTxtNewProjectImport(
@@ -27091,7 +27115,7 @@ async function openTxtNewProjectImportFlow(focusTarget) {
     );
     if (!isCurrent()) return;
     if (!confirmed) {
-      updateStatusText('Импорт TXT отменён');
+      if (canPresent()) updateStatusText('Импорт TXT отменён');
       return;
     }
     const requestId = attempt.requestId;
