@@ -12354,9 +12354,15 @@ document.addEventListener('scroll', () => {
   clearContextMenu();
 }, true);
 
-function updateStatusText(text, { visible = false, clear = false } = {}) {
+function updateStatusText(text, { visible = false, clear = false, transient = false } = {}) {
   if (!statusElement) return;
   if (visible || clear) initialDocumentFailureStatus = null;
+  if (!clear && (!text || (heldCommandStatusMessage && !visible))) return;
+  statusElement.commandStatusRevision = (statusElement.commandStatusRevision || 0) + 1;
+  if (statusElement.transientCommandStatusVisible) {
+    delete statusElement.transientCommandStatusVisible;
+    statusElement.style.visibility = '';
+  }
   if (clear) {
     delete statusElement.txtImportConfirmStatusOwner;
     delete statusElement.periodicBackupStatusOwner;
@@ -12364,13 +12370,14 @@ function updateStatusText(text, { visible = false, clear = false } = {}) {
     heldCommandStatusMessage = false;
     statusElement.style.visibility = '';
   }
-  if (!text || (heldCommandStatusMessage && !visible)) return;
+  if (!text) return;
   delete statusElement.txtImportConfirmStatusOwner;
   delete statusElement.periodicBackupStatusOwner;
   delete statusElement.projectSearchSaveFailureStatusOwner;
   statusElement.textContent = text;
   if (visible) {
-    heldCommandStatusMessage = true;
+    heldCommandStatusMessage = !transient;
+    if (transient) statusElement.transientCommandStatusVisible = true;
     // This one product message overrides the inherited baseline visibility;
     // developer save/warning/performance siblings remain hidden.
     statusElement.style.visibility = 'visible';
@@ -13660,8 +13667,8 @@ function renderProjectSearchCentralResults() {
   if (projectSearchState.results.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'project-search-workspace__empty';
-    empty.textContent = coverage ? 'В проверенной части совпадений нет. Проект не изменялся.'
-      : 'Совпадений нет. Проект не изменялся.';
+    const noMatches = coverage ? 'В проверенной части совпадений нет.' : 'Совпадений нет.';
+    empty.textContent = projectSearchState.afterMassApply ? noMatches : `${noMatches} Проект не изменялся.`;
     projectSearchResultsElement.appendChild(empty);
     setProjectSearchStatus(coverage || '0 совпадений');
     return;
@@ -13726,20 +13733,48 @@ function renderProjectSearchResults() {
   renderProjectSearchCentralResults();
 }
 
-async function refreshProjectSearchResults(query = '') {
+function isProjectSearchApplyRefreshResult(result) {
+  const { state, results, counts, options } = result;
+  if (!Array.isArray(results) || !isPlainObject(counts) || !isPlainObject(options)
+    || result.stale !== false || result.cancelled !== false
+    || typeof result.truncated !== 'boolean' || typeof result.sourceTextTruncated !== 'boolean') return false;
+
+  const length = results.length;
+  const ready = state === 'ready';
+  return (length ? ready : state === 'no-results') && (!result.truncated || ready)
+    && typeof options.query === 'string' && options.query.length > 0
+    && typeof options.scope === 'string' && options.scope.length > 0
+    && typeof options.caseSensitive === 'boolean' && typeof options.wholeWord === 'boolean'
+    && typeof options.activeNodeId === 'string' && typeof options.scopeNodeId === 'string'
+    && Array.isArray(options.selectedNodeIds) && options.selectedNodeIds.every(id => typeof id === 'string')
+    && Number.isSafeInteger(options.limit) && options.limit > 0 && length <= options.limit
+    && counts.total === length && counts.returned === length
+    && Number.isSafeInteger(counts.sources) && counts.sources >= (ready ? 1 : 0)
+    && results.every(item => isPlainObject(item) && typeof item.id === 'string' && item.id.length > 0
+      && isPlainObject(item.source) && typeof item.source.type === 'string' && typeof item.source.sourceId === 'string'
+      && isPlainObject(item.preview) && typeof item.preview.matchText === 'string' && item.preview.matchText.length > 0
+      && Number.isSafeInteger(item.preview.from) && Number.isSafeInteger(item.preview.to)
+      && item.preview.from >= 0 && item.preview.to > item.preview.from);
+}
+
+async function refreshProjectSearchResults(query = '', timer = null) {
   const requestedProjectId = currentProjectId;
   const requestedDocumentId = currentDocumentId;
   const sequence = projectSearchState.sequence + 1;
+  const notice = projectSearchState.massApplyNotice;
   projectSearchState = {
     ...projectSearchState,
     state: query.trim() ? 'loading' : 'empty',
     results: [],
     sourceTextTruncated: false,
     sequence,
+    massApplyNotice: null,
+    afterMassApply: false,
   };
   renderProjectSearchResults();
   if (!query.trim()) return;
-  const result = await invokeWorkspaceQueryBridge(PROJECT_SEARCH_QUERY_ID, getProjectSearchPayload(query));
+  const payload = getProjectSearchPayload(query);
+  const result = await invokeWorkspaceQueryBridge(PROJECT_SEARCH_QUERY_ID, payload);
   if (sequence !== projectSearchState.sequence || currentProjectId !== requestedProjectId
     || currentDocumentId !== requestedDocumentId) return;
   if (!result || typeof result !== 'object' || Array.isArray(result) || result.ok !== true
@@ -13749,18 +13784,26 @@ async function refreshProjectSearchResults(query = '') {
     renderProjectSearchResults();
     return;
   }
+  const afterMassApply = notice?.sequence === sequence && notice.timer === timer
+    && projectSearchRefreshTimer === null && notice.matches(payload)
+    && isProjectSearchApplyRefreshResult(result);
   projectSearchState = normalizeProjectSearchReadModel(result, sequence);
+  if (afterMassApply) projectSearchState.afterMassApply = true;
   renderProjectSearchResults();
+  if (afterMassApply && !heldCommandStatusMessage && statusElement?.commandStatusRevision === notice.statusRevision) {
+    updateStatusText(notice.message, { visible: true, transient: true });
+  }
 }
 
 function scheduleProjectSearchResults(query = '') {
   if (projectSearchRefreshTimer) {
     window.clearTimeout(projectSearchRefreshTimer);
   }
-  projectSearchRefreshTimer = window.setTimeout(() => {
+  const timer = window.setTimeout(() => {
     projectSearchRefreshTimer = null;
-    void refreshProjectSearchResults(query);
+    void refreshProjectSearchResults(query, timer);
   }, 120);
+  projectSearchRefreshTimer = timer;
 }
 
 function renderSearchResults(query = '') {
@@ -14251,6 +14294,8 @@ async function replaceVisibleProjectSearchResults(trigger) {
         }
       };
     }
+    const statusRevision = statusElement?.commandStatusRevision;
+    const searchPayload = JSON.stringify(getProjectSearchPayload(leftSearchInput?.value));
     const applyBridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY, {
       ...payload,
       confirmed: true,
@@ -14301,7 +14346,22 @@ async function replaceVisibleProjectSearchResults(trigger) {
     }
 
     if (succeeded) {
-      updateStatusText(`Массовая замена применена: ${plan.totals.operations}`);
+      const appliedPublicationId = currentTreeContentPublicationId;
+      const appliedPublicationEpoch = atlasPublicationEpoch;
+      const searchHidden = projectSearchWorkspace?.hidden;
+      // The refresh consumes this notice even when the Apply has already left its finally block.
+      projectSearchState.massApplyNotice = {
+        message: `Массовая замена применена: ${plan.totals.operations}`,
+        sequence: projectSearchState.sequence + 1,
+        timer: projectSearchRefreshTimer,
+        statusRevision,
+        matches: (refreshPayload) => currentLeftTab === 'search' && projectSearchWorkspace?.hidden === searchHidden
+          && currentProjectId === projectId && currentDocumentId === documentId && localEditGeneration === generation
+          && currentTreeContentPublicationId === appliedPublicationId && atlasPublicationEpoch === appliedPublicationEpoch
+          && JSON.stringify(refreshPayload) === searchPayload
+          && JSON.stringify(getProjectSearchPayload(leftSearchInput?.value)) === searchPayload
+          && !document.querySelector('dialog[open], .modal:not([hidden])'),
+      };
       if (!publicationRefreshQueued) await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
       return;
     }
