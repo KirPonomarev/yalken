@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { webcrypto } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,6 +9,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const openMain = require('../support/atlas-reader-main.cjs');
+const { sha256Hex } = require('../../src/core/browser-safe-hash.cjs');
 
 const firstText = 'alpha first alpha';
 const secondText = 'alpha second alpha';
@@ -279,41 +281,482 @@ test('a completed batch does not replace a newer active draft or emit a false cl
   assertNoPublication(f.sends);
 });
 
-test('the renderer reports a partial mass replacement from the registered command bridge', async t => {
-  const f = await fixture(t);
-  const renderer = fs.readFileSync(path.resolve(__dirname, '../../src/renderer/editor.js'), 'utf8');
-  const messages = [];
-  let changed;
-  let applied;
-  const EXTRA_COMMAND_IDS = {
-    EDIT_REPLACE_MASS_PREVIEW: 'cmd.project.edit.replaceMassPreview',
-    EDIT_REPLACE_MASS_APPLY: 'cmd.project.edit.replaceMassApply',
+const previewCommand = 'cmd.project.edit.replaceMassPreview';
+const applyCommand = 'cmd.project.edit.replaceMassApply';
+
+function bulkReplaceRenderer(projectId, results, invoke) {
+  class Element extends EventTarget {
+    constructor(tag) {
+      super();
+      this.tag = tag;
+      this.children = [];
+      this.attributes = {};
+      this.style = {};
+    }
+
+    append(...children) {
+      for (const child of children) child.parent = this;
+      this.children.push(...children);
+    }
+
+    get isConnected() { return this.tag === 'body' || Boolean(this.parent?.isConnected); }
+    getClientRects() { return this.isConnected ? [{}] : []; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent(new Event('close')); }
+    remove() {
+      this.parent.children = this.parent.children.filter(child => child !== this);
+      this.parent = null;
+    }
+    focus() { document.activeElement = this; }
+    select() { this.selection = this.value; }
+  }
+
+  const body = new Element('body');
+  const input = new Element('input');
+  const trigger = new Element('button');
+  input.value = 'alpha';
+  body.append(input, trigger);
+  const document = {
+    body, activeElement: trigger,
+    createElement: tag => new Element(tag),
+    querySelector: () => body.children.find(child => child.tag === 'dialog' && child.open),
   };
-  const sandbox = vm.createContext({
-    COMMAND_BUS_ROUTE: 'command.bus', EXTRA_COMMAND_IDS,
-    projectSearchState: { results: f.results }, currentProjectId: f.projectId,
-    leftSearchInput: null,
-    async refreshProjectSearchResults() {},
-    updateStatusText: message => messages.push(message),
+  const calls = [];
+  const statuses = [];
+  const refreshes = [];
+  let schedulePublicationRefresh = true;
+  const vmContext = vm.createContext({
+    COMMAND_BUS_ROUTE: 'command.bus',
+    EXTRA_COMMAND_IDS: { EDIT_REPLACE_MASS_PREVIEW: previewCommand, EDIT_REPLACE_MASS_APPLY: applyCommand },
+    projectSearchState: { projectId, results, sequence: 1, state: 'ready', stale: false },
+    currentProjectId: projectId, currentDocumentId: results[0].source.nodeId,
+    currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
+    currentLeftTab: 'search', projectSearchWorkspace: { hidden: false }, projectSearchRefreshTimer: null,
+    document, leftSearchInput: input, sha256Hex, crypto: webcrypto, TextEncoder,
+    invalidateAtlasPublications() { vmContext.atlasPublicationEpoch += 1; },
+    clearProjectSearchSaveFailureStatus() {},
+    renderProjectSearchResults() {},
+    showEditorPanelFor() { vmContext.projectSearchWorkspace.hidden = true; },
+    renderTree() {
+      if (!schedulePublicationRefresh) return;
+      vmContext.projectSearchRefreshTimer = () => {
+        vmContext.projectSearchRefreshTimer = null;
+        return vmContext.refreshProjectSearchResults(input.value);
+      };
+    },
+    async refreshProjectSearchResults(query) { refreshes.push(query); },
+    updateStatusText: message => statuses.push(message),
     window: {
-      prompt: () => 'delta', confirm: () => true,
-      electronAPI: { async invokeUiCommandBridge({ commandId, payload }) {
-        const reply = await f.host.invoke('ui:command-bridge', commandId, structuredClone(payload));
-        if (commandId === EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY) applied = reply;
-        return reply;
+      electronAPI: { async invokeUiCommandBridge(request) {
+        const { commandId, payload } = structuredClone(request);
+        calls.push({ commandId, payload });
+        return invoke(commandId, payload);
       } },
     },
   });
+  const renderer = fs.readFileSync(path.resolve(__dirname, '../../src/renderer/editor.js'), 'utf8');
   for (const [start, end] of [
     ['async function invokePreloadUiCommandBridge(', 'async function invokeWorkspaceQueryBridge('],
-    ['function getReplaceableProjectSearchResults(', 'function applyLeftTab('],
+    ['let projectSearchReplacePending = null;', 'function applyLeftTab('],
   ]) {
     const from = renderer.indexOf(start);
     const to = renderer.indexOf(end, from);
     assert.ok(from >= 0 && to > from);
-    vm.runInContext(renderer.slice(from, to), sandbox);
+    vm.runInContext(renderer.slice(from, to), vmContext);
   }
 
+  const publicationStart = renderer.indexOf('    const replaceSearch = projectSearchReplacePending?.observePublication ?',
+    renderer.indexOf('window.electronAPI.onEditorSetText('));
+  const publicationEnd = renderer.indexOf('    renderProjectSearchResults();', publicationStart);
+  const renderStart = renderer.indexOf("    const resolvedTitle = title || '';", publicationEnd);
+  const renderEnd = renderer.indexOf("    updateSaveStateText('loaded');", renderStart);
+  assert.ok(publicationStart >= 0 && publicationEnd > publicationStart
+    && renderStart > publicationEnd && renderEnd > renderStart);
+  const click = (dialog, label) => {
+    const button = dialog.children.at(-1).children.find(item => item.textContent === label);
+    assert.ok(button, label);
+    button.dispatchEvent(new Event('click'));
+  };
+  return {
+    calls, statuses, refreshes, document, trigger, vmContext,
+    open() {
+      const done = vmContext.replaceVisibleProjectSearchResults(trigger);
+      const dialog = document.querySelector();
+      assert.equal(dialog?.children[0].textContent, 'Заменить показанные совпадения');
+      const [label, field, actions] = dialog.children[1].children;
+      assert.equal(label.htmlFor, field.id);
+      assert.equal(document.activeElement, field);
+      assert.equal(field.value, '');
+      const press = name => {
+        const button = actions.children.find(item => item.textContent === name);
+        assert.ok(button, name);
+        button.dispatchEvent(new Event('click'));
+      };
+      return { done, dialog, field, press, request(value) { field.value = value; press('Предпросмотр'); } };
+    },
+    review() {
+      const dialog = document.querySelector();
+      assert.equal(dialog?.children[0].textContent, 'Предпросмотр массовой замены');
+      assert.equal(document.activeElement.textContent, 'Отмена');
+      const [, summary, replacement, list] = dialog.children;
+      assert.equal(dialog.attributes['aria-describedby'], summary.id);
+      return {
+        summary: summary.textContent, replacement: replacement.textContent,
+        rows: list.children.map(row => row.textContent),
+        cancel: () => click(dialog, 'Отмена'), apply: () => click(dialog, 'Применить замену'),
+      };
+    },
+    newerSearch() {
+      vmContext.projectSearchState = { ...vmContext.projectSearchState, sequence: vmContext.projectSearchState.sequence + 1, state: 'loading' };
+    },
+    publish(content, refresh = true) {
+      schedulePublicationRefresh = refresh;
+      vmContext.nextProjectId = projectId;
+      vmContext.nextDocumentId = vmContext.currentDocumentId;
+      vmContext.currentTreeContentPublicationId = '';
+      vmContext.content = content;
+      vmContext.title = 'Current scene';
+      vmContext.shouldRevealActiveDocument = false;
+      vm.runInContext(`{${renderer.slice(publicationStart, publicationEnd)}${renderer.slice(renderStart, renderEnd)}}`, vmContext);
+    },
+  };
+}
+
+function bulkFixture(includeSibling = false) {
+  const projectId = 'synthetic-project';
+  const nodeId = 'synthetic-scene';
+  const source = { type: 'document', kind: 'scene', field: 'body', title: 'Сцена A', nodeId, contentHash: sha256Hex('alpha and alpha') };
+  const results = [
+    { id: 'hit-1', source, preview: { text: 'alpha and', matchText: 'alpha', from: 0, to: 5 } },
+    { id: 'hit-2', source, preview: { text: 'and alpha', matchText: 'alpha', from: 10, to: 15 } },
+  ];
+  if (includeSibling) {
+    results.push({
+      id: 'hit-3',
+      source: { ...source, nodeId: 'synthetic-sibling', title: 'Сцена B', contentHash: sha256Hex('alpha') },
+      preview: { text: 'alpha', matchText: 'alpha', from: 0, to: 5 },
+    });
+  }
+  return { projectId, results };
+}
+
+function previewReply(payload) {
+  const operations = payload.results.map(result => ({
+    searchResultId: result.searchResultId, nodeId: result.source.nodeId, sourceHashBefore: result.source.contentHash,
+    range: result.range, expectedText: result.expectedText,
+  }));
+  const affectedScenes = Array.from(new Map(payload.results.map(result => [result.source.nodeId, result.source])).values(), source => ({
+    nodeId: source.nodeId, title: source.title,
+    operationCount: operations.filter(operation => operation.nodeId === source.nodeId).length,
+    contentHashBefore: source.contentHash,
+    contentHashAfter: sha256Hex(source.nodeId === 'synthetic-scene'
+      ? payload.replacementText + ' and ' + payload.replacementText : payload.replacementText),
+  }));
+  return {
+    ok: true, value: { ok: true, preview: true, ready: true, plan: {
+      schemaVersion: 'replace-mass-plan.v1', commandId: previewCommand, planId: 'synthetic-plan',
+      projectId: payload.projectId, planHash: sha256Hex('plan'), replacementTextHash: sha256Hex(payload.replacementText),
+      operations, affectedScenes, totals: { scenes: affectedScenes.length, operations: operations.length },
+    } },
+  };
+}
+
+test('Bulk Preview input keeps composing Enter and cancel outside the bridge', async () => {
+  const { projectId, results } = bulkFixture();
+  const ui = bulkReplaceRenderer(projectId, results, () => assert.fail('Unexpected IPC'));
+  const opened = ui.open();
+  const composingEnter = new Event('keydown', { cancelable: true });
+  Object.defineProperties(composingEnter, {
+    target: { value: opened.field }, key: { value: 'Enter' }, isComposing: { value: true },
+  });
+  opened.dialog.dispatchEvent(composingEnter);
+  assert.equal(opened.dialog.open, true);
+  opened.dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+  await opened.done;
+  assert.deepEqual(ui.calls, []);
+  assert.equal(ui.document.activeElement, ui.trigger);
+});
+
+test('Bulk Preview renders the exact registered plan and cancel never sends Apply', async () => {
+  const { projectId, results } = bulkFixture();
+  const ui = bulkReplaceRenderer(projectId, results, (id, payload) => {
+    assert.equal(id, previewCommand);
+    return previewReply(payload);
+  });
+  const opened = ui.open();
+  opened.request('🧩');
+  await new Promise(setImmediate);
+  const review = ui.review();
+  assert.equal(review.summary, 'Сцен для замены — 1. Совпадений — 2.');
+  assert.equal(review.replacement, 'Текст замены: 🧩');
+  assert.deepEqual(review.rows, ['Сцена A — alpha and', 'Сцена A — and alpha']);
+  assert.deepEqual(ui.calls.map(call => call.payload.replacementText), ['🧩']);
+  review.cancel();
+  await opened.done;
+  assert.deepEqual(ui.calls.map(call => call.commandId), [previewCommand]);
+  assert.deepEqual(ui.refreshes, []);
+  assert.equal(ui.document.activeElement, ui.trigger);
+});
+
+test('Bulk Preview drops both delayed outcomes after a same-query search starts', async () => {
+  for (const success of [true, false]) {
+    const { projectId, results } = bulkFixture();
+    const deferred = Promise.withResolvers();
+    const ui = bulkReplaceRenderer(projectId, results, () => deferred.promise);
+    const opened = ui.open();
+    opened.request('');
+    await new Promise(setImmediate);
+    assert.deepEqual(ui.calls.map(call => call.payload.replacementText), ['']);
+    ui.newerSearch();
+    deferred.resolve(success ? previewReply(ui.calls[0].payload) : { ok: false, reason: 'STALE' });
+    await opened.done;
+    assert.equal(ui.document.querySelector(), undefined);
+    assert.deepEqual(ui.calls.map(call => call.commandId), [previewCommand]);
+    assert.deepEqual(ui.statuses, []);
+    assert.deepEqual(ui.refreshes, []);
+  }
+});
+
+test('Bulk Preview refuses a stale confirmation and a mismatched reply plan', async () => {
+  const { projectId, results } = bulkFixture();
+  const stale = bulkReplaceRenderer(projectId, results, (id, payload) => previewReply(payload));
+  const pending = stale.open();
+  pending.request('delta');
+  await new Promise(setImmediate);
+  const review = stale.review();
+  stale.newerSearch();
+  review.apply();
+  await pending.done;
+  assert.deepEqual(stale.calls.map(call => call.commandId), [previewCommand]);
+  assert.deepEqual(stale.statuses, []);
+  assert.deepEqual(stale.refreshes, []);
+
+  const broken = bulkReplaceRenderer(projectId, results, (id, payload) => {
+    const reply = previewReply(payload);
+    reply.value.plan.operations[1].range = { from: 0, to: 5 };
+    return reply;
+  });
+  const opened = broken.open();
+  opened.request('delta');
+  await opened.done;
+  assert.equal(broken.document.querySelector(), undefined);
+  assert.deepEqual(broken.calls.map(call => call.commandId), [previewCommand]);
+  assert.deepEqual(broken.statuses, ['Массовая замена заблокирована: результаты устарели']);
+});
+
+function applyReply(plan) {
+  return {
+    ok: true, value: { ok: true, applied: true, receipt: {
+      schemaVersion: 'replace-mass-receipt.v1', commandId: applyCommand, operation: 'replaceMassApply',
+      receiptId: 'synthetic-receipt', projectId: plan.projectId, planId: plan.planId, planHash: plan.planHash,
+      replacementTextHash: plan.replacementTextHash, applied: true, totals: plan.totals,
+      scenes: plan.affectedScenes.map(scene => ({ ...scene, recovery: { snapshotCreated: true } })),
+    } },
+  };
+}
+
+async function startBulkApply(includeSibling = false) {
+  const { projectId, results } = bulkFixture(includeSibling);
+  const deferred = Promise.withResolvers();
+  let plan;
+  const ui = bulkReplaceRenderer(projectId, results, (id, payload) => {
+    if (id === previewCommand) {
+      const reply = previewReply(payload);
+      plan = reply.value.plan;
+      return reply;
+    }
+    assert.equal(id, applyCommand);
+    assert.deepEqual(payload.previewPlan, plan);
+    assert.equal(payload.confirmed, true);
+    return deferred.promise;
+  });
+  const opened = ui.open();
+  opened.request('delta');
+  await new Promise(setImmediate);
+  ui.review().apply();
+  await new Promise(setImmediate);
+  assert.deepEqual(ui.calls.map(call => call.commandId), [previewCommand, applyCommand]);
+  return { ui, done: opened.done, plan, resolve: deferred.resolve };
+}
+
+test('Bulk Apply drops old success, partial and failure after a same-query search starts', async () => {
+  for (const outcome of ['applied', 'partial', 'failure']) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    ui.newerSearch();
+    const newerSearch = ui.vmContext.projectSearchState;
+    const value = outcome === 'partial' ? { code: 'E_REPLACE_MASS_APPLY_PARTIAL' } : null;
+    resolve(outcome === 'applied' ? applyReply(plan) : { ok: false, reason: 'STALE', value });
+    await done;
+    assert.equal(ui.vmContext.projectSearchState, newerSearch);
+    assert.deepEqual(ui.statuses, []);
+    assert.deepEqual(ui.refreshes, []);
+  }
+});
+
+test('Bulk Apply reports current failure or partial without refreshing Search', async () => {
+  for (const [value, status] of [
+    [{ code: 'E_REPLACE_MASS_APPLY_PARTIAL' }, 'Массовая замена завершилась частично. Проверьте затронутые сцены.'],
+    [null, 'Массовая замена отклонена или откатана'],
+  ]) {
+    const { ui, resolve, done } = await startBulkApply();
+    resolve({ ok: false, reason: 'STALE', value });
+    await done;
+    assert.deepEqual(ui.statuses, [status]);
+    assert.deepEqual(ui.refreshes, []);
+  }
+});
+
+test('Bulk Apply reports current success with a single Search refresh', async () => {
+  for (const publication of ['none', 'without-timer', 'with-timer']) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    if (publication !== 'none') ui.publish('delta and delta', publication === 'with-timer');
+    resolve(applyReply(plan));
+    await done;
+    assert.deepEqual(ui.statuses, ['Массовая замена применена: 2']);
+    const hasStockTimer = publication === 'with-timer';
+    assert.deepEqual(ui.refreshes, hasStockTimer ? [] : ['alpha']);
+    if (hasStockTimer) await ui.vmContext.projectSearchRefreshTimer();
+    assert.deepEqual(ui.refreshes, ['alpha']);
+  }
+});
+
+test('Bulk Apply rejects a foreign publication or mismatched Main receipt', async () => {
+  for (const mismatch of ['publication-hash', 'plan-id', 'scene-hash']) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    ui.publish(mismatch === 'publication-hash' ? 'foreign bytes' : 'delta and delta', false);
+    const reply = applyReply(plan);
+    if (mismatch === 'plan-id') reply.value.receipt.planId = 'different-plan';
+    if (mismatch === 'scene-hash') reply.value.receipt.scenes[0].contentHashAfter = sha256Hex('foreign bytes');
+    resolve(reply);
+    await done;
+    assert.deepEqual(ui.statuses, []);
+    assert.deepEqual(ui.refreshes, []);
+  }
+});
+
+test('Bulk Apply does not publish late status or a second refresh after its timer fires during hashing', async () => {
+  const { ui, plan, resolve, done } = await startBulkApply();
+  const hashingStarted = Promise.withResolvers();
+  const digest = Promise.withResolvers();
+  ui.vmContext.crypto = { subtle: { digest() {
+    hashingStarted.resolve();
+    return digest.promise;
+  } } };
+  ui.publish('delta and delta');
+  resolve(applyReply(plan));
+  await hashingStarted.promise;
+  await ui.vmContext.projectSearchRefreshTimer();
+  digest.resolve(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode('delta and delta')));
+  await done;
+  assert.deepEqual(ui.statuses, []);
+  assert.deepEqual(ui.refreshes, ['alpha']);
+});
+
+function rollbackReply(plan, partial) {
+  const [active, sibling] = plan.affectedScenes;
+  assert.equal(plan.affectedScenes.length, 2);
+  const completed = scene => ({
+    nodeId: scene.nodeId,
+    snapshotPath: '/synthetic/snapshot',
+    ok: true,
+    contentHashAfterRollback: scene.contentHashBefore,
+  });
+  const reason = partial ? 'REPLACE_MASS_APPLY_PARTIAL' : 'REPLACE_MASS_APPLY_ROLLED_BACK';
+  return { ok: false, reason, value: {
+    ok: false, code: 'E_' + reason, op: applyCommand, reason, details: {
+      message: 'Synthetic Apply failure', appliedBeforeFailure: 2,
+      rollback: [
+        partial ? { nodeId: sibling.nodeId, snapshotPath: '/synthetic/snapshot', ok: false, reason: 'E_REPLACE_MASS_STALE' }
+          : completed(sibling),
+        completed(active),
+      ],
+    },
+  } };
+}
+
+test('Bulk Apply preserves only the matching rollback status after its restored-scene publication', async () => {
+  for (const [partial, status] of [
+    [true, 'Массовая замена завершилась частично. Проверьте затронутые сцены.'],
+    [false, 'Массовая замена отклонена или откатана'],
+  ]) {
+    const { ui, plan, resolve, done } = await startBulkApply(true);
+    ui.publish('alpha and alpha');
+    assert.equal(ui.vmContext.projectSearchState.sequence, 2);
+    resolve(rollbackReply(plan, partial));
+    await done;
+    assert.deepEqual(ui.statuses, [status]);
+    assert.deepEqual(ui.refreshes, []);
+    await ui.vmContext.projectSearchRefreshTimer();
+    assert.deepEqual(ui.refreshes, ['alpha']);
+  }
+});
+
+test('Bulk Apply ignores rollback publications without a matching restored stable ID and hash', async () => {
+  for (const mismatch of ['foreign-bytes', 'wrong-hash', 'failed-entry', 'duplicate-entry', 'wrong-stable-id']) {
+    const { ui, plan, resolve, done } = await startBulkApply(true);
+    const reply = rollbackReply(plan, true);
+    const entries = reply.value.details.rollback;
+    const active = entries[1];
+    if (mismatch === 'wrong-hash') active.contentHashAfterRollback = sha256Hex('different bytes');
+    if (mismatch === 'failed-entry') active.ok = false;
+    if (mismatch === 'duplicate-entry') entries.push(active);
+    if (mismatch === 'wrong-stable-id') active.nodeId = 'different-scene';
+    ui.publish(mismatch === 'foreign-bytes' ? 'different bytes' : 'alpha and alpha');
+    resolve(reply);
+    await done;
+    assert.deepEqual(ui.statuses, []);
+    assert.deepEqual(ui.refreshes, []);
+    await ui.vmContext.projectSearchRefreshTimer();
+    assert.deepEqual(ui.refreshes, ['alpha']);
+  }
+});
+
+test('Bulk Apply cannot attach its own rollback warning to a newer Search with the same query', async () => {
+  for (const partial of [true, false]) {
+    const { ui, plan, resolve, done } = await startBulkApply(true);
+    ui.publish('alpha and alpha');
+    await ui.vmContext.projectSearchRefreshTimer();
+    ui.newerSearch();
+    const newerSearch = ui.vmContext.projectSearchState;
+    assert.equal(newerSearch.sequence, 3);
+    resolve(rollbackReply(plan, partial));
+    await done;
+    assert.equal(ui.vmContext.projectSearchState, newerSearch);
+    assert.deepEqual(ui.statuses, []);
+    assert.deepEqual(ui.refreshes, ['alpha']);
+  }
+});
+
+test('Bulk Apply rechecks the stock refresh timer after hashing a restored scene', async () => {
+  const { ui, plan, resolve, done } = await startBulkApply(true);
+  const hashingStarted = Promise.withResolvers();
+  const digest = Promise.withResolvers();
+  ui.vmContext.crypto = { subtle: { digest() {
+    hashingStarted.resolve();
+    return digest.promise;
+  } } };
+  ui.publish('alpha and alpha');
+  resolve(rollbackReply(plan, true));
+  await hashingStarted.promise;
+  await ui.vmContext.projectSearchRefreshTimer();
+  digest.resolve(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode('alpha and alpha')));
+  await done;
+  assert.deepEqual(ui.statuses, []);
+  assert.deepEqual(ui.refreshes, ['alpha']);
+});
+
+test('the renderer reports a partial mass replacement from the registered command bridge', async t => {
+  const f = await fixture(t);
+  const inspectedPreview = Promise.withResolvers();
+  let changed;
+  let applied;
+  const ui = bulkReplaceRenderer(f.projectId, f.results, async (id, payload) => {
+    const reply = await f.host.invoke('ui:command-bridge', id, payload);
+    if (id === previewCommand) inspectedPreview.resolve({ reply, payload });
+    if (id === applyCommand) applied = reply;
+    return reply;
+  });
   const rename = fs.promises.rename;
   fs.promises.rename = async (from, to) => {
     await rename(from, to);
@@ -324,14 +767,26 @@ test('the renderer reports a partial mass replacement from the registered comman
     }
   };
   try {
-    await sandbox.replaceVisibleProjectSearchResults();
+    const opened = ui.open();
+    opened.request('delta');
+    const { reply } = await inspectedPreview.promise;
+    await new Promise(setImmediate);
+    const review = ui.review();
+    assert.equal(review.summary, 'Сцен для замены — 2. Совпадений — 4.');
+    assert.deepEqual(ui.calls.map(call => call.commandId), [previewCommand]);
+    review.apply();
+    await opened.done;
+    assert.deepEqual(ui.calls.map(call => call.commandId), [previewCommand, applyCommand]);
+    assert.deepEqual(ui.calls[1].payload, {
+      ...ui.calls[0].payload, confirmed: true, previewPlan: reply.value.plan,
+    });
   } finally {
     fs.promises.rename = rename;
   }
   assert.ok(changed, 'the registered apply did not reach a scene rename');
   assert.equal(applied?.ok, false, JSON.stringify(applied));
   assert.equal(applied.value?.code, 'E_REPLACE_MASS_APPLY_PARTIAL', JSON.stringify(applied));
-  assert.deepEqual(messages, ['Массовая замена завершилась частично. Проверьте затронутые сцены.']);
+  assert.deepEqual(ui.statuses, ['Массовая замена завершилась частично. Проверьте затронутые сцены.']);
   assert.ok(coldRead(changed).endsWith(newerEdit));
   assert.ok(coldRead(f.other(changed)).endsWith(newerEdit));
 });
