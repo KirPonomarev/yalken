@@ -44,9 +44,11 @@ async function prepareInterruptedSave(t, { located = false } = {}) {
   const h = await require(hostPath)(t);
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
   const events = [];
+  const sceneSaveOutcomes = [];
   const send = h.window.webContents.send.bind(h.window.webContents);
   h.window.webContents.send = (channel, payload) => {
     if (channel === 'editor:set-text' || channel === 'set-dirty') events.push({ channel, payload });
+    if (channel === 'status-update' && payload?.type === 'ordinary-scene-save') sceneSaveOutcomes.push(payload);
     send(channel, payload);
   };
   const name = 'Synthetic disk full';
@@ -92,6 +94,7 @@ async function prepareInterruptedSave(t, { located = false } = {}) {
 
   await dirty(draft, 2);
   events.length = 0;
+  sceneSaveOutcomes.length = 0;
   const open = fsp.open;
   let fault = null;
   fsp.open = async function (filename, flags, ...args) {
@@ -120,6 +123,11 @@ async function prepareInterruptedSave(t, { located = false } = {}) {
   assert.equal(failure.ok, false, JSON.stringify(failure));
   assert.equal(failure.value?.error?.reason, 'PROJECT_TRANSACTION_FAILED', JSON.stringify(failure));
   assert.deepEqual(failure.value?.error?.details, { causeCode:'E_SAVE_TEMP_WRITE', causePhase:'TEMP_WRITE' });
+  assert.equal(sceneSaveOutcomes.length, 1);
+  const failureStatus = sceneSaveOutcomes[0];
+  assert.ok(Number.isSafeInteger(failureStatus.attempt) && failureStatus.attempt > 0);
+  assert.deepEqual(failureStatus, { type:'ordinary-scene-save', outcome:'failed', message:'Ошибка сохранения',
+    attempt:failureStatus.attempt, projectId, documentId, generation:2 });
   assert.deepEqual(events, []);
   assert.equal(h.editor.content, draft);
   assert.equal(h.editor.generation, 2);
@@ -136,7 +144,7 @@ async function prepareInterruptedSave(t, { located = false } = {}) {
   assert.deepEqual(fs.readFileSync(manifest), Buffer.from(parsed.after.manifestBase64, 'base64'));
 
   return { h, projectId, documentId, scene, manifest, journal, marker, currentBefore,
-    markerBefore, manifestBefore, pending, dirty, events, acks, fault, failure, historicalScene, historicalBytes };
+    markerBefore, manifestBefore, pending, dirty, events, acks, fault, failure, historicalScene, historicalBytes, sceneSaveOutcomes };
 }
 
 async function observeRetry(fixture, when, action) {
@@ -169,11 +177,16 @@ if (process.argv[2] === 'readback') {
 } else {
   async function checkExplicitRetry(t, located) {
     const { h, projectId, documentId, scene, manifest, journal, marker, currentBefore,
-      markerBefore, pending, events, acks, fault, failure, historicalScene, historicalBytes } = await prepareInterruptedSave(t, { located });
+      markerBefore, pending, events, acks, fault, failure, historicalScene, historicalBytes, sceneSaveOutcomes } = await prepareInterruptedSave(t, { located });
     events.length = 0;
     const retry = await invoke(h, 'cmd.project.save');
     success(retry,'ok');
     assert.deepEqual(acks(), [2]);
+    assert.equal(sceneSaveOutcomes.length, 2);
+    const [rejectedStatus, savedStatus] = sceneSaveOutcomes;
+    assert.ok(savedStatus.attempt > rejectedStatus.attempt);
+    assert.deepEqual([savedStatus.outcome,savedStatus.projectId,savedStatus.documentId,savedStatus.generation], ['saved',projectId,documentId,2]);
+    assert.match(savedStatus.message,/^Сохранено(?:\. |$)/u);
     assert.deepEqual(fs.readFileSync(scene), Buffer.from(draft));
     const newMarker = JSON.parse(fs.readFileSync(marker,'utf8'));
     assert.equal(newMarker.revision, 2);

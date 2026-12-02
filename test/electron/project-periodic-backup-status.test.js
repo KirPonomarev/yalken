@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const Module = require('node:module');
 const path = require('node:path');
@@ -23,7 +23,7 @@ function extract(source, start, end) {
   return source.slice(from, to);
 }
 
-function openStatusProjection(identity) {
+function openStatusProjection(identity, createPresentationId = randomUUID) {
   const renderer = fs.readFileSync('src/renderer/editor.js', 'utf8');
   const preload = fs.readFileSync('src/preload.js', 'utf8');
   const html = fs.readFileSync('src/renderer/index.html', 'utf8');
@@ -35,11 +35,22 @@ function openStatusProjection(identity) {
   assert.match(styles, /\.literal-stage-a\s+\.status-dock__center\s*\{\s*visibility:\s*hidden;/u);
 
   const statusElement = { textContent: 'Готово', style: { visibility: '' } };
+  const warningStateElement = { textContent: 'Warnings: none' };
+  const perfHintElement = { textContent: 'Perf: before' };
+  const inspectorSnapshotElement = { textContent: 'Before' };
+  let lastDispatchId;
   const context = vm.createContext({
-    statusElement, window: {},
+    statusElement, window: {}, crypto: { randomUUID: createPresentationId },
     currentProjectId: identity.projectId, currentDocumentId: identity.documentId, localEditGeneration: identity.generation,
+    currentDocumentKind: 'scene', currentRightTab: 'inspector', localDirty: true, isTiptapMode: false,
+    lastAckedGeneration: identity.generation - 1, pendingProjectSearchJump: null,
     heldCommandStatusMessage: false, initialDocumentFailureStatus: null,
-    warningStateElement: null, perfHintElement: null, inspectorSnapshotElement: null,
+    warningStateElement, perfHintElement, inspectorSnapshotElement,
+    currentMode: 'WRITE', flowModeState: { active: false }, collabScopeLocal: false,
+    COMMAND_BUS_ROUTE: 'command.bus', runCommand() {},
+    loadTree() {}, updateSaveStateText() {}, refreshManuscriptNoteReferences() {}, refreshVisibleCommentProjection() {},
+    console: { error() {} },
+    mapCommandErrorToUi(error) { return { userMessage: 'Generic: ' + error.reason }; },
     ipcRenderer: {
       on(channel, callback) {
         assert.equal(channel, 'status-update');
@@ -48,17 +59,459 @@ function openStatusProjection(identity) {
     },
   });
   const reader = extract(preload, '  onStatusUpdate: (callback) => {', '\n  onRecoveryRestored:');
-  const helpers = ['updateStatusText', 'clearPeriodicBackupStatus', 'presentPeriodicBackupStatus',
-    'updateWarningStateText', 'updatePerfHintText', 'updateInspectorSnapshot'].map(name =>
+  const helpers = ['updateStatusText', 'clearPeriodicBackupStatus', 'clearProjectSearchSaveFailureStatus',
+    'captureOrdinarySaveView', 'isOrdinarySaveViewCurrent', 'clearOrdinarySaveFailureStatus',
+    'resetOrdinarySavePresentation', 'rememberOrdinarySaveAttempt', 'ownsOrdinarySaveAttempt',
+    'presentOrdinarySaveOutcome', 'presentPeriodicBackupStatus',
+    'clearAcknowledgedSaveStatuses', 'updateStatusIndicators', 'updateWarningStateText', 'updatePerfHintText', 'updateInspectorSnapshot'].map(name =>
     extract(renderer, 'function ' + name + '(', '\n}') + '\n}').join('\n');
   const subscriber = extract(renderer, '  window.electronAPI.onStatusUpdate((status) => {', '\n  window.electronAPI.onSetDirty');
   vm.runInContext('window.electronAPI = ({' + reader + '});\n' + helpers + '\n' + subscriber, context);
+  context.window.electronAPI.onSetDirty = callback => { context.deliverDirty = callback; };
+  vm.runInContext(extract(renderer, '  window.electronAPI.onSetDirty((message) => {', '\n}\n\nsetCurrentFontSize'), context);
+  vm.runInContext(extract(renderer, 'function withEditorModeCommandPayload(', '\nasync function invokePreloadUiCommandBridge('), context);
 
   return {
     deliver: context.deliver,
+    remember(attempt, presentationId = lastDispatchId) {
+      const marker = { ordinarySaveAttempt: attempt };
+      if (presentationId !== undefined) marker.ordinarySavePresentationId = presentationId;
+      context.rememberOrdinarySaveAttempt(marker);
+    },
+    native(attempt) { context.rememberOrdinarySaveAttempt({ ordinarySaveAttempt: attempt }); },
+    dispatchId: () => lastDispatchId,
+    acknowledge(generation, receiptKind) {
+      context.deliverDirty({ state:false, ack:{ kind:'SAVED',savedGeneration:generation,receiptKind } });
+    },
+    reopen() { context.resetOrdinarySavePresentation(true); },
+    edit() { context.resetOrdinarySavePresentation(); context.localEditGeneration++; context.localDirty = true; },
+    dispatchWhen(promise) {
+      context.runCommandThroughBus = (_runner, commandId, payload) => {
+        assert.equal(commandId, 'cmd.project.save');
+        lastDispatchId = payload.ordinarySavePresentationId;
+        return promise;
+      };
+      return context.dispatchUiCommand('cmd.project.save');
+    },
+    writeTransient(text) { context.updateStatusText(text, { visible: true, transient: true }); },
+    showLocateFailure() {
+      context.updateStatusText('Ошибка сохранения', { visible: true });
+      statusElement.projectSearchSaveFailureStatusOwner = true;
+    },
     view: () => [statusElement.textContent, statusElement.style.visibility || 'hidden'],
+    footerRevision: () => statusElement.commandStatusRevision || 0,
+    indicators: () => [warningStateElement.textContent, perfHintElement.textContent, inspectorSnapshotElement.textContent],
   };
 }
+
+const ordinaryIdentity = { projectId:'project-ordinary',documentId:'tree-node-'+'a'.repeat(32),generation:4 };
+const ordinaryFailure = 'Ошибка сохранения. Правки не сохранены.';
+function ordinaryStatus(attempt, outcome = 'failed') {
+  return { type:'ordinary-scene-save',attempt,outcome,...ordinaryIdentity,
+    message:outcome === 'failed' ? 'Ошибка сохранения' : 'Сохранено' };
+}
+
+test('ordinary Save reveals a current dirty failure and then an owned SAVED confirmation', () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  view.remember(1);
+  view.deliver(ordinaryStatus(1));
+  assert.deepEqual(view.view(),[ordinaryFailure,'visible']);
+  assert.deepEqual(view.indicators().slice(0, 2), ['Warnings: error', 'Perf: normal']);
+  assert.match(view.indicators()[2], /^Dirty=true$/mu);
+  view.acknowledge(3);
+  view.acknowledge(4,'FLOW_BATCH_DURABLE_V2');
+  assert.deepEqual(view.view(),[ordinaryFailure,'visible']);
+  view.remember(2);
+  view.deliver(ordinaryStatus(2,'saved'));
+  assert.deepEqual(view.view(),[ordinaryFailure,'visible']);
+  view.remember(3);
+  view.acknowledge(4);
+  assert.equal(view.view()[1],'hidden');
+  view.deliver(ordinaryStatus(3,'saved'));
+  assert.deepEqual(view.view(),['Сохранено','visible']);
+  assert.deepEqual(view.indicators().slice(0, 2), ['Warnings: none', 'Perf: normal']);
+  assert.match(view.indicators()[2], /^Dirty=false$/mu);
+  view.deliver('Готово');
+  assert.deepEqual(view.view(),['Готово','hidden']);
+});
+
+test('ordinary Save discards old attempts, same-ID reopen and newer generations without clearing other owners', () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  view.remember(1);
+  view.remember(2);
+  view.deliver(ordinaryStatus(1));
+  view.deliver({ ...ordinaryStatus(2), projectId:'foreign' });
+  assert.deepEqual(view.view(),['Готово','hidden']);
+  view.deliver(ordinaryStatus(2));
+  assert.deepEqual(view.view(),[ordinaryFailure,'visible']);
+  view.reopen();
+  view.remember(2);
+  view.deliver(ordinaryStatus(2));
+  assert.equal(view.view()[1],'hidden');
+  view.remember(3);
+  view.edit();
+  view.deliver(ordinaryStatus(3));
+  assert.equal(view.view()[1],'hidden');
+  view.remember(4);
+  view.deliver(otherWarning);
+  view.deliver({ ...ordinaryStatus(4),generation:5 });
+  view.acknowledge(5);
+  assert.deepEqual(view.view(),[otherWarning,'visible']);
+});
+
+test('ordinary Save draws one typed failure before or after a generic renderer return', async () => {
+  const failure = { ok:false,error:{ reason:'PROJECT_TRANSACTION_FAILED' } };
+  for (const typedFirst of [true,false]) {
+    const view = openStatusProjection(ordinaryIdentity);
+    let settle;
+    const work = view.dispatchWhen(new Promise(resolve => { settle = resolve; }));
+    view.remember(1);
+    if (typedFirst) view.deliver(ordinaryStatus(1));
+    settle(failure);
+    assert.equal(await work,failure);
+    if (!typedFirst) {
+      assert.deepEqual(view.view(),['Готово','hidden']);
+      view.deliver(ordinaryStatus(1));
+    }
+    assert.deepEqual(view.view(),[ordinaryFailure,'visible']);
+  }
+  const view = openStatusProjection(ordinaryIdentity);
+  let settle;
+  const old = view.dispatchWhen(new Promise(resolve => { settle = resolve; }));
+  view.reopen();
+  settle({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+  await old;
+  assert.deepEqual(view.view(),['Готово','hidden']);
+  await view.dispatchWhen(Promise.resolve({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } }));
+  assert.deepEqual(view.view(),['Generic: FILE_SAVE_IPC_FAILED','visible']);
+});
+
+test('ordinary Save leaves a newer transient footer and its indicators intact on a late typed failure', () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  view.deliver('Recovery completed');
+  const indicators = view.indicators();
+  view.remember(1);
+  const replacementNotice = 'Массовая замена применена: 2';
+  view.writeTransient(replacementNotice);
+  view.deliver(ordinaryStatus(1));
+  assert.deepEqual(view.view(), [replacementNotice, 'visible']);
+  assert.deepEqual(view.indicators(), indicators);
+});
+
+test('ordinary Save leaves a newer transient footer intact on a late generic failure', async () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  let settle;
+  const work = view.dispatchWhen(new Promise(resolve => { settle = resolve; }));
+  const replacementNotice = 'Массовая замена применена: 2';
+  view.writeTransient(replacementNotice);
+  settle({ ok: false, error: { reason: 'FILE_SAVE_IPC_FAILED' } });
+  await work;
+  assert.deepEqual(view.view(), [replacementNotice, 'visible']);
+});
+
+test('ordinary Save correlates both early Main failures with their registered returns and preserves newer footer text', async () => {
+  for (const reason of ['SNAPSHOT_UNAVAILABLE', 'TARGET_PATH_NOT_ALLOWED']) {
+    for (const newerFooter of [false, true]) {
+      const view = openStatusProjection(ordinaryIdentity);
+      let settle;
+      const work = view.dispatchWhen(new Promise(resolve => { settle = resolve; }));
+      view.remember(1);
+      const replacementNotice = 'Массовая замена применена: 2';
+      if (newerFooter) view.writeTransient(replacementNotice);
+      const indicatorsBefore = view.indicators();
+      const footerRevision = view.footerRevision();
+      view.deliver({ type:'ordinary-scene-save', outcome:'failed-before-write', message:'Ошибка сохранения',
+        attempt:1,projectId:ordinaryIdentity.projectId });
+      const reply = { ok:false,error:{ reason } };
+      settle(reply);
+      assert.equal(await work, reply);
+      assert.deepEqual(view.view(), [newerFooter ? replacementNotice : ordinaryFailure,'visible']);
+      assert.equal(view.footerRevision(), footerRevision + (newerFooter ? 0 : 1));
+      if (newerFooter) assert.deepEqual(view.indicators(), indicatorsBefore);
+      else assert.deepEqual(view.indicators().slice(0, 2), ['Warnings: error','Perf: normal']);
+    }
+  }
+  const native = openStatusProjection(ordinaryIdentity);
+  native.remember(1);
+  const early = { type:'ordinary-scene-save',outcome:'failed-before-write',message:'Ошибка сохранения',
+    attempt:1,projectId:ordinaryIdentity.projectId };
+  native.deliver(early);
+  assert.deepEqual(native.view(),[ordinaryFailure,'visible']);
+  native.reopen();
+  native.deliver(early);
+  assert.equal(native.view()[1],'hidden');
+});
+
+test('ordinary Save carries its footer ownership across current ACK cleanup without consuming another notice', () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  view.showLocateFailure();
+  view.remember(1);
+  view.acknowledge(4);
+  assert.deepEqual(view.view(), ['Сохранено','hidden']);
+  view.deliver(ordinaryStatus(1,'saved'));
+  assert.deepEqual(view.view(), ['Сохранено','visible']);
+
+  const race = openStatusProjection(ordinaryIdentity);
+  race.remember(1);
+  race.deliver(ordinaryStatus(1));
+  race.remember(2);
+  const replacementNotice = 'Массовая замена применена: 2';
+  race.writeTransient(replacementNotice);
+  race.acknowledge(4);
+  race.deliver(ordinaryStatus(2,'saved'));
+  assert.deepEqual(race.view(), [replacementNotice,'visible']);
+
+  const autoSave = openStatusProjection(ordinaryIdentity);
+  autoSave.remember(1);
+  autoSave.deliver(ordinaryStatus(1));
+  autoSave.acknowledge(4);
+  autoSave.deliver('Автосохранено');
+  assert.deepEqual(autoSave.view(), ['Автосохранено','hidden']);
+});
+
+test('ordinary Save preserves a newer footer between the registered dispatch and snapshot marker in every terminal', async () => {
+  const notice = 'Массовая замена применена: 2';
+  for (const outcome of ['failed-before-write', 'failed', 'saved']) {
+    const view = openStatusProjection(ordinaryIdentity);
+    let settle;
+    const work = view.dispatchWhen(new Promise(resolve => { settle = resolve; }));
+    view.writeTransient(notice);
+    const revision = view.footerRevision();
+    view.remember(1);
+    if (outcome === 'saved') view.acknowledge(4);
+    view.deliver({ ...ordinaryStatus(1, outcome), outcome,
+      ...(outcome === 'failed-before-write' ? { message:'Ошибка сохранения' } : {}) });
+    settle(outcome === 'saved' ? { ok:true } : { ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+    await work;
+    assert.deepEqual(view.view(), [notice,'visible']);
+    assert.equal(view.footerRevision(), revision);
+  }
+});
+
+test('ordinary Save keeps overlapping registered and native marker ownership distinct', async () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  let settleFirst, settleSecond;
+  const first = view.dispatchWhen(new Promise(resolve => { settleFirst = resolve; }));
+  const firstId = view.dispatchId();
+  const second = view.dispatchWhen(new Promise(resolve => { settleSecond = resolve; }));
+  const secondId = view.dispatchId();
+  assert.notEqual(firstId, secondId);
+  view.remember(1, firstId);
+  view.deliver(ordinaryStatus(1));
+  view.remember(2, null);
+  view.deliver(ordinaryStatus(2));
+  view.remember(3, 'malformed-or-foreign');
+  view.deliver(ordinaryStatus(3));
+  assert.deepEqual(view.view(), ['Готово','hidden']);
+  view.native(4);
+  view.remember(5, secondId);
+  view.deliver(ordinaryStatus(4));
+  assert.deepEqual(view.view(), ['Готово','hidden']);
+  view.deliver(ordinaryStatus(5));
+  assert.deepEqual(view.view(), [ordinaryFailure,'visible']);
+  settleFirst({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+  settleSecond({ ok:false,error:{ reason:'PROJECT_TRANSACTION_FAILED' } });
+  await Promise.all([first,second]);
+  assert.deepEqual(view.view(), [ordinaryFailure,'visible']);
+
+  const newerNative = openStatusProjection(ordinaryIdentity);
+  let settleOld;
+  const old = newerNative.dispatchWhen(new Promise(resolve => { settleOld = resolve; }));
+  newerNative.remember(1);
+  newerNative.native(2);
+  settleOld({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+  await old;
+  assert.deepEqual(newerNative.view(), ['Готово','hidden']);
+  newerNative.deliver(ordinaryStatus(2));
+  assert.deepEqual(newerNative.view(), [ordinaryFailure,'visible']);
+});
+
+test('ordinary Save rejects an already remembered registered result while a newer dispatch awaits its marker', async () => {
+  for (const outcome of ['failed-before-write', 'failed', 'saved']) {
+    const view = openStatusProjection(ordinaryIdentity);
+    let settleFirst, settleSecond;
+    const first = view.dispatchWhen(new Promise(resolve => { settleFirst = resolve; }));
+    view.remember(1);
+    const second = view.dispatchWhen(new Promise(resolve => { settleSecond = resolve; }));
+    const revision = view.footerRevision();
+    if (outcome === 'saved') view.acknowledge(4);
+    view.deliver({ ...ordinaryStatus(1), outcome, message:outcome === 'saved' ? 'Сохранено' : 'Ошибка сохранения' });
+    assert.deepEqual(view.view(), ['Готово','hidden']);
+    assert.equal(view.footerRevision(), revision);
+    view.remember(2);
+    view.acknowledge(4);
+    view.deliver(ordinaryStatus(2,'saved'));
+    assert.deepEqual(view.view(), ['Сохранено','visible']);
+    settleFirst(outcome === 'saved' ? { ok:true } : { ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+    settleSecond({ ok:true });
+    await Promise.all([first,second]);
+    assert.deepEqual(view.view(), ['Сохранено','visible']);
+  }
+  const native = openStatusProjection(ordinaryIdentity);
+  let settleRegistered;
+  const registered = native.dispatchWhen(new Promise(resolve => { settleRegistered = resolve; }));
+  native.native(1);
+  native.deliver(ordinaryStatus(1));
+  assert.deepEqual(native.view(), [ordinaryFailure,'visible']);
+  settleRegistered({ ok:true });
+  await registered;
+
+  const olderNative = openStatusProjection(ordinaryIdentity);
+  olderNative.native(1);
+  let settleNew;
+  const newer = olderNative.dispatchWhen(new Promise(resolve => { settleNew = resolve; }));
+  olderNative.deliver(ordinaryStatus(1));
+  assert.deepEqual(olderNative.view(), ['Готово','hidden']);
+  olderNative.remember(2);
+  olderNative.acknowledge(4);
+  olderNative.deliver(ordinaryStatus(2,'saved'));
+  assert.deepEqual(olderNative.view(), ['Сохранено','visible']);
+  settleNew({ ok:true });
+  await newer;
+
+  const unbound = openStatusProjection(ordinaryIdentity);
+  let settleUnbound;
+  const awaitingMarker = unbound.dispatchWhen(new Promise(resolve => { settleUnbound = resolve; }));
+  unbound.native(1);
+  settleUnbound({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } });
+  await awaitingMarker;
+  assert.deepEqual(unbound.view(), ['Готово','hidden']);
+  unbound.acknowledge(4);
+  unbound.deliver(ordinaryStatus(1,'saved'));
+  assert.deepEqual(unbound.view(), ['Сохранено','visible']);
+});
+
+test('ordinary Save carries its presentation ID through the registered file lifecycle route only', async () => {
+  const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
+  const { registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
+  const { runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const packets = [];
+  const registry = createCommandRegistry();
+  registerProjectCommands(registry, { electronAPI: { invokeUiCommandBridge: async packet => {
+    packets.push(packet);
+    return { ok:true };
+  } } });
+  const run = createCommandRunner(registry, { capability:{ defaultPlatformId:'node', defaultEntitlementTier:'free' } });
+  const invoke = (commandId, payload) => runCommandThroughBus(run, commandId, payload, { route:'command.bus' });
+  const id = randomUUID();
+  assert.equal((await invoke('cmd.project.save', { ordinarySavePresentationId:id, unrelated:'discard' })).ok, true);
+  assert.equal((await invoke('cmd.project.save', {})).ok, true);
+  assert.equal((await invoke('cmd.project.open', { ordinarySavePresentationId:id })).ok, true);
+  assert.deepEqual(packets.map(packet => [packet.commandId,packet.payload]), [
+    ['cmd.project.save',{ ordinarySavePresentationId:id }], ['cmd.project.save',{}], ['cmd.project.open',{}],
+  ]);
+  const legacy = createCommandRegistry();
+  const legacyCalls = [];
+  registerProjectCommands(legacy, { electronAPI: { saveFile: async payload => { legacyCalls.push(payload); return { ok:true }; } } });
+  const legacyRun = createCommandRunner(legacy, { capability:{ defaultPlatformId:'node', defaultEntitlementTier:'free' } });
+  assert.equal((await runCommandThroughBus(legacyRun, 'cmd.project.save', { ordinarySavePresentationId:id }, { route:'command.bus' })).ok, true);
+  assert.deepEqual(legacyCalls, [{ intent:'save' }]);
+});
+
+test('ordinary Save retires its own current generic error when a later Save is acknowledged', async () => {
+  const view = openStatusProjection(ordinaryIdentity);
+  await view.dispatchWhen(Promise.resolve({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } }));
+  assert.deepEqual(view.view(), ['Generic: FILE_SAVE_IPC_FAILED','visible']);
+  const retry = view.dispatchWhen(Promise.resolve({ ok:true }));
+  view.remember(1);
+  view.acknowledge(4);
+  view.deliver(ordinaryStatus(1,'saved'));
+  await retry;
+  assert.deepEqual(view.view(), ['Сохранено','visible']);
+});
+
+function interleaveOrdinarySaveEvents(first, second, before = []) {
+  if (!first.length || !second.length) return [[...before, ...first, ...second]];
+  return [...interleaveOrdinarySaveEvents(first.slice(1), second, [...before, first[0]]),
+    ...interleaveOrdinarySaveEvents(first, second.slice(1), [...before, second[0]])];
+}
+
+test('ordinary Save ownership and ACK cleanup hold across causally ordered pending saves', async t => {
+  const generic = 'Generic: FILE_SAVE_IPC_FAILED';
+  const bulk = 'Массовая замена применена: 2';
+  const pulse = 'Сохранено. История Pulse: не удалось подтвердить запись; возможна частичная запись (E_PULSE_UNAVAILABLE).';
+  const initialStatuses = [
+    ['empty','Готово','hidden'], ['ordinary',ordinaryFailure,'visible'], ['generic',generic,'visible'],
+    ['locate','Ошибка сохранения','visible'], ['transient',bulk,'visible'], ['held',otherWarning,'visible'],
+  ];
+  const modes = [
+    { name:'registered then registered', a:['Ad','Am','At'], b:['Bd','Bm','Bt'], orderBefore:['Ad','Bd'] },
+    { name:'registered then native', a:['Ad','Am','At'], b:['Bm','Ba','Bt'], orderBefore:['Ad','Bm'] },
+    { name:'native then registered', a:['Am','Aa','At'], b:['Bd','Bm','Bt'], orderBefore:['Am','Bd'] },
+  ];
+  let covered = 0;
+  for (const mode of modes) {
+    const permutations = interleaveOrdinarySaveEvents(mode.a,mode.b);
+    assert.equal(permutations.length,20);
+    const orders = permutations.filter(order => order.indexOf('Am') < order.indexOf('Bm')
+      && order.indexOf(mode.orderBefore[0]) < order.indexOf(mode.orderBefore[1]));
+    const firstOutcomes = mode.a.includes('Aa') ? ['saved'] : ['failed-before-write','failed','saved'];
+    for (const outcome of firstOutcomes) for (const order of orders) for (const initial of initialStatuses) {
+      const view = openStatusProjection(ordinaryIdentity);
+      let [kind,text,visibility] = initial;
+      if (kind === 'ordinary') { view.native(1); view.deliver(ordinaryStatus(1)); }
+      if (kind === 'generic') await view.dispatchWhen(Promise.resolve({ ok:false,error:{ reason:'FILE_SAVE_IPC_FAILED' } }));
+      if (kind === 'locate') view.showLocateFailure();
+      if (kind === 'held') view.deliver(otherWarning);
+      if (kind === 'transient') view.writeTransient(bulk);
+      const attempts = { A:2,B:3 }, commands = new Map();
+      let lastMarker = '', newerRendererDispatch = false;
+      const label = `${mode.name}, ${outcome}, ${initial[0]}: ${order.join(' ')}`;
+      const check = () => assert.deepEqual(view.view(),[text,visibility],label);
+      const ack = () => {
+        view.acknowledge(4);
+        if (['ordinary','generic','locate'].includes(kind)) {
+          if (kind === 'locate') text = 'Сохранено';
+          kind = 'empty';
+          visibility = 'hidden';
+        }
+        check();
+      };
+      check();
+      for (const event of order) {
+        const [who,phase] = event;
+        const terminal = who === 'A' ? outcome : 'saved';
+        if (phase === 'd') {
+          const box = {};
+          box.done = view.dispatchWhen(new Promise(resolve => { box.settle = resolve; }));
+          box.id = view.dispatchId();
+          commands.set(who,box);
+          if (who === 'B') newerRendererDispatch = true;
+        } else if (phase === 'm') {
+          lastMarker = who;
+          if (commands.has(who)) view.remember(attempts[who],commands.get(who).id);
+          else view.native(attempts[who]);
+        } else if (phase === 'a') {
+          ack();
+        } else {
+          const registered = commands.get(who);
+          if (registered && terminal === 'saved') ack();
+          const message = terminal === 'saved' ? (who === 'A' ? pulse : 'Сохранено') : 'Ошибка сохранения';
+          // Main only emits the typed status for its latest marked attempt.
+          // The newer renderer action can precede its Main marker.
+          if (lastMarker === who) {
+            view.deliver({ ...ordinaryStatus(attempts[who]),outcome:terminal,message });
+            if (!(who === 'A' && newerRendererDispatch) && !['held','locate'].includes(kind)) {
+              text = terminal === 'saved' ? message : ordinaryFailure;
+              kind = terminal === 'saved' ? 'success' : 'ordinary';
+              visibility = 'visible';
+            }
+          }
+          if (registered) {
+            registered.settle(terminal === 'saved' ? { ok:true } : { ok:false,error:{ reason:'PROJECT_TRANSACTION_FAILED' } });
+            await registered.done;
+          }
+        }
+        check();
+      }
+      assert.deepEqual([text,visibility],initial[0] === 'held' ? [otherWarning,'visible'] : ['Сохранено','visible'],label);
+      covered++;
+    }
+  }
+  assert.equal(covered,258);
+  t.diagnostic(`${covered} combinations of causal order, first terminal, and initial status`);
+});
 
 async function openMainWithPeriodicBackup(t) {
   const mainPath = path.resolve('src/main.js');
@@ -94,8 +547,12 @@ function readPhysical(file) {
 test('periodic backup failure is visible after a durable Save and preserves the prior copy', { timeout: 30000 }, async t => {
   const host = await openMainWithPeriodicBackup(t);
   const publications = [];
+  const ordinarySnapshotAttempts = [];
   const send = host.window.webContents.send;
   host.window.webContents.send = function (channel, payload) {
+    if (channel === 'editor:snapshot-request' && Object.hasOwn(payload, 'ordinarySaveAttempt')) {
+      ordinarySnapshotAttempts.push(payload.ordinarySaveAttempt);
+    }
     if (channel === 'status-update' || (channel === 'set-dirty' && payload?.ack)) {
       publications.push({ channel, payload: structuredClone(payload) });
     }
@@ -195,9 +652,16 @@ test('periodic backup failure is visible after a durable Save and preserves the 
     assert.equal(manifestRefusals, denyStatusManifest ? 1 : 0);
   }
 
+  const snapshotFrom = ordinarySnapshotAttempts.length;
   const saved = await save(textB);
   const identity = { projectId, documentId, generation: host.editor.generation };
-  assert.deepEqual(publications.at(-1), { channel: 'status-update', payload: 'Сохранено' });
+  const attempts = ordinarySnapshotAttempts.slice(snapshotFrom);
+  assert.equal(attempts.length, 1);
+  const [attempt] = attempts;
+  assert.ok(Number.isSafeInteger(attempt) && attempt > 0);
+  assert.deepEqual(publications.at(-1), { channel: 'status-update', payload: {
+    type: 'ordinary-scene-save', outcome: 'saved', message: 'Сохранено', attempt, ...identity,
+  } });
   assert.deepEqual(copies(), oldList);
   const physical = () => [scene, manifestPath, marker, previous].map(readPhysical);
   const before = physical();

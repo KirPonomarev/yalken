@@ -8225,19 +8225,28 @@ function withEditorModeCommandPayload(payload = {}) {
 }
 
 async function dispatchUiCommand(commandId, payload = {}, options = {}) {
-  const ownsPresentation = () => !options.isCurrentPresentation || options.isCurrentPresentation();
+  const saveView = commandId === 'cmd.project.save' ? captureOrdinarySaveView() : null;
+  const saveOwner = saveView ? { ...saveView, id: crypto.randomUUID(),
+    statusRevision: statusElement.commandStatusRevision || 0, attemptAtDispatch: statusElement.lastOrdinarySaveAttempt || 0 } : null;
+  if (saveOwner) statusElement.ordinarySaveCommandOwner = saveOwner;
+  const ownsPresentation = () => (!options.isCurrentPresentation || options.isCurrentPresentation())
+    && (!saveOwner || (statusElement.ordinarySaveCommandOwner === saveOwner && isOrdinarySaveViewCurrent(saveOwner)
+      && (saveOwner.attempt ?? saveOwner.attemptAtDispatch) === (statusElement.lastOrdinarySaveAttempt || 0)));
   if (ownsPresentation()) {
     if (options.prepareStatus) options.prepareStatus();
-    else updateStatusText('', { clear: true });
+    else if (!saveView) updateStatusText('', { clear: true });
   }
-  const result = await runCommandThroughBus(runCommand, commandId, withEditorModeCommandPayload(payload), {
-    route: COMMAND_BUS_ROUTE,
-  });
+  const commandPayload = withEditorModeCommandPayload(payload);
+  if (saveOwner) commandPayload.ordinarySavePresentationId = saveOwner.id;
+  const result = await runCommandThroughBus(runCommand, commandId, commandPayload, { route: COMMAND_BUS_ROUTE });
   const deferredMetadataError = options.deferMetadataError === true
     && commandId === METADATA_UPDATE_COMMAND_ID && isMetadataUpdateStaleResult(result);
-  if (!result.ok && !deferredMetadataError && ownsPresentation()) {
+  const sceneSaveOutcomeExpected = saveView && result.error?.reason === 'PROJECT_TRANSACTION_FAILED';
+  if (!result.ok && !deferredMetadataError && !sceneSaveOutcomeExpected && ownsPresentation()
+    && (!saveView || (!heldCommandStatusMessage && saveOwner.statusRevision === (statusElement.commandStatusRevision || 0)))) {
     const mapped = mapCommandErrorToUi(result.error);
     updateStatusText(mapped.userMessage, { visible: true });
+    if (saveOwner) statusElement.ordinarySaveFailureOwner = saveOwner;
     if (mapped.severity === 'ERROR') {
       const opSuffix = mapped.op ? ` op=${mapped.op}` : '';
       console.error(`UI_COMMAND_ERROR code=${mapped.code}${opSuffix}`);
@@ -12367,6 +12376,7 @@ function updateStatusText(text, { visible = false, clear = false, transient = fa
     delete statusElement.txtImportConfirmStatusOwner;
     delete statusElement.periodicBackupStatusOwner;
     delete statusElement.projectSearchSaveFailureStatusOwner;
+    delete statusElement.ordinarySaveFailureOwner;
     heldCommandStatusMessage = false;
     statusElement.style.visibility = '';
   }
@@ -12374,6 +12384,7 @@ function updateStatusText(text, { visible = false, clear = false, transient = fa
   delete statusElement.txtImportConfirmStatusOwner;
   delete statusElement.periodicBackupStatusOwner;
   delete statusElement.projectSearchSaveFailureStatusOwner;
+  delete statusElement.ordinarySaveFailureOwner;
   statusElement.textContent = text;
   if (visible) {
     heldCommandStatusMessage = !transient;
@@ -12390,6 +12401,109 @@ function clearPeriodicBackupStatus() {
 
 function clearProjectSearchSaveFailureStatus(text = '') {
   if (statusElement?.projectSearchSaveFailureStatusOwner) updateStatusText(text, { clear: true });
+}
+
+function captureOrdinarySaveView() {
+  if (!statusElement || currentDocumentKind !== 'scene' || !currentProjectId
+    || typeof currentDocumentId !== 'string' || !/^tree-node-[a-f0-9]{32}$/u.test(currentDocumentId)) return null;
+  return { projectId: currentProjectId, documentId: currentDocumentId, generation: localEditGeneration,
+    documentEpoch: statusElement.ordinarySaveDocumentEpoch || 0 };
+}
+
+function isOrdinarySaveViewCurrent(view) {
+  return statusElement && currentDocumentKind === 'scene' && view.projectId === currentProjectId
+    && view.documentId === currentDocumentId && view.generation === localEditGeneration
+    && view.documentEpoch === (statusElement.ordinarySaveDocumentEpoch || 0);
+}
+
+function clearOrdinarySaveFailureStatus() {
+  const owner = statusElement?.ordinarySaveFailureOwner;
+  if (owner && isOrdinarySaveViewCurrent(owner)) updateStatusText('', { clear: true });
+}
+
+function resetOrdinarySavePresentation(documentChanged = false) {
+  if (!statusElement) return;
+  clearOrdinarySaveFailureStatus();
+  delete statusElement.ordinarySavePending;
+  delete statusElement.ordinarySaveCommandOwner;
+  if (documentChanged) statusElement.ordinarySaveDocumentEpoch = (statusElement.ordinarySaveDocumentEpoch || 0) + 1;
+}
+
+function rememberOrdinarySaveAttempt(request) {
+  const attempt = request?.ordinarySaveAttempt;
+  if (!statusElement || !Number.isSafeInteger(attempt) || attempt <= (statusElement.lastOrdinarySaveAttempt || 0)) return;
+  statusElement.lastOrdinarySaveAttempt = attempt;
+  delete statusElement.ordinarySavePending;
+  if (Object.hasOwn(request, 'ordinarySavePresentationId')) {
+    const owner = statusElement.ordinarySaveCommandOwner;
+    if (!owner || request.ordinarySavePresentationId !== owner.id || !isOrdinarySaveViewCurrent(owner)) return;
+    owner.attempt = attempt;
+    statusElement.ordinarySavePending = { ...owner };
+    return;
+  }
+  const view = captureOrdinarySaveView();
+  if (view) statusElement.ordinarySavePending = { ...view, attempt, statusRevision: statusElement.commandStatusRevision || 0,
+    commandOwnerAtMarker: statusElement.ordinarySaveCommandOwner?.id };
+}
+
+function ownsOrdinarySaveAttempt(pending) {
+  return isOrdinarySaveViewCurrent(pending)
+    && (pending.id ?? pending.commandOwnerAtMarker) === statusElement.ordinarySaveCommandOwner?.id;
+}
+
+function presentOrdinarySaveOutcome(status) {
+  const pending = statusElement?.ordinarySavePending;
+  if (!pending || pending.attempt !== status.attempt || pending.projectId !== status.projectId
+    || !ownsOrdinarySaveAttempt(pending) || typeof status.message !== 'string'
+    || !status.message || status.message.length > 512) return;
+  if (status.outcome === 'failed-before-write') {
+    // Main has a request attempt, but cannot attest a durable snapshot yet.
+    if (status.message !== 'Ошибка сохранения') return;
+  } else if (!['failed', 'saved'].includes(status.outcome)
+    || pending.documentId !== status.documentId || pending.generation !== status.generation) return;
+  delete statusElement.ordinarySavePending;
+  if (pending.statusRevision !== (statusElement.commandStatusRevision || 0)
+    || (heldCommandStatusMessage && !statusElement.ordinarySaveFailureOwner)) return;
+  if (status.outcome === 'saved') {
+    if (localDirty || lastAckedGeneration !== status.generation) return;
+    updateStatusText(status.message, { visible: true, transient: true, clear: true });
+  } else {
+    const message = localDirty && status.message === 'Ошибка сохранения'
+      ? 'Ошибка сохранения. Правки не сохранены.' : status.message;
+    updateStatusText(message, { visible: true });
+    statusElement.ordinarySaveFailureOwner = pending;
+  }
+  updateStatusIndicators(status.message);
+}
+
+function clearAcknowledgedSaveStatuses() {
+  if (!statusElement) return;
+  const revision = statusElement.commandStatusRevision || 0;
+  const pending = statusElement.ordinarySavePending;
+  const commandOwner = statusElement.ordinarySaveCommandOwner;
+  const ownsPending = pending && pending.statusRevision === revision && ownsOrdinarySaveAttempt(pending);
+  const ownsCommand = commandOwner && commandOwner.statusRevision === revision && isOrdinarySaveViewCurrent(commandOwner);
+  clearProjectSearchSaveFailureStatus('Сохранено');
+  clearOrdinarySaveFailureStatus();
+  // Only these synchronous, owner-checked clears can advance a waiting Save's
+  // footer revision. Its Main marker may still be in transit at this ACK.
+  const nextRevision = statusElement.commandStatusRevision || 0;
+  if (nextRevision === revision) return;
+  if (ownsPending) pending.statusRevision = nextRevision;
+  if (ownsCommand) commandOwner.statusRevision = nextRevision;
+}
+
+function updateStatusIndicators(status) {
+  const normalized = String(status || '').toLowerCase();
+  if (normalized.includes('восстановлено') || normalized.includes('recovery')) {
+    updateWarningStateText('recovery');
+  } else if (normalized.includes('ошибка') || normalized.includes('error')) {
+    updateWarningStateText('error');
+  } else {
+    updateWarningStateText('none');
+  }
+  updatePerfHintText('normal');
+  updateInspectorSnapshot();
 }
 
 function presentPeriodicBackupStatus(status) {
@@ -27846,6 +27960,7 @@ function scheduleAutoSave(delay = AUTO_SAVE_DELAY) {
 
 function markAsModified() {
   clearProjectSearchSaveFailureStatus();
+  resetOrdinarySavePresentation();
   if (typeof atlasContinuityLedgerState !== 'undefined' && (atlasContinuityLedgerState.selectedKnowledge || atlasContinuityLedgerState.authoredTimeKnowledge || atlasContinuityLedgerState.state === 'loading')) invalidateAtlasSelectedKnowledge();
   if (flowModeState.active) {
     flowModeState = {
@@ -30943,6 +31058,7 @@ if (window.electronAPI) {
       visible: projectSearchWorkspace?.hidden === false,
     } : null;
     clearProjectSearchSaveFailureStatus('Готово');
+    resetOrdinarySavePresentation(true);
     invalidateAtlasPublications();
     projectSearchState = { ...projectSearchState,
       state: leftSearchInput?.value.trim() ? 'loading' : 'empty', results: [],
@@ -31085,6 +31201,7 @@ if (window.electronAPI) {
 
   if (typeof window.electronAPI.onEditorSnapshotRequest === 'function') {
     window.electronAPI.onEditorSnapshotRequest((request) => {
+      rememberOrdinarySaveAttempt(request);
       window.electronAPI.sendEditorSnapshotResponse(request.requestId, composeEditorSnapshot(request));
     });
   }
@@ -31523,6 +31640,10 @@ if (isTiptapMode) {
 
 if (window.electronAPI) {
   window.electronAPI.onStatusUpdate((status) => {
+    if (status?.type === 'ordinary-scene-save') {
+      presentOrdinarySaveOutcome(status);
+      return;
+    }
     if (status?.type === 'periodic-scene-backup') {
       presentPeriodicBackupStatus(status);
       return;
@@ -31548,16 +31669,7 @@ if (window.electronAPI) {
       && pendingProjectSearchJump?.saveFailure) {
       pendingProjectSearchJump.saveFailure.text = status;
     }
-    const normalized = String(status || '').toLowerCase();
-    if (normalized.includes('восстановлено') || normalized.includes('recovery')) {
-      updateWarningStateText('recovery');
-    } else if (normalized.includes('ошибка') || normalized.includes('error')) {
-      updateWarningStateText('error');
-    } else {
-      updateWarningStateText('none');
-    }
-    updatePerfHintText('normal');
-    updateInspectorSnapshot();
+    updateStatusIndicators(status);
   });
 
   window.electronAPI.onSetDirty((message) => {
@@ -31575,7 +31687,7 @@ if (window.electronAPI) {
           const refreshAtlasSource = localDirty || lastAckedGeneration !== ack.savedGeneration;
           lastAckedGeneration = ack.savedGeneration;
           localDirty = false;
-          clearProjectSearchSaveFailureStatus('Сохранено');
+          clearAcknowledgedSaveStatuses();
           if (refreshAtlasSource) void loadTree();
           if (refreshAtlasSource && currentRightTab === 'atlas') {
             if (currentAtlasSurface === 'journey' || currentAtlasSurface === 'currentScene') refreshActiveAtlasSurface();

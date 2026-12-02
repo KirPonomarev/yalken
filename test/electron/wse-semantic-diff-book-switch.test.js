@@ -89,6 +89,7 @@ function ledgerRenderer(initial, source, model) {
 
   const functions = [
     'updateStatusText', 'clearPeriodicBackupStatus',
+    'isOrdinarySaveViewCurrent', 'clearOrdinarySaveFailureStatus', 'resetOrdinarySavePresentation',
     'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication',
     'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
