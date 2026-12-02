@@ -18,15 +18,18 @@ const sourceScenes = [
 const sha = value => createHash('sha256').update(value).digest('hex');
 const hashJson = value => sha(JSON.stringify(value));
 
+function extractFunction(source, signature) {
+  const start = source.indexOf('\n' + signature + '(');
+  const end = source.indexOf('\n}\n', start + 1);
+  assert.ok(start >= 0 && end > start, signature);
+  return source.slice(start + 1, end + 2);
+}
+
 function formPayload(currentScene, sceneId, factLabel, factValue, promiseState) {
   const renderer = readFileSync(join(__dirname, '../../src/renderer/editor.js'), 'utf8');
   const helpers = ['getAtlasJourneyEntities', 'getAtlasJourneyMentions', 'findAtlasJourneyMention',
-    'isAtlasContinuityFactEvidenceCurrent', 'getAtlasContinuityFactPayload'].map(name => {
-    const start = renderer.indexOf('\nfunction ' + name + '(');
-    const end = renderer.indexOf('\n}\n', start + 1);
-    assert.ok(start >= 0 && end > start, name);
-    return renderer.slice(start + 1, end + 2);
-  });
+    'isAtlasContinuityFactEvidenceCurrent', 'getAtlasContinuityFactPayload']
+    .map(name => extractFunction(renderer, 'function ' + name));
   const mentions = currentScene.mentions.filter(mention => mention.entityId === subjectEntityId);
   assert.equal(mentions.length, 1);
   const payload = vm.runInNewContext(helpers.join('\n') + '\ngetAtlasContinuityFactPayload()', {
@@ -132,4 +135,65 @@ test('Promise punctuation keeps different authored label and value pairs separat
 test('the same authored Promise fulfilled and broken in two scenes is a conflict with both sources', async t => {
   const { rows, evidence } = await projectPromises(t, [['Return', 'Bring the key', 'fulfilled'], ['Return', 'Bring the key', 'broken']]);
   assert.deepEqual(rows, [{ finding: 'PROMISE_CONTRADICTION', factIds: evidence.map(item => item.factId).sort(), evidence }]);
+});
+
+
+test('Continuity requires registered scene coverage only for explicit whole-book reads', async () => {
+  const main = readFileSync(join(__dirname, '../../src/main.js'), 'utf8');
+  const helpers = ['function isPlainObjectValue', 'function normalizeAtlasContinuityLedgerSurfacePayload',
+    'function makePulseClaimFallback', 'function makeAtlasContinuityLedgerSurfaceFallback',
+    'async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery'].map(signature => extractFunction(main, signature));
+  const readScopes = [];
+  const projectedSelections = [];
+  const missingPath = 'roman/Imported/held-scene.txt';
+  const readCode = 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED';
+  let sceneIsMissing = false;
+  function readSnapshot({ requireRegisteredSceneCoverage = false } = {}) {
+    readScopes.push(requireRegisteredSceneCoverage);
+    if (sceneIsMissing && requireRegisteredSceneCoverage) {
+      throw Object.assign(new Error(missingPath), { code: readCode, details: { nodeId: returning } });
+    }
+    return { projectId, coreState: {} };
+  }
+  const project = vm.runInNewContext(helpers.join('\n')
+    + '\npayload => handleWorkspaceAtlasContinuityLedgerSurfaceQuery(JSON.parse(payload), { state: \'empty\' })', {
+    ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID: 'query.atlasContinuityLedgerSurface',
+    activeStage10ApplicationBootstrap: null,
+    buildAtlasOverviewCoreState: readSnapshot,
+    buildProductCoreStateForCurrentProject: readSnapshot,
+    loadAtlasContinuityLedgerSurfaceModule() {
+      return { deriveAtlasContinuityLedgerSurface({ params }) {
+        projectedSelections.push([params.selectedSceneId, params.subjectEntityId]);
+        return { ok: true, value: { projectId, state: 'ready' } };
+      } };
+    },
+    logDevError(queryId, error) {
+      assert.equal(queryId, 'query.atlasContinuityLedgerSurface');
+      assert.equal(error.code, readCode);
+    },
+  });
+  const read = async payload => structuredClone(await project(JSON.stringify({ projectId, ...payload })));
+  const closed = await read({ explicitOpen: false });
+  assert.equal(closed.atlasContinuityLedgerSurface.unavailableReason, 'ATLAS_CONTINUITY_LEDGER_EXPLICIT_OPEN_REQUIRED');
+  assert.deepEqual(readScopes, []);
+
+  const healthy = await read({ explicitOpen: true });
+  assert.equal(healthy.atlasContinuityLedgerSurface.state, 'ready');
+  sceneIsMissing = true;
+  const missing = await read({ explicitOpen: true, selectedSceneId: ' ', subjectEntityId: ' anna' });
+  const fallback = missing.atlasContinuityLedgerSurface;
+  assert.deepEqual(Object.keys(missing).sort(), ['atlasContinuityLedgerSurface', 'ok']);
+  assert.deepEqual([missing.ok, fallback.projectId, fallback.state, fallback.unavailableReason],
+    [true, projectId, 'unavailable', readCode]);
+  assert.deepEqual([fallback.rows, fallback.listParity.rows, fallback.summary.rowCount], [[], [], 0]);
+  assert.equal(Object.hasOwn(fallback, 'wseStateEvidence'), false);
+  assert.equal(Object.hasOwn(fallback, 'error'), false);
+  assert.ok(!JSON.stringify(missing).includes(returning) && !JSON.stringify(missing).includes(missingPath));
+
+  for (const selection of [{ selectedSceneId: opening }, { subjectEntityId }]) {
+    const reply = await read({ explicitOpen: true, ...selection });
+    assert.equal(reply.atlasContinuityLedgerSurface.state, 'ready');
+  }
+  assert.deepEqual(readScopes, [true, true, false, false]);
+  assert.deepEqual(projectedSelections, [['', ''], [opening, ''], ['', subjectEntityId]]);
 });

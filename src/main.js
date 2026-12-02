@@ -21385,7 +21385,9 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
   }
   const continuityLedgerModule = await loadAtlasContinuityLedgerSurfaceModule();
   try {
-    const { projectId, coreState } = await buildAtlasOverviewCoreState();
+    const { projectId, coreState } = await buildProductCoreStateForCurrentProject({
+      requireRegisteredSceneCoverage: !safePayload.selectedSceneId && !safePayload.subjectEntityId,
+    });
     if (safePayload.projectId && safePayload.projectId !== projectId) {
       return {
         ok: true,
