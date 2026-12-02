@@ -204,7 +204,12 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
   const shellUrl = await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout),
     'visible stock document, mounted Tiptap and startup Save state');
   assert.ok(isPackagedEditor(shellUrl, rendererPath));
-  assert.deepEqual(await query('query.collabScopeLocal'), { ok: true, value: false });
+  const collabScopeReply = await query('query.collabScopeLocal');
+  const optionalSystemDisabled = 'WRITER_LOCAL_PROFILE_OPTIONAL_SYSTEM_DISABLED';
+  assert.deepEqual(collabScopeReply, {
+    ok: false, error: optionalSystemDisabled, code: optionalSystemDisabled,
+    reason: optionalSystemDisabled, profileId: profile,
+  });
   await evaluate(`
     window.__packagedReviewDocxPublication = { serial: 0 };
     window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
@@ -213,7 +218,7 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
       };
     });
   `);
-  receipt('stock-preload', { profile, mountedTiptap: true, startupSaveState: 'Save: saved', collabScopeLocal: false });
+  receipt('stock-preload', { profile, mountedTiptap: true, startupSaveState: 'Save: saved', collabScopeReply });
 
   setPhase('synthetic-donor');
   const { projectId, documentId: firstId, created, stage10Bootstrap } = await ok('cmd.project.lifecycle.create', {
