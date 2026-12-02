@@ -14050,18 +14050,34 @@ async function replaceProjectSearchResult(resultId, trigger) {
 
 let projectSearchReplacePending = null;
 
-function chooseProjectSearchReplacement(expectedText, restoreFocus) {
-  return new Promise(resolve => {
-    const dialog = document.createElement('dialog');
-    dialog.className = 'modal__content';
-    dialog.setAttribute('aria-labelledby', 'project-search-replace-title');
-    dialog.style.width = 'min(360px, calc(100vw - 48px))';
-    dialog.style.border = '1px solid var(--toolbar-control-border)';
+function createProjectSearchReplaceDialog(titleId, text) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal__content';
+  dialog.setAttribute('aria-labelledby', titleId);
+  dialog.style.width = 'min(360px, calc(100vw - 48px))';
+  dialog.style.border = '1px solid var(--toolbar-control-border)';
+  const title = document.createElement('h2');
+  title.className = 'modal__title';
+  title.id = titleId;
+  title.textContent = text;
+  dialog.append(title);
+  return dialog;
+}
 
-    const title = document.createElement('h2');
-    title.className = 'modal__title';
-    title.id = 'project-search-replace-title';
-    title.textContent = 'Заменить найденный фрагмент';
+function addProjectSearchReplaceButton(actions, text, action, primary = false) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = primary ? 'modal__button modal__button--primary' : 'modal__button';
+  button.textContent = text;
+  button.addEventListener('click', action);
+  actions.append(button);
+  return button;
+}
+
+function chooseProjectSearchReplacement(expectedText, restoreFocus, labels = {}) {
+  return new Promise(resolve => {
+    const dialog = createProjectSearchReplaceDialog('project-search-replace-title',
+      labels.title ?? 'Заменить найденный фрагмент');
     const form = document.createElement('form');
     form.style.display = 'contents';
     const label = document.createElement('label');
@@ -14091,16 +14107,8 @@ function chooseProjectSearchReplacement(expectedText, restoreFocus) {
     const confirm = () => {
       if (!composing) finish(input.value);
     };
-    const button = (text, action, primary = false) => {
-      const element = document.createElement('button');
-      element.type = 'button';
-      element.className = primary ? 'modal__button modal__button--primary' : 'modal__button';
-      element.textContent = text;
-      element.addEventListener('click', action);
-      actions.append(element);
-    };
-    button('Отмена', () => finish(null));
-    button('Заменить', confirm, true);
+    addProjectSearchReplaceButton(actions, 'Отмена', () => finish(null));
+    addProjectSearchReplaceButton(actions, labels.confirm ?? 'Заменить', confirm, true);
 
     form.addEventListener('submit', event => event.preventDefault());
     input.addEventListener('compositionstart', () => { composing = true; });
@@ -14117,7 +14125,7 @@ function chooseProjectSearchReplacement(expectedText, restoreFocus) {
     });
     dialog.addEventListener('close', () => finish(null));
     form.append(label, input, actions);
-    dialog.append(title, form);
+    dialog.append(form);
     document.body.append(dialog);
     try {
       dialog.showModal();
@@ -14161,57 +14169,269 @@ function buildReplaceMassResultPayload(result) {
   };
 }
 
-async function replaceVisibleProjectSearchResults() {
+async function replaceVisibleProjectSearchResults(trigger) {
+  if (projectSearchReplacePending || document.querySelector('dialog[open], .modal:not([hidden])')) return;
   const results = getReplaceableProjectSearchResults();
   if (results.length < 2) {
     updateStatusText('Для массовой замены нужно несколько совпадений в сценах');
     return;
   }
-  if (typeof window.prompt !== 'function' || typeof window.confirm !== 'function') {
-    updateStatusText('Массовая замена недоступна');
-    return;
-  }
-  const replacementText = window.prompt('Заменить все показанные совпадения на:', '');
-  if (replacementText === null) return;
-  const payload = {
-    requestId: `replace-mass-${Date.now()}`,
-    projectId: currentProjectId,
-    replacementText,
-    results: results.map(buildReplaceMassResultPayload),
+
+  const search = projectSearchState;
+  const sequence = search.sequence;
+  const query = leftSearchInput?.value.trim();
+  const projectId = currentProjectId;
+  const documentId = currentDocumentId;
+  const publicationId = currentTreeContentPublicationId;
+  const publicationEpoch = atlasPublicationEpoch;
+  const generation = localEditGeneration;
+  const requestedResults = results.map(buildReplaceMassResultPayload);
+  const resultSnapshot = JSON.stringify(requestedResults);
+  const excerpts = new Map(results.map(result => [
+    result.id, result.preview.text || result.preview.matchText,
+  ]));
+  const attempt = {};
+  const ownsSearchContext = () => projectSearchReplacePending === attempt && currentLeftTab === 'search'
+    && projectId === currentProjectId && documentId === currentDocumentId
+    && leftSearchInput?.value.trim() === query;
+  const ownsPresentation = () => ownsSearchContext() && projectSearchWorkspace?.hidden === false;
+  const isCurrent = () => ownsPresentation()
+    && projectSearchState === search && search.sequence === sequence
+    && search.state === 'ready' && !search.stale && search.projectId === projectId && Boolean(projectId)
+    && projectSearchRefreshTimer === null && localEditGeneration === generation
+    && currentTreeContentPublicationId === publicationId && atlasPublicationEpoch === publicationEpoch
+    && JSON.stringify(getReplaceableProjectSearchResults().map(buildReplaceMassResultPayload)) === resultSnapshot;
+  const restoreFocus = () => {
+    if (!isCurrent()) return;
+    const target = trigger?.isConnected && !trigger.disabled ? trigger : leftSearchInput;
+    if (target?.getClientRects().length) target.focus({ preventScroll: true });
   };
-  const previewBridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_PREVIEW, payload);
-  const preview = previewBridgeResult && previewBridgeResult.ok === true && previewBridgeResult.value && typeof previewBridgeResult.value === 'object'
-    ? previewBridgeResult.value
-    : null;
-  if (!preview || preview.ok !== true || !preview.plan) {
-    updateStatusText('Массовая замена заблокирована: результаты устарели');
-    return;
+
+  projectSearchReplacePending = attempt;
+  try {
+    if (!isCurrent()) return;
+    const replacementText = await chooseProjectSearchReplacement('', restoreFocus, {
+      title: 'Заменить показанные совпадения',
+      confirm: 'Предпросмотр',
+    });
+    if (replacementText === null || !isCurrent()) return;
+    const payload = {
+      requestId: `replace-mass-${Date.now()}`,
+      projectId,
+      replacementText,
+      results: requestedResults,
+    };
+    const previewBridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_PREVIEW, payload);
+    if (!isCurrent() || document.querySelector('dialog[open], .modal:not([hidden])')) return;
+    const plan = readProjectSearchMassPreview(previewBridgeResult, payload);
+    if (!plan) {
+      updateStatusText('Массовая замена заблокирована: результаты устарели');
+      return;
+    }
+    const confirmed = await confirmProjectSearchMassPreview(plan, replacementText, excerpts, restoreFocus);
+    if (!isCurrent()) return;
+    if (!confirmed) {
+      updateStatusText('Массовая замена отменена');
+      return;
+    }
+    const activeScene = plan.affectedScenes.find(scene => scene.nodeId === documentId);
+    if (activeScene) {
+      attempt.observePublication = (previous, nextProjectId, nextDocumentId, content) => {
+        if (previous.search === search && previous.search.sequence === sequence
+          && projectSearchState.sequence === sequence + 1
+          && previous.visible && previous.refreshTimer === null && ownsSearchContext()
+          && atlasPublicationEpoch === publicationEpoch + 1 && localEditGeneration === generation
+          && nextProjectId === projectId && nextDocumentId === documentId && typeof content === 'string') {
+          attempt.publication = {
+            search: projectSearchState, refreshTimer: projectSearchRefreshTimer,
+            publicationId: currentTreeContentPublicationId, content,
+          };
+        }
+      };
+    }
+    const applyBridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY, {
+      ...payload,
+      confirmed: true,
+      previewPlan: plan,
+    });
+    const applied = applyBridgeResult && applyBridgeResult.ok === true && typeof applyBridgeResult.value === 'object'
+      ? applyBridgeResult.value
+      : null;
+    if (document.querySelector('dialog[open], .modal:not([hidden])')) return;
+    const succeeded = applied?.ok === true && applied.applied === true;
+    const receipt = succeeded ? readProjectSearchMassApplyReceipt(applied.receipt, plan) : null;
+    if (succeeded && !receipt) return;
+
+    let publicationRefreshQueued = false;
+    if (!isCurrent()) {
+      // Apply or its rollback may publish the active scene and reset Search before replying.
+      const { publication } = attempt;
+      const ownsPublication = () => ownsSearchContext() && projectSearchState === publication?.search
+        && projectSearchState.sequence === sequence + 1 && atlasPublicationEpoch === publicationEpoch + 1
+        && currentTreeContentPublicationId === publication.publicationId && localEditGeneration === generation
+        && projectSearchRefreshTimer === publication.refreshTimer
+        && !document.querySelector('dialog[open], .modal:not([hidden])');
+      if (!publication || !ownsPublication() || !activeScene) return;
+      let expectedHash;
+      if (receipt) {
+        const scene = receipt.scenes.find(item => item?.nodeId === documentId);
+        if (!scene || scene.contentHashBefore !== activeScene.contentHashBefore
+          || scene.contentHashAfter !== activeScene.contentHashAfter) return;
+        expectedHash = scene.contentHashAfter;
+      } else {
+        expectedHash = readProjectSearchMassRollbackHash(applyBridgeResult, activeScene);
+      }
+      if (!/^[a-f0-9]{64}$/u.test(expectedHash || '')) return;
+      let publishedDigest;
+      try {
+        const subtle = globalThis.crypto?.subtle;
+        if (subtle) {
+          const bytes = await subtle.digest('SHA-256', new TextEncoder().encode(publication.content));
+          publishedDigest = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+        } else {
+          publishedDigest = sha256Hex(publication.content);
+        }
+      } catch {
+        return;
+      }
+      if (publishedDigest !== expectedHash || !ownsPublication()) return;
+      publicationRefreshQueued = publication.refreshTimer !== null;
+    }
+
+    if (succeeded) {
+      updateStatusText(`Массовая замена применена: ${plan.totals.operations}`);
+      if (!publicationRefreshQueued) await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
+      return;
+    }
+    if (applyBridgeResult?.value?.code === 'E_REPLACE_MASS_APPLY_PARTIAL') {
+      updateStatusText('Массовая замена завершилась частично. Проверьте затронутые сцены.');
+      return;
+    }
+    updateStatusText('Массовая замена отклонена или откатана');
+  } finally {
+    if (projectSearchReplacePending === attempt) projectSearchReplacePending = null;
   }
-  const scenes = Number(preview.plan?.totals?.scenes) || 0;
-  const operations = Number(preview.plan?.totals?.operations) || 0;
-  const confirmed = window.confirm(`Будет изменено сцен: ${scenes}. Замен: ${operations}. Продолжить?`);
-  if (!confirmed) {
-    updateStatusText('Массовая замена отменена');
-    return;
+}
+
+function readProjectSearchMassApplyReceipt(receipt, plan) {
+  if (receipt?.schemaVersion !== 'replace-mass-receipt.v1'
+    || receipt.commandId !== EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY
+    || receipt.operation !== 'replaceMassApply' || receipt.applied !== true
+    || receipt.projectId !== plan.projectId || receipt.planId !== plan.planId || receipt.planHash !== plan.planHash
+    || receipt.replacementTextHash !== plan.replacementTextHash
+    || receipt.totals?.scenes !== plan.totals.scenes || receipt.totals.operations !== plan.totals.operations
+    || !Array.isArray(receipt.scenes) || receipt.scenes.length !== plan.affectedScenes.length) return null;
+  return receipt;
+}
+
+function readProjectSearchMassRollbackHash(reply, activeScene) {
+  const value = reply?.value;
+  const reason = value?.reason;
+  if (reply?.ok !== false || value?.ok !== false || reply.reason !== reason
+    || value.op !== EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY || value.code !== `E_${reason}`
+    || (reason !== 'REPLACE_MASS_APPLY_PARTIAL' && reason !== 'REPLACE_MASS_APPLY_ROLLED_BACK')
+    || !Array.isArray(value.details?.rollback)) return null;
+  const entries = value.details.rollback.filter(entry => entry?.nodeId === activeScene.nodeId);
+  const [restored] = entries;
+  if (entries.length !== 1 || restored.ok !== true
+    || restored.contentHashAfterRollback !== activeScene.contentHashBefore) return null;
+  return restored.contentHashAfterRollback;
+}
+
+function readProjectSearchMassPreview(reply, payload) {
+  const preview = reply?.ok === true ? reply.value : null;
+  const plan = preview?.plan;
+  if (preview?.ok !== true || preview.ready !== true || preview.preview !== true
+    || plan?.schemaVersion !== 'replace-mass-plan.v1' || plan.commandId !== EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_PREVIEW
+    || plan.projectId !== payload.projectId || !/^[a-f0-9]{64}$/u.test(plan.planHash || '')
+    || plan.replacementTextHash !== sha256Hex(payload.replacementText)
+    || !Array.isArray(plan.operations) || plan.operations.length !== payload.results.length
+    || !Array.isArray(plan.affectedScenes)) return null;
+
+  const expected = new Map(payload.results.map(result => [result.searchResultId, result]));
+  const scenes = new Map();
+  for (const operation of plan.operations) {
+    const result = expected.get(operation?.searchResultId);
+    if (!result || operation.nodeId !== result.source.nodeId
+      || operation.sourceHashBefore !== result.source.contentHash
+      || operation.range?.from !== result.range.from || operation.range?.to !== result.range.to
+      || operation.expectedText !== result.expectedText) return null;
+    expected.delete(operation.searchResultId);
+    const scene = scenes.get(operation.nodeId);
+    if (scene && scene.contentHash !== result.source.contentHash) return null;
+    scenes.set(operation.nodeId, {
+      count: (scene?.count || 0) + 1,
+      contentHash: result.source.contentHash,
+    });
   }
-  const applyBridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_MASS_APPLY, {
-    ...payload,
-    confirmed: true,
-    previewPlan: preview.plan,
+  if (plan.totals?.operations !== plan.operations.length || plan.totals.scenes !== scenes.size
+    || plan.affectedScenes.length !== scenes.size) return null;
+  for (const scene of plan.affectedScenes) {
+    const expectedScene = scenes.get(scene?.nodeId);
+    if (!expectedScene || scene.operationCount !== expectedScene.count
+      || scene.contentHashBefore !== expectedScene.contentHash) return null;
+    scenes.delete(scene.nodeId);
+  }
+  return plan;
+}
+
+function confirmProjectSearchMassPreview(plan, replacementText, excerpts, restoreFocus) {
+  return new Promise(resolve => {
+    const dialog = createProjectSearchReplaceDialog('project-search-mass-preview-title', 'Предпросмотр массовой замены');
+    dialog.style.maxHeight = 'calc(100vh - 48px)';
+    dialog.style.overflow = 'auto';
+
+    const summary = document.createElement('p');
+    summary.id = 'project-search-mass-preview-summary';
+    summary.textContent = `Сцен для замены — ${plan.totals.scenes}. Совпадений — ${plan.totals.operations}.`;
+    dialog.setAttribute('aria-describedby', summary.id);
+
+    const replacement = document.createElement('p');
+    replacement.style.whiteSpace = 'pre-wrap';
+    replacement.style.overflowWrap = 'anywhere';
+    replacement.textContent = replacementText === '' ? 'Совпадения будут удалены.' : `Текст замены: ${replacementText}`;
+    const list = document.createElement('ul');
+    list.setAttribute('aria-label', 'Совпадения для замены');
+    list.style.overflow = 'auto';
+    list.style.overflowWrap = 'anywhere';
+    const titles = new Map(plan.affectedScenes.map(scene => [scene.nodeId, scene.title]));
+    for (const operation of plan.operations) {
+      const row = document.createElement('li');
+      const title = titles.get(operation.nodeId);
+      const excerpt = excerpts.get(operation.searchResultId);
+      row.textContent = title ? `${title} — ${excerpt}` : excerpt;
+      list.append(row);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'modal__actions';
+    let settled = false;
+    const finish = confirmed => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      restoreFocus();
+      resolve(confirmed);
+    };
+    const cancel = addProjectSearchReplaceButton(actions, 'Отмена', () => finish(false));
+    addProjectSearchReplaceButton(actions, 'Применить замену', () => finish(true), true);
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      finish(false);
+    });
+    dialog.addEventListener('close', () => finish(false));
+
+    dialog.append(summary, replacement, list, actions);
+    document.body.append(dialog);
+    try {
+      dialog.showModal();
+      cancel.focus({ preventScroll: true });
+    } catch {
+      finish(false);
+    }
   });
-  const applied = applyBridgeResult && applyBridgeResult.ok === true && applyBridgeResult.value && typeof applyBridgeResult.value === 'object'
-    ? applyBridgeResult.value
-    : null;
-  if (applied && applied.ok === true && applied.applied === true) {
-    updateStatusText(`Массовая замена применена: ${operations}`);
-    await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
-    return;
-  }
-  if (applyBridgeResult?.value?.code === 'E_REPLACE_MASS_APPLY_PARTIAL') {
-    updateStatusText('Массовая замена завершилась частично. Проверьте затронутые сцены.');
-    return;
-  }
-  updateStatusText('Массовая замена отклонена или откатана');
 }
 
 function applyLeftTab(tab, { preserveEditorContext = false } = {}) {
@@ -30107,7 +30327,7 @@ projectSearchResultsElement?.addEventListener('click', (event) => {
     : null;
   if (replaceAllTarget) {
     event.preventDefault();
-    void replaceVisibleProjectSearchResults();
+    void replaceVisibleProjectSearchResults(replaceAllTarget);
     return;
   }
   const replaceTarget = event.target instanceof Element
