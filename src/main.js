@@ -26593,6 +26593,206 @@ async function planArchiveCopyLocalReview(archivePayload, sourceProjectId, proje
   }
 }
 
+const ARCHIVE_COPY_NATIVE_COMMENT_PATH = '.yalken/word-review/non-text-return-state.v1.json';
+
+function archiveHasCopyNativeAnnotations(archivePayload) {
+  if (archivePayload.manifest?.schemaVersion !== 'yalken-project-archive.v3') return false;
+  const entry = archivePayload.entries.find(row => row.relativePath.normalize('NFC').toLowerCase() === ARCHIVE_COPY_NATIVE_COMMENT_PATH);
+  if (!entry || entry.buffer.length > require('./core/word-comment-body-v1.cjs').COMMENT_CAPACITY.stateBytes) return false;
+  try {
+    const source = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(entry.buffer));
+    return (Array.isArray(source?.threads) && source.threads.some(thread => thread?.anchor?.authoritySource === 'CANONICAL_LOCAL_AUTHORING'))
+      || (Array.isArray(source?.events) && source.events.some(event => event?.type === 'WORD_COMMENT_AUTHORED'));
+  } catch {
+    return false;
+  }
+}
+
+async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId, projectId) {
+  const { entries, directories } = archivePayload;
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const pathKey = name => name.normalize('NFC').toLowerCase();
+  const names = new Set([...entries, ...directories].map(entry => pathKey(entry.relativePath)));
+  const unsupported = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED');
+  const requireSupported = condition => { if (!condition) throw unsupported(); };
+  const parseText = new TextDecoder('utf-8', { fatal: true });
+  const parse = entry => JSON.parse(parseText.decode(entry.buffer));
+  const hasKeys = (value, names) => isPlainObjectValue(value) && Object.keys(value).sort().join(',') === names;
+  const withEntry = (entry, relativePath, buffer = entry.buffer) => ({
+    ...entry, relativePath, archivePath: 'project/' + relativePath, buffer, size: buffer.length, sha256: computeHash(buffer),
+  });
+  const reserveHistory = relativePath => {
+    const key = pathKey(relativePath);
+    if (names.has(key)) throw projectLocationFailure('E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION');
+    names.add(key);
+    return relativePath;
+  };
+  try {
+    requireSupported(archiveHasCopyNativeAnnotations(archivePayload) && names.size === entries.length + directories.length);
+    const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
+    requireSupported(donor && donor.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES);
+    const manifest = parse(donor);
+    requireSupported(manifest.projectId === sourceProjectId && manifest.schemaVersion === PROJECT_MANIFEST_SCHEMA_VERSION);
+    const { normalizeProjectTreeIdentity } = await loadProjectTreeIdentityModule();
+    const tree = normalizeProjectTreeIdentity(manifest.treeIdentity);
+    requireSupported(tree.ok);
+    const envelope = require('./core/document-content-envelope-v1.cjs');
+    // Navigator and ordinary Open can expose physical TXT files outside the registry.
+    const manuscript = new Map(entries.filter(({ relativePath }) => {
+      const segments = relativePath.split('/');
+      return pathKey(segments[0]) === 'roman' && /\.txt$/iu.test(segments.at(-1))
+        && segments.every(segment => !segment.startsWith('.'));
+    }).map(entry => [entry.relativePath, entry]));
+    const scenes = new Map();
+    for (const [nodeId, node] of Object.entries(tree.value.nodes)) {
+      if (node.present !== true) continue;
+      requireSupported(node.kind !== 'chapter-file');
+      if (node.kind !== 'scene') continue;
+      requireSupported(node.bindingKey.startsWith('file:roman/'));
+      const name = node.bindingKey.slice('file:'.length), entry = manuscript.get(name);
+      const segments = name.split('/');
+      const imported = pathKey(segments[1]) === 'imported';
+      requireSupported(entry && !scenes.has(name) && entry.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES
+        && (imported ? segments.length === 3 : segments.length === 4));
+      const text = parseText.decode(entry.buffer);
+      const parsed = envelope.parseObservablePayload(text);
+      requireSupported(!parsed.issue && !pendingTextRevisions.readLedger(parsed.doc));
+      scenes.set(name, { nodeId, entry, text, doc: parsed.doc });
+    }
+    requireSupported(scenes.size > 0 && scenes.size === manuscript.size);
+    const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+    requireSupported(![journalPathFor(donor.relativePath), treeCommitPathFor(donor.relativePath), locationPathFor(donor.relativePath),
+      ...[...manuscript.keys()].map(buildTransactionIntentPath)].some(name => names.has(pathKey(name)))
+      && ![...names].some(name => /(?:^|\/)(?:pending-transaction|project-lifecycle-journal)\.v1\.json$/u.test(name)
+        || (name.startsWith('roman/') && /\/\.[^/]+\.txt\.tx\.intent\.json$/u.test(name)))
+      && !directories.some(({ relativePath }) => pathKey(relativePath).endsWith('.wp201-commit.json')));
+
+    const replaced = new Map(), historical = [];
+    const notes = byPath.get('notes.craftsman.json');
+    if (notes) {
+      requireSupported(notes.buffer.length <= 4 * manuscriptNoteModel.LIMITS.bytes);
+      const source = manuscriptNoteModel.validateManuscriptDocument(parse(notes), sourceProjectId);
+      const { normalizeNotesDocument } = await loadNotesStorageModule();
+      requireSupported(!normalizeNotesDocument(source, { projectId: sourceProjectId }).changed);
+      for (const note of source.notes) {
+        const binding = scenes.get(note.attachment?.sceneId);
+        requireSupported(note.scope === 'scene' && note.attachment?.scope === 'scene' && note.manuscript === undefined
+          && binding && binding.nodeId === note.attachment.nodeId
+          && (note.sceneId === undefined || note.sceneId === note.attachment.sceneId)
+          && (note.nodeId === undefined || note.nodeId === binding.nodeId));
+      }
+      const recipient = manuscriptNoteModel.validateManuscriptDocument({ ...source, projectId }, projectId);
+      requireSupported(!normalizeNotesDocument(recipient, { projectId }).changed);
+      replaced.set(notes, withEntry(notes, notes.relativePath, Buffer.from(JSON.stringify(recipient, null, 2) + '\n')));
+    } else {
+      requireSupported(!names.has('notes.craftsman.json'));
+    }
+
+    const comments = byPath.get(ARCHIVE_COPY_NATIVE_COMMENT_PATH);
+    const commentModel = require('./core/word-comment-authoring-v1.cjs');
+    const { STATE_V2, serializeCommentState } = require('./core/word-comment-body-v1.cjs');
+    const { validateCommentAnchor } = require('./core/word-comment-ranges-v1.cjs');
+    const state = commentModel.readState(parseText.decode(comments.buffer), sourceProjectId);
+    requireSupported(state.schemaVersion === STATE_V2 && hasKeys(state, 'events,projectId,revision,schemaVersion,threads')
+      && comments.buffer.equals(Buffer.from(serializeCommentState(state))) && state.threads.length > 0);
+    const paragraphs = new Map();
+    for (const thread of state.threads) {
+      const scene = scenes.get(thread.sceneId), anchor = thread.anchor;
+      requireSupported(scene && hasKeys(thread, 'anchor,messages,rootCommentId,sceneId,status,threadId') && thread.status !== 'deleted'
+        && anchor?.authoritySource === 'CANONICAL_LOCAL_AUTHORING' && anchor.sceneId === thread.sceneId
+        && anchor.kind === undefined && anchor.sourceChangeId === undefined && anchor.pendingUnionLocator === undefined
+        && thread.messages[0].commentId === thread.rootCommentId
+        && thread.messages.every((message, index) => message.kind === (index === 0 ? 'root' : 'reply')));
+      if (!paragraphs.has(thread.sceneId)) paragraphs.set(thread.sceneId, commentSceneParagraphs(scene.text));
+      const checked = validateCommentAnchor({ sceneId: thread.sceneId, paragraphs: paragraphs.get(thread.sceneId), anchor });
+      requireSupported(anchor.paragraphIndex === checked.sceneParagraphIndex
+        && Object.keys(anchor).every(key => Object.hasOwn(checked, key) || key === 'authoritySource'));
+    }
+    const threadIds = new Set(state.threads.map(thread => thread.threadId));
+    const operationIds = new Set(state.events.map(event => event?.operationId));
+    requireSupported(operationIds.size === state.events.length);
+    let previousRevision = 0;
+    for (const event of state.events) {
+      requireSupported(hasKeys(event, 'action,at,inputDigest,operationId,resultingRevision,threadId,type')
+        && event.type === 'WORD_COMMENT_AUTHORED' && threadIds.has(event.threadId)
+        && ['create', 'reply', 'edit', 'reanchor', 'resolve', 'reopen', 'delete'].includes(event.action)
+        && typeof event.operationId === 'string' && /^[\w:.-]{1,160}$/u.test(event.operationId)
+        && typeof event.at === 'string' && Number.isFinite(Date.parse(event.at))
+        && typeof event.inputDigest === 'string' && /^[a-f0-9]{64}$/u.test(event.inputDigest)
+        && Number.isSafeInteger(event.resultingRevision) && event.resultingRevision > previousRevision
+        && event.resultingRevision <= state.revision);
+      previousRevision = event.resultingRevision;
+    }
+    const recipient = { ...state, projectId, events: [] };
+    const commentText = serializeCommentState(recipient);
+    requireSupported(JSON.stringify(commentModel.readState(commentText, projectId)) === JSON.stringify(recipient));
+    if (state.events.length) {
+      // Preserve source replay fingerprints without putting them in the recipient's active journal.
+      historical.push(withEntry(comments, reserveHistory('.yalken/word-review/non-text-return-state.inherited-' + comments.sha256 + '.json')));
+    }
+    replaced.set(comments, withEntry(comments, comments.relativePath, Buffer.from(commentText)));
+
+    const receipts = entries.filter(entry => pathKey(entry.relativePath).endsWith('.wp201-commit.json'));
+    if (receipts.length) {
+      const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
+      const boundMarkerPaths = new Map([...scenes].map(([name, scene]) => [commitPathFor(name), scene]));
+      requireSupported(logicalManifestPath);
+      for (const receipt of receipts) {
+        const scene = boundMarkerPaths.get(receipt.relativePath);
+        requireSupported(scene && receipt.buffer.length <= ARCHIVE_COPY_REVIEW_MARKER_BYTES);
+        const record = parse(receipt);
+        const keys = ['manifestDigest', 'manifestPath', 'revision', 'sceneDigest', 'scenePath', 'schemaVersion', 'transactionId'];
+        const media = record.schemaVersion === 'yalken.project-transaction.commit.v6';
+        const plain = record.schemaVersion === COMMIT_SCHEMA_VERSION;
+        if (!plain) keys.push('commentState');
+        if (media) keys.push('resources');
+        requireSupported((plain || media || record.schemaVersion === 'yalken.project-transaction.commit.v4')
+          && hasKeys(record, keys.sort().join(','))
+          && record.manifestPath === logicalManifestPath && record.sceneDigest === scene.entry.sha256);
+        if (!plain) {
+          requireSupported(hasKeys(record.commentState, 'afterDigest,beforeDigest,mode')
+            && record.commentState.mode === 'SAFE_ANCHOR_REBASE_V1' && record.commentState.afterDigest === comments.sha256);
+          let savedFiles = byPath;
+          if (record.manifestDigest !== donor.sha256) {
+            // A saved manifest image may verify historical bytes, but cannot confer recipient authority.
+            const previous = byPath.get('.stage10-local/recovery/project-truth.latest.v1.json');
+            requireSupported(previous && previous.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES);
+            const recovery = parse(previous);
+            requireSupported(recovery.schemaVersion === 'yalken.stage10.projectTruthRecovery.v1' && recovery.projectId === sourceProjectId
+              && recovery.previousHash === record.manifestDigest && recovery.intendedNextHash === donor.sha256
+              && typeof recovery.previousText === 'string' && computeHash(recovery.previousText) === record.manifestDigest
+              && JSON.parse(recovery.previousText).projectId === sourceProjectId);
+            savedFiles = new Map(byPath).set(donor.relativePath, { ...donor, buffer: Buffer.from(recovery.previousText) });
+          }
+          await readVerifiedProjectTransaction({ manifestPath: logicalManifestPath, scenePath: record.scenePath,
+            fsAdapter: makeArchiveReceiptReadPort(savedFiles, directories, logicalManifestPath) });
+          if (media) {
+            const { assets } = wordMediaData.documentMedia(scene.doc);
+            const inline = new Map(assets.map(({ attrs, bytes }) => [path.join(path.dirname(logicalManifestPath), attrs.assetPath), bytes]));
+            requireSupported(record.resources.length === inline.size
+              && new Set(record.resources.map(resource => resource.path)).size === record.resources.length
+              && record.resources.every(({ path: filename, digest, bytes }) => {
+                const content = inline.get(filename);
+                return content && content.length === bytes && computeHash(content) === digest
+                  && byPath.get(path.relative(path.dirname(logicalManifestPath), filename))?.buffer.equals(content);
+              }));
+          }
+        }
+        const historicalName = reserveHistory('.yalken-wp201.inherited-' + receipt.sha256 + '.json');
+        replaced.set(receipt, withEntry(receipt, historicalName));
+      }
+    }
+    // Existing history-named entries are carried as opaque bytes, never as admitted provenance.
+    const prepared = [...entries.map(entry => replaced.get(entry) || entry), ...historical];
+    requireSupported(prepared.length + directories.length < 0xffff
+      && prepared.reduce((size, entry) => size + entry.buffer.length, 0) <= PROJECT_ARCHIVE_IMPORT_MAX_BYTES);
+    return { ...archivePayload, entries: prepared };
+  } catch (error) {
+    if (error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION') throw error;
+    throw unsupported();
+  }
+}
+
 async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
@@ -35697,7 +35897,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     const recoveryFailure = await recoverImportJournal();
     if (recoveryFailure) return recoveryFailure;
   }
-  const reviewedCopy = mode === 'copy' && archiveHasCopyLocalReview(archivePayload);
+  const nativeCopy = (mode === 'copy' || payload.confirmed !== true) && archiveHasCopyNativeAnnotations(archivePayload);
+  const reviewedCopy = nativeCopy || (mode === 'copy' && archiveHasCopyLocalReview(archivePayload));
   const reviewSourceStale = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
   if (payload.confirmed && mode === 'copy' && (reviewedCopy
     || selectedArchivePreview?.requestId === payload.requestId && selectedArchivePreview.reviewedCopySource)) {
@@ -35732,14 +35933,19 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (!isRestoreTrustCurrent()) return refuse();
     }
   }
-  const copyAvailable = !((payload.confirmed !== true || mode === 'copy' || collision)
-    && await archiveCopyHasUnsupportedSplitHistory(archivePayload, archiveProjectId));
-  if (payload.confirmed === true && mode === 'copy' && !copyAvailable) {
+  const unsupportedSplitCopy = (payload.confirmed !== true || mode === 'copy' || collision)
+    && await archiveCopyHasUnsupportedSplitHistory(archivePayload, archiveProjectId);
+  if (payload.confirmed === true && mode === 'copy' && unsupportedSplitCopy) {
     return makeTypedProjectArchiveImportError(
       'E_PROJECT_ARCHIVE_COPY_SPLIT_HISTORY_UNSUPPORTED',
       'project_archive_copy_split_history_unsupported',
-      { projectId: archiveProjectId, copyAvailable, restoreAvailable: !collision },
+      { projectId: archiveProjectId, copyAvailable: false, restoreAvailable: !collision },
     );
+  }
+  let copyAvailable = !unsupportedSplitCopy;
+  if (nativeCopy && payload.confirmed !== true && copyAvailable) {
+    try { await planArchiveCopyNativeAnnotations(archivePayload, archiveProjectId, archiveProjectId); }
+    catch { copyAvailable = false; }
   }
   if (payload.confirmed !== true) {
     // Copy eligibility can await history inspection. Sample trust again for the
@@ -35804,7 +36010,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   let reviewedCopyPayload = null;
   if (reviewedCopy) {
     try {
-      reviewedCopyPayload = await planArchiveCopyLocalReview(archivePayload, archiveProjectId, newProjectId);
+      reviewedCopyPayload = nativeCopy
+        ? await planArchiveCopyNativeAnnotations(archivePayload, archiveProjectId, newProjectId)
+        : await planArchiveCopyLocalReview(archivePayload, archiveProjectId, newProjectId);
     } catch (error) {
       return makeTypedProjectArchiveImportError(error.code, error.message);
     }

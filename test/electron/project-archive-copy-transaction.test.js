@@ -15,7 +15,7 @@ const {
 } = require('../../src/core/project-transaction-v1.cjs');
 const {
   ARCHIVE_MANIFEST_PATH, ARCHIVE_MANIFEST_PATH_V3, ARCHIVE_SCHEMA_VERSION, ARCHIVE_SCHEMA_VERSION_V2,
-  buildProjectArchiveBuffer, buildZipArchive, readProjectArchivePayload,
+  buildProjectArchiveBuffer, buildZipArchive, readProjectArchivePayload, serializeAtlasGraphArchiveEntries,
 } = require('../../src/export/archive/projectArchiveExportHandler.js');
 
 const donorName = 'Synthetic Archive Donor';
@@ -1525,6 +1525,339 @@ async function checkGraphArchiveFullArchivePreview(t) {
   }));
 }
 
+// Evaluate only the pure archive planner and its read-port dependencies. The
+// stock IPC sequence on the complete authored project is covered separately.
+function loadNativeArchiveCopyPlanner() {
+  const filename = require.resolve('../../src/main.js');
+  const main = fs.readFileSync(filename, 'utf8');
+  const declaration = name => {
+    const start = main.indexOf('function ' + name + '(');
+    assert.ok(start >= 0, name);
+    const begin = main.lastIndexOf('\n', start) + 1;
+    const end = main.indexOf('\n}', start);
+    assert.ok(end > start, name);
+    return main.slice(begin, end + 2);
+  };
+  const nativeStart = main.indexOf('const ARCHIVE_COPY_NATIVE_COMMENT_PATH =');
+  const nativeEnd = main.indexOf('async function planArchiveCopyReceiptHistory(', nativeStart);
+  assert.ok(nativeStart >= 0 && nativeEnd > nativeStart);
+  const source = [
+    `const path = require('node:path');
+      const crypto = require('node:crypto');
+      const { commitPathFor, journalPathFor, treeCommitPathFor, readVerifiedProjectTransaction,
+        COMMIT_SCHEMA_VERSION } = require('./core/project-transaction-v1.cjs');
+      const { paragraphs: commentSceneParagraphs } = require('./core/word-comment-anchor-save-v1.cjs');
+      const wordMediaData = require('./io/documentMedia.js');
+      const pendingTextRevisions = require('./core/word-pending-text-revisions-v1.cjs');
+      const noFilesystem = () => { throw new Error('archive planner used the physical filesystem'); };
+      const { locationPathFor } = require('./core/project-location-v1.cjs').createProjectLocationAdapter({
+        fsAdapter: { lstat: noFilesystem, readFile: noFilesystem }, path, sha256: computeHash,
+      });
+      const PROJECT_MANIFEST_FILENAME = 'project.craftsman.json';
+      const PROJECT_MANIFEST_SCHEMA_VERSION = 1;
+      const ARCHIVE_COPY_REVIEW_SCENE_BYTES = 32 * 1024 * 1024;
+      const ARCHIVE_COPY_REVIEW_MARKER_BYTES = 64 * 1024;
+      const PROJECT_ARCHIVE_IMPORT_MAX_BYTES = 256 * 1024 * 1024;
+      const loadProjectTreeIdentityModule = () => import('./core/projectTreeIdentity.mjs');
+      const loadNotesStorageModule = () => import('./product/notesStoragePersistence.mjs');
+      const loadMarkdownIoModule = () => import('./io/markdown/index.mjs');
+      const manuscriptNoteModel = require('./core/word-manuscript-notes-v1.cjs');`,
+    ...['isPlainObjectValue', 'projectLocationFailure', 'computeHash', 'inferArchiveRestoreManifestPath',
+      'makeArchiveReceiptReadPort'].map(declaration),
+    main.slice(nativeStart, nativeEnd),
+    'module.exports = { archiveHasCopyNativeAnnotations, planArchiveCopyNativeAnnotations };',
+  ].join('\n');
+  const isolated = new Module(filename, module);
+  isolated.filename = filename;
+  isolated.paths = Module._nodeModulePaths(path.dirname(filename));
+  isolated._compile(source, filename);
+  return isolated.exports;
+}
+
+async function nativeArchiveCopyFixture(book) {
+  const { upsertProjectTreeIdentityNode } = await import('../../src/core/projectTreeIdentity.mjs');
+  const { applyNotesMutation, buildEmptyNotesDocument } = await import('../../src/core/notesStorage.mjs');
+  const { hashCanonicalValue } = await import('../../src/derived/deriveView.mjs');
+  const { buildAtlasGraphPackage } = await import('../../src/export/atlas/v1/atlasGraphPackageV1.mjs');
+  const { planCommentAuthoring } = require('../../src/core/word-comment-authoring-v1.cjs');
+  const { paragraphs } = require('../../src/core/word-comment-anchor-save-v1.cjs');
+  const { composeObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  const projectId = 'project-177a6d10-0d21-4052-808d-a2b9ba687c72';
+  const sceneId = 'roman/Imported/01 Native.txt', emptySceneId = 'roman/Imported/02 Empty.txt';
+  const commentsName = '.yalken/word-review/non-text-return-state.v1.json', notesName = 'notes.craftsman.json';
+  const markerName = sceneId + suffix;
+  const createdAtUtc = '2026-01-01T00:00:00.000Z';
+  const now = () => createdAtUtc;
+  const { nodeId, value: registry } = upsertProjectTreeIdentityNode({ projectId, bindingKey: 'file:' + sceneId, kind: 'scene' });
+  const { value: treeIdentity } = upsertProjectTreeIdentityNode({ projectId, registry, bindingKey: 'file:' + emptySceneId, kind: 'scene' });
+  const atlas = { schemaVersion: 'atlas.author.v1', entities: {}, decisions: {} };
+  const projectName = 'Native annotation Copy';
+  const manifest = { schemaVersion: 1, projectId, projectName, treeIdentity, atlas };
+  const encode = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+  const compose = (...texts) => composeObservablePayload({ doc: { type: 'doc', content: texts.map(text => ({
+    type: 'paragraph', content: [{ type: 'text', text }],
+  })) } });
+  const content = compose(beforeText);
+  const draft = compose(beforeText, 'Дальше лежал маршрут.');
+  const create = planCommentAuthoring({ beforeText: null, projectId, sceneId, sceneSha256: sha(content),
+    paragraphs: paragraphs(content), now: createdAtUtc, input: { requestId: 'native-copy-comment', action: 'create',
+      projectId, sceneId, subjectId: 'native-copy', expectedStateSha256: '', expectedSceneSha256: sha(content),
+      richBody: { schemaVersion: 'yalken.word.comment-body.v1', document: { type: 'doc', content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'Проверить карту.' }] },
+      ] } }, anchor: { paragraphIndex: 0, startUtf16: 0, selectedText: 'Лена' } } });
+  const createNote = applyNotesMutation(buildEmptyNotesDocument(projectId, { now }), {
+    op: 'create', title: 'Маршрут', body: 'Проверить северный маршрут.',
+  }, { projectId, now });
+  assert.equal(createNote.ok, true);
+  const bindNote = applyNotesMutation(createNote.document, { op: 'attachToScene', noteId: createNote.noteId,
+    sceneId, nodeId }, { projectId, now });
+  assert.equal(bindNote.ok, true);
+  const markerManifest = manifestAt(book || path.join(path.parse(process.cwd()).root, 'archive-logical'));
+  const marker = Buffer.from(JSON.stringify({ schemaVersion: 'yalken.project-transaction.commit.v1',
+    transactionId: sha('native annotation Save'), scenePath: path.join(path.dirname(markerManifest), sceneId),
+    manifestPath: markerManifest, revision: 1, sceneDigest: sha(content), manifestDigest: sha(encode(manifest)),
+  }) + '\n');
+  const original = new Map([[manifestName, encode(manifest)], [sceneId, Buffer.from(content)], [emptySceneId, Buffer.alloc(0)],
+    [markerName, marker], [commentsName, Buffer.from(create.afterText)], [notesName, encode(bindNote.document)],
+    ['assets/media/unchanged.dat', Buffer.from('Independent asset')]]);
+  const directories = ['.yalken', '.yalken/word-review', 'assets', 'assets/media', 'roman', 'roman/Imported']
+    .map(relativePath => ({ type: 'directory', relativePath, archivePath: 'project/' + relativePath + '/' }));
+  function buildArchive(files) {
+    const activeProjectId = JSON.parse(files.get(manifestName)).projectId;
+    const entries = [...files].map(([relativePath, buffer]) => ({ type: 'file', relativePath,
+      archivePath: 'project/' + relativePath, size: buffer.length, sha256: sha(buffer), buffer }));
+    const manifestSha256 = sha(files.get(manifestName));
+    const snapshotRevision = hashCanonicalValue({ manifestSha256,
+      files: entries.map(entry => [entry.relativePath, entry.size, entry.sha256])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      directories: directories.map(entry => entry.relativePath).sort(),
+    });
+    const graph = buildAtlasGraphPackage({ projectId: activeProjectId, coreState: { data: { projects: {
+      [activeProjectId]: { id: activeProjectId, title: projectName, atlas, snapshotRevision },
+    } } } });
+    assert.equal(graph.ok, true);
+    const attachments = serializeAtlasGraphArchiveEntries(graph.value);
+    const archive = { schemaVersion: 'yalken-project-archive.v3', archiveKind: 'full-project', createdAtUtc,
+      project: { projectId: activeProjectId, projectName, manifestSha256 },
+      source: { localOnly: true, networkRequired: false, pathlessReceipt: true, sourceProjectMutated: false },
+      entries: entries.map(({ buffer, ...row }) => row), directories,
+      atlasGraphPackageEntries: graphEntryRows(attachments) };
+    return buildZipArchive([
+      { archivePath: ARCHIVE_MANIFEST_PATH_V3, buffer: encode(archive) }, ...entries,
+      ...directories.map(row => ({ ...row, buffer: Buffer.alloc(0) })), ...attachments,
+    ]);
+  }
+  return { projectId, nodeId, sceneId, emptySceneId, commentsName, notesName, markerName, marker, original,
+    encode, buildArchive, manifest, treeIdentity, content, draft, createdAtUtc, compose, create, bindNote };
+}
+
+async function checkNativeArchiveCopyPlanner() {
+  const { archiveHasCopyNativeAnnotations, planArchiveCopyNativeAnnotations } = loadNativeArchiveCopyPlanner();
+  const { upsertProjectTreeIdentityNode } = await import('../../src/core/projectTreeIdentity.mjs');
+  const { normalizeNotesDocument } = await import('../../src/core/notesStorage.mjs');
+  const { planCommentAuthoring, readState } = require('../../src/core/word-comment-authoring-v1.cjs');
+  const { paragraphs, planCommentAnchorSave } = require('../../src/core/word-comment-anchor-save-v1.cjs');
+  const { planManuscriptNoteAnchorSave } = require('../../src/core/word-manuscript-notes-v1.cjs');
+  const { projectId, sceneId, emptySceneId, commentsName, notesName, markerName, marker, original, encode,
+    buildArchive, manifest, treeIdentity, content, draft, createdAtUtc, compose, create, bindNote } = await nativeArchiveCopyFixture();
+  const copyId = 'project-922f386e-075f-4912-9dd4-2582d7d5f30a';
+  const secondId = 'project-a435ac8e-bbfa-40d1-87da-feda3a43a233';
+  const readArchive = files => readProjectArchivePayload(buildArchive(files));
+  const input = readArchive(original);
+  assert.equal(archiveHasCopyNativeAnnotations(input), true);
+  const result = await planArchiveCopyNativeAnnotations(input, projectId, copyId);
+  const memberBytes = payload => new Map(payload.entries.map(({ relativePath, buffer }) => [relativePath, buffer]));
+  const files = memberBytes(result);
+  assert.deepEqual(memberBytes(input), original);
+  const commentHistory = '.yalken/word-review/non-text-return-state.inherited-' + sha(original.get(commentsName)) + '.json';
+  const markerHistory = '.yalken-wp201.inherited-' + sha(marker) + '.json';
+  assert.deepEqual(files.get(commentHistory), original.get(commentsName));
+  assert.deepEqual(files.get(markerHistory), marker);
+  assert.equal(files.has(markerName), false);
+  for (const relativePath of [manifestName, sceneId, emptySceneId, 'assets/media/unchanged.dat']) {
+    assert.deepEqual(files.get(relativePath), original.get(relativePath));
+  }
+  const commentText = files.get(commentsName).toString('utf8');
+  assert.deepEqual(readState(commentText, copyId), { ...create.state, projectId: copyId, events: [] });
+  assert.deepEqual(JSON.parse(files.get(notesName)), { ...bindNote.document, projectId: copyId });
+  assert.equal(normalizeNotesDocument(JSON.parse(files.get(notesName)), { projectId: copyId }).changed, false);
+  assert.deepEqual(planCommentAnchorSave({ beforeText: commentText, projectId: copyId, sceneId,
+    beforeContent: content, afterContent: draft, includeUnchanged: true }),
+  {
+    mode: 'SAFE_ANCHOR_REBASE_V1', beforeText: commentText, afterText: commentText,
+  });
+  assert.equal(planManuscriptNoteAnchorSave({ beforeText: files.get(notesName).toString('utf8'), projectId: copyId,
+    sceneId, beforeContent: content, afterContent: draft }), null);
+  for (const row of result.entries) {
+    assert.equal(row.sha256, sha(row.buffer), row.relativePath);
+    assert.equal(row.size, row.buffer.length, row.relativePath);
+  }
+  for (const before of [
+    { ...create.state, projectId: secondId },
+    { ...create.state, threads: create.state.threads.map(thread => ({ ...thread, anchor: { ...thread.anchor, startUtf16: 1 } })) },
+  ]) {
+    const changed = readArchive(new Map(original).set(commentsName, encode(before)));
+    assert.equal(archiveHasCopyNativeAnnotations(changed), true);
+    await assert.rejects(planArchiveCopyNativeAnnotations(changed, projectId, copyId),
+      { code: 'E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED' });
+  }
+  const collision = readArchive(new Map(original).set(commentHistory, Buffer.from('Other attachment')));
+  await assert.rejects(planArchiveCopyNativeAnnotations(collision, projectId, copyId),
+    { code: 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION' });
+
+  const unsupported = { code: 'E_PROJECT_ARCHIVE_COPY_REVIEW_UNSUPPORTED' };
+  const extraScene = 'roman/Imported/03 Unregistered.txt';
+  const orphanIntent = 'roman/Imported/.03 Unregistered.txt.tx.intent.json';
+  const chapterFile = 'roman/03 Overview.txt';
+  const chapterRegistry = upsertProjectTreeIdentityNode({ projectId, registry: treeIdentity,
+    bindingKey: 'file:' + chapterFile, kind: 'chapter-file' });
+  assert.equal(chapterRegistry.ok, true);
+  for (const files of [
+    new Map(original).set(extraScene, Buffer.from(content)),
+    new Map(original).set(orphanIntent, encode({ state: 'INTENT_CREATED' })),
+    new Map(original).set(extraScene, Buffer.from(content)).set(orphanIntent, encode({ state: 'INTENT_CREATED' })),
+    new Map(original).set(chapterFile, Buffer.from(content))
+      .set(manifestName, encode({ ...manifest, treeIdentity: chapterRegistry.value })),
+  ]) {
+    const changed = readArchive(files);
+    assert.equal(archiveHasCopyNativeAnnotations(changed), true);
+    await assert.rejects(planArchiveCopyNativeAnnotations(changed, projectId, copyId), unsupported);
+  }
+
+  const reply = (beforeText, sceneContent, requestId) => planCommentAuthoring({ beforeText, projectId, sceneId,
+    sceneSha256: sha(sceneContent), paragraphs: paragraphs(sceneContent), now: createdAtUtc,
+    input: { requestId, action: 'reply', projectId, sceneId, subjectId: 'native-copy', threadId: create.threadId,
+      expectedStateSha256: sha(beforeText), expectedSceneSha256: sha(sceneContent), body: 'Проверено.' } });
+  const firstReply = reply(create.afterText, content, 'native-copy-reply-1');
+  const [first, secondEvent] = firstReply.state.events;
+  for (const events of [
+    [first, { ...secondEvent, operationId: first.operationId }],
+    [first, { ...secondEvent, resultingRevision: first.resultingRevision }],
+    [secondEvent, first],
+  ]) {
+    const changed = readArchive(new Map(original).set(commentsName, encode({ ...firstReply.state, events })));
+    assert.equal(archiveHasCopyNativeAnnotations(changed), true);
+    await assert.rejects(planArchiveCopyNativeAnnotations(changed, projectId, copyId), unsupported);
+  }
+  // An ordinary source Save can change an anchor revision without adding an authoring event.
+  const revisedContent = compose(beforeText + ' След вёл к реке.');
+  const moved = planCommentAnchorSave({ beforeText: firstReply.afterText, projectId, sceneId,
+    beforeContent: content, afterContent: revisedContent, includeUnchanged: true });
+  assert.equal(readState(moved.afterText, projectId).revision, 3);
+  const gapped = reply(moved.afterText, revisedContent, 'native-copy-reply-2');
+  assert.deepEqual(gapped.state.events.map(event => event.resultingRevision), [1, 2, 4]);
+  const gappedFiles = new Map(original).set(sceneId, Buffer.from(revisedContent)).set(commentsName, Buffer.from(gapped.afterText));
+  gappedFiles.delete(markerName);
+  const gappedResult = memberBytes(await planArchiveCopyNativeAnnotations(readArchive(gappedFiles), projectId, copyId));
+  assert.deepEqual(readState(gappedResult.get(commentsName).toString('utf8'), copyId),
+    { ...gapped.state, projectId: copyId, events: [] });
+  const gappedHistory = '.yalken/word-review/non-text-return-state.inherited-' + sha(gapped.afterText) + '.json';
+  assert.deepEqual(gappedResult.get(gappedHistory), Buffer.from(gapped.afterText));
+
+  // Publication writes the already validated new manifest after extraction.
+  const ownArchive = readArchive(new Map(files).set(manifestName, encode({ ...manifest, projectId: copyId })));
+  assert.equal(archiveHasCopyNativeAnnotations(ownArchive), true);
+  const second = memberBytes(await planArchiveCopyNativeAnnotations(ownArchive, copyId, secondId));
+  assert.deepEqual(second.get(commentHistory), original.get(commentsName));
+  assert.deepEqual(second.get(markerHistory), marker);
+  assert.deepEqual(readState(second.get(commentsName).toString('utf8'), secondId),
+    { ...create.state, projectId: secondId, events: [] });
+  assert.deepEqual(JSON.parse(second.get(notesName)), { ...bindNote.document, projectId: secondId });
+  assert.equal(second.size, files.size);
+}
+
+async function checkRegisteredNativeArchiveCopy(root, h) {
+  const donorBook = path.join(root, 'native-source');
+  const { projectId, nodeId, sceneId, commentsName, notesName, markerName, marker, original, encode,
+    buildArchive, content, draft, create, bindNote } = await nativeArchiveCopyFixture(donorBook);
+  for (const [relativePath, bytes] of original) {
+    const file = path.join(donorBook, relativePath);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes, { flag: 'wx' });
+  }
+  const good = archiveAt(root, 'native-copy'), bad = archiveAt(root, 'native-wrong-owner');
+  fs.writeFileSync(good, buildArchive(original), { flag: 'wx' });
+  const wrongOwner = { ...create.state, projectId: 'project-922f386e-075f-4912-9dd4-2582d7d5f30a' };
+  fs.writeFileSync(bad, buildArchive(new Map(original).set(commentsName, encode(wrongOwner))), { flag: 'wx' });
+  const unchanged = inputGuard({ book: donorBook }, good);
+  const badSha = sha(fs.readFileSync(bad));
+  const before = archiveFixtureRoster(h.root);
+  const editor = structuredClone(h.host.editor);
+  let picks = 0;
+  async function preview(filePath, requestId) {
+    h.dialog.showOpenDialog = async () => { picks++; return { canceled: false, filePaths: [filePath] }; };
+    const result = await h.command('cmd.project.importFullArchiveV1', { requestId, mode: 'copy' });
+    assert.deepEqual([result.preview, result.imported, result.archiveManifest.projectId, result.archiveManifest.archiveSha256],
+      [true, false, projectId, sha(fs.readFileSync(filePath))]);
+    assert.equal(result.graphPackagePreview.previewOnly, true);
+    assert.deepEqual(archiveFixtureRoster(h.root), before);
+    assert.deepEqual(h.host.editor, editor);
+    return result;
+  }
+  assert.equal((await preview(bad, 'native-wrong-owner')).copyAvailable, false,
+    'Native Preview must reject a foreign owner');
+  assert.equal((await preview(good, 'native-copy')).copyAvailable, true);
+  h.dialog.showOpenDialog = async () => { throw new Error('matched Confirm and Library Open must not pick'); };
+  const copied = await h.command('cmd.project.importFullArchiveV1', { requestId: 'native-copy', mode: 'copy',
+    confirmed: true, openAfterImport: false, projectName: copyName });
+  assert.deepEqual([copied.imported, copied.mode, copied.sourceProjectId, copied.publication.publicationOutcome,
+    copied.publication.readbackVerified, picks], [true, 'copy', projectId, 'PUBLISHED', true, 2]);
+  assert.notEqual(copied.projectId, projectId);
+  assert.deepEqual(h.host.editor, editor);
+  const book = projectById(h.library, copied.projectId);
+  const scene = path.join(book, sceneId), activeMarker = path.join(book, markerName);
+  const commentPath = path.join(book, commentsName), notesPath = path.join(book, notesName);
+  const commentHistory = path.join(book, path.dirname(commentsName),
+    'non-text-return-state.inherited-' + sha(original.get(commentsName)) + '.json');
+  const receiptHistory = path.join(book, archiveHistoryName(sha(marker)));
+  const commentBytes = fs.readFileSync(commentPath);
+  const notesBytes = fs.readFileSync(notesPath);
+  assert.deepEqual(JSON.parse(commentBytes), { ...create.state, projectId: copied.projectId, events: [] },
+    'Native Confirm must bind Comments to recipient');
+  assert.deepEqual(JSON.parse(notesBytes), { ...bindNote.document, projectId: copied.projectId });
+  assert.equal(fs.existsSync(activeMarker), false);
+  assert.equal(fs.readFileSync(scene, 'utf8'), content);
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: copied.projectId });
+  assert.deepEqual([opened.opened, opened.stage10Bootstrap.ok, opened.projectId, opened.documentId],
+    [true, true, copied.projectId, nodeId]);
+  assert.deepEqual([h.host.editor.projectId, h.host.editor.documentId, h.host.editor.content], [copied.projectId, nodeId, content]);
+  const priorAnnotations = archiveFixtureRoster(book);
+  const review = await h.host.invoke('ui:workspace-query-bridge', 'query.reviewSurface', {});
+  assert.equal(review.ok, true);
+  const { revisionSession, commentAuthoring } = review.reviewSurface;
+  assert.equal(revisionSession.projectId, copied.projectId);
+  assert.deepEqual([commentAuthoring.available, commentAuthoring.projectId, commentAuthoring.sceneId,
+    commentAuthoring.expectedStateSha256, commentAuthoring.threads.length], [true, copied.projectId, sceneId, sha(commentBytes), 1]);
+  const [thread] = commentAuthoring.threads;
+  assert.deepEqual([thread.threadId, thread.rootBody, thread.anchor.sceneId, thread.anchor.paragraphIndex,
+    thread.anchor.selectedText, thread.anchor.selectedTextSha256, thread.anchor.authoritySource],
+  [create.threadId, 'Проверить карту.', sceneId, 0, 'Лена', sha('Лена'), 'CANONICAL_LOCAL_AUTHORING']);
+  assert.deepEqual(thread.messages[0].richBody, create.state.threads[0].messages[0].richBody);
+  assert.deepEqual(archiveFixtureRoster(book), priorAnnotations);
+
+  const { parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  assert.deepEqual(await h.save(draft, parseObservablePayload(draft).text), { ok: true });
+  const manifestPath = manifestAt(book);
+  const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath: scene });
+  assert.deepEqual([receipt.schemaVersion, receipt.revision, receipt.scenePath, receipt.manifestPath,
+    receipt.sceneDigest, receipt.manifestDigest], ['yalken.project-transaction.commit.v4', 1, scene, manifestPath,
+    sha(draft), sha(fs.readFileSync(manifestPath))]);
+  assert.deepEqual(receipt.commentState,
+    { mode: 'SAFE_ANCHOR_REBASE_V1', beforeDigest: sha(commentBytes), afterDigest: sha(commentBytes) });
+  assert.deepEqual(JSON.parse(fs.readFileSync(activeMarker)), receipt);
+  assert.equal(fs.readFileSync(scene, 'utf8'), draft);
+  assert.equal(json(manifestPath).projectId, copied.projectId);
+  assert.equal(fs.existsSync(path.join(book, pendingName)), false);
+  assert.deepEqual(fs.readFileSync(commentPath), commentBytes);
+  assert.deepEqual(fs.readFileSync(notesPath), notesBytes);
+  assert.deepEqual(fs.readFileSync(commentHistory), original.get(commentsName));
+  assert.deepEqual(fs.readFileSync(receiptHistory), marker);
+  unchanged();
+  assert.equal(sha(fs.readFileSync(bad)), badSha);
+  console.log(JSON.stringify({ copyProjectId: copied.projectId, stableSceneId: nodeId,
+    commentThreadId: thread.threadId, sceneSha256: receipt.sceneDigest, transactionId: receipt.transactionId }));
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
@@ -1532,6 +1865,7 @@ if (process.argv[2] === '--archive-copy-phase') {
     const coldTreeHistory = ['rename-cold', 'move-cold', 'terminal-cold'].includes(phase);
     const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
     const h = await openHost(copy?.root, coldTreeHistory || phase === 'split-donor');
+    if (phase === 'native-archive-copy-registered') return checkRegisteredNativeArchiveCopy(root, h);
     if (phase === 'donor') return createArchives(root, h);
     if (phase === 'rename-donor') return createRenameArchives(root, h, 1);
     if (phase === 'rename-twice-donor') return createRenameArchives(root, h, 2);
@@ -1555,6 +1889,7 @@ if (process.argv[2] === '--archive-copy-phase') {
   run().catch(error => { console.error(error); process.exitCode = 1; });
 } else {
   test('Full Archive Graph codec keeps V1 and V2 and verifies the physical V3 roster', checkGraphArchiveCodec);
+  test('Native V3 Archive Copy plans usable local annotations and preserves donor history', checkNativeArchiveCopyPlanner);
   test('Full Archive delivers three snapshot-bound Atlas entries to ordinary Preview', checkGraphArchiveFullArchivePreview);
 
   const archiveTest = (title, phases) => test(title, {
@@ -1571,6 +1906,8 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('Registered Native V3 Archive Copy admits only owned annotations and saves in the recipient',
+    ['native-archive-copy-registered']);
   archiveTest('No-ledger DOCX Full Archive Copy keeps an authored synopsis and Review in a new book',
     ['review-docx-synopsis-donor', 'review-docx-synopsis-copy', 'review-docx-synopsis-cold',
       'review-docx-synopsis-second', 'review-docx-synopsis-unsupported']);
