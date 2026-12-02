@@ -357,11 +357,14 @@ function replaceRenderer(result, projectId, documentId, invoke, feedback = []) {
   const editorSource = fs.readFileSync(require.resolve('../../src/renderer/editor.js'), 'utf8');
   const start = editorSource.indexOf('async function replaceProjectSearchResult(');
   const end = editorSource.indexOf('function getReplaceableProjectSearchResults(', start);
-  assert.ok(start >= 0 && end > start);
+  const saveStatusStart = editorSource.indexOf('function isOrdinarySaveViewCurrent(');
+  const saveStatusEnd = editorSource.indexOf('function rememberOrdinarySaveAttempt(', saveStatusStart);
+  assert.ok(start >= 0 && end > start && saveStatusStart >= 0 && saveStatusEnd > saveStatusStart);
   const context = vm.createContext({
     document, currentLeftTab: 'search', projectSearchWorkspace: { hidden: false },
     crypto: webcrypto, TextEncoder,
-    currentProjectId: projectId, currentDocumentId: documentId,
+    currentProjectId: projectId, currentDocumentId: documentId, currentDocumentKind: 'scene',
+    statusElement: { textContent: '', style: { visibility: '' } },
     currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
     leftSearchInput: searchInput, projectSearchRefreshTimer: null,
     projectSearchState: { projectId, sequence: 1, state: 'ready', stale: false, results: [result] },
@@ -387,6 +390,7 @@ function replaceRenderer(result, projectId, documentId, invoke, feedback = []) {
     updateStatusText: status => feedback.push(status),
     async refreshProjectSearchResults(term) { refreshes.push(term); },
   });
+  vm.runInContext(editorSource.slice(saveStatusStart, saveStatusEnd), context);
   vm.runInContext(editorSource.slice(start, end), context);
   const publicationStart = editorSource.indexOf('    const replaceSearch = projectSearchReplacePending?.observePublication ?', editorSource.indexOf('window.electronAPI.onEditorSetText('));
   const publicationEnd = editorSource.indexOf('    renderProjectSearchResults();', publicationStart);
