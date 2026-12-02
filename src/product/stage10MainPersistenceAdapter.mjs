@@ -2,7 +2,7 @@ import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy } from '../co
 import { assertAtlasAuthoredDecisionCoreState } from '../core/atlas-authored-decision-memory-v1.mjs';
 import { readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../core/atlas-authored-time-knowledge-v1.mjs';
 import fs from 'node:fs/promises';
-import { constants as fsConstants, lstatSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -342,6 +342,81 @@ function validateBundleIntegrity(projectId, bundle, previousAnchor) {
       { anchorReason: verified.error?.reason || '' },
     );
   }
+}
+
+// These snapshots contain only trusted profile files. Archive history is a
+// candidate for comparison and never supplies or modifies an anchor.
+export function inspectStage10ArchiveRestoreAdmission({ projectId, anchorRoot, sessionBytes, authorityBytes }) {
+  const maxAnchorBytes = 256 * 1024;
+  const maxHistoryBytes = 32 * 1024 * 1024;
+  const statIfPresent = file => {
+    try { return lstatSync(file, { bigint: true }); }
+    catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
+  };
+  const identity = stat => `${stat.dev}:${stat.ino}:${stat.mode}`;
+  const revision = stat => `${identity(stat)}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  const directoryIdentity = directory => {
+    const stat = lstatSync(directory, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid local trust directory');
+    return identity(stat);
+  };
+  const readAnchor = file => {
+    const named = statIfPresent(file);
+    if (!named) return null;
+    if (!named.isFile() || named.nlink !== 1n || named.size > BigInt(maxAnchorBytes)) throw new Error('Invalid local trust file');
+    const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      if (revision(before) !== revision(named)) throw new Error('Local trust file changed');
+      const buffer = Buffer.alloc(Number(named.size) + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const bytes = readSync(fd, buffer, offset, buffer.length - offset, offset);
+        if (bytes === 0) break;
+        offset += bytes;
+      }
+      if (offset !== Number(named.size) || revision(fstatSync(fd, { bigint: true })) !== revision(named)
+        || revision(lstatSync(file, { bigint: true })) !== revision(named)) throw new Error('Local trust file changed');
+      return { revision: revision(named), bytes: buffer.subarray(0, offset) };
+    } finally { closeSync(fd); }
+  };
+  const sameFile = (a, b) => a === null || b === null ? a === b : a.revision === b.revision && a.bytes.equals(b.bytes);
+
+  try {
+    const { canonicalKey, legacyKey } = projectIdentity(projectId);
+    const capture = () => {
+      const userData = realpathSync(path.dirname(anchorRoot));
+      const root = path.join(userData, path.basename(anchorRoot));
+      const pathIdentities = [userData, directoryIdentity(userData), directoryIdentity(root)];
+      // A legacy-only root cannot be carried through this path's canonical lease
+      // allocation. Ordinary Stage-10 migration still owns any legacy recovery.
+      if (statIfPresent(path.join(root, legacyKey))) throw new Error('Ambiguous local trust root');
+      let projectRoot = root;
+      for (const component of canonicalKey.split('/')) {
+        projectRoot = path.join(projectRoot, component);
+        pathIdentities.push(directoryIdentity(projectRoot));
+      }
+      if (statIfPresent(path.join(projectRoot, 'pending-transaction.v1.json'))) throw new Error('Pending local trust transaction');
+      return { pathIdentities, current: readAnchor(path.join(projectRoot, 'integrity-anchor.v1.json')),
+        previous: readAnchor(path.join(projectRoot, 'integrity-anchor.recovery.v1.json')) };
+    };
+    const bound = capture();
+    if (!bound.current || sessionBytes.length > maxHistoryBytes || authorityBytes.length > maxHistoryBytes) return null;
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    const decode = bytes => JSON.parse(utf8.decode(bytes));
+    const session = decode(sessionBytes), authorityStore = decode(authorityBytes);
+    validateStage10MissingAnchorRecoveryPair(session, authorityStore, projectId);
+    validateBundleIntegrity(projectId, { session, authorityStore, integrityAnchor: decode(bound.current.bytes) },
+      bound.previous ? decode(bound.previous.bytes) : null);
+    const isCurrent = () => {
+      try {
+        const current = capture();
+        return current.pathIdentities.every((identity, index) => identity === bound.pathIdentities[index])
+          && sameFile(bound.current, current.current) && sameFile(bound.previous, current.previous);
+      } catch { return false; }
+    };
+    return isCurrent() ? isCurrent : null;
+  } catch { return null; }
 }
 
 function serializeProjectOperation(projectId, operation) {

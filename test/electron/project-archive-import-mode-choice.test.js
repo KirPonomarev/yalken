@@ -148,6 +148,25 @@ test('archive offers only the operations explicitly exposed by the preview', asy
   }
 });
 
+test('archive explains unavailable Restore alongside Copy in its existing description', async () => {
+  const reason = 'archive_restore_integrity_required';
+  const copy = 'В этом профиле не удалось подтвердить историю книги из архива.';
+  for (const [collision, restoreUnavailableReason, expected] of [
+    [false, reason, true], [true, reason, false], [false, 'unrecognized', false],
+  ]) {
+    const h = archiveHarness({ collision, restoreAvailable: false, copyAvailable: true, restoreUnavailableReason });
+    const d = await h.present();
+    const description = d.dialog.children.find(child => child.id === d.dialog.attributes['aria-describedby']);
+    assert.equal(description.children.some(child => child.textContent === copy), expected);
+    assert.deepEqual(d.labels, [cancelLabel, copyLabel]);
+    d.click(cancelLabel);
+    await d.done;
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.refreshes(), 0);
+    assert.equal(h.document.activeElement, h.trigger);
+  }
+});
+
 test('archive cancel button, native Escape and close keep preview read-only and restore visible focus', async () => {
   for (const method of ['button', 'escape', 'close']) {
     const h = archiveHarness({ restoreAvailable: true, copyAvailable: true }, { hiddenTrigger: method === 'escape' });
