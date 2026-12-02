@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 const test = require('node:test');
+const { readProjectArchivePayload } = require('../../src/export/archive/projectArchiveExportHandler.js');
 
 const projectName = 'роман';
 const emptyName = 'Карты маршрута';
@@ -439,9 +440,266 @@ async function restoreInOriginalProfile(root, host, donor) {
   assert.equal(sha(fs.readFileSync(archive)), originalArchive);
 }
 
+const trustArchiveName = 'Synthetic Atlas V3 Restore';
+const trustArchiveKey = 'trust-v3';
+const trustReason = 'archive_restore_integrity_required';
+const trustCode = 'E_PROJECT_ARCHIVE_RESTORE_INTEGRITY_REQUIRED';
+const futureField = { schemaVersion: 'future.atlas.panel.v1', rows: [{ id: 'future-row-1', label: 'Safe future row' }] };
+
+async function createPairedV3(root, host) {
+  const { projectId, documentId } = await host.success('cmd.project.lifecycle.create', { projectName: trustArchiveName });
+  const book = path.join(host.library, trustArchiveName);
+  const manifest = json(manifestAt(book));
+  manifest.atlas = { schemaVersion: 'atlas.author.v1', entities: {}, decisions: {}, futureAtlasPanel: futureField };
+  // Synthetic unknown value has no editor command. The registered exporter
+  // must capture this exact project-owned value and the real Stage-10 pair.
+  fs.writeFileSync(manifestAt(book), JSON.stringify(manifest));
+  const archiveSha256 = await exportArchive(host, root, trustArchiveKey);
+  const archive = readProjectArchivePayload(fs.readFileSync(archiveAt(root, trustArchiveKey)));
+  assert.equal(archive.manifest.schemaVersion, 'yalken-project-archive.v3');
+  const authority = archive.entries.find(file => file.relativePath === '.stage10-local/command-receipt-authority-store.v2.json');
+  assert.ok(archive.entries.some(file => file.relativePath === '.stage10-local/product-session.v2.json'));
+  const anchorRoot = path.join(path.dirname(host.settingsPath), 'stage10-integrity-anchors');
+  const anchor = Object.keys(targetAnchors(host.profileRoot, projectId));
+  assert.equal(anchor.length, 1);
+  const donor = { projectId, documentId, book, archiveSha256, profileRoot: host.profileRoot, anchorRoot,
+    anchorFile: path.join(anchorRoot, anchor[0]), generation: JSON.parse(authority.buffer).currentHead.authorityGeneration,
+    roster: snapshot(book) };
+  fs.writeFileSync(path.join(root, 'trust-donor.json'), JSON.stringify(donor));
+  return donor;
+}
+
+async function trustPreview(host, root, requestId, donor) {
+  const file = archiveAt(root, trustArchiveKey);
+  host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  const preview = await host.success('cmd.project.importFullArchiveV1', { requestId });
+  assert.equal(preview.preview, true);
+  assert.equal(preview.imported, false);
+  assert.equal(preview.collision, false);
+  assert.equal(preview.copyAvailable, true);
+  assert.equal(preview.archiveManifest.archiveSha256, donor.archiveSha256);
+  assert.equal(preview.graphPackagePreview.attachmentCount, 3);
+  return preview;
+}
+
+function assertTrustRefusal(result) {
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.code, trustReason);
+  assert.equal(result.reason, trustReason);
+  assert.equal(result.value?.error?.code, trustCode);
+  assert.equal(result.value?.error?.op, 'cmd.project.importFullArchiveV1');
+  assert.equal(result.value?.error?.reason, trustReason);
+}
+
+async function refuseUntrustedPairedV3(root, host, donor) {
+  const profile = snapshot(host.profileRoot, true), editor = { ...host.host.editor };
+  for (const libraryIntent of [true, false]) {
+    const requestId = libraryIntent ? 'untrusted-library-restore' : 'untrusted-direct-restore';
+    const preview = await trustPreview(host, root, requestId, donor);
+    assert.equal(preview.restoreAvailable, false);
+    assert.equal(preview.restoreUnavailableReason, trustReason);
+    assert.deepEqual(snapshot(host.profileRoot, true), profile);
+    const intent = restoreIntent(requestId);
+    if (!libraryIntent) delete intent.restoreToLibrary;
+    const result = await host.command('cmd.project.importFullArchiveV1', intent);
+    assertTrustRefusal(result);
+    assert.deepEqual(result.value.error, { code: trustCode, op: 'cmd.project.importFullArchiveV1', reason: trustReason });
+    assert.deepEqual(snapshot(host.profileRoot, true), profile);
+    assert.deepEqual(host.host.editor, editor);
+    assert.equal(sha(fs.readFileSync(archiveAt(root, trustArchiveKey))), donor.archiveSha256);
+  }
+}
+
+async function copyAfterPairedRefusal(root, host, donor) {
+  const requestId = 'copy-after-untrusted-restore';
+  await trustPreview(host, root, requestId, donor);
+  const original = snapshot(donor.book, true);
+  const copied = await host.success('cmd.project.importFullArchiveV1', { requestId, confirmed: true, mode: 'copy' });
+  assert.equal(copied.sourceProjectId, donor.projectId);
+  assert.notEqual(copied.projectId, donor.projectId);
+  const copiedBook = path.join(host.library, copied.projectName);
+  assert.deepEqual(json(manifestAt(copiedBook)).atlas.futureAtlasPanel, futureField);
+  const recovery = path.join(copiedBook, '.stage10-local', 'recovery', 'import-copy-source');
+  const provenance = fs.readdirSync(recovery, { recursive: true }).find(file => path.basename(file) === 'provenance.v1.json');
+  assert.ok(provenance);
+  assert.equal(json(path.join(recovery, provenance)).role, 'HISTORICAL_ONLY');
+  assert.deepEqual(snapshot(donor.book, true), original);
+  assert.equal(sha(fs.readFileSync(archiveAt(root, trustArchiveKey))), donor.archiveSha256);
+}
+
+async function holdPairedV3AtNativeHandoff(root, host, donor, libraryIntent) {
+  const requestId = libraryIntent ? 'late-library-restore' : 'late-direct-restore';
+  const preview = await trustPreview(host, root, requestId, donor);
+  assert.equal(preview.restoreAvailable, true);
+  const before = fs.readdirSync(host.library).sort(), editor = { ...host.host.editor };
+  const { defaultHelperPath } = require('../../src/main/projectArchiveDarwinPublication.cjs');
+  const { readFile } = fs.promises;
+  let withdrewAnchor = false;
+  fs.promises.readFile = async (file, ...args) => {
+    const bytes = await readFile(file, ...args);
+    if (file === defaultHelperPath() && !withdrewAnchor) {
+      fs.renameSync(donor.anchorFile, path.join(root, 'withdrawn-anchor.json'));
+      withdrewAnchor = true;
+    }
+    return bytes;
+  };
+  try {
+    const intent = restoreIntent(requestId);
+    if (!libraryIntent) delete intent.restoreToLibrary;
+    const result = await host.command('cmd.project.importFullArchiveV1', intent);
+    assert.ok(withdrewAnchor, 'anchor must change at the native handoff');
+    assertTrustRefusal(result);
+    assert.equal(result.value.error.details.publication.namePublished, false);
+    assert.deepEqual(fs.readdirSync(host.library).sort(), before);
+    assert.deepEqual(host.host.editor, editor);
+  } finally { fs.promises.readFile = readFile; }
+}
+
+async function withdrawPairedV3TrustDuringPreview(root, host, donor) {
+  const before = snapshot(host.profileRoot);
+  const anchor = fs.readFileSync(donor.anchorFile);
+  const withdrawn = path.join(root, 'preview-withdrawn-anchor.json');
+  const anchorMember = path.relative(host.profileRoot, donor.anchorFile);
+  const equals = Buffer.prototype.equals;
+  let queued = false;
+  Buffer.prototype.equals = function(other) {
+    const equal = equals.call(this, other);
+    if (!queued && equal && equals.call(this, anchor)) {
+      queued = true;
+      // Match the successful local anchor comparison and change the physical
+      // input while Main yields to the independent Copy eligibility check.
+      queueMicrotask(() => fs.renameSync(donor.anchorFile, withdrawn));
+    }
+    return equal;
+  };
+  try {
+    const preview = await trustPreview(host, root, 'trust-changed-during-copy-check', donor);
+    assert.ok(queued && fs.existsSync(withdrawn));
+    assert.equal(preview.restoreAvailable, false);
+    assert.equal(preview.restoreUnavailableReason, trustReason);
+    assert.deepEqual(fs.readFileSync(withdrawn), anchor);
+    delete before[anchorMember];
+    assert.deepEqual(snapshot(host.profileRoot), before);
+    assert.equal(sha(fs.readFileSync(archiveAt(root, trustArchiveKey))), donor.archiveSha256);
+  } finally { Buffer.prototype.equals = equals; }
+}
+
+async function withdrawPairedV3TrustDuringIndex(root, host, donor, boundary) {
+  const index = path.join(path.dirname(host.settingsPath), 'project-library-index.v1.json');
+  const oldIndex = json(index);
+  oldIndex.entries = oldIndex.entries.filter(entry => entry.projectId !== donor.projectId);
+  fs.writeFileSync(index, JSON.stringify(oldIndex));
+  const indexBytes = fs.readFileSync(index);
+  const journal = path.join(host.library, '.project-lifecycle-journal.v1.json');
+  const editor = { ...host.host.editor };
+  const preview = await trustPreview(host, root, 'trusted-before-index', donor);
+  assert.equal(preview.restoreAvailable, true);
+  const { lstat, readFile } = fs.promises;
+  const withdrawn = path.join(root, 'index-withdrawn-anchor.json');
+  let changed = false;
+  const withdraw = () => {
+    if (changed) return;
+    assert.ok(fs.existsSync(manifestAt(donor.book)), 'native directory publication must already have happened');
+    fs.renameSync(donor.anchorFile, withdrawn);
+    changed = true;
+  };
+  if (boundary === 'read') {
+    fs.promises.readFile = async (file, ...args) => {
+      const bytes = await readFile(file, ...args);
+      if (file === index) withdraw();
+      return bytes;
+    };
+  } else {
+    fs.promises.lstat = async (file, ...args) => {
+      const stat = await lstat(file, ...args);
+      if (typeof file === 'string' && file.startsWith(index + '.') && file.endsWith('.tmp')) withdraw();
+      return stat;
+    };
+  }
+  let result;
+  try { result = await host.command('cmd.project.importFullArchiveV1', restoreIntent('trusted-before-index')); }
+  finally { fs.promises.lstat = lstat; fs.promises.readFile = readFile; }
+  assert.ok(changed && fs.existsSync(withdrawn));
+  assertTrustRefusal(result);
+  assert.equal(result.value.error.details.publication.namePublished, true);
+  assert.equal(result.value.error.details.publication.readbackVerified, true);
+  assert.deepEqual(fs.readFileSync(index), indexBytes);
+  assert.ok(!fs.readdirSync(path.dirname(index)).some(name => name.startsWith(path.basename(index) + '.')));
+  assert.deepEqual(snapshot(donor.book), donor.roster);
+  assert.deepEqual(host.host.editor, editor);
+  const pending = json(journal);
+  assert.equal(pending.phase, 'final-moved');
+  assert.equal(pending.projectId, donor.projectId);
+  assert.equal(pending.targetRoot, donor.book);
+  assert.equal(pending.publication.namePublished, true);
+  assert.equal(fs.existsSync(pending.tempRoot), false);
+  const library = await host.host.invoke('ui:workspace-query-bridge', 'query.projectLibrary', {});
+  assert.equal(library.state, 'unavailable');
+  assert.equal(library.unavailableReason, 'E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED');
+  assert.deepEqual(library.entries, []);
+  assert.deepEqual(fs.readFileSync(index), indexBytes);
+  assert.deepEqual(json(journal), pending);
+}
+
+async function runPairedV3Phase(root, phase) {
+  if (phase === 'trust-donor') return createPairedV3(root, await openHost());
+  if (phase === 'trust-unbound') {
+    const donor = json(path.join(root, 'trust-donor.json'));
+    const host = await openHost();
+    await refuseUntrustedPairedV3(root, host, donor);
+    return copyAfterPairedRefusal(root, host, donor);
+  }
+  if (phase === 'trust-matching' || phase === 'trust-cold') {
+    const donor = json(path.join(root, 'trust-donor.json'));
+    const host = await openHost(donor.profileRoot);
+    if (phase === 'trust-cold') {
+      assert.notEqual(host.host.editor.projectId, donor.projectId);
+      const opened = await host.success('cmd.project.lifecycle.open', { projectId: donor.projectId });
+      assert.equal(opened.opened, true);
+      assert.equal(opened.documentId, donor.documentId);
+      assert.equal(opened.stage10Bootstrap.ok, true);
+      assert.equal(host.host.editor.content, '');
+      assert.deepEqual(snapshot(donor.book), donor.roster);
+      assert.deepEqual(json(manifestAt(donor.book)).atlas.futureAtlasPanel, futureField);
+      return;
+    }
+    fs.renameSync(donor.book, path.join(root, 'trust-parked'));
+    const trust = targetAnchors(host.profileRoot, donor.projectId);
+    const preview = await trustPreview(host, root, 'matching-restore', donor);
+    assert.equal(preview.restoreAvailable, true);
+    const result = await host.success('cmd.project.importFullArchiveV1', restoreIntent('matching-restore'));
+    assert.equal(result.projectId, donor.projectId);
+    assert.equal(result.opened, false);
+    assert.deepEqual(snapshot(donor.book), donor.roster);
+    assert.deepEqual(targetAnchors(host.profileRoot, donor.projectId), trust);
+    return;
+  }
+  const host = await openHost(), donor = await createPairedV3(root, host);
+  if (phase === 'trust-stale-generation') {
+    await host.success('atlas.entity.create', { projectId: donor.projectId, editorMode: 'tiptap',
+      entityId: 'later-entity', name: 'Later entity', entityKind: 'character' });
+    assert.ok(json(donor.anchorFile).authorityGeneration > donor.generation);
+  }
+  if (phase === 'trust-legacy-key') {
+    const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+    const { legacyKey } = stage10ProjectPathIdentity(donor.projectId);
+    fs.renameSync(path.dirname(donor.anchorFile), path.join(donor.anchorRoot, legacyKey));
+  }
+  fs.renameSync(donor.book, path.join(root, 'held-trust-donor'));
+  if (phase === 'trust-preview-publication') return withdrawPairedV3TrustDuringPreview(root, host, donor);
+  if (phase === 'trust-index-read' || phase === 'trust-index-final') {
+    return withdrawPairedV3TrustDuringIndex(root, host, donor, phase === 'trust-index-read' ? 'read' : 'publish');
+  }
+  if (phase === 'trust-late-library' || phase === 'trust-late-direct') {
+    return holdPairedV3AtNativeHandoff(root, host, donor, phase === 'trust-late-library');
+  }
+  return refuseUntrustedPairedV3(root, host, donor);
+}
+
 if (process.argv[2] === '--restore-library-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
+    if (phase.startsWith('trust-')) return runPairedV3Phase(root, phase);
     if (phase === 'donor') return createArchives(root, await openHost());
     const donor = json(path.join(root, 'donor.json'));
     if (phase === 'cold-copy') {
@@ -460,24 +718,43 @@ if (process.argv[2] === '--restore-library-phase') {
     process.exit(1);
   });
 } else {
+  function disposeArchiveTestRoot(root) {
+    for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) fs.chmodSync(path.join(entry.parentPath, entry.name), 0o700);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  test('paired V3 Restore verifies local trust before publication in both confirmation routes', {
+    skip: process.platform !== 'darwin' && 'Archive publication uses the macOS no-replace publisher',
+  }, t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-restore-trust-'));
+    t.after(() => disposeArchiveTestRoot(root));
+    for (const phase of ['trust-donor', 'trust-unbound', 'trust-matching', 'trust-cold', 'trust-legacy-key',
+      'trust-stale-generation', 'trust-late-library', 'trust-late-direct', 'trust-preview-publication',
+      'trust-index-read', 'trust-index-final']) {
+      const sharesDonor = ['trust-donor', 'trust-unbound', 'trust-matching', 'trust-cold'].includes(phase);
+      const phaseRoot = sharesDonor ? root : fs.mkdtempSync(path.join(root, 'case-'));
+      runArchiveTestPhase(phaseRoot, phase);
+    }
+  });
+
+  function runArchiveTestPhase(root, phase) {
+    const result = spawnSync(process.execPath, [__filename, '--restore-library-phase', root, phase], {
+      env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, [phase, result.stdout, result.stderr].join('\n'));
+  }
+
   test('Restore to Library preserves identity, keeps the next startup available, and leaves trust checks in place', {
     skip: process.platform !== 'darwin' && 'Archive publication uses the macOS no-replace publisher',
   }, t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'archive-restore-library-'));
-    t.after(() => {
-      // Copy makes its provenance read-only. Reclaim only this disposable test tree.
-      for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
-        if (entry.isDirectory()) fs.chmodSync(path.join(entry.parentPath, entry.name), 0o700);
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-    });
+    t.after(() => disposeArchiveTestRoot(root));
     for (const phase of ['donor', 'empty-recipient', 'cold-copy', 'dirty-draft', 'foreign-journal',
       'final-journal-edit', 'native-handoff-edit', 'original-profile']) {
-      const result = spawnSync(process.execPath, [__filename, '--restore-library-phase', root, phase], {
-        env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
-      });
-      if (result.error) throw result.error;
-      assert.equal(result.status, 0, [phase, result.stdout, result.stderr].join('\n'));
+      runArchiveTestPhase(root, phase);
     }
   });
 }

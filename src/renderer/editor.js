@@ -8771,6 +8771,8 @@ function chooseProjectArchiveImportMode(preview, attempt, isCurrent) {
       describe('Восстановление добавляет книгу в библиотеку с прежним ID. В другом профиле открытие может быть недоступно.');
     } else if (preview.collision === true) {
       describe('В библиотеке уже есть книга с таким ID.');
+    } else if (preview.restoreAvailable === false && preview.restoreUnavailableReason === 'archive_restore_integrity_required') {
+      describe('В этом профиле не удалось подтвердить историю книги из архива.');
     }
     if (canCopy) describe('У копии будет новый ID.');
     if (!canRestore && !canCopy) describe('Для этого архива нет доступных действий.');
