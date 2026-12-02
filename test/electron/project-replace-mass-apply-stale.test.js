@@ -284,6 +284,16 @@ test('a completed batch does not replace a newer active draft or emit a false cl
 const previewCommand = 'cmd.project.edit.replaceMassPreview';
 const applyCommand = 'cmd.project.edit.replaceMassApply';
 
+function emptySearchReply(payload, fields = {}) {
+  const { projectId, ...options } = payload;
+  return {
+    ok: true, schemaVersion: 'project-search-read-model.v1', projectId,
+    state: 'no-results', options, results: [], counts: { total: 0, returned: 0, sources: 2 },
+    truncated: false, sourceTextTruncated: false, stale: false, cancelled: false,
+    ...fields,
+  };
+}
+
 function bulkReplaceRenderer(projectId, results, invoke) {
   class Element extends EventTarget {
     constructor(tag) {
@@ -292,6 +302,12 @@ function bulkReplaceRenderer(projectId, results, invoke) {
       this.children = [];
       this.attributes = {};
       this.style = {};
+      this.dataset = {};
+      this.classes = new Set();
+      this.classList = {
+        add: name => this.classes.add(name),
+        remove: name => this.classes.delete(name),
+      };
     }
 
     append(...children) {
@@ -301,7 +317,12 @@ function bulkReplaceRenderer(projectId, results, invoke) {
 
     get isConnected() { return this.tag === 'body' || Boolean(this.parent?.isConnected); }
     getClientRects() { return this.isConnected ? [{}] : []; }
-    setAttribute(name, value) { this.attributes[name] = value; }
+    set innerHTML(_) { this.children = []; }
+    appendChild(child) { this.append(child); }
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+      if (name === 'hidden') this.hidden = true;
+    }
     showModal() { this.open = true; }
     close() { this.open = false; this.dispatchEvent(new Event('close')); }
     remove() {
@@ -325,6 +346,18 @@ function bulkReplaceRenderer(projectId, results, invoke) {
   const calls = [];
   const statuses = [];
   const refreshes = [];
+  const searchPayloads = [];
+  const timers = new Set();
+  const workspace = new Element('section');
+  workspace.hidden = false;
+  const statusElement = new Element('span');
+  statusElement.textContent = 'Готово';
+  const scope = new Element('select');
+  scope.value = 'project';
+  const resultElement = new Element('div');
+  const editorPanel = new Element('div');
+  let selection = {};
+  let readSearch = emptySearchReply;
   let schedulePublicationRefresh = true;
   const vmContext = vm.createContext({
     COMMAND_BUS_ROUTE: 'command.bus',
@@ -332,22 +365,42 @@ function bulkReplaceRenderer(projectId, results, invoke) {
     projectSearchState: { projectId, results, sequence: 1, state: 'ready', stale: false },
     currentProjectId: projectId, currentDocumentId: results[0].source.nodeId,
     currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
-    currentLeftTab: 'search', projectSearchWorkspace: { hidden: false }, projectSearchRefreshTimer: null,
+    currentLeftTab: 'search', currentDocumentTitle: '', projectSearchWorkspace: workspace,
+    projectSearchRefreshTimer: null, projectSearchFocusFrame: null,
+    projectSearchScopeSelect: scope,
+    projectSearchCaseCheckbox: Object.assign(new Element('input'), { checked: false }),
+    projectSearchWholeWordCheckbox: Object.assign(new Element('input'), { checked: false }),
+    HTMLSelectElement: Element, HTMLInputElement: Element, PROJECT_SEARCH_QUERY_ID: 'query.projectSearch',
+    getNavigatorSelectionDescriptor: () => selection,
+    statusElement, heldCommandStatusMessage: false, initialDocumentFailureStatus: null,
+    projectSearchStatusElement: new Element('div'), projectSearchResultsElement: resultElement, searchResultsElement: null,
+    editorPanel, mainContent: new Element('div'), emptyState: null, editor: null, isTiptapMode: true,
     document, leftSearchInput: input, sha256Hex, crypto: webcrypto, TextEncoder,
     invalidateAtlasPublications() { vmContext.atlasPublicationEpoch += 1; },
-    clearProjectSearchSaveFailureStatus() {},
-    renderProjectSearchResults() {},
-    showEditorPanelFor() { vmContext.projectSearchWorkspace.hidden = true; },
+    hideManualMapPlanWorkspace() {},
+    hideNotesWorkspace() {},
+    hideWriterHomeSurface() {},
+    showAuthoringSurfacesSurface() {},
+    updateMetaVisibility() {},
+    requestAnimationFrame() {},
+    localStorage: { setItem() {} },
+    getActiveDocumentTitleStorageKey: () => 'title',
     renderTree() {
-      if (!schedulePublicationRefresh) return;
-      vmContext.projectSearchRefreshTimer = () => {
-        vmContext.projectSearchRefreshTimer = null;
-        return vmContext.refreshProjectSearchResults(input.value);
-      };
+      if (schedulePublicationRefresh) vmContext.renderSearchResults(input.value);
     },
-    async refreshProjectSearchResults(query) { refreshes.push(query); },
-    updateStatusText: message => statuses.push(message),
+    async invokeWorkspaceQueryBridge(queryId, payload) {
+      assert.equal(queryId, 'query.projectSearch');
+      refreshes.push(payload.query);
+      searchPayloads.push(structuredClone(payload));
+      return readSearch(payload);
+    },
     window: {
+      setTimeout(callback) {
+        const timer = () => { if (timers.delete(timer)) callback(); };
+        timers.add(timer);
+        return timer;
+      },
+      clearTimeout: timer => timers.delete(timer),
       electronAPI: { async invokeUiCommandBridge(request) {
         const { commandId, payload } = structuredClone(request);
         calls.push({ commandId, payload });
@@ -359,12 +412,23 @@ function bulkReplaceRenderer(projectId, results, invoke) {
   for (const [start, end] of [
     ['async function invokePreloadUiCommandBridge(', 'async function invokeWorkspaceQueryBridge('],
     ['let projectSearchReplacePending = null;', 'function applyLeftTab('],
+    ['function isPlainObject(', '// REVIEW_SURFACE_PRESENTATION_START'],
+    ['function showEditorPanelFor(', 'function collapseSelection('],
+    ['function updateStatusText(', 'function presentPeriodicBackupStatus('],
+    ['function hideProjectSearchWorkspace(', 'function dismissProjectSearchOnEscape('],
+    ['function normalizeProjectSearchReadModel(', 'function getProjectSearchResultById('],
   ]) {
     const from = renderer.indexOf(start);
     const to = renderer.indexOf(end, from);
     assert.ok(from >= 0 && to > from);
     vm.runInContext(renderer.slice(from, to), vmContext);
   }
+  const updateStatusText = vmContext.updateStatusText;
+  vmContext.updateStatusText = (text, options) => {
+    const revision = statusElement.commandStatusRevision;
+    updateStatusText(text, options);
+    if (statusElement.commandStatusRevision !== revision) statuses.push(text);
+  };
 
   const publicationStart = renderer.indexOf('    const replaceSearch = projectSearchReplacePending?.observePublication ?',
     renderer.indexOf('window.electronAPI.onEditorSetText('));
@@ -379,7 +443,9 @@ function bulkReplaceRenderer(projectId, results, invoke) {
     button.dispatchEvent(new Event('click'));
   };
   return {
-    calls, statuses, refreshes, document, trigger, vmContext,
+    calls, statuses, refreshes, searchPayloads, statusElement, scope, resultElement, document, trigger, vmContext,
+    setSearchReply(callback) { readSearch = callback; },
+    setSearchSelection(descriptor) { selection = descriptor; },
     open() {
       const done = vmContext.replaceVisibleProjectSearchResults(trigger);
       const dialog = document.querySelector();
@@ -556,7 +622,7 @@ function applyReply(plan) {
   };
 }
 
-async function startBulkApply(includeSibling = false) {
+async function startBulkApply(includeSibling = false, configure = () => {}) {
   const { projectId, results } = bulkFixture(includeSibling);
   const deferred = Promise.withResolvers();
   let plan;
@@ -571,6 +637,7 @@ async function startBulkApply(includeSibling = false) {
     assert.equal(payload.confirmed, true);
     return deferred.promise;
   });
+  configure(ui);
   const opened = ui.open();
   opened.request('delta');
   await new Promise(setImmediate);
@@ -613,11 +680,200 @@ test('Bulk Apply reports current success with a single Search refresh', async ()
     if (publication !== 'none') ui.publish('delta and delta', publication === 'with-timer');
     resolve(applyReply(plan));
     await done;
-    assert.deepEqual(ui.statuses, ['Массовая замена применена: 2']);
     const hasStockTimer = publication === 'with-timer';
+    assert.equal(ui.vmContext.projectSearchWorkspace.hidden, publication !== 'none');
     assert.deepEqual(ui.refreshes, hasStockTimer ? [] : ['alpha']);
-    if (hasStockTimer) await ui.vmContext.projectSearchRefreshTimer();
+    if (hasStockTimer) {
+      assert.deepEqual(ui.statuses, []);
+      assert.equal(vm.runInContext('projectSearchReplacePending', ui.vmContext), null);
+      ui.vmContext.projectSearchRefreshTimer();
+      await new Promise(setImmediate);
+    }
     assert.deepEqual(ui.refreshes, ['alpha']);
+    assert.deepEqual(ui.statuses, ['Массовая замена применена: 2']);
+    assert.equal(ui.statusElement.style.visibility, 'visible');
+    assert.equal(ui.vmContext.heldCommandStatusMessage, false);
+    assert.equal(ui.vmContext.projectSearchState.afterMassApply, true);
+    assert.equal(ui.vmContext.projectSearchState.massApplyNotice, undefined);
+    assert.equal(ui.resultElement.children.at(-1).textContent, 'Совпадений нет.');
+    ui.vmContext.updateStatusText('Следующий обычный статус');
+    assert.equal(ui.statusElement.textContent, 'Следующий обычный статус');
+    assert.equal(ui.statusElement.style.visibility, '');
+    assert.equal(ui.statusElement.transientCommandStatusVisible, undefined);
+  }
+});
+
+test('Bulk Apply keeps coverage and only changes its own no-results wording', async () => {
+  const { ui, plan, resolve, done } = await startBulkApply();
+  ui.setSearchReply(payload => emptySearchReply(payload, { sourceTextTruncated: true }));
+  resolve(applyReply(plan));
+  await done;
+  assert.deepEqual(ui.resultElement.children.map(element => element.textContent), [
+    'Поиск выполнен не по всему тексту.', 'В проверенной части совпадений нет.',
+  ]);
+  assert.equal(ui.vmContext.projectSearchStatusElement.textContent, 'Поиск выполнен не по всему тексту.');
+  await ui.vmContext.refreshProjectSearchResults('alpha');
+  assert.deepEqual(ui.resultElement.children.map(element => element.textContent), [
+    'Поиск выполнен не по всему тексту.', 'В проверенной части совпадений нет. Проект не изменялся.',
+  ]);
+  assert.deepEqual(ui.statuses, ['Массовая замена применена: 2']);
+});
+
+test('Bulk Apply does not replace a held error or a newer write of the same status text', async () => {
+  const held = await startBulkApply(false, ui => ui.vmContext.updateStatusText('Ошибка сохранения', { visible: true }));
+  held.ui.publish('delta and delta');
+  held.resolve(applyReply(held.plan));
+  await held.done;
+  held.ui.vmContext.projectSearchRefreshTimer();
+  await new Promise(setImmediate);
+  assert.deepEqual(held.ui.statuses, ['Ошибка сохранения']);
+  assert.equal(held.ui.statusElement.style.visibility, 'visible');
+  assert.equal(held.ui.statusElement.transientCommandStatusVisible, undefined);
+  assert.equal(held.ui.vmContext.heldCommandStatusMessage, true);
+  assert.deepEqual(held.ui.refreshes, ['alpha']);
+
+  const newer = await startBulkApply();
+  const deferredRead = Promise.withResolvers();
+  newer.ui.setSearchReply(() => deferredRead.promise);
+  const previous = newer.ui.statusElement.textContent;
+  newer.resolve(applyReply(newer.plan));
+  await new Promise(setImmediate);
+  assert.deepEqual(newer.ui.refreshes, ['alpha']);
+  newer.ui.vmContext.updateStatusText(previous);
+  deferredRead.resolve(emptySearchReply(newer.ui.searchPayloads[0]));
+  await newer.done;
+  assert.deepEqual(newer.ui.statuses, [previous]);
+  assert.equal(newer.ui.statusElement.transientCommandStatusVisible, undefined);
+});
+
+test('Bulk Apply leaves no success after the owned Search scope or context changes', async () => {
+  const changes = [
+    ui => { ui.vmContext.currentProjectId = 'new-project'; },
+    ui => { ui.vmContext.currentDocumentId = 'new-scene'; },
+    ui => { ui.vmContext.leftSearchInput.value = 'changed'; },
+    ui => { ui.vmContext.localEditGeneration += 1; },
+    ui => { ui.vmContext.atlasPublicationEpoch += 1; },
+    ui => { ui.scope.value = 'manuscript'; },
+    ui => { ui.vmContext.projectSearchCaseCheckbox.checked = true; },
+    ui => { ui.vmContext.projectSearchWholeWordCheckbox.checked = true; },
+    ui => ui.setSearchSelection({ focusedId: 'new-folder', selectedIds: ['new-scene'] }),
+    ui => ui.newerSearch(),
+    ui => ui.vmContext.scheduleProjectSearchResults('alpha'),
+  ];
+  for (const change of changes) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    const deferredRead = Promise.withResolvers();
+    ui.setSearchReply(() => deferredRead.promise);
+    ui.publish('delta and delta');
+    resolve(applyReply(plan));
+    await done;
+    ui.vmContext.projectSearchRefreshTimer();
+    assert.deepEqual(ui.refreshes, ['alpha']);
+    change(ui);
+    deferredRead.resolve(emptySearchReply(ui.searchPayloads[0]));
+    await new Promise(setImmediate);
+    assert.deepEqual(ui.statuses, []);
+    assert.notEqual(ui.vmContext.projectSearchState.afterMassApply, true);
+    assert.deepEqual(ui.refreshes, ['alpha']);
+  }
+});
+
+test('Bulk Apply does not transfer success to a replacement timer or a different dispatched payload', async () => {
+  for (const supersede of [
+    ui => ui.vmContext.scheduleProjectSearchResults('alpha'),
+    ui => ui.setSearchSelection({ focusedId: 'new-folder', selectedIds: ['synthetic-scene'] }),
+  ]) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    ui.publish('delta and delta');
+    const originalTimer = ui.vmContext.projectSearchRefreshTimer;
+    resolve(applyReply(plan));
+    await done;
+    supersede(ui);
+    if (originalTimer !== ui.vmContext.projectSearchRefreshTimer) originalTimer();
+    ui.vmContext.projectSearchRefreshTimer();
+    await new Promise(setImmediate);
+    assert.deepEqual(ui.refreshes, ['alpha']);
+    assert.deepEqual(ui.statuses, []);
+    assert.equal(ui.resultElement.children.at(-1).textContent, 'Совпадений нет. Проект не изменялся.');
+  }
+});
+
+test('Bulk Apply leaves invalid, unavailable, stale or cancelled refreshes without confirmation', async () => {
+  for (const fields of [
+    { ok: false }, { state: 'unavailable' }, { stale: true }, { cancelled: true },
+  ]) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    ui.setSearchReply(payload => emptySearchReply(payload, fields));
+    resolve(applyReply(plan));
+    await done;
+    assert.deepEqual(ui.refreshes, ['alpha']);
+    assert.deepEqual(ui.statuses, []);
+    assert.notEqual(ui.vmContext.projectSearchState.afterMassApply, true);
+  }
+});
+
+test('Bulk Apply rejects malformed terminal results before announcing success or changing no-results wording', async () => {
+  const makeInvalid = [
+    result => { delete result.results; delete result.counts; },
+    result => { delete result.results; },
+    result => { delete result.counts; },
+    result => { result.results = {}; },
+    result => { result.results = [{ id: 'foreign' }]; },
+    result => { result.counts.total = 1; },
+    result => { result.counts.returned = 1; },
+    result => { result.counts.sources = '2'; },
+    result => { result.counts.sources = -1; },
+    result => { result.state = 'ready'; },
+    result => { result.state = 'ready'; result.results = [{}]; result.counts.total = result.counts.returned = 1; },
+    result => { delete result.options; },
+    result => { delete result.cancelled; },
+    result => { result.stale = 0; },
+  ];
+  for (const alter of makeInvalid) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    ui.setSearchReply(payload => {
+      const reply = emptySearchReply(payload);
+      alter(reply);
+      return reply;
+    });
+    resolve(applyReply(plan));
+    await done;
+    assert.deepEqual(ui.refreshes, ['alpha']);
+    assert.deepEqual(ui.statuses, []);
+    assert.notEqual(ui.vmContext.projectSearchState.afterMassApply, true);
+    if (ui.vmContext.projectSearchState.results.length === 0) {
+      assert.equal(ui.resultElement.children.at(-1).textContent, 'Совпадений нет. Проект не изменялся.');
+    }
+  }
+});
+
+test('Bulk Apply accepts the actual read-model shape for ready and no-results refreshes', async () => {
+  const { buildProjectSearchReadModel } = await import('../../src/derived/projectSearchReadModel.mjs');
+  for (const neighboringText of ['unrelated', 'alpha']) {
+    const { ui, plan, resolve, done } = await startBulkApply();
+    let reply;
+    ui.setSearchReply(payload => {
+      reply = buildProjectSearchReadModel({
+        projectId: payload.projectId,
+        options: payload,
+        sources: [
+          { nodeId: 'synthetic-scene', kind: 'scene', text: 'delta and delta' },
+          { nodeId: 'unchanged-neighbor', kind: 'scene', text: neighboringText },
+        ],
+      });
+      return reply;
+    });
+    ui.publish('delta and delta');
+    resolve(applyReply(plan));
+    await done;
+    ui.vmContext.projectSearchRefreshTimer();
+    await new Promise(setImmediate);
+    const hasHit = neighboringText === 'alpha';
+    assert.equal(reply.state, hasHit ? 'ready' : 'no-results');
+    assert.deepEqual(reply.counts, { total: Number(hasHit), returned: Number(hasHit), sources: 2 });
+    assert.deepEqual(ui.refreshes, ['alpha']);
+    assert.deepEqual(ui.statuses, ['Массовая замена применена: 2']);
+    assert.equal(ui.vmContext.projectSearchState.afterMassApply, true);
   }
 });
 
@@ -717,9 +973,10 @@ test('Bulk Apply cannot attach its own rollback warning to a newer Search with t
     const { ui, plan, resolve, done } = await startBulkApply(true);
     ui.publish('alpha and alpha');
     await ui.vmContext.projectSearchRefreshTimer();
+    assert.equal(ui.vmContext.projectSearchState.sequence, 3);
     ui.newerSearch();
     const newerSearch = ui.vmContext.projectSearchState;
-    assert.equal(newerSearch.sequence, 3);
+    assert.equal(newerSearch.sequence, 4);
     resolve(rollbackReply(plan, partial));
     await done;
     assert.equal(ui.vmContext.projectSearchState, newerSearch);
