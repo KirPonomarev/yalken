@@ -14,6 +14,7 @@ const projectName = 'Synthetic packaged scene Review DOCX';
 const first = ['Перенесённая сцена · Cafe\u0301 🧭', 'עברית · العربية'];
 const second = ['Соседняя сцена · Ω 👩🏽‍💻', '最後'];
 const reviewCommand = 'cmd.project.review.exportDocxReviewPacket';
+const fullReviewCommand = 'cmd.project.review.exportFullManuscriptDocxReviewPacket';
 const authorityPath = '.yalken/word-review/return-authority-store.v1.json';
 const workWindowMs = 80000;
 const exportWindowMs = 25000;
@@ -144,12 +145,20 @@ function connectPipe(child) {
   };
 }
 
-function inspectDocx(file, forbiddenText, timeout = 5000) {
+function inspectDocx(file, forbiddenText, timeout = 5000, fullSha256 = '') {
   const reader = `
-import json, sys, zipfile
+import hashlib, io, json, sys, zipfile
 from xml.etree import ElementTree as ET
 
-with zipfile.ZipFile(sys.argv[1]) as docx:
+source = sys.argv[1]
+full_sha256 = sys.argv[3]
+if full_sha256:
+    with open(source, 'rb') as physical:
+        readback = physical.read(2 * 1024 * 1024 + 1)
+    assert len(readback) <= 2 * 1024 * 1024
+    assert hashlib.sha256(readback).hexdigest() == full_sha256
+    source = io.BytesIO(readback)
+with zipfile.ZipFile(source) as docx:
     parts = docx.infolist()
     assert len(parts) == len({part.filename for part in parts}) <= 64
     assert sum(part.file_size for part in parts) <= 2 * 1024 * 1024
@@ -165,11 +174,17 @@ with zipfile.ZipFile(sys.argv[1]) as docx:
     body = ET.fromstring(docx.read('word/document.xml')).find(word + 'body')
     assert body is not None
     assert all(node.tag in (word + 'p', word + 'sectPr') for node in body)
-    print(json.dumps([''.join(node.text or '' for node in p.iter(word + 't'))
-                      for p in body.findall(word + 'p')]))
+    paragraphs = body.findall(word + 'p')
+    if full_sha256:
+        assert [node.tag for node in body] == [word + 'p'] * 4 + [word + 'sectPr']
+        internal = [p.findall(word + 'pPr/' + word + 'sectPr') for p in paragraphs]
+        assert [len(sections) for sections in internal] == [0, 1, 0, 0]
+        assert [node.attrib.get(word + 'val') for node in internal[1][0].findall(word + 'type')] == ['nextPage']
+        assert not body[-1].findall(word + 'type')
+    print(json.dumps([''.join(node.text or '' for node in p.iter(word + 't')) for p in paragraphs]))
 `;
-  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', reader, file, JSON.stringify(forbiddenText)],
-    { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 }));
+  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', reader, file, JSON.stringify(forbiddenText),
+    fullSha256], { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 }));
 }
 
 function requireTreeChild(parent, id, kind) {
@@ -427,6 +442,114 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
     sceneId: selected.wireId, sceneSha256: rawHash, roundId: capsule.roundId, state: round.lifecycleState,
     docxBytes: bytes.length, docxSha256: artifactHash, roundStoreSha256: shaField(storeBytes),
     exactParagraphs: paragraphs.length, siblingAndDonorPreserved: true });
+
+  setPhase('full-review-source');
+  const sibling = scene(secondId);
+  const orderedSceneIds = ['roman/02_Новая глава/01_01 Начало.txt', 'roman/Imported/01_Соседняя сцена.txt'];
+  assert.deepEqual([selected.wireId, sibling.wireId], orderedSceneIds);
+  const physicalPaths = [selected.file, sibling.file];
+  const savedScenes = physicalPaths.map(file => {
+    const saved = readOwnedFile(file);
+    assert.deepEqual(Buffer.from(saved.toString('utf8'), 'utf8'), saved, 'lossless saved UTF-8');
+    return saved;
+  });
+  assert.deepEqual(savedScenes, [firstBytes, secondBytes]);
+  assert.equal(await saveState(), 'Save: saved');
+  assert.equal((await publication()).serial, active.serial);
+  // Main sorts each object's keys for this digest. Keep these literal keys in that order.
+  const sceneHashes = savedScenes.map((saved, sceneOrdinal) => ({
+    rawSha256: shaField(saved), sceneId: orderedSceneIds[sceneOrdinal], sceneOrdinal,
+  }));
+  const fullBookRawSha256 = shaField(JSON.stringify(sceneHashes));
+
+  const external = dirname(outPath);
+  const fullPath = join(external, 'full-review.docx');
+  setStopEvidence(() => ({
+    docx: stopFileEvidence(fullPath), priorDocx: stopFileEvidence(outPath), authority: stopFileEvidence(storePath),
+    selected: stopFileEvidence(selected.file), sibling: stopFileEvidence(sibling.file),
+    manifest: stopFileEvidence(manifestPath), priorRoundId: capsule.roundId,
+    expected: { projectId, orderedSceneIds, fullBookRawSha256 },
+  }));
+  assert.ok(!isWithin(book, fullPath));
+  assert.throws(() => lstatSync(fullPath), { code: 'ENOENT' });
+  const sceneFile = inventory(external);
+  assert.deepEqual(Object.keys(sceneFile), [basename(outPath)]);
+  assert.equal(sceneFile[basename(outPath)].sha256, sha256(bytes), 'verified Scene DOCX before Full');
+  const sceneKey = inventory(keyDir);
+  const sceneKeyName = `${round.keyRef}.key`;
+  assert.deepEqual(Object.keys(sceneKey), [sceneKeyName]);
+
+  assert.equal(budget(exportWindowMs + 500), exportWindowMs + 500, 'insufficient work budget for one Full Review export');
+  setPhase('full-review-export-pending');
+  const fullRequestId = 'int08-packaged-full-review';
+  receipt('full-review-export-dispatch', { command: fullReviewCommand, requestId: fullRequestId, projectId, orderedSceneIds });
+  const fullReply = await command(fullReviewCommand, { requestId: fullRequestId, outPath: fullPath }, exportWindowMs);
+  receipt('full-review-export-reply', { reply: fullReply });
+  const fullResult = fullReply?.value;
+  assert.deepEqual([fullReply?.ok, fullResult?.ok, fullResult?.exported], [true, true, true], 'stock Full Review export result');
+
+  setPhase('full-review-physical-readback');
+  const fullBytes = readOwnedFile(fullPath);
+  const fullHash = shaField(fullBytes);
+  assert.deepEqual([fullResult.commandId, fullResult.outPath, fullResult.bytesWritten], [fullReviewCommand, fullPath, fullBytes.length]);
+  assert.deepEqual([fullResult.canAutoApply, fullResult.canWriteManuscript, fullResult.canImportMutate], [false, false, false]);
+  const fullCapsule = fullResult.exportCapsule;
+  assert.deepEqual([fullCapsule.projectId, fullCapsule.scope, fullCapsule.fullManuscript, fullCapsule.sceneCount,
+    fullCapsule.blockCount, fullCapsule.orderedSceneIds, fullCapsule.fullBookRawSha256, fullCapsule.secretEmbeddedInDocx],
+  [projectId, 'full-manuscript', true, 2, 4, orderedSceneIds, fullBookRawSha256, false]);
+  assert.deepEqual([fullCapsule.sceneId, fullCapsule.sceneRevision, fullCapsule.rawSha256], ['', '', '']);
+  assert.match(fullCapsule.roundId, /^round-[a-f0-9]{32}$/u);
+  assert.notEqual(fullCapsule.roundId, capsule.roundId);
+  assert.match(fullCapsule.exportId, /^export-[a-f0-9]{32}$/u);
+  assert.notEqual(fullCapsule.exportId, capsule.exportId);
+  assert.match(fullCapsule.coreManifestDigest, /^sha256:[a-f0-9]{64}$/u);
+  const gate = fullResult.publicationGate;
+  assert.deepEqual([gate?.code, gate?.ok, gate?.publishAllowed, gate?.provisionalSelfParseVerified,
+    gate?.finalSelfParseSemanticEquivalent, gate?.yrtk2Verified, gate?.finalArtifactSha256, gate?.coreManifestDigest],
+  ['RTK_V4_DOUBLE_SELF_PARSE_PASS', true, true, true, true, true, fullHash, fullCapsule.coreManifestDigest]);
+  const fullParagraphs = inspectDocx(fullPath, [], budget(5000), sha256(fullBytes));
+  assert.deepEqual(fullParagraphs, [...first, ...second], 'Full Review DOCX contains both scenes in order');
+
+  const fullStoreBytes = readOwnedFile(storePath);
+  const fullStore = authorityCodec.decode(fullStoreBytes.toString('utf8'));
+  assert.deepEqual([fullResult.activation?.storePath, fullResult.activation?.authorityStoreDigest, fullStore.scope,
+    fullStore.lastRoundId, Object.keys(fullStore.roundsById).sort()],
+  [storePath, fullStore.authorityStoreDigest, 'full-manuscript', fullCapsule.roundId, [capsule.roundId, fullCapsule.roundId].sort()]);
+  assert.notEqual(fullStore.authorityStoreDigest, store.authorityStoreDigest);
+  assert.deepEqual(fullStore.roundsById[capsule.roundId], store.roundsById[capsule.roundId]);
+  const fullRound = authorityCodec.unpackRound(fullStore.roundsById[fullCapsule.roundId]);
+  const expectedAuthority = fullRound.expectedAuthority;
+  assert.deepEqual([fullRound.lifecycleState, fullRound.recordVersion, fullRound.scope, expectedAuthority.scope,
+    expectedAuthority.roundId, expectedAuthority.exportId, expectedAuthority.sceneCount, expectedAuthority.orderedSceneIds,
+    expectedAuthority.fullBookRawSha256, fullRound.scenePathBySceneId],
+  ['PUBLISHED_ACTIVE', 2, 'full-manuscript', 'full-manuscript', fullCapsule.roundId, fullCapsule.exportId,
+    2, orderedSceneIds, fullBookRawSha256, Object.fromEntries(orderedSceneIds.map((id, index) => [id, physicalPaths[index]]))]);
+  const exportMap = fullRound.exportMap;
+  assert.deepEqual([exportMap.scope, exportMap.roundId], ['full-manuscript', fullCapsule.roundId]);
+  assert.deepEqual(exportMap.scenes.map(({ rawSha256, sceneId, sceneOrdinal }) => ({ rawSha256, sceneId, sceneOrdinal })), sceneHashes);
+  assert.deepEqual(exportMap.scenes.map(({ blocks }) => blocks.map(block => block.documentParagraphIndex)), [[0, 1], [2, 3]]);
+  assert.match(fullRound.keyRef, /^[a-f0-9]{64}$/u);
+  assert.notEqual(fullRound.keyRef, round.keyRef);
+  assert.deepEqual(readdirSync(keyRoot), [basename(keyDir)]);
+  const keyName = `${fullRound.keyRef}.key`;
+  const keysAfterFull = inventory(keyDir);
+  assert.deepEqual(Object.keys(keysAfterFull).sort(), [sceneKeyName, keyName].sort());
+  assert.deepEqual(keysAfterFull[sceneKeyName], sceneKey[sceneKeyName]);
+  const fullKeyStat = lstatSync(join(keyDir, keyName));
+  assert.ok(fullKeyStat.isFile() && fullKeyStat.nlink === 1 && fullKeyStat.size > 0 && (fullKeyStat.mode & 0o077) === 0);
+  const externalAfterFull = inventory(external);
+  assert.deepEqual(Object.keys(externalAfterFull).sort(), [basename(outPath), basename(fullPath)].sort());
+  assert.deepEqual(externalAfterFull[basename(outPath)], sceneFile[basename(outPath)]);
+  assert.equal(externalAfterFull[basename(fullPath)].sha256, sha256(fullBytes), 'verified Full DOCX after XML readback');
+  const bookAfterFull = inventory(book);
+  assert.equal(bookAfterFull[authorityPath]?.sha256, sha256(fullStoreBytes));
+  assert.deepEqual(bookAfterFull, { ...after, [authorityPath]: bookAfterFull[authorityPath] },
+    'only the existing authority store may change during Full Review export');
+  assert.equal((await publication()).serial, active.serial);
+  receipt('full-review-docx-verified', { command: fullReviewCommand, projectId, orderedSceneIds, fullBookRawSha256,
+    roundId: fullCapsule.roundId, state: fullRound.lifecycleState, docxBytes: fullBytes.length, docxSha256: fullHash,
+    roundStoreSha256: shaField(fullStoreBytes), exactParagraphs: fullParagraphs.length,
+    previousRoundAndDocxPreserved: true, sourceAndSiblingPreserved: true });
 }
 
 async function main() {
