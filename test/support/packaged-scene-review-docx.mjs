@@ -172,6 +172,38 @@ with zipfile.ZipFile(sys.argv[1]) as docx:
     { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 }));
 }
 
+function requireTreeChild(parent, id, kind) {
+  const matches = Array.isArray(parent?.children) ? parent.children.filter(row => row?.nodeId === id) : [];
+  assert.equal(matches.length, 1, `expected one direct ${kind} ${id}`);
+  assert.equal(matches[0].kind, kind, `unexpected kind for ${id}`);
+  return matches[0];
+}
+
+async function readMoveTreeRevision(read, { projectId, baseline, originId, chapterId, firstId, secondId, destination }) {
+  const stale = 'E_TREE_READ_STALE';
+  let reply = await read();
+  receipt('move-tree-read', { attempt: 1, reply });
+  if (reply?.ok === false && Object.keys(reply).length === 4
+    && reply.error === stale && reply.code === stale && reply.reason === stale) {
+    // A refused projection has no usable revision. Take a single fresh read before Move.
+    reply = await read();
+    receipt('move-tree-read', { attempt: 2, reply });
+  }
+  assert.equal(reply?.ok, true, 'Move tree read was refused or malformed');
+  assert.equal(reply.projectId, projectId, 'unexpected Move tree project');
+  assert.ok(Number.isSafeInteger(reply.treeRevision) && reply.treeRevision >= 0, 'invalid Move tree revision');
+  assert.equal(reply.treeRevision, baseline.treeRevision, 'tree revision changed before the first Move');
+  assert.deepEqual([reply.root?.nodeId, reply.root?.kind], [baseline.root.nodeId, 'roman-tab-root']);
+  const origin = requireTreeChild(reply.root, originId, 'roman-root');
+  const chapter = requireTreeChild(origin, chapterId, 'chapter-folder');
+  requireTreeChild(chapter, firstId, 'scene');
+  requireTreeChild(chapter, secondId, 'scene');
+  assert.ok(typeof destination === 'string' && destination.length > 0 && destination !== chapterId,
+    'expected a distinct destination chapter');
+  requireTreeChild(origin, destination, 'chapter-folder');
+  return reply.treeRevision;
+}
+
 async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEvidence) {
   const target = await until(async timeout => {
     const { targetInfos } = await cdp('Target.getTargets', {}, undefined, timeout);
@@ -277,25 +309,31 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
     assert.equal(decoded.text, paragraphs.join('\n'));
     return bytes;
   }
-  const tree = async () => {
-    const result = await query('query.projectTree', { tab: 'roman', projectId });
-    assert.equal(result?.ok, true, JSON.stringify(result));
-    return result;
-  };
+  const readTree = () => query('query.projectTree', { tab: 'roman', projectId });
   const createNode = (parentNodeId, kind, name) =>
     ok('cmd.project.tree.createNode', { projectId, parentNodeId, kind, name });
   await published(firstId);
   const beforeMove = scene(firstId);
   const firstBytes = await writeScene(firstId, first);
-  const origin = (await tree()).root.children.find(row => row.kind === 'roman-root');
-  const chapter = origin?.children.find(row => row.children?.some(child => child.nodeId === firstId));
-  assert.ok(chapter, 'stock Navigator binding of original scene');
+  const baseline = await readTree();
+  assert.equal(baseline?.ok, true, JSON.stringify(baseline));
+  assert.equal(baseline.projectId, projectId, 'unexpected original tree project');
+  assert.ok(Number.isSafeInteger(baseline.treeRevision) && baseline.treeRevision >= 0, 'invalid original tree revision');
+  assert.equal(baseline.root?.kind, 'roman-tab-root');
+  const origin = baseline.root.children.find(row => row.kind === 'roman-root');
+  const chapter = origin?.children.find(row => row.kind === 'chapter-folder'
+    && row.children?.some(child => child.nodeId === firstId));
+  assert.ok([baseline.root.nodeId, origin?.nodeId, chapter?.nodeId]
+    .every(id => typeof id === 'string' && id.length > 0), 'stock Navigator binding of original scene');
+  requireTreeChild(chapter, firstId, 'scene');
   const { nodeId: secondId } = await createNode(chapter.nodeId, 'scene', 'Соседняя сцена');
   assert.ok(secondId && secondId !== firstId);
   await open(secondId);
   const secondBytes = await writeScene(secondId, second);
   const { nodeId: destination } = await createNode(origin.nodeId, 'chapter-folder', 'Новая глава');
-  const { treeRevision } = await tree();
+  const treeRevision = await readMoveTreeRevision(readTree, {
+    projectId, baseline, originId: origin.nodeId, chapterId: chapter.nodeId, firstId, secondId, destination,
+  });
   const moved = await ok('cmd.project.tree.moveNode', {
     projectId, nodeId: firstId, targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: treeRevision,
   });
