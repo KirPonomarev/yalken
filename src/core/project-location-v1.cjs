@@ -160,6 +160,9 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
       readFile: (...args) => adapter.readFile(...args),
       rename: (from, to, ...args) => replace(adapter, from, to, ...args),
     };
+    if (typeof adapter.lstat === 'function') {
+      fsAdapter.lstat = (...args) => adapter.lstat(...args);
+    }
     if (typeof adapter.syncDirectory === 'function') {
       fsAdapter.syncDirectory = (...args) => adapter.syncDirectory(...args);
     }

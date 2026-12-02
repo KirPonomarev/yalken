@@ -74,12 +74,28 @@ async function durableSaveTransaction({ filePath, content, revision, fsAdapter =
   const tempPath = path.join(directory, `${baseName}.p2-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
   const expectedDigest = sha256hex(Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'));
 
+  let replacementTarget = null;
+  if (process.platform !== 'win32' && typeof fsAdapter.lstat === 'function') {
+    try {
+      const target = await fsAdapter.lstat(filePath);
+      if (target.isFile()) replacementTarget = target;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw new SaveCoordinatorError('E_SAVE_TARGET_STAT', SAVE_PHASES.ADMIT, error.message);
+      }
+    }
+  }
+  const replacementMode = replacementTarget === null ? null : replacementTarget.mode & 0o777;
+
   let handle;
   let tempAcquired = false;
   try {
-    handle = await fsAdapter.open(tempPath, 'wx');
+    handle = replacementMode === null
+      ? await fsAdapter.open(tempPath, 'wx')
+      : await fsAdapter.open(tempPath, 'wx', replacementMode & 0o600);
     tempAcquired = true;
     await handle.writeFile(content);
+    if (replacementMode !== null) await handle.chmod(replacementMode);
   } catch (error) {
     if (handle) {
       try { await handle.close(); }
@@ -105,6 +121,13 @@ async function durableSaveTransaction({ filePath, content, revision, fsAdapter =
   phases.push(SAVE_PHASES.TEMP_FSYNC);
 
   try {
+    if (replacementTarget) {
+      const current = await fsAdapter.lstat(filePath);
+      if (!current.isFile() || current.dev !== replacementTarget.dev || current.ino !== replacementTarget.ino
+        || (current.mode & 0o777) !== replacementMode) {
+        throw new Error('Target file changed before replacement');
+      }
+    }
     await fsAdapter.rename(tempPath, filePath);
   } catch (error) {
     await safeUnlink(tempPath);

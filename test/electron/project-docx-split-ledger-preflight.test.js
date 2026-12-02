@@ -12,7 +12,7 @@ const { EditorState, TextSelection } = require('@tiptap/pm/state');
 const {
   composeObservablePayload, parseObservablePayload,
 } = require('../../src/core/document-content-envelope-v1.cjs');
-const { projection, readLedger, noteProjection } = require('../../src/core/word-pending-text-revisions-v1.cjs');
+const { decide, projection, readLedger, noteProjection } = require('../../src/core/word-pending-text-revisions-v1.cjs');
 const {
   commitPathFor, journalPathFor, readVerifiedProjectTransaction,
   readVerifiedProjectTreeMutation, treeCommitPathFor,
@@ -175,7 +175,7 @@ async function openScene(h, projectId, nodeId) {
   assert.equal(h.host.editor.projectId, projectId);
 }
 
-async function importReviewedBook(h) {
+async function createImportedBook(h) {
   const [{ createCommandRegistry }, { createCommandRunner }, { runCommandThroughBus }, { registerProjectCommands, COMMAND_IDS }] =
     await Promise.all(['registry.mjs', 'runCommand.mjs', 'commandBusGuard.mjs', 'projectCommands.mjs']
       .map(name => import('../../src/renderer/commands/' + name)));
@@ -190,8 +190,12 @@ async function importReviewedBook(h) {
   const imported = await run({ ...input, accept: true, docxImportPreviewRef: preview.value.docxImportPreviewRef });
   assert.ok(imported.value?.projectCreated, JSON.stringify(imported));
   const { projectId } = imported.value;
+  return { projectId, book: bookById(h, projectId) };
+}
+
+async function importReviewedBook(h) {
+  const { projectId, book } = await createImportedBook(h);
   const { documentId } = await command(h, 'cmd.project.lifecycle.open', { projectId });
-  const book = bookById(h, projectId);
   const scene = sceneFor(book, documentId);
   const sceneId = path.relative(book, scene).split(path.sep).join('/');
   for (const [operation, action] of [['insert', 'accept'], ['delete', 'reject']]) {
@@ -347,3 +351,85 @@ test('Ordinary rich scene Split still commits and rebinds the authored footnote'
     offsetUtf16: lead.length, sourceTextSha256: sha(right), affinity: 'after',
   });
 });
+
+test('first Library Open and ordinary Review Accept preserve private imported file modes',
+  { skip: process.platform === 'win32' }, async t => {
+    const sourceDigest = sha(fs.readFileSync(fixture));
+    const h = await openMain(t);
+    const { projectId, book } = await createImportedBook(h);
+    const manifestPath = path.join(book, manifestName);
+    const chapter = path.join(book, 'roman', 'Imported');
+    const scenes = fs.readdirSync(chapter).filter(name => name.endsWith('.txt'));
+    assert.equal(scenes.length, 1);
+    const scene = path.join(chapter, scenes[0]);
+    const sceneId = path.relative(book, scene).split(path.sep).join('/');
+    const manifestBefore = fs.readFileSync(manifestPath);
+    const sceneBefore = fs.readFileSync(scene);
+    const originalManifest = fs.lstatSync(manifestPath);
+    const originalScene = fs.lstatSync(scene);
+    assert.equal(originalManifest.mode & 0o777, 0o600);
+    assert.equal(originalScene.mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(commitPathFor(scene)), false);
+
+    const opened = await command(h, 'cmd.project.lifecycle.open', { projectId });
+    assert.deepEqual([opened.opened, opened.continuationSource, opened.projectId], [true, 'first-scene', projectId]);
+    assert.equal(sceneFor(book, opened.documentId), scene);
+    const openedManifest = fs.readFileSync(manifestPath);
+    const manifestAfterOpen = fs.lstatSync(manifestPath);
+    assert.equal(manifestAfterOpen.mode & 0o777, 0o600);
+    assert.notEqual(manifestAfterOpen.ino, originalManifest.ino);
+    assert.notDeepEqual(openedManifest, manifestBefore);
+    const older = JSON.parse(manifestBefore);
+    const newer = JSON.parse(openedManifest);
+    assert.ok(Object.keys(newer.treeIdentity.nodes).length > Object.keys(older.treeIdentity.nodes).length);
+    for (const [id, record] of Object.entries(older.treeIdentity.nodes)) {
+      assert.deepEqual(newer.treeIdentity.nodes[id], record);
+    }
+    assert.deepEqual({ ...newer, treeIdentity: older.treeIdentity }, older);
+    const backups = fs.readdirSync(path.join(book, 'backups'), { recursive: true });
+    assert.ok(backups.some(name => /\d{13}_project\.craftsman\.json$/u.test(name)
+      && fs.readFileSync(path.join(book, 'backups', name)).equals(manifestBefore)));
+    assert.deepEqual(fs.readFileSync(scene), sceneBefore);
+    assert.equal(fs.lstatSync(scene).ino, originalScene.ino);
+    assert.equal(fs.lstatSync(scene).mode & 0o777, 0o600);
+
+    const baseline = roster(book);
+    const { reviewSurface } = await h.query('query.reviewSurface', {});
+    const pending = reviewSurface.pendingRevisions;
+    assert.equal(pending.available, true);
+    assert.deepEqual([pending.projectId, pending.sceneId, pending.expectedSceneSha256], [projectId, sceneId, sha(sceneBefore)]);
+    const insertion = pending.revisions.find(revision => revision.operation === 'insert');
+    assert.equal(insertion.state, 'pending');
+    const parsed = parseObservablePayload(sceneBefore.toString('utf8'));
+    const expected = decide(parsed.doc, { action: 'accept', revisionId: insertion.id });
+    assert.equal(expected.changed, true);
+    const expectedBytes = Buffer.from(composeObservablePayload({ ...parsed, doc: expected.doc }));
+    const result = await command(h, 'cmd.project.review.decidePendingRevision', {
+      projectId, sceneId, subjectId: pending.subjectId, expectedSceneSha256: pending.expectedSceneSha256,
+      action: 'accept', revisionId: insertion.id,
+    });
+    assert.deepEqual([result.changed, result.writerCalled, result.receipt.success, result.receipt.projectTransaction],
+      [true, true, true, true]);
+    const sceneAfter = fs.readFileSync(scene);
+    const finalScene = fs.lstatSync(scene);
+    assert.equal(finalScene.mode & 0o777, 0o600);
+    assert.notEqual(finalScene.ino, originalScene.ino);
+    assert.deepEqual(sceneAfter, expectedBytes);
+    assert.deepEqual(Buffer.from(h.host.editor.content), sceneAfter);
+    assert.equal(h.host.editor.projectId, projectId);
+    assert.equal(h.host.editor.documentId, opened.documentId);
+    assert.equal(fs.lstatSync(manifestPath).mode & 0o777, 0o600);
+    const record = await readVerifiedProjectTransaction({ scenePath: scene, manifestPath });
+    assert.deepEqual([record.transactionId, record.revision, record.sceneDigest, record.manifestDigest],
+      [result.receipt.transactionId, 0, sha(sceneAfter), sha(fs.readFileSync(manifestPath))]);
+    const reviewed = projection(parseObservablePayload(sceneAfter.toString('utf8')).doc);
+    assert.deepEqual([reviewed.current, reviewed.original], [pending.current, pending.original]);
+    assert.deepEqual(reviewed.revisions.map(revision => [revision.operation, revision.state]),
+      [['insert', 'accepted'], ['delete', 'pending']]);
+    const allowed = new Set([manifestName, sceneId, `${sceneId}.wp201-commit.json`]);
+    const keep = state => Object.fromEntries(Object.entries(state).filter(([name]) => !allowed.has(name)));
+    assert.deepEqual(keep(roster(book)), keep(baseline));
+    assert.equal(fs.existsSync(journalPathFor(manifestPath)), false);
+    assert.equal(sha(fs.readFileSync(fixture)), sourceDigest);
+    assert.deepEqual(h.acks, []);
+  });

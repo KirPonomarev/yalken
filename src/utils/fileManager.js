@@ -150,24 +150,52 @@ async function writeFileAtomic(filePath, content) {
   const tempPath = joinPathSegmentsWithinRoot(directory, [`${baseName}.${randomSuffix}.tmp`], { resolveSymlinks: false });
   const oldPath = joinPathSegmentsWithinRoot(directory, [`${baseName}.${randomSuffix}.old`], { resolveSymlinks: false });
 
+  let replacementTarget = null;
   try {
     const stat = await fs.lstat(filePath);
     if (stat.isDirectory()) {
       return { success: false, error: 'Target path is a directory' };
     }
+    if (process.platform !== 'win32' && stat.isFile()) replacementTarget = stat;
   } catch (error) {
     if (error && error.code !== 'ENOENT') {
       return { success: false, error: error.message };
     }
   }
 
+  const replacementMode = replacementTarget === null ? null : replacementTarget.mode & 0o777;
+  async function assertCurrentReplacement() {
+    if (!replacementTarget) return;
+    const current = await fs.lstat(filePath);
+    if (!current.isFile() || current.dev !== replacementTarget.dev || current.ino !== replacementTarget.ino
+      || (current.mode & 0o777) !== replacementMode) {
+      throw new Error('Target file changed before replacement');
+    }
+  }
+
+  let tempOwned = false;
   try {
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(tempPath, content, 'utf-8');
+    if (replacementMode === null) {
+      tempOwned = true;
+      await fs.writeFile(tempPath, content, 'utf-8');
+    } else {
+      const handle = await fs.open(tempPath, 'wx', replacementMode & 0o600);
+      tempOwned = true;
+      try {
+        await handle.writeFile(content, 'utf-8');
+        await handle.chmod(replacementMode);
+      } finally {
+        await handle.close();
+      }
+    }
+    await assertCurrentReplacement();
   } catch (error) {
-    try {
-      await fs.unlink(tempPath);
-    } catch {}
+    if (tempOwned) {
+      try {
+        await fs.unlink(tempPath);
+      } catch {}
+    }
     return { success: false, error: error.message };
   }
 
@@ -176,6 +204,14 @@ async function writeFileAtomic(filePath, content) {
     return { success: true };
   } catch (renameError) {
     // Иногда rename падает (особенно на Windows) — пробуем безопасно заменить через перенос старого файла.
+    try {
+      await assertCurrentReplacement();
+    } catch (error) {
+      try {
+        await fs.unlink(tempPath);
+      } catch {}
+      return { success: false, error: error.message };
+    }
     let oldMoved = false;
     try {
       await fs.rename(filePath, oldPath);
