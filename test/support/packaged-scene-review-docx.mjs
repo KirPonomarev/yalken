@@ -194,16 +194,56 @@ function requireTreeChild(parent, id, kind) {
   return matches[0];
 }
 
-async function readMoveTreeRevision(read, { projectId, baseline, originId, chapterId, firstId, secondId, destination }) {
+async function readFreshTree(read, phase, beforeRetry) {
   const stale = 'E_TREE_READ_STALE';
   let reply = await read();
-  receipt('move-tree-read', { attempt: 1, reply });
-  if (reply?.ok === false && Object.keys(reply).length === 4
+  receipt(phase, { attempt: 1, reply });
+  if (reply?.ok === false && Object.keys(reply).sort().join(',') === 'code,error,ok,reason'
     && reply.error === stale && reply.code === stale && reply.reason === stale) {
-    // A refused projection has no usable revision. Take a single fresh read before Move.
+    // A refused projection has no usable revision. Take a single fresh read.
+    if (beforeRetry) await beforeRetry();
     reply = await read();
-    receipt('move-tree-read', { attempt: 2, reply });
+    receipt(phase, { attempt: 2, reply });
   }
+  return reply;
+}
+
+function readInitialTreeBindings(manifest, projectId, firstId, wireId) {
+  assert.equal(manifest.projectId, projectId, 'initial saved manifest project');
+  assert.equal(wireId, 'roman/Imported/01 Начало.txt', 'stock first scene path');
+  const nodes = Object.entries(manifest.treeIdentity.nodes);
+  const bindingId = (key, kind) => {
+    const matches = nodes.filter(([, node]) => node?.bindingKey === key && node.present === true);
+    assert.equal(matches.length, 1, `expected one live initial binding ${key}`);
+    const [[id, node]] = matches;
+    assert.equal(node.kind, kind, `unexpected initial kind for ${key}`);
+    assert.match(id, /^tree-node-[a-f0-9]{32}$/u);
+    return id;
+  };
+  const tabId = bindingId('virtual:roman-tab-root', 'roman-tab-root');
+  const romanId = bindingId('file:roman', 'roman-root');
+  const chapterId = bindingId('file:roman/Imported', 'chapter-folder');
+  assert.equal(bindingId(`file:${wireId}`, 'scene'), firstId, 'initial stable scene binding');
+  return { tabId, romanId, chapterId };
+}
+
+function requireInitialTree(reply, projectId, firstId, { tabId, romanId, chapterId }) {
+  assert.equal(reply?.ok, true, 'initial tree read was refused or malformed');
+  assert.equal(reply.projectId, projectId, 'unexpected original tree project');
+  assert.deepEqual([reply.treeRevision, reply.lastMutation], [0, null], 'expected original tree revision');
+  assert.deepEqual([reply.root?.nodeId, reply.root?.kind], [tabId, 'roman-tab-root']);
+  const origin = requireTreeChild(reply.root, romanId, 'roman-root');
+  const chapter = requireTreeChild(origin, chapterId, 'chapter-folder');
+  assert.equal(reply.root.children.filter(row => row?.kind === 'roman-root').length, 1);
+  assert.equal(origin.children.filter(row => row?.kind === 'chapter-folder').length, 1);
+  assert.deepEqual([chapter.name, chapter.imported], ['Imported', true]);
+  assert.ok(Array.isArray(chapter.children));
+  assert.deepEqual(chapter.children.map(row => [row?.nodeId, row?.kind]), [[firstId, 'scene']]);
+  return { origin, chapter };
+}
+
+async function readMoveTreeRevision(read, { projectId, baseline, originId, chapterId, firstId, secondId, destination }) {
+  const reply = await readFreshTree(read, 'move-tree-read');
   assert.equal(reply?.ok, true, 'Move tree read was refused or malformed');
   assert.equal(reply.projectId, projectId, 'unexpected Move tree project');
   assert.ok(Number.isSafeInteger(reply.treeRevision) && reply.treeRevision >= 0, 'invalid Move tree revision');
@@ -330,17 +370,44 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
   await published(firstId);
   const beforeMove = scene(firstId);
   const firstBytes = await writeScene(firstId, first);
-  const baseline = await readTree();
-  assert.equal(baseline?.ok, true, JSON.stringify(baseline));
-  assert.equal(baseline.projectId, projectId, 'unexpected original tree project');
-  assert.ok(Number.isSafeInteger(baseline.treeRevision) && baseline.treeRevision >= 0, 'invalid original tree revision');
-  assert.equal(baseline.root?.kind, 'roman-tab-root');
-  const origin = baseline.root.children.find(row => row.kind === 'roman-root');
-  const chapter = origin?.children.find(row => row.kind === 'chapter-folder'
-    && row.children?.some(child => child.nodeId === firstId));
-  assert.ok([baseline.root.nodeId, origin?.nodeId, chapter?.nodeId]
-    .every(id => typeof id === 'string' && id.length > 0), 'stock Navigator binding of original scene');
-  requireTreeChild(chapter, firstId, 'scene');
+  setPhase('initial-tree-baseline');
+  const firstMarkerPath = `${beforeMove.file}.wp201-commit.json`;
+  const treeMarkerPath = `${manifestPath}.wp201-tree-commit.json`;
+  const journalPath = `${manifestPath}.wp201-transaction.json`;
+  setStopEvidence(() => ({
+    selected: stopFileEvidence(beforeMove.file), manifest: stopFileEvidence(manifestPath),
+    sceneMarker: stopFileEvidence(firstMarkerPath), treeMarker: stopFileEvidence(treeMarkerPath),
+    journal: stopFileEvidence(journalPath),
+  }));
+  async function readInitialWitness() {
+    const editing = await evaluate(`
+      (({ projectId, documentId, serial }) => ({ projectId, documentId, serial,
+        state: document.querySelector('[data-save-state]')?.textContent }))(window.__packagedReviewDocxPublication)
+    `);
+    assert.deepEqual([editing.projectId, editing.documentId, editing.state], [projectId, firstId, 'Save: saved']);
+    assert.ok(Number.isSafeInteger(editing.serial) && editing.serial > 0);
+    const manifest = JSON.parse(readOwnedFile(manifestPath));
+    const bindings = readInitialTreeBindings(manifest, projectId, firstId, beforeMove.wireId);
+    assert.deepEqual(readOwnedFile(beforeMove.file), firstBytes, 'initial physical scene changed after Save');
+    const markerBytes = readOwnedFile(firstMarkerPath);
+    const marker = JSON.parse(markerBytes);
+    assert.deepEqual([marker.scenePath, marker.manifestPath, marker.sceneDigest],
+      [beforeMove.file, manifestPath, sha256(firstBytes)]);
+    assert.match(marker.transactionId, /^[a-f0-9]{64}$/u);
+    assert.ok(Number.isSafeInteger(marker.revision) && marker.revision > 0);
+    assert.throws(() => lstatSync(treeMarkerPath), { code: 'ENOENT' });
+    assert.throws(() => lstatSync(journalPath), { code: 'ENOENT' });
+    return { editing, bindings, markerSHA256: sha256(markerBytes) };
+  }
+  const initialWitness = await readInitialWitness();
+  const assertInitialWitness = async () => {
+    assert.deepEqual(await readInitialWitness(), initialWitness, 'initial saved fixture changed during the tree read');
+  };
+  const baseline = await readFreshTree(readTree, 'baseline-tree-read', assertInitialWitness);
+  const { origin, chapter } = requireInitialTree(baseline, projectId, firstId, initialWitness.bindings);
+  await assertInitialWitness();
+  setStopEvidence(undefined);
+  setPhase('synthetic-donor');
   const { nodeId: secondId } = await createNode(chapter.nodeId, 'scene', 'Соседняя сцена');
   assert.ok(secondId && secondId !== firstId);
   await open(secondId);
