@@ -1,6 +1,7 @@
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
 import { deriveAtlasRelationSegmentsPerspective } from './deriveAtlasRelationSegmentsPerspective.mjs';
 import { deriveAtlasSceneTemporalAnchors } from './deriveAtlasSceneTemporalAnchors.mjs';
+import { ATLAS_CALENDAR_CONVERSION_RULE_SCHEMA_VERSION, ATLAS_CALENDAR_DEFINITION_SCHEMA_VERSION } from './atlasCalendarTypes.mjs';
 import {
   ATLAS_TEMPORAL_LAYOUT_BUDGET_PROOF_SCHEMA_VERSION,
   ATLAS_TEMPORAL_LAYOUT_KEYBOARD_CONTRACT_SCHEMA_VERSION,
@@ -21,6 +22,7 @@ const DEFAULT_SCENE_LIMIT = 48;
 const MAX_SCENE_LIMIT = 120;
 const DEFAULT_SEGMENT_LIMIT = 32;
 const MAX_SEGMENT_LIMIT = 96;
+const GREGORIAN_MONTH_STARTS = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -73,11 +75,12 @@ function buildSurfaceManifest() {
   };
 }
 
-function buildAuthority() {
+function buildAuthority(calendar) {
   return {
     sourceOfTruth: [
       'derived.atlas.sceneTemporalAnchors.v1',
       'derived.atlas.relationSegmentsPerspective.v1',
+      ...(calendar ? ['atlas.author.v1.calendarDefinitions'] : []),
     ],
     readModelOnly: true,
     commandAuthority: 'none',
@@ -129,6 +132,61 @@ function rangeTimeValue(range) {
   const points = [range.start, range.end].filter(isPlainObject);
   if (points.length < 1 || points.some((point) => pointValue(point) === null)) return null;
   return pointValue(points[0]);
+}
+
+function gregorianDayIndex(value) {
+  if (typeof value !== 'string' || value.length !== 10) return null;
+  const date = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/u.exec(value);
+  if (!date) return null;
+  const [, yearText, monthText, dayText] = date;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  if (year < 1 || month < 1 || month > 12 || day < 1) return null;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthLength = GREGORIAN_MONTH_STARTS[month] - GREGORIAN_MONTH_STARTS[month - 1] + (leap && month === 2 ? 1 : 0);
+  if (day > monthLength) return null;
+  const previousYears = year - 1;
+  return 365 * previousYears + Math.floor(previousYears / 4) - Math.floor(previousYears / 100) + Math.floor(previousYears / 400)
+    + GREGORIAN_MONTH_STARTS[month - 1] + (leap && month > 2 ? 1 : 0) + day - 1;
+}
+
+function ownRecord(records, key) {
+  return isPlainObject(records) && Object.hasOwn(records, key) ? records[key] : null;
+}
+
+function resolveGregorianStoryAxis(rows, atlas) {
+  if (!rows.length) return null;
+  const values = [];
+  let calendarId = null;
+  // Use the authored spelling. The anchor projection normalizes strings for display.
+  for (const { sceneId } of rows) {
+    const range = ownRecord(atlas?.sceneTemporalAnchors, sceneId)?.storyRange;
+    if (range?.rangeKind !== 'exact' || range.explicitUnknown === true) return null;
+    const { start, end } = range;
+    if (start?.pointKind !== 'calendarDate' || end?.pointKind !== 'calendarDate'
+      || typeof start.calendarId !== 'string' || start.calendarId.length === 0
+      || start.calendarId !== end.calendarId || start.value !== end.value) return null;
+    calendarId ??= start.calendarId;
+    if (start.calendarId !== calendarId) return null;
+    const day = gregorianDayIndex(start.value);
+    if (day === null) return null;
+    values.push(day);
+  }
+
+  const definition = ownRecord(atlas?.calendarDefinitions, calendarId);
+  if (definition?.schemaVersion !== ATLAS_CALENDAR_DEFINITION_SCHEMA_VERSION || definition.id !== calendarId
+    || definition.calendarKind !== 'real' || definition.calendarSystem !== 'gregorian-proleptic-local'
+    || !Array.isArray(definition.conversionRules)) return null;
+  const rules = definition.conversionRules.filter(rule => rule?.sourceScale === 'iso-date' && rule.targetScale === 'iso-date');
+  const [rule] = rules;
+  if (rules.length !== 1 || rule.schemaVersion !== ATLAS_CALENDAR_CONVERSION_RULE_SCHEMA_VERSION
+    || typeof rule.id !== 'string' || rule.id.length === 0
+    || rule.ruleKind !== 'identity' || rule.precision !== 'exact' || rule.canConvert !== true) return null;
+  return {
+    values,
+    evidence: { calendarId, definitionHash: hashCanonicalValue(definition), ruleId: rule.id, ruleHash: hashCanonicalValue(rule) },
+  };
 }
 
 function percentFor(value, min, max) {
@@ -240,11 +298,12 @@ function buildKeyboardContract() {
   };
 }
 
-function buildEvidence({ layoutHash, sourceHashes }) {
+function buildEvidence({ layoutHash, sourceHashes, calendar }) {
   return {
     schemaVersion: 'derived.atlas.temporalLayout.evidence.v1',
     sourceHashes,
     layoutHash,
+    ...(calendar ? { calendar } : {}),
     designAdvisory: {
       applied: true,
       source: 'design-receipts',
@@ -262,12 +321,16 @@ function buildEvidence({ layoutHash, sourceHashes }) {
   };
 }
 
-function buildLayout({ anchors, relationSegments, projectId, sceneLimit, segmentLimit, sliderValue, invalidationKey }) {
+function buildLayout({ anchors, relationSegments, projectId, atlas, sceneLimit, segmentLimit, sliderValue, invalidationKey }) {
   const allAnchorRows = Array.isArray(anchors.sceneTemporalAnchors) ? anchors.sceneTemporalAnchors : [];
   const allSegments = Array.isArray(relationSegments.relationSegments) ? relationSegments.relationSegments : [];
   const relationCounts = countRelationsByScene(allSegments);
-  const storyValues = allAnchorRows.map((row) => rangeTimeValue(row.storyRange));
-  const useStoryDays = storyValues.length > 0 && storyValues.every((value) => value !== null);
+  const ordinalValues = allAnchorRows.map((row) => rangeTimeValue(row.storyRange));
+  const hasOrdinalValues = ordinalValues.length > 0 && ordinalValues.every((value) => value !== null);
+  const gregorian = hasOrdinalValues ? null : resolveGregorianStoryAxis(allAnchorRows, atlas);
+  const storyValues = hasOrdinalValues ? ordinalValues : gregorian?.values;
+  const calendar = gregorian?.evidence;
+  const useStoryDays = Boolean(storyValues);
   const axisLabel = useStoryDays ? 'story time' : 'scene order';
   const allEvents = sortAtlasTemporalLayoutEvents(allAnchorRows.map((row, index) => {
     const fallback = Number.isFinite(Number(row.sceneOrdinal)) ? Number(row.sceneOrdinal) : 0;
@@ -348,6 +411,7 @@ function buildLayout({ anchors, relationSegments, projectId, sceneLimit, segment
   const sourceHashes = {
     anchorHash: normalizeString(anchors.summary?.anchorHash),
     segmentHash: normalizeString(relationSegments.summary?.segmentHash),
+    ...(calendar ? { calendarDefinitionHash: calendar.definitionHash, calendarRuleHash: calendar.ruleHash } : {}),
   };
   const layoutHash = hashCanonicalValue({ events, segments, slider, budgetProof, sourceHashes });
   const unknownTemporalSceneCount = allEvents.filter((event) => event.temporalState === 'unknown').length;
@@ -356,7 +420,7 @@ function buildLayout({ anchors, relationSegments, projectId, sceneLimit, segment
     state: events.length < 1 ? 'empty' : unknownTemporalSceneCount > 0 ? 'degraded' : 'ready',
     unavailableReason: '',
     surfaceManifest: buildSurfaceManifest(),
-    authority: buildAuthority(),
+    authority: buildAuthority(calendar),
     projectId,
     summary: {
       sceneCount: allEvents.length,
@@ -392,7 +456,7 @@ function buildLayout({ anchors, relationSegments, projectId, sceneLimit, segment
     },
     keyboardContract: buildKeyboardContract(),
     largeProjectBudgetProof: budgetProof,
-    evidence: buildEvidence({ layoutHash, sourceHashes }),
+    evidence: buildEvidence({ layoutHash, sourceHashes, calendar }),
   };
 }
 
@@ -450,6 +514,7 @@ export function deriveAtlasTemporalLayout(input = {}) {
         anchors: anchors.value,
         relationSegments: relationSegments.value,
         projectId: params.projectId,
+        atlas: ownRecord(coreState.data?.projects, params.projectId)?.atlas,
         sceneLimit: params.sceneLimit,
         segmentLimit: params.segmentLimit,
         sliderValue: params.sliderValue,
