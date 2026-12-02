@@ -1,0 +1,460 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
+import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
+
+const profile = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
+const projectName = 'Synthetic packaged scene Review DOCX';
+const first = ['Перенесённая сцена · Cafe\u0301 🧭', 'עברית · العربية'];
+const second = ['Соседняя сцена · Ω 👩🏽‍💻', '最後'];
+const reviewCommand = 'cmd.project.review.exportDocxReviewPacket';
+const authorityPath = '.yalken/word-review/return-authority-store.v1.json';
+const workWindowMs = 80000;
+const exportWindowMs = 25000;
+const quitWindowMs = 8000;
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const shaField = value => `sha256:${sha256(value)}`;
+const receipt = (phase, fields = {}) => console.log(JSON.stringify({ phase, ...fields }));
+
+function isWithin(parent, child) {
+  const remainder = relative(parent, child);
+  return remainder !== '' && !isAbsolute(remainder) && remainder !== '..' && !remainder.startsWith('../');
+}
+
+function isPackagedEditor(url, rendererPath) {
+  const target = new URL(url || 'about:blank');
+  return target.protocol === 'file:' && fileURLToPath(target) === rendererPath
+    && target.searchParams.get('PRODUCT_PROFILE') === profile
+    && target.searchParams.get('USE_TIPTAP') === '1';
+}
+
+function stockRendererReady(document, browser) {
+  const host = document.querySelector('#editor[data-editor-surface="tiptap"]');
+  const view = host?.querySelector('.tiptap.ProseMirror');
+  const api = browser.electronAPI;
+  return document.readyState === 'complete' && document.visibilityState === 'visible'
+    && host?.isConnected && view?.isConnected && view.editor?.isDestroyed === false
+    && view.editor.view.dom === view
+    && document.querySelector('[data-save-state]')?.textContent === 'Save: saved'
+    && typeof browser.require === 'undefined'
+    && typeof api?.onEditorSetText === 'function' && typeof api?.invokeUiCommandBridge === 'function'
+    && typeof api?.invokeWorkspaceQueryBridge === 'function' ? String(browser.location.href) : null;
+}
+
+function workTimeout(deadline, requestLimit, now = performance.now()) {
+  const remaining = Math.floor(deadline - now);
+  if (remaining <= 0) throw new Error('packaged work budget exhausted before the next operation');
+  return Math.min(remaining, requestLimit);
+}
+
+function readOwnedFile(file) {
+  const stat = lstatSync(file);
+  assert.ok(stat.isFile() && stat.nlink === 1 && realpathSync(file) === file, 'expected a physical owned file');
+  return readFileSync(file);
+}
+
+function inventory(root) {
+  return Object.fromEntries(readdirSync(root, { recursive: true }).sort().map(entry => {
+    const file = join(root, entry);
+    const stat = lstatSync(file, { bigint: true });
+    const mode = Number(stat.mode & 0o777n);
+    if (stat.isDirectory()) return [entry, { kind: 'directory', mode }];
+    return [entry, { kind: 'file', mode, inode: String(stat.ino), modified: String(stat.mtimeNs),
+      sha256: sha256(readOwnedFile(file)) }];
+  }));
+}
+
+async function until(read, label, timeout = 9000) {
+  const deadline = performance.now() + timeout;
+  for (let remaining = timeout; remaining > 0; remaining = deadline - performance.now()) {
+    const found = await read(Math.ceil(remaining));
+    if (found) return found;
+    await delay(Math.max(0, Math.min(80, deadline - performance.now())));
+  }
+  throw new Error(`${label}: readiness deadline exceeded`);
+}
+
+function stopFileEvidence(file) {
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024) return { state: 'unreadable-shape' };
+    const bytes = readOwnedFile(file);
+    return { state: 'read', bytes: bytes.length, sha256: shaField(bytes) };
+  } catch (error) {
+    return { state: error.code === 'ENOENT' ? 'missing' : 'unreadable', code: error.code || error.name };
+  }
+}
+
+// Chromium's inherited debugging pipe uses FD 3 for requests and FD 4 for
+// replies. The runner has no debugger listener and the app gets no Main inspector.
+function connectPipe(child) {
+  const [send, receive] = child.stdio.slice(3);
+  const awaiting = new Map();
+  let serial = 0;
+  let remaining = Buffer.alloc(0);
+  let failure;
+
+  function close(error) {
+    failure ||= error;
+    for (const waiter of awaiting.values()) waiter.reject(failure);
+  }
+
+  receive.on('data', bytes => {
+    if (failure) return;
+    try {
+      remaining = Buffer.concat([remaining, bytes]);
+      assert.ok(remaining.length <= 1024 * 1024, 'debugging reply too large');
+      let end;
+      while ((end = remaining.indexOf(0)) !== -1) {
+        const reply = JSON.parse(remaining.subarray(0, end).toString('utf8'));
+        remaining = remaining.subarray(end + 1);
+        const waiter = awaiting.get(reply.id);
+        if (!waiter) continue;
+        if (reply.error) waiter.reject(new Error(`${waiter.method}: ${reply.error.message}`));
+        else waiter.resolve(reply.result);
+      }
+    } catch (error) {
+      close(error);
+    }
+  });
+  receive.on('end', () => close(new Error('packaged debugging pipe closed')));
+  send.on('error', close);
+  receive.on('error', close);
+  child.on('error', close);
+  child.on('exit', (code, signal) => close(new Error(`packaged process exited: ${code ?? signal}`)));
+
+  return (method, params = {}, sessionId, timeout = 10000) => {
+    if (failure) throw failure;
+    const id = ++serial;
+    let timer;
+    return new Promise((resolveReply, reject) => {
+      awaiting.set(id, { method, resolve: resolveReply, reject });
+      timer = setTimeout(() => reject(new Error(`${method}: reply deadline exceeded`)), timeout);
+      send.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+    }).finally(() => {
+      clearTimeout(timer);
+      awaiting.delete(id);
+    });
+  };
+}
+
+function inspectDocx(file, forbiddenText, timeout = 5000) {
+  const reader = `
+import json, sys, zipfile
+from xml.etree import ElementTree as ET
+
+with zipfile.ZipFile(sys.argv[1]) as docx:
+    parts = docx.infolist()
+    assert len(parts) == len({part.filename for part in parts}) <= 64
+    assert sum(part.file_size for part in parts) <= 2 * 1024 * 1024
+    assert docx.testzip() is None
+    word = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+    forbidden = json.loads(sys.argv[2])
+    for part in parts:
+        if part.filename.startswith('word/') and part.filename.endswith('.xml'):
+            story = ET.fromstring(docx.read(part))
+            text = ''.join(node.text or '' for node in story.iter()
+                           if node.tag in (word + 't', word + 'delText', word + 'instrText', word + 'delInstrText'))
+            assert all(value not in text for value in forbidden), part.filename
+    body = ET.fromstring(docx.read('word/document.xml')).find(word + 'body')
+    assert body is not None
+    assert all(node.tag in (word + 'p', word + 'sectPr') for node in body)
+    print(json.dumps([''.join(node.text or '' for node in p.iter(word + 't'))
+                      for p in body.findall(word + 'p')]))
+`;
+  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', reader, file, JSON.stringify(forbiddenText)],
+    { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 }));
+}
+
+async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEvidence) {
+  const target = await until(async timeout => {
+    const { targetInfos } = await cdp('Target.getTargets', {}, undefined, timeout);
+    const pages = targetInfos.filter(target => target.type === 'page' && isPackagedEditor(target.url, rendererPath));
+    assert.ok(pages.length <= 1, 'packaged renderer target must be unique');
+    return pages[0];
+  }, 'packaged editor target', 14000);
+  const { sessionId } = await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  assert.ok(sessionId);
+  const send = (method, params, timeout) => cdp(method, params, sessionId, timeout);
+  async function evaluate(expression, timeout) {
+    const reply = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, timeout);
+    if (reply.exceptionDetails) {
+      throw new Error(reply.exceptionDetails.exception?.description || reply.exceptionDetails.text);
+    }
+    return reply.result.value;
+  }
+  const command = (commandId, payload = {}, timeout) => evaluate(
+    `window.electronAPI.invokeUiCommandBridge(${JSON.stringify({ commandId, payload })})`, timeout);
+  const query = (queryId, payload = {}) => evaluate(
+    `window.electronAPI.invokeWorkspaceQueryBridge(${JSON.stringify({ queryId, payload })})`);
+  async function ok(id, payload) {
+    const reply = await command(id, payload);
+    assert.equal(reply?.ok, true, JSON.stringify({ id, reply }));
+    assert.equal(reply.value?.ok, true, JSON.stringify({ id, reply }));
+    return reply.value;
+  }
+
+  setPhase('stock-preload');
+  const shellUrl = await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout),
+    'visible stock document, mounted Tiptap and startup Save state');
+  assert.ok(isPackagedEditor(shellUrl, rendererPath));
+  assert.deepEqual(await query('query.collabScopeLocal'), { ok: true, value: false });
+  await evaluate(`
+    window.__packagedReviewDocxPublication = { serial: 0 };
+    window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
+      window.__packagedReviewDocxPublication = {
+        serial: window.__packagedReviewDocxPublication.serial + 1, projectId, documentId, content,
+      };
+    });
+  `);
+  receipt('stock-preload', { profile, mountedTiptap: true, startupSaveState: 'Save: saved', collabScopeLocal: false });
+
+  setPhase('synthetic-donor');
+  const { projectId, documentId: firstId, created, stage10Bootstrap } = await ok('cmd.project.lifecycle.create', {
+    projectName,
+  });
+  assert.ok(created && stage10Bootstrap?.ok && projectId && firstId, 'stock synthetic book create');
+  const book = join(root, 'Documents', 'craftsman', projectName);
+  assert.equal(realpathSync(book), book);
+  const manifestPath = join(book, 'project.craftsman.json');
+  const publication = timeout => evaluate('window.__packagedReviewDocxPublication', timeout);
+  const published = (id, after = 0) => until(async timeout => {
+    const last = await publication(timeout);
+    return last.projectId === projectId && last.documentId === id && last.serial > after && last;
+  }, 'current scene publication');
+  const saveState = timeout => evaluate("document.querySelector('[data-save-state]')?.textContent", timeout);
+  function scene(id) {
+    const manifest = JSON.parse(readOwnedFile(manifestPath));
+    assert.equal(manifest.projectId, projectId);
+    const binding = manifest.treeIdentity.nodes[id];
+    assert.deepEqual([binding?.kind, binding?.present], ['scene', true]);
+    assert.match(binding.bindingKey, /^file:roman\/[^\r\n]+\.txt$/u);
+    const wireId = binding.bindingKey.slice(5);
+    const file = resolve(book, wireId);
+    assert.ok(isWithin(book, file));
+    return { file, wireId };
+  }
+  async function open(id) {
+    const { serial } = await publication();
+    assert.equal((await ok('cmd.project.document.open', { projectId, nodeId: id })).documentId, id);
+    return published(id, serial);
+  }
+  async function writeScene(id, paragraphs) {
+    const editable = '#editor .tiptap.ProseMirror[contenteditable="true"]';
+    await until(timeout => evaluate(`
+      (() => {
+        const editor = document.querySelector(${JSON.stringify(editable)});
+        if (!editor || !editor.getClientRects().length) return false;
+        editor.focus();
+        return document.activeElement === editor;
+      })()
+    `, timeout), 'visible editable scene');
+    for (const [index, text] of paragraphs.entries()) {
+      if (index) {
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+        await send('Input.dispatchKeyEvent', { ...enter, type: 'rawKeyDown' });
+        await send('Input.dispatchKeyEvent', { ...enter, type: 'keyUp' });
+      }
+      await send('Input.insertText', { text });
+    }
+    await until(async timeout => (await saveState(timeout)) === 'Save: unsaved', 'real editor draft');
+    await ok('cmd.project.save');
+    await until(async timeout => (await saveState(timeout)) === 'Save: saved', 'ordinary Save receipt');
+    const bytes = readOwnedFile(scene(id).file);
+    const decoded = documentCodec.parseObservablePayload(bytes.toString('utf8'));
+    assert.equal(decoded.issue, null);
+    assert.equal(decoded.text, paragraphs.join('\n'));
+    return bytes;
+  }
+  const tree = async () => {
+    const result = await query('query.projectTree', { tab: 'roman', projectId });
+    assert.equal(result?.ok, true, JSON.stringify(result));
+    return result;
+  };
+  const createNode = (parentNodeId, kind, name) =>
+    ok('cmd.project.tree.createNode', { projectId, parentNodeId, kind, name });
+  await published(firstId);
+  const beforeMove = scene(firstId);
+  const firstBytes = await writeScene(firstId, first);
+  const origin = (await tree()).root.children.find(row => row.kind === 'roman-root');
+  const chapter = origin?.children.find(row => row.children?.some(child => child.nodeId === firstId));
+  assert.ok(chapter, 'stock Navigator binding of original scene');
+  const { nodeId: secondId } = await createNode(chapter.nodeId, 'scene', 'Соседняя сцена');
+  assert.ok(secondId && secondId !== firstId);
+  await open(secondId);
+  const secondBytes = await writeScene(secondId, second);
+  const { nodeId: destination } = await createNode(origin.nodeId, 'chapter-folder', 'Новая глава');
+  const { treeRevision } = await tree();
+  const moved = await ok('cmd.project.tree.moveNode', {
+    projectId, nodeId: firstId, targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: treeRevision,
+  });
+  assert.deepEqual([moved.nodeId, moved.treeRevision], [firstId, treeRevision + 1]);
+  const selected = scene(firstId);
+  assert.notEqual(selected.file, beforeMove.file);
+  const destinationBinding = JSON.parse(readOwnedFile(manifestPath)).treeIdentity.nodes[destination];
+  assert.deepEqual([destinationBinding?.kind, destinationBinding?.present], ['chapter-folder', true]);
+  assert.equal(destinationBinding.bindingKey, `file:${dirname(selected.wireId)}`);
+  assert.throws(() => lstatSync(beforeMove.file), { code: 'ENOENT' });
+  assert.deepEqual(readOwnedFile(selected.file), firstBytes);
+  assert.deepEqual(readOwnedFile(scene(secondId).file), secondBytes);
+  const active = await open(firstId);
+  assert.deepEqual(Buffer.from(active.content, 'utf8'), firstBytes);
+  await until(async timeout => (await saveState(timeout)) === 'Save: saved', 'clean scene after stock Open');
+
+  const outPath = join(root, 'external', 'scene-review.docx');
+  mkdirSync(join(root, 'external'), { mode: 0o700 });
+  assert.ok(!isWithin(book, outPath));
+  assert.throws(() => lstatSync(outPath), { code: 'ENOENT' });
+  const before = inventory(book);
+  assert.ok(!Object.hasOwn(before, authorityPath));
+  const requestId = 'int08-packaged-scene-review';
+  const keyRoot = join(root, 'appData', 'craftsman', 'review-round-keys-v1');
+  assert.throws(() => lstatSync(keyRoot), { code: 'ENOENT' });
+  const storePath = join(book, authorityPath);
+  const siblingPath = scene(secondId).file;
+  setStopEvidence(() => ({
+    docx: stopFileEvidence(outPath), authority: stopFileEvidence(storePath),
+    selected: stopFileEvidence(selected.file), sibling: stopFileEvidence(siblingPath),
+    manifest: stopFileEvidence(manifestPath),
+    before: { selected: shaField(firstBytes), sibling: shaField(secondBytes),
+      manifest: `sha256:${before['project.craftsman.json'].sha256}` },
+  }));
+
+  assert.equal(budget(exportWindowMs + 500), exportWindowMs + 500, 'insufficient work budget for one Review export');
+  setPhase('review-export-pending');
+  receipt('review-export-dispatch', { command: reviewCommand, requestId, projectId, documentId: firstId });
+  // A local reply timeout does not cancel the in-progress Main command.
+  const reply = await command(reviewCommand, { requestId, outPath }, exportWindowMs);
+  const result = reply?.value;
+  receipt('review-export-reply', { reply });
+  assert.deepEqual([reply?.ok, result?.ok, result?.exported], [true, true, true], 'stock Review export result');
+  setPhase('review-physical-readback');
+  assert.deepEqual([result.commandId, result.outPath], [reviewCommand, outPath]);
+  const bytes = readOwnedFile(outPath);
+  const artifactHash = shaField(bytes);
+  assert.ok(bytes.length > 0 && bytes.length <= 2 * 1024 * 1024);
+  assert.equal(bytes.length, result.bytesWritten);
+  assert.deepEqual([result.publicationGate?.ok, result.publicationGate?.publishAllowed,
+    result.publicationGate?.finalArtifactSha256], [true, true, artifactHash]);
+  const paragraphs = inspectDocx(outPath, second, budget(5000));
+  assert.deepEqual(paragraphs, first);
+  assert.deepEqual(readOwnedFile(outPath), bytes);
+  assert.deepEqual(readdirSync(dirname(outPath)), [basename(outPath)]);
+
+  const capsule = result.exportCapsule;
+  const rawHash = shaField(firstBytes);
+  assert.deepEqual([capsule.projectId, capsule.sceneId, capsule.sceneRevision, capsule.rawSha256, capsule.blockCount,
+    capsule.fullManuscript, capsule.secretEmbeddedInDocx], [projectId, selected.wireId, rawHash, rawHash, first.length, false, false]);
+  assert.match(capsule.roundId, /^round-[a-f0-9]{32}$/u);
+  assert.match(capsule.coreManifestDigest, /^sha256:[a-f0-9]{64}$/u);
+  assert.match(capsule.transportManifestDigest, /^sha256:[a-f0-9]{64}$/u);
+  const storeBytes = readOwnedFile(storePath);
+  const store = authorityCodec.decode(storeBytes.toString('utf8'));
+  assert.deepEqual([result.activation?.storePath, result.activation?.authorityStoreDigest, store.lastRoundId,
+    Object.keys(store.roundsById)], [storePath, store.authorityStoreDigest, capsule.roundId, [capsule.roundId]]);
+  const round = authorityCodec.unpackRound(store.roundsById[capsule.roundId]);
+  assert.deepEqual([round.lifecycleState, round.recordVersion, round.scenePath, round.expectedAuthority.sceneId,
+    round.expectedAuthority.rawSha256, round.expectedAuthority.roundId, round.expectedAuthority.exportId],
+  ['PUBLISHED_ACTIVE', 2, selected.file, selected.wireId, rawHash, capsule.roundId, capsule.exportId]);
+  assert.match(round.keyRef, /^[a-f0-9]{64}$/u);
+  const keyDir = join(keyRoot, sha256(book));
+  for (const dir of [keyRoot, keyDir]) {
+    const stat = lstatSync(dir);
+    assert.ok(stat.isDirectory() && realpathSync(dir) === dir && (stat.mode & 0o077) === 0);
+  }
+  assert.deepEqual(readdirSync(keyRoot), [basename(keyDir)]);
+  assert.deepEqual(readdirSync(keyDir), [`${round.keyRef}.key`]);
+  const keyStat = lstatSync(join(keyDir, `${round.keyRef}.key`));
+  assert.ok(keyStat.isFile() && keyStat.nlink === 1 && keyStat.size > 0 && (keyStat.mode & 0o077) === 0);
+
+  const after = inventory(book);
+  const changes = Object.keys(after).filter(entry => !Object.hasOwn(before, entry));
+  const allowedAdditions = ['.yalken', '.yalken/word-review', authorityPath]
+    .filter(entry => !Object.hasOwn(before, entry));
+  assert.deepEqual(changes, allowedAdditions);
+  assert.deepEqual(Object.fromEntries(Object.entries(after).filter(([entry]) => !changes.includes(entry))), before);
+  assert.equal((await publication()).serial, active.serial);
+  receipt('review-docx-verified', { command: reviewCommand, projectId, documentId: firstId,
+    sceneId: selected.wireId, sceneSha256: rawHash, roundId: capsule.roundId, state: round.lifecycleState,
+    docxBytes: bytes.length, docxSha256: artifactHash, roundStoreSha256: shaField(storeBytes),
+    exactParagraphs: paragraphs.length, siblingAndDonorPreserved: true });
+}
+
+async function main() {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.arch, 'arm64');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true', 'run only in the packaged public Product step');
+  assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+  assert.equal(process.argv.length, 3, 'expected exactly one verified app bundle');
+  const app = realpathSync(process.argv[2]);
+  assert.equal(basename(app), 'Yalken.app');
+  assert.ok(isWithin(realpathSync('dist'), app));
+  const executable = join(app, 'Contents', 'MacOS', 'Yalken');
+  const resources = join(app, 'Contents', 'Resources');
+  assert.ok(lstatSync(executable).isFile());
+  const asar = join(resources, 'app.asar');
+  assert.ok(lstatSync(asar).isFile());
+  const tmp = realpathSync(tmpdir());
+  const root = mkdtempSync(join(tmp, 'yalken-int08-review-'));
+  const workDeadline = performance.now() + workWindowMs;
+  const child = spawn(executable, ['--remote-debugging-pipe'], {
+    cwd: root,
+    env: { HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmp, YALKEN_AUTONOMOUS_APP_PATH_ROOT: root },
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  const exited = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
+  const transport = connectPipe(child);
+  const budget = limit => workTimeout(workDeadline, limit);
+  const cdp = (method, params, sessionId, timeout = 10000) =>
+    transport(method, params, sessionId, budget(timeout));
+  let phase = 'packaged-startup';
+  let diagnostic = '';
+  let verified = false;
+  let stopEvidence;
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', bytes => { diagnostic = (diagnostic + bytes.toString('utf8')).slice(-3000); });
+  }
+  try {
+    receipt(phase, { executable, asarSha256: shaField(readFileSync(asar)), pid: child.pid,
+      workWindowMs, exportWindowMs, quitWindowMs });
+    await exercise(cdp, budget, join(asar, 'src', 'renderer', 'index.html'), root,
+      next => { phase = next; }, read => { stopEvidence = read; });
+    verified = true;
+  } catch (error) {
+    receipt('first-stop', { step: phase, reason: error.message, packagedDiagnostics: diagnostic });
+    if (stopEvidence) receipt('first-stop-physical', stopEvidence());
+    throw error;
+  } finally {
+    child.stdio[3].end();
+    let cleanup = 'eof';
+    let outcome = await Promise.race([exited, delay(quitWindowMs, null, { ref: false })]);
+    if (!outcome) {
+      cleanup = 'SIGTERM';
+      child.kill('SIGTERM');
+      outcome = await Promise.race([exited, delay(5000, null, { ref: false })]);
+    }
+    if (!outcome) {
+      cleanup = 'SIGKILL';
+      child.kill('SIGKILL');
+      outcome = await Promise.race([exited, delay(3000, null, { ref: false })]);
+    }
+    if (!outcome) {
+      child.stdio.forEach(stream => stream?.destroy());
+      child.unref();
+    }
+    receipt('packaged-exit', { cleanup, outcome });
+    if (verified && (cleanup !== 'eof' || outcome?.code !== 0 || outcome.signal !== null)) {
+      receipt('first-stop', { step: 'packaged-close', cleanup, outcome });
+      throw new Error('packaged app did not quit cleanly after EOF');
+    }
+  }
+}
+
+await main();
