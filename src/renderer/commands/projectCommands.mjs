@@ -871,7 +871,12 @@ async function runTxtImportSafeCreateBridge(electronAPI, input = {}) {
   }
 
   const txtImportPreviewPlan = getObjectOrNull(input.txtImportPreviewPlan);
-  if (!txtImportPreviewPlan) {
+  const compact = Object.hasOwn(input, 'txtImportPreviewRef');
+  if (compact && Object.hasOwn(input, 'txtImportPreviewPlan')) {
+    return fail('E_TXT_IMPORT_SAFE_CREATE_INPUT_INVALID', EXTRA_COMMAND_IDS.PROJECT_TXT_IMPORT_SAFE_CREATE,
+      'TXT_IMPORT_SAFE_CREATE_INPUT_INVALID');
+  }
+  if (!compact && !txtImportPreviewPlan) {
     return fail(
       'E_TXT_IMPORT_SAFE_CREATE_PREVIEW_REQUIRED',
       EXTRA_COMMAND_IDS.PROJECT_TXT_IMPORT_SAFE_CREATE,
@@ -879,16 +884,13 @@ async function runTxtImportSafeCreateBridge(electronAPI, input = {}) {
     );
   }
 
+  const requestId = normalizeTxtImportRequestId(input, '');
+  const payload = compact
+    ? { requestId, txtImportPreviewRef: input.txtImportPreviewRef }
+    : { ...(requestId ? { requestId } : {}), txtImportPreviewPlan };
   let response;
   try {
-    response = await invokeBridgeOnlyCommand(
-      electronAPI,
-      EXTRA_COMMAND_IDS.PROJECT_TXT_IMPORT_SAFE_CREATE,
-      {
-        requestId: normalizeTxtImportRequestId(input, 'txt-import-safe-create-request'),
-        txtImportPreviewPlan,
-      },
-    );
+    response = await invokeBridgeOnlyCommand(electronAPI, EXTRA_COMMAND_IDS.PROJECT_TXT_IMPORT_SAFE_CREATE, payload);
   } catch (error) {
     return fail(
       'E_TXT_IMPORT_SAFE_CREATE_IPC_FAILED',
@@ -3448,15 +3450,21 @@ export function registerProjectCommands(registry, options = {}) {
     }
 
     const acceptRequested = input && typeof input === 'object' && input.accept === true;
+    if (acceptRequested && Object.hasOwn(input, 'txtImportPreviewRef')) {
+      return runTxtImportSafeCreateBridge(electronAPI, input);
+    }
     let localFilePreview = getObjectOrNull(input?.localFilePreview);
     let txtImportPreviewPlan = getObjectOrNull(input?.txtImportPreviewPlan)
       || getObjectOrNull(localFilePreview?.txtImportPreviewPlan);
     let sourceSummary = getObjectOrNull(input?.sourceSummary)
       || getObjectOrNull(localFilePreview?.sourceSummary);
+    let requestId = normalizeTxtImportRequestId(input, '');
 
     if (!txtImportPreviewPlan) {
+      requestId ||= TXT_IMPORT_V1_DEFAULT_REQUEST_ID;
       const previewResult = await runTxtImportLocalFilePreviewBridge(electronAPI, {
-        requestId: normalizeTxtImportRequestId(input),
+        requestId,
+        ...(input?.target === 'existing-project' ? { target: input.target } : {}),
       });
       if (!previewResult.ok) return previewResult;
       localFilePreview = previewResult.value.localFilePreview;
@@ -3477,7 +3485,7 @@ export function registerProjectCommands(registry, options = {}) {
     }
 
     return runTxtImportSafeCreateBridge(electronAPI, {
-      requestId: normalizeTxtImportRequestId(input),
+      requestId,
       txtImportPreviewPlan,
       localFilePreview,
       sourceSummary,

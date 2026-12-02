@@ -78,7 +78,8 @@ async function openFixture(t, { transformAcceptReply = reply => reply } = {}) {
   const accepted = [];
   const status = [];
   const context = vm.createContext({
-    COMMAND_IDS, currentProjectId: projectId, treeRoot: await tree(), atlasPublicationEpoch: 0,
+    COMMAND_IDS, currentProjectId: projectId, currentDocumentId: host.editor.documentId, localEditGeneration: host.editor.generation,
+    treeRoot: await tree(), atlasPublicationEpoch: 0, crypto: require('node:crypto'),
     window: { confirm: () => true },
     updateStatusText(message) { status.push(message); }, renderTree() {},
     async dispatchUiCommand(id, payload) {
@@ -91,6 +92,7 @@ async function openFixture(t, { transformAcceptReply = reply => reply } = {}) {
       openings.push(node.nodeId);
       const opened = await invoke('cmd.project.document.open', { projectId: context.currentProjectId, nodeId: node.nodeId });
       if (opened.ok && opened.value?.documentId === node.nodeId) {
+        context.currentDocumentId = node.nodeId;
         context.atlasPublicationEpoch++;
         return true;
       }
@@ -100,7 +102,7 @@ async function openFixture(t, { transformAcceptReply = reply => reply } = {}) {
   for (const fragment of [
     sourceBetween('function getEffectiveDocumentId(', 'const NAVIGATOR_SELECTABLE_KINDS'),
     sourceBetween('function getEffectiveDocumentKind(', 'function getTreeNodeExpandKey('),
-    sourceBetween('function getTxtImportPreviewPlanFromValue(', 'function summarizeDocxImportPreview('),
+    sourceBetween('async function openImportedTxtSceneAfterAccept(', 'function summarizeDocxImportPreview('),
     sourceBetween('function summarizeTxtImportPreview(', 'function applyCollabGate('),
   ]) vm.runInContext(fragment, context);
 

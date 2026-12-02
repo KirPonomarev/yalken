@@ -14874,9 +14874,12 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
 // TXT_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_SURFACE_START
 const TXT_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID = 'cmd.project.txt.previewLocalFile';
 const TXT_IMPORT_SAFE_CREATE_COMMAND_ID = 'cmd.project.txt.importSafeCreate';
-const TXT_NEW_PROJECT_PREVIEW_TTL_MS = 10 * 60 * 1000;
-const TXT_NEW_PROJECT_REQUEST_ID = /^[A-Za-z0-9._:-]{1,120}$/u;
+const TXT_IMPORT_PREVIEW_TTL_MS = 10 * 60 * 1000;
+const TXT_IMPORT_REQUEST_ID = /^[A-Za-z0-9._:-]{1,120}$/u;
+const TXT_CURRENT_PROJECT_TARGET = 'existing-project';
+const TXT_IMPORT_PREVIEW_REF = /^txp_[a-f0-9]{24}$/u;
 let pendingTxtNewProjectPreview = null;
+let pendingTxtCurrentProjectPreview = null;
 const TXT_IMPORT_LOCAL_FILE_PREVIEW_FORBIDDEN_RESULT_KEYS = new Set([
   'reviewPacket',
   'reviewSurface',
@@ -15104,12 +15107,44 @@ function assertTxtNewProjectPreviewCurrent(preview) {
   if (pendingTxtNewProjectPreview !== preview || !preview.window || mainWindow !== preview.window
     || preview.window.isDestroyed() || preview.window.webContents !== preview.contents
     || preview.contents.isDestroyed() || preview.owner !== activeStage10ApplicationBootstrap
-    || preview.context !== captureTxtNewProjectContext() || age < 0 || age > TXT_NEW_PROJECT_PREVIEW_TTL_MS) {
+    || preview.context !== captureTxtNewProjectContext() || age < 0 || age > TXT_IMPORT_PREVIEW_TTL_MS) {
     throw Error('TXT_NEW_PROJECT_PREVIEW_STALE');
   }
   userBookmarkCapability(TXT_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID);
   userBookmarkCapability('cmd.project.importTxtV1');
   userBookmarkCapability('cmd.project.lifecycle.create');
+}
+
+function retireTxtCurrentProjectPreview(preview = pendingTxtCurrentProjectPreview) {
+  if (!preview || pendingTxtCurrentProjectPreview !== preview) return;
+  pendingTxtCurrentProjectPreview = null;
+  clearTimeout(preview.expiry);
+}
+
+function assertTxtCurrentProjectContext(preview) {
+  const age = Date.now() - preview.createdAtMs;
+  if (!preview.window || mainWindow !== preview.window || preview.window.isDestroyed()
+    || !preview.contents || preview.window.webContents !== preview.contents || preview.contents.isDestroyed()
+    || preview.owner !== activeStage10ApplicationBootstrap || !preview.projectId
+    || normalizeStableProjectId(preview.owner.getProjectId()) !== preview.projectId
+    || getProjectRootPath() !== preview.root || preview.context !== captureTxtNewProjectContext()
+    || isWindowClosing || isQuitting || projectArchiveOpenCapture || age < 0 || age > TXT_IMPORT_PREVIEW_TTL_MS) {
+    throw Error('TXT_IMPORT_CURRENT_PREVIEW_STALE');
+  }
+  userBookmarkCapability(TXT_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID);
+  userBookmarkCapability('cmd.project.importTxtV1');
+  userBookmarkCapability(TXT_IMPORT_SAFE_CREATE_COMMAND_ID);
+}
+
+function assertPendingTxtCurrentProjectPreview(preview) {
+  if (pendingTxtCurrentProjectPreview !== preview) throw Error('TXT_IMPORT_CURRENT_PREVIEW_STALE');
+  assertTxtCurrentProjectContext(preview);
+}
+
+function assertTxtCurrentProjectLocation(preview) {
+  const stat = fsSync.lstatSync(preview.root, { bigint: true });
+  if (!stat.isDirectory() || !sameProjectLocationIdentity(preview.location, stat)
+    || fsSync.realpathSync(preview.root) !== preview.root) throw Error('TXT_IMPORT_PROJECT_BINDING_STALE');
 }
 
 async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
@@ -15120,12 +15155,15 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
     );
   }
 
-  const newProject = isPlainObjectValue(payload) && Object.hasOwn(payload, 'target');
-  if (newProject && (payload.target !== 'new-project'
+  const hasTarget = isPlainObjectValue(payload) && Object.hasOwn(payload, 'target');
+  const newProject = hasTarget && payload.target === 'new-project';
+  const compact = hasTarget && payload.target === TXT_CURRENT_PROJECT_TARGET;
+  if (hasTarget && ((!newProject && !compact)
     || Object.keys(payload).some(key => key !== 'target' && key !== 'requestId')
-    || typeof payload.requestId !== 'string' || !TXT_NEW_PROJECT_REQUEST_ID.test(payload.requestId))) {
+    || typeof payload.requestId !== 'string' || !TXT_IMPORT_REQUEST_ID.test(payload.requestId))) {
     return makeTxtImportLocalFilePreviewTypedError(
-      'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_INPUT_INVALID', 'TXT_NEW_PROJECT_PREVIEW_INPUT_INVALID',
+      'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_INPUT_INVALID',
+      compact ? 'TXT_IMPORT_CURRENT_PREVIEW_INPUT_INVALID' : 'TXT_NEW_PROJECT_PREVIEW_INPUT_INVALID',
     );
   }
   const admission = newProject ? {
@@ -15133,18 +15171,42 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
     context: captureTxtNewProjectContext(), requestId: payload.requestId, createdAtMs: Date.now(),
   } : null;
   pendingTxtNewProjectPreview = admission;
-  const stale = () => makeTxtImportLocalFilePreviewTypedError(
-    'E_TXT_NEW_PROJECT_PREVIEW_STALE', 'TXT_NEW_PROJECT_PREVIEW_STALE',
-  );
+  retireTxtCurrentProjectPreview();
+  const current = newProject ? null : {
+    window: mainWindow, contents: mainWindow?.webContents, owner: activeStage10ApplicationBootstrap,
+    root: getProjectRootPath(), projectId: normalizeStableProjectId(activeStage10ApplicationBootstrap?.getProjectId?.()),
+    context: captureTxtNewProjectContext(), createdAtMs: Date.now(), compact,
+  };
+  if (current) {
+    pendingTxtCurrentProjectPreview = current;
+    current.expiry = setTimeout(() => retireTxtCurrentProjectPreview(current), TXT_IMPORT_PREVIEW_TTL_MS);
+    current.expiry.unref();
+  }
+  const stale = () => makeTxtImportLocalFilePreviewTypedError(admission
+    ? 'E_TXT_NEW_PROJECT_PREVIEW_STALE' : 'E_TXT_IMPORT_CURRENT_PREVIEW_STALE', admission
+    ? 'TXT_NEW_PROJECT_PREVIEW_STALE' : 'TXT_IMPORT_CURRENT_PREVIEW_STALE');
   if (admission) {
     try { assertTxtNewProjectPreviewCurrent(admission); }
     catch { return stale(); }
   }
 
+  if (current) {
+    try {
+      assertPendingTxtCurrentProjectPreview(current);
+      const root = await inspectProjectLocationRoot(current.root);
+      assertPendingTxtCurrentProjectPreview(current);
+      if (!root || !currentFilePath || !isPathInside(current.root, currentFilePath)) throw Error('TXT_IMPORT_PROJECT_BINDING_STALE');
+      current.location = { dev: String(root.dev), ino: String(root.ino) };
+    } catch {
+      retireTxtCurrentProjectPreview(current);
+      return stale();
+    }
+  }
+
   let previewResult = null;
   let sourceSha256;
   try {
-    previewResult = await createTxtImportLocalFilePreview(admission ? { requestId: payload.requestId } : payload, {
+    previewResult = await createTxtImportLocalFilePreview(hasTarget ? { requestId: payload.requestId } : payload, {
       pickLocalFile: pickTxtImportLocalFilePreviewFile,
       readLocalFileBytes: admission ? async selection => {
         assertTxtNewProjectPreviewCurrent(admission);
@@ -15152,11 +15214,18 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
         assertTxtNewProjectPreviewCurrent(admission);
         sourceSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
         return bytes;
-      } : readTxtImportLocalFilePreviewBytes,
+      } : async selection => {
+        assertPendingTxtCurrentProjectPreview(current);
+        assertTxtCurrentProjectLocation(current);
+        const bytes = await readTxtImportLocalFilePreviewBytes(selection);
+        assertPendingTxtCurrentProjectPreview(current);
+        return bytes;
+      },
       admitScenePlan: !admission,
       maxBytes: TXT_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES,
     });
   } catch (error) {
+    retireTxtCurrentProjectPreview(current);
     return makeTxtImportLocalFilePreviewTypedError(
       'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_FAILED',
       'TXT_IMPORT_LOCAL_FILE_PREVIEW_FAILED',
@@ -15170,7 +15239,17 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
     try { assertTxtNewProjectPreviewCurrent(admission); }
     catch { return stale(); }
   }
+  if (current) {
+    try {
+      assertPendingTxtCurrentProjectPreview(current);
+      assertTxtCurrentProjectLocation(current);
+    } catch {
+      retireTxtCurrentProjectPreview(current);
+      return stale();
+    }
+  }
   if (previewResult && previewResult.ok !== true) {
+    retireTxtCurrentProjectPreview(current);
     const previewError = isPlainObjectValue(previewResult.error) ? previewResult.error : {};
     return makeTxtImportLocalFilePreviewTypedError(
       typeof previewError.code === 'string'
@@ -15185,6 +15264,7 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
 
   const shape = validateTxtImportLocalFilePreviewSuccessResult(previewResult);
   if (!shape.ok) {
+    retireTxtCurrentProjectPreview(current);
     return makeTxtImportLocalFilePreviewTypedError(
       'E_TXT_IMPORT_LOCAL_FILE_PREVIEW_INVALID_RESULT',
       shape.reason,
@@ -15192,8 +15272,20 @@ async function handleTxtImportLocalFilePreviewCommandSurface(payload = {}) {
     );
   }
 
-  const result = buildTxtImportLocalFilePreviewCommandResult(previewResult);
-  if (!admission) return result;
+  const result = buildTxtImportLocalFilePreviewCommandResult(
+    compact ? { ...previewResult, txtImportPreviewPlan: null } : previewResult,
+  );
+  if (current) {
+    if (result.status !== 'preview' || !result.importPreviewOk || !previewResult.txtImportPreviewPlan) {
+      retireTxtCurrentProjectPreview(current);
+      return compact ? { ...result, target: TXT_CURRENT_PROJECT_TARGET } : result;
+    }
+    current.plan = previewResult.txtImportPreviewPlan;
+    current.requestId = result.requestId;
+    if (!compact) return result;
+    current.ref = 'txp_' + crypto.randomBytes(12).toString('hex');
+    return { ...result, target: TXT_CURRENT_PROJECT_TARGET, txtImportPreviewRef: current.ref };
+  }
   result.target = 'new-project';
   result.txtImportPreviewPlan = null;
   if (result.status === 'cancelled') {
@@ -15330,40 +15422,60 @@ async function publishImportedSceneIdentity(binding, targetPath, witness, lease,
 async function publishTxtImportSceneIdentity(binding, targetPath, receipt, lease, guard) {
   return publishImportedSceneIdentity(binding, targetPath, {
     projectId: receipt.projectId, contentHash: receipt.createdScenes[0].outputHash,
-  }, lease, guard, { errorPrefix: 'TXT_IMPORT' });
+  }, lease, guard, { errorPrefix: 'TXT_IMPORT', revalidateAtPublish: true });
 }
 
 async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
   const safePayload = isPlainObjectValue(payload) ? payload : {};
-  const previewPlan = isPlainObjectValue(safePayload.txtImportPreviewPlan)
-    ? cloneJsonSafe(safePayload.txtImportPreviewPlan)
-    : null;
-  if (!previewPlan) {
-    return makeTxtImportSafeCreateTypedError(
-      'E_TXT_IMPORT_SAFE_CREATE_PREVIEW_REQUIRED',
-      'TXT_IMPORT_SAFE_CREATE_PREVIEW_REQUIRED',
-    );
+  const preview = pendingTxtCurrentProjectPreview;
+  const compact = Object.hasOwn(safePayload, 'txtImportPreviewRef') || Object.hasOwn(safePayload, 'action');
+  const stale = () => makeTxtImportSafeCreateTypedError(
+    'E_TXT_IMPORT_CURRENT_PREVIEW_STALE', 'TXT_IMPORT_CURRENT_PREVIEW_STALE',
+  );
+  const requestId = typeof safePayload.requestId === 'string' ? safePayload.requestId.trim() : '';
+  if (compact) {
+    if (Object.keys(safePayload).some(key => !['requestId', 'txtImportPreviewRef', 'action'].includes(key))
+      || safePayload.requestId !== requestId || !TXT_IMPORT_REQUEST_ID.test(requestId)
+      || typeof safePayload.txtImportPreviewRef !== 'string' || !TXT_IMPORT_PREVIEW_REF.test(safePayload.txtImportPreviewRef)
+      || (Object.hasOwn(safePayload, 'action') && safePayload.action !== 'cancel')) {
+      return makeTxtImportSafeCreateTypedError('E_TXT_IMPORT_SAFE_CREATE_INPUT_INVALID', 'TXT_IMPORT_SAFE_CREATE_INPUT_INVALID');
+    }
+    if (!preview?.compact || preview.ref !== safePayload.txtImportPreviewRef || preview.requestId !== requestId) return stale();
+  } else {
+    if (!isPlainObjectValue(safePayload.txtImportPreviewPlan)) {
+      return makeTxtImportSafeCreateTypedError('E_TXT_IMPORT_SAFE_CREATE_PREVIEW_REQUIRED', 'TXT_IMPORT_SAFE_CREATE_PREVIEW_REQUIRED');
+    }
+    if (!preview?.plan || preview.compact || (requestId && requestId !== preview.requestId)
+      || !isDeepStrictEqual(safePayload.txtImportPreviewPlan, preview.plan)) {
+      return makeTxtImportSafeCreateTypedError('E_TXT_SAFE_CREATE_PREVIEW_NOT_ADMITTED', 'txt_import_safe_create_preview_not_admitted');
+    }
   }
 
+  try {
+    assertPendingTxtCurrentProjectPreview(preview);
+  } catch {
+    retireTxtCurrentProjectPreview(preview);
+    return stale();
+  }
+  // Release the reusable slot synchronously. Guard the accepted operation against
+  // its own captured context even if another Preview later occupies the slot.
+  const previewPlan = preview.plan;
+  retireTxtCurrentProjectPreview(preview);
+  if (safePayload.action === 'cancel') return { ok: true, cancelled: true };
+
   const projectName = currentProjectName || DEFAULT_PROJECT_NAME;
-  const projectRoot = getProjectRootPath(projectName), romanRoot = getProjectSectionPath('roman', projectName);
-  const window = mainWindow, contents = window?.webContents, owner = activeStage10ApplicationBootstrap;
-  const subject = currentLifecycleSubjectId(), session = commentAuthoringSessionId, file = currentFilePath;
-  const generation = lastSignaledEditGeneration, context = captureDocxImportPreviewContext();
+  const projectRoot = preview.root, romanRoot = getProjectSectionPath('roman', projectName);
+  const file = currentFilePath;
   const guard = () => {
-    userBookmarkCapability(TXT_IMPORT_SAFE_CREATE_COMMAND_ID);
-    if (!window || window !== mainWindow || window.isDestroyed() || window.webContents !== contents || contents.isDestroyed()
-      || projectRoot !== getProjectRootPath() || owner !== activeStage10ApplicationBootstrap
-      || subject !== currentLifecycleSubjectId() || session !== commentAuthoringSessionId || file !== currentFilePath
-      || generation !== lastSignaledEditGeneration || context !== captureDocxImportPreviewContext())
-      throw Error('TXT_IMPORT_CONTEXT_STALE');
+    assertTxtCurrentProjectContext(preview);
+    assertTxtCurrentProjectLocation(preview);
   };
 
   let projectBinding = null;
   try {
     guard();
-    const projectId = normalizeStableProjectId(owner?.getProjectId?.());
-    if (!projectId || (file && !isPathInside(projectRoot, file))) throw Error('TXT_IMPORT_PROJECT_BINDING_STALE');
+    const projectId = preview.projectId;
+    if (!file || !isPathInside(projectRoot, file)) throw Error('TXT_IMPORT_PROJECT_BINDING_STALE');
     const manifestPath = getProjectManifestPath(projectName);
     const [rootStat, romanStat, manifestStat, physicalRoot, physicalManifest] = await Promise.all([
       fs.lstat(projectRoot), fs.lstat(romanRoot), fs.lstat(manifestPath),
@@ -15456,9 +15568,7 @@ async function handleTxtImportSafeCreateCommandSurface(payload = {}) {
 
       const commandResult = {
         ok: true,
-        requestId: typeof safePayload.requestId === 'string' && safePayload.requestId.trim()
-          ? safePayload.requestId.trim()
-          : 'txt-import-safe-create-request',
+        requestId: requestId || 'txt-import-safe-create-request',
         commandId: TXT_IMPORT_SAFE_CREATE_COMMAND_ID,
         commandOk: true,
         safeCreateOk: true,
@@ -24593,7 +24703,7 @@ async function handleMarkdownNewProjectCreateCommand(payload = {}) {
 async function handleTxtNewProjectCreateCommand(payload) {
   const failure = reason => makeProjectLifecycleError('E_TXT_NEW_PROJECT_CREATE', reason);
   if (!isPlainObjectValue(payload) || Object.keys(payload).some(key => !['requestId', 'txtImportPreviewRef', 'action'].includes(key))
-    || typeof payload.requestId !== 'string' || !TXT_NEW_PROJECT_REQUEST_ID.test(payload.requestId)
+    || typeof payload.requestId !== 'string' || !TXT_IMPORT_REQUEST_ID.test(payload.requestId)
     || typeof payload.txtImportPreviewRef !== 'string' || !/^txp_[a-f0-9]{24}$/u.test(payload.txtImportPreviewRef)
     || payload.action !== 'create') return failure('TXT_NEW_PROJECT_PAYLOAD_INVALID');
   const preview = pendingTxtNewProjectPreview;
@@ -39613,6 +39723,7 @@ function setDirtyState(state, ack = null) {
     lastAcknowledgedEditGeneration = ack.savedGeneration;
   } else if (state === false && ack === null) {
     commentAuthoringSessionId = crypto.randomUUID();
+    retireTxtCurrentProjectPreview();
     if (typeof userBookmarkSaveContinuation !== 'undefined') userBookmarkSaveContinuation = null;
     if (typeof userBookmarkRenameLineage !== 'undefined') userBookmarkRenameLineage = null;
     activePendingRecording = null; pendingRecordingSaveAdmissions.clear();
@@ -42497,6 +42608,7 @@ function createWindow(startupBook = null) {
   });
 
   mainWindow.on('closed', () => {
+    if (pendingTxtCurrentProjectPreview?.window === startupWindow) retireTxtCurrentProjectPreview();
     if (pendingColdBookWindow === startupWindow) pendingColdBookWindow = null;
     clearPendingTextRequests('Window closed');
     mainWindow = null;
