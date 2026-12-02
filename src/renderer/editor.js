@@ -13908,7 +13908,8 @@ async function activateProjectSearchResult(resultId) {
   }
 }
 
-async function replaceProjectSearchResult(resultId) {
+async function replaceProjectSearchResult(resultId, trigger) {
+  if (projectSearchReplacePending || document.querySelector('dialog[open], .modal:not([hidden])')) return;
   const result = getProjectSearchResultById(resultId);
   if (!result) return;
   const source = result.source && typeof result.source === 'object' && !Array.isArray(result.source)
@@ -13923,13 +13924,14 @@ async function replaceProjectSearchResult(resultId) {
     updateStatusText('Нет точного фрагмента для замены');
     return;
   }
-  if (typeof window.prompt !== 'function') {
-    updateStatusText('Замена недоступна');
-    return;
-  }
-  const replacementText = window.prompt('Заменить найденный фрагмент на:', expectedText);
-  if (replacementText === null) return;
-  const bridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_SINGLE_SAFE, {
+  const search = projectSearchState;
+  const searchSequence = search.sequence;
+  const query = leftSearchInput?.value.trim();
+  const documentId = currentDocumentId;
+  const publicationId = currentTreeContentPublicationId;
+  const publicationEpoch = atlasPublicationEpoch;
+  const generation = localEditGeneration;
+  const request = {
     requestId: `replace-single-safe-${Date.now()}`,
     projectId: currentProjectId,
     searchResultId: result.id || '',
@@ -13945,33 +13947,186 @@ async function replaceProjectSearchResult(resultId) {
       to: Number(result.preview?.to),
     },
     expectedText,
-    replacementText,
+  };
+  const ownsSearchContext = () => currentLeftTab === 'search'
+    && request.projectId === currentProjectId && documentId === currentDocumentId
+    && leftSearchInput?.value.trim() === query;
+  const ownsPresentation = () => ownsSearchContext() && projectSearchWorkspace?.hidden === false;
+  const isCurrent = () => {
+    if (!ownsPresentation() || !request.projectId || search !== projectSearchState || search.sequence !== searchSequence || search.state !== 'ready'
+      || search.stale || search.projectId !== request.projectId || projectSearchRefreshTimer !== null
+      || publicationId !== currentTreeContentPublicationId || publicationEpoch !== atlasPublicationEpoch
+      || generation !== localEditGeneration) return false;
+    const current = getProjectSearchResultById(request.searchResultId);
+    return current === result
+      && Object.keys(request.source).every(key => current.source?.[key] === request.source[key])
+      && Number(current.preview?.from) === request.range.from && Number(current.preview?.to) === request.range.to
+      && current.preview?.matchText === request.expectedText;
+  };
+  if (!isCurrent()) return;
+
+  const attempt = { observePublication: null, publication: null };
+  projectSearchReplacePending = attempt;
+  try {
+    const replacementText = await chooseProjectSearchReplacement(expectedText, () => {
+      if (!ownsPresentation()) return;
+      const target = isCurrent() && trigger?.isConnected && !trigger.disabled ? trigger : leftSearchInput;
+      if (target?.getClientRects().length) target.focus({ preventScroll: true });
+    });
+    if (replacementText === null || !isCurrent()) return;
+    attempt.observePublication = (previous, projectId, nodeId, content) => {
+      if (previous.search === search && previous.search.sequence === searchSequence
+        && projectSearchState.sequence === searchSequence + 1
+        && previous.visible && previous.refreshTimer === null && ownsSearchContext()
+        && atlasPublicationEpoch === publicationEpoch + 1 && localEditGeneration === generation
+        && projectId === request.projectId && nodeId === documentId && nodeId === request.source.nodeId) {
+        attempt.publication = { search: projectSearchState, refreshTimer: projectSearchRefreshTimer, content };
+      }
+    };
+    const bridgeResult = await invokePreloadUiCommandBridge(EXTRA_COMMAND_IDS.EDIT_REPLACE_SINGLE_SAFE, {
+      ...request, replacementText,
+    });
+    const value = bridgeResult?.ok === true && typeof bridgeResult.value === 'object' ? bridgeResult.value : null;
+    let publicationRefreshQueued = false;
+    if (!isCurrent()) {
+      // An applied Replace may itself have adopted new scene bytes and reset
+      // Search. Only that reset can publish a reply into the newer projection.
+      const { publication } = attempt;
+      const receipt = value?.receipt;
+      const ownsPublication = () => ownsSearchContext() && projectSearchState === publication?.search
+        && projectSearchState.sequence === searchSequence + 1 && atlasPublicationEpoch === publicationEpoch + 1
+        && localEditGeneration === generation && projectSearchRefreshTimer === publication.refreshTimer;
+      if (value?.ok !== true || value.applied !== true || !publication || !ownsPublication()
+        || receipt?.schemaVersion !== 'replace-single-safe-receipt.v1'
+        || receipt.commandId !== EXTRA_COMMAND_IDS.EDIT_REPLACE_SINGLE_SAFE
+        || receipt.projectId !== request.projectId || receipt.nodeId !== request.source.nodeId
+        || receipt.searchResultId !== request.searchResultId
+        || receipt.range?.from !== request.range.from || receipt.range?.to !== request.range.to
+        || receipt.contentHashBefore !== request.source.contentHash
+        || !/^[a-f0-9]{64}$/u.test(receipt.contentHashAfter || '')) return;
+      let publishedDigest;
+      try {
+        const subtle = globalThis.crypto?.subtle;
+        if (subtle) {
+          const bytes = await subtle.digest('SHA-256', new TextEncoder().encode(publication.content));
+          publishedDigest = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+        } else {
+          publishedDigest = sha256Hex(publication.content);
+        }
+      } catch {
+        return;
+      }
+      if (publishedDigest !== receipt.contentHashAfter || !ownsPublication()) return;
+      publicationRefreshQueued = publication.refreshTimer !== null;
+    }
+
+    if (value?.ok === true) {
+      updateStatusText(value.applied === true ? 'Замена применена' : 'Замена не изменила текст');
+      // The stock scene publication already schedules Search via renderTree.
+      if (!publicationRefreshQueued) await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
+      return;
+    }
+    const reason = value?.reason || bridgeResult?.reason || 'REPLACE_SINGLE_SAFE_FAILED';
+    switch (reason) {
+      case 'NOTE_REFERENCE_EDIT_CONFLICT':
+        updateStatusText('Замена затрагивает фрагмент, к которому привязана сноска.');
+        break;
+      case 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED':
+        updateStatusText('Замена прервана. Попробуйте открыть сцену снова, чтобы проверить её состояние.');
+        break;
+      case 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN':
+        updateStatusText('Результат замены нужно проверить. Попробуйте открыть сцену снова.');
+        break;
+      case 'REPLACE_SINGLE_SAFE_AMBIGUOUS_MATCH':
+        updateStatusText('Замена заблокирована: найдено несколько таких фрагментов');
+        break;
+      default:
+        updateStatusText('Замена заблокирована: результат устарел или небезопасен');
+    }
+  } finally {
+    projectSearchReplacePending = null;
+  }
+}
+
+let projectSearchReplacePending = null;
+
+function chooseProjectSearchReplacement(expectedText, restoreFocus) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'modal__content';
+    dialog.setAttribute('aria-labelledby', 'project-search-replace-title');
+    dialog.style.width = 'min(360px, calc(100vw - 48px))';
+    dialog.style.border = '1px solid var(--toolbar-control-border)';
+
+    const title = document.createElement('h2');
+    title.className = 'modal__title';
+    title.id = 'project-search-replace-title';
+    title.textContent = 'Заменить найденный фрагмент';
+    const form = document.createElement('form');
+    form.style.display = 'contents';
+    const label = document.createElement('label');
+    label.className = 'modal__label';
+    label.htmlFor = 'project-search-replacement-text';
+    label.textContent = 'Текст замены';
+    const input = document.createElement('input');
+    input.className = 'modal__input';
+    input.id = label.htmlFor;
+    input.name = 'replacement';
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.value = expectedText;
+    const actions = document.createElement('div');
+    actions.className = 'modal__actions';
+
+    let composing = false;
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      restoreFocus();
+      resolve(value);
+    };
+    const confirm = () => {
+      if (!composing) finish(input.value);
+    };
+    const button = (text, action, primary = false) => {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = primary ? 'modal__button modal__button--primary' : 'modal__button';
+      element.textContent = text;
+      element.addEventListener('click', action);
+      actions.append(element);
+    };
+    button('Отмена', () => finish(null));
+    button('Заменить', confirm, true);
+
+    form.addEventListener('submit', event => event.preventDefault());
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { composing = false; });
+    dialog.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key !== 'Enter' || event.target !== input || event.isComposing || event.keyCode === 229 || composing) return;
+      event.preventDefault();
+      if (!event.repeat) confirm();
+    });
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      if (!composing) finish(null);
+    });
+    dialog.addEventListener('close', () => finish(null));
+    form.append(label, input, actions);
+    dialog.append(title, form);
+    document.body.append(dialog);
+    try {
+      dialog.showModal();
+      input.focus({ preventScroll: true });
+      input.select();
+    } catch {
+      finish(null);
+    }
   });
-  const value = bridgeResult && bridgeResult.ok === true && bridgeResult.value && typeof bridgeResult.value === 'object'
-    ? bridgeResult.value
-    : null;
-  if (value && value.ok === true) {
-    updateStatusText(value.applied === true ? 'Замена применена' : 'Замена не изменила текст');
-    await refreshProjectSearchResults(leftSearchInput ? leftSearchInput.value : '');
-    return;
-  }
-  const reason = value?.reason || bridgeResult?.reason || 'REPLACE_SINGLE_SAFE_FAILED';
-  switch (reason) {
-    case 'NOTE_REFERENCE_EDIT_CONFLICT':
-      updateStatusText('Замена затрагивает фрагмент, к которому привязана сноска.');
-      break;
-    case 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED':
-      updateStatusText('Замена прервана. Попробуйте открыть сцену снова, чтобы проверить её состояние.');
-      break;
-    case 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN':
-      updateStatusText('Результат замены нужно проверить. Попробуйте открыть сцену снова.');
-      break;
-    case 'REPLACE_SINGLE_SAFE_AMBIGUOUS_MATCH':
-      updateStatusText('Замена заблокирована: найдено несколько таких фрагментов');
-      break;
-    default:
-      updateStatusText('Замена заблокирована: результат устарел или небезопасен');
-  }
 }
 
 function getReplaceableProjectSearchResults() {
@@ -29960,7 +30115,7 @@ projectSearchResultsElement?.addEventListener('click', (event) => {
     : null;
   if (replaceTarget) {
     event.preventDefault();
-    void replaceProjectSearchResult(replaceTarget.dataset.replaceSearchResultId || '');
+    void replaceProjectSearchResult(replaceTarget.dataset.replaceSearchResultId || '', replaceTarget);
     return;
   }
   const target = event.target instanceof Element
@@ -30500,6 +30655,11 @@ if (window.electronAPI) {
       return;
     }
 
+    const replaceSearch = projectSearchReplacePending?.observePublication ? {
+      search: projectSearchState,
+      refreshTimer: projectSearchRefreshTimer,
+      visible: projectSearchWorkspace?.hidden === false,
+    } : null;
     clearProjectSearchSaveFailureStatus('Готово');
     invalidateAtlasPublications();
     projectSearchState = { ...projectSearchState,
@@ -30590,6 +30750,7 @@ if (window.electronAPI) {
       revealActive: revealResult.found,
       restoreEditorFocus: revealResult.found && Boolean(resolvedTitle),
     });
+    if (replaceSearch) projectSearchReplacePending.observePublication(replaceSearch, nextProjectId, nextDocumentId, content);
     activeDocumentRevealRequested = shouldRevealActiveDocument && !revealResult.found;
     updateSaveStateText('loaded');
     void refreshManuscriptNoteReferences();
