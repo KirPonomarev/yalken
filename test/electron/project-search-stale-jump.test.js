@@ -62,8 +62,11 @@ async function createHarness() {
     currentDocumentId: 'first',
     currentDocumentKind: 'scene',
     currentRightTab: '',
+    currentLeftTab: 'search',
     atlasPublicationEpoch: 0,
     localEditGeneration: 0,
+    lastAckedGeneration: 0,
+    localDirty: false,
     activeDocumentRevealRequested: false,
     metaEnabled: false,
     EXTRA_COMMAND_IDS,
@@ -131,12 +134,21 @@ async function createHarness() {
     commandTargets,
     statusMessages,
     get status() { return statusElement.textContent; },
+    get statusVisibility() { return statusElement.style.visibility || 'hidden'; },
     get pendingNodeId() { return sandbox.pendingProjectSearchJump?.nodeId ?? null; },
     get draft() {
       return { projectId: sandbox.currentProjectId, documentId: sandbox.currentDocumentId,
         text: liveText, generation: sandbox.localEditGeneration, selection: liveSelection };
     },
     notifyStatus,
+    visibleStatus(text) { sandbox.updateStatusText(text, { visible: true }); },
+    clearSearchSaveFailure(text) { sandbox.clearProjectSearchSaveFailureStatus(text); },
+    acknowledge() {
+      sandbox.lastAckedGeneration = sandbox.localEditGeneration;
+      sandbox.localDirty = false;
+    },
+    leaveSearch() { sandbox.currentLeftTab = 'project'; },
+    changeQuery() { sandbox.projectSearchState.sequence += 1; },
     click,
     async start(nodeId, matchIndex = 0) {
       const completed = click(nodeId, matchIndex);
@@ -162,6 +174,7 @@ async function createHarness() {
     edit(text) {
       liveText = text;
       sandbox.localEditGeneration += 1;
+      sandbox.localDirty = true;
     },
     async flushDigests() { await Promise.allSettled(digests.splice(0)); },
     async paint() {
@@ -191,6 +204,7 @@ test('a cancelled Search jump keeps the pre-switch Save error and the active dra
   const opening = await h.start('second');
   assert.equal(h.pendingNodeId, 'second');
   h.notifyStatus('Ошибка сохранения');
+  assert.equal(h.statusVisibility, 'hidden');
   opening.reply(cancelledOpen);
   await opening.completed;
   await h.paint();
@@ -200,7 +214,90 @@ test('a cancelled Search jump keeps the pre-switch Save error and the active dra
   assert.deepEqual(h.effects, []);
   assert.equal(h.pendingNodeId, null);
   assert.equal(h.status, 'Ошибка сохранения');
-  assert.deepEqual(h.statusMessages, ['Ошибка сохранения']);
+  assert.equal(h.statusVisibility, 'visible');
+  assert.deepEqual(h.statusMessages, ['Ошибка сохранения', 'Ошибка сохранения']);
+});
+
+test('an earlier or missing Save message cannot make an ordinary Search cancellation visible', async () => {
+  for (const priorStatus of ['', 'Ошибка сохранения']) {
+    const h = await createHarness();
+    h.edit('Unsaved text');
+    if (priorStatus) h.notifyStatus(priorStatus);
+    const opening = await h.start('second');
+    opening.reply(cancelledOpen);
+    await opening.completed;
+
+    assert.equal(h.statusVisibility, 'hidden');
+    assert.deepEqual(h.effects, []);
+  }
+});
+
+test('a stale Search cancellation cannot reveal a Save message over a changed draft or newer context', async () => {
+  for (const supersede of [
+    h => h.edit('new revision'),
+    h => h.publish('first'),
+    h => h.acknowledge(),
+    h => h.leaveSearch(),
+    h => h.changeQuery(),
+  ]) {
+    const h = await createHarness();
+    h.edit('Unsaved text');
+    const opening = await h.start('second');
+    h.notifyStatus('Ошибка сохранения');
+    supersede(h);
+    opening.reply(cancelledOpen);
+    await opening.completed;
+
+    assert.equal(h.statusVisibility, 'hidden');
+    assert.deepEqual(h.effects, []);
+  }
+
+  const h = await createHarness();
+  h.edit('Unsaved text');
+  const older = await h.start('first');
+  h.notifyStatus('Ошибка сохранения');
+  const newer = await h.start('second');
+  h.publish('second');
+  newer.reply();
+  await newer.completed;
+  await h.paint();
+  older.reply(cancelledOpen);
+  await older.completed;
+
+  assert.equal(h.status, 'Источник открыт');
+  assert.equal(h.statusVisibility, 'hidden');
+  assert.deepEqual(h.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+});
+
+test('a Search Save message can clear its own status and leaves another visible owner intact', async () => {
+  for (const replaceStatus of [false, true]) {
+    const h = await createHarness();
+    h.edit('Unsaved text');
+    const opening = await h.start('second');
+    h.notifyStatus('Ошибка сохранения');
+    opening.reply(cancelledOpen);
+    await opening.completed;
+    assert.equal(h.statusVisibility, 'visible');
+
+    if (replaceStatus) h.visibleStatus('Чужое сообщение');
+    h.clearSearchSaveFailure('Сохранено');
+
+    assert.equal(h.status, replaceStatus ? 'Чужое сообщение' : 'Сохранено');
+    assert.equal(h.statusVisibility, replaceStatus ? 'visible' : 'hidden');
+  }
+
+  const h = await createHarness();
+  h.edit('Unsaved text');
+  const opening = await h.start('second');
+  h.notifyStatus('Ошибка сохранения');
+  h.visibleStatus('Чужое сообщение');
+  opening.reply(cancelledOpen);
+  await opening.completed;
+
+  assert.equal(h.status, 'Чужое сообщение');
+  assert.equal(h.statusVisibility, 'visible');
+  h.clearSearchSaveFailure('Сохранено');
+  assert.equal(h.status, 'Чужое сообщение');
 });
 
 test('search locate focuses the exact match in the current scene or a newly opened scene', async () => {

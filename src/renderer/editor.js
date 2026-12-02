@@ -12358,12 +12358,14 @@ function updateStatusText(text, { visible = false, clear = false } = {}) {
   if (clear) {
     delete statusElement.txtImportConfirmStatusOwner;
     delete statusElement.periodicBackupStatusOwner;
+    delete statusElement.projectSearchSaveFailureStatusOwner;
     heldCommandStatusMessage = false;
     statusElement.style.visibility = '';
   }
   if (!text || (heldCommandStatusMessage && !visible)) return;
   delete statusElement.txtImportConfirmStatusOwner;
   delete statusElement.periodicBackupStatusOwner;
+  delete statusElement.projectSearchSaveFailureStatusOwner;
   statusElement.textContent = text;
   if (visible) {
     heldCommandStatusMessage = true;
@@ -12375,6 +12377,10 @@ function updateStatusText(text, { visible = false, clear = false } = {}) {
 
 function clearPeriodicBackupStatus() {
   if (statusElement?.periodicBackupStatusOwner) updateStatusText('Готово', { clear: true });
+}
+
+function clearProjectSearchSaveFailureStatus(text = '') {
+  if (statusElement?.projectSearchSaveFailureStatusOwner) updateStatusText(text, { clear: true });
 }
 
 function presentPeriodicBackupStatus(status) {
@@ -13842,9 +13848,18 @@ async function activateProjectSearchResult(resultId) {
   }
   if (source.nodeId) {
     if (!currentProjectId || projectSearchState.projectId !== currentProjectId) return;
+    const saveFailure = localDirty && currentDocumentId ? {
+      documentId: currentDocumentId,
+      publicationEpoch: atlasPublicationEpoch,
+      generation: localEditGeneration,
+      acknowledgedGeneration: lastAckedGeneration,
+      searchSequence: projectSearchState.sequence,
+      text: '',
+    } : null;
     const jump = {
       projectId: currentProjectId,
       nodeId: source.nodeId,
+      saveFailure,
       from: result.preview?.from,
       to: result.preview?.to,
       matchText: result.preview?.matchText,
@@ -13873,8 +13888,16 @@ async function activateProjectSearchResult(resultId) {
       updateStatusText('Источник открыт');
     } else {
       pendingProjectSearchJump = null;
-      // A cancelled Open can already have reported a failed pre-switch Save.
-      if (!cancelled) updateStatusText('Источник недоступен');
+      if (!cancelled) {
+        updateStatusText('Источник недоступен');
+      } else if (saveFailure?.text && currentLeftTab === 'search' && localDirty
+        && currentProjectId === jump.projectId && currentDocumentId === saveFailure.documentId
+        && atlasPublicationEpoch === saveFailure.publicationEpoch && localEditGeneration === saveFailure.generation
+        && lastAckedGeneration === saveFailure.acknowledgedGeneration && projectSearchState.sequence === saveFailure.searchSequence
+        && !heldCommandStatusMessage && statusElement?.textContent === saveFailure.text) {
+        updateStatusText(saveFailure.text, { visible: true });
+        statusElement.projectSearchSaveFailureStatusOwner = true;
+      }
     }
     return;
   }
@@ -27385,6 +27408,7 @@ function scheduleAutoSave(delay = AUTO_SAVE_DELAY) {
 }
 
 function markAsModified() {
+  clearProjectSearchSaveFailureStatus();
   if (typeof atlasContinuityLedgerState !== 'undefined' && (atlasContinuityLedgerState.selectedKnowledge || atlasContinuityLedgerState.authoredTimeKnowledge || atlasContinuityLedgerState.state === 'loading')) invalidateAtlasSelectedKnowledge();
   if (flowModeState.active) {
     flowModeState = {
@@ -30476,6 +30500,7 @@ if (window.electronAPI) {
       return;
     }
 
+    clearProjectSearchSaveFailureStatus('Готово');
     invalidateAtlasPublications();
     projectSearchState = { ...projectSearchState,
       state: leftSearchInput?.value.trim() ? 'loading' : 'empty', results: [],
@@ -31074,6 +31099,12 @@ if (window.electronAPI) {
       && returnCodes.every(code => code.length <= 160
         && /^(?:E_)?(?:DOCX_REVIEW_PREVIEW_SESSION|RTK_(?:RETURN_INTAKE|WORD|DOCX|SECRET_STORE|USER_BOOKMARK|V4|ROUND|COMMENT|CLEAN_LINK_LABEL|FULL_MANUSCRIPT|REVIEW_TRANSPORT|NON_OVERLAP_TRACKED_REPLACEMENT|STRUCTURAL_RETURN|FORMATTING_RETURN)|PENDING_RETURN|PENDING_REVISIONS|COMMENT_RETURN|NOTE_RETURN|FULL_MANUSCRIPT)_[A-Z0-9_]+$/u.test(code));
     updateStatusText(status, { visible: exportFailure || returnFailure });
+    // The string has no request ID. A pending Locate still needs its own
+    // current typed cancellation before it can reveal this Save message.
+    if (status === 'Ошибка сохранения' && !heldCommandStatusMessage && statusElement?.textContent === status
+      && pendingProjectSearchJump?.saveFailure) {
+      pendingProjectSearchJump.saveFailure.text = status;
+    }
     const normalized = String(status || '').toLowerCase();
     if (normalized.includes('восстановлено') || normalized.includes('recovery')) {
       updateWarningStateText('recovery');
@@ -31101,6 +31132,7 @@ if (window.electronAPI) {
           const refreshAtlasSource = localDirty || lastAckedGeneration !== ack.savedGeneration;
           lastAckedGeneration = ack.savedGeneration;
           localDirty = false;
+          clearProjectSearchSaveFailureStatus('Сохранено');
           if (refreshAtlasSource) void loadTree();
           if (refreshAtlasSource && currentRightTab === 'atlas') {
             if (currentAtlasSurface === 'journey' || currentAtlasSurface === 'currentScene') refreshActiveAtlasSurface();
