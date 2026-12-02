@@ -90,7 +90,7 @@ function sourceBetween(source, start, end) {
   return source.slice(a, b);
 }
 
-async function fixture(t, inputName = sourceName, interceptPreview = null, interceptConfirm = null) {
+async function fixture(t, inputName = sourceName, interceptPreview = null, interceptConfirm = null, inputBytes = externalBytes) {
   let electron;
   const originalRequire = Module.prototype.require;
   let host;
@@ -143,7 +143,7 @@ async function fixture(t, inputName = sourceName, interceptPreview = null, inter
   const book = path.join(library, currentName);
   const neighbour = path.join(library, neighbourName);
   const sourceFile = path.join(host.root, inputName);
-  fs.writeFileSync(sourceFile, externalBytes, { flag: 'wx' });
+  fs.writeFileSync(sourceFile, inputBytes, { flag: 'wx' });
   let pickerCount = 0;
   electron.dialog.showOpenDialog = async () => {
     pickerCount++;
@@ -177,7 +177,7 @@ async function fixture(t, inputName = sourceName, interceptPreview = null, inter
     } finally {
       fs.closeSync(fd);
     }
-    assert.deepEqual(fs.readFileSync(sourceFile), externalBytes);
+    assert.deepEqual(fs.readFileSync(sourceFile), inputBytes);
   };
 
   const moduleAt = name => import(pathToFileURL(path.resolve('src/renderer/commands', name)).href);
@@ -210,7 +210,7 @@ async function fixture(t, inputName = sourceName, interceptPreview = null, inter
     async loadTree() { context.treeRoot = await tree(); },
     async openDocumentNode(node) {
       const reply = await call('cmd.project.document.open', { projectId: context.currentProjectId, nodeId: node.nodeId });
-      if (reply.ok && reply.value?.opened) {
+      if (reply.ok && reply.value?.documentId === node.nodeId) {
         context.currentDocumentId = node.nodeId; context.atlasPublicationEpoch++;
         return true;
       }
@@ -223,7 +223,7 @@ async function fixture(t, inputName = sourceName, interceptPreview = null, inter
     ['function getEffectiveDocumentKind(', 'function getTreeNodeExpandKey('],
     ['function unwrapBridgeResult(', 'function normalizeProjectLibraryEntry('],
     ['function runImportSurfaceFormat(', 'function setExportSurfaceStatus('],
-    ['function getTxtImportPreviewPlanFromValue(', 'function summarizeDocxImportPreview('],
+    ['async function openImportedTxtSceneAfterAccept(', 'function summarizeDocxImportPreview('],
     ['function summarizeTxtImportPreview(', 'function applyCollabGate('],
     ['const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='],
     ['function sanitizeUiErrorMap(', 'async function invokeWorkspaceQueryBridge('],
@@ -269,7 +269,7 @@ async function checkTxtPreviewNotice(t, { reason, details, notice }) {
   const foreign = 'Сохранён статус другой операции';
   const latest = 'Отображается другая сцена';
   const cases = [
-    { format: 'txt', target: undefined, preparing: 'Preparing TXT import preview', cancelled: 'TXT import preview ready',
+    { format: 'txt', target: 'existing-project', preparing: 'Preparing TXT import preview', cancelled: 'TXT import preview ready',
       generic: ['Операция не выполнена', 'visible'] },
     { format: 'txt-new-project', target: 'new-project', preparing: 'Подготовка предпросмотра TXT', cancelled: 'Импорт TXT отменён',
       generic: ['Предпросмотр TXT недоступен', ''] },
@@ -283,7 +283,7 @@ async function checkTxtPreviewNotice(t, { reason, details, notice }) {
       respond = null;
       let atConfirmation;
       ui.window.confirm = () => { confirmations++; atConfirmation = status(); return false; };
-      if (target) {
+      if (format === 'txt-new-project') {
         const shown = await h.dom.showDuring(run, () => JSON.stringify(h.messages));
         confirmations++;
         atConfirmation = status();
@@ -293,7 +293,14 @@ async function checkTxtPreviewNotice(t, { reason, details, notice }) {
         await run();
       }
       assert.ok(atConfirmation, format);
-      const roundTrip = h.trace.at(-1);
+      const roundTrip = h.trace.at(format === 'txt' ? -2 : -1);
+      if (format === 'txt') {
+        const cancel = h.trace.at(-1);
+        assert.equal(cancel.id, confirmId);
+        assert.deepEqual(cancel.payload, { action: 'cancel', requestId: roundTrip.wire.value.requestId,
+          txtImportPreviewRef: roundTrip.wire.value.txtImportPreviewRef });
+        assert.equal(cancel.wire.value?.cancelled, true);
+      }
       assert.equal(roundTrip.id, previewId);
       assert.equal(roundTrip.payload.target, target);
       assert.equal(roundTrip.wire.ok, true, JSON.stringify(roundTrip.wire));
@@ -346,7 +353,10 @@ async function checkTxtPreviewNotice(t, { reason, details, notice }) {
       afterLate: [latest, ''] };
   }
   assert.equal(confirmations, 4);
-  assert.deepEqual(h.trace.slice(traceStart).map(row => row.id), Array(10).fill(previewId));
+  assert.deepEqual(h.trace.slice(traceStart).map(row => row.id), [
+    previewId, previewId, confirmId, previewId, confirmId, previewId, previewId,
+    previewId, previewId, previewId, previewId, previewId,
+  ]);
   assert.equal(h.pickerCount(), 4);
   assert.deepEqual(host.editor, editorBefore);
   assert.deepEqual(h.state(), before);
@@ -516,6 +526,145 @@ test('TXT into an open named book adds one scene and auto-opens it without a def
   await h.checkExport(plaintext);
 });
 
+test('TXT at the 10 MiB limit confirms one scene by compact reference and opens its exact locator', async t => {
+  const raw = Buffer.alloc(10 * 1024 * 1024, 'a');
+  const prefix = Buffer.from('\uFEFFSynthèse 📘\r\n', 'utf8');
+  prefix.copy(raw);
+  assert.equal(sha(raw), '23f5e2c946d0e2b0c8abd01893836d53107e55bfdf06499f98325ca9b3df200e');
+  const expected = Buffer.concat([Buffer.from('Synthèse 📘\n', 'utf8'), raw.subarray(prefix.length)]);
+  assert.deepEqual([expected.length, sha(expected)], [
+    10485756, 'a768c0ec93cc0f2bad9f1aff486d72737cfe8429e4bf8210a49023b4e68bbd03',
+  ]);
+
+  const h = await fixture(t, 'at-bound-with-bom.txt', null, null, raw);
+  const oldScene = h.sceneAt(h.book, h.current.documentId);
+  const marker = oldScene + '.wp201-commit.json';
+  const manifest = path.join(h.book, manifestName);
+  const original = { scene: sha(fs.readFileSync(oldScene)), marker: sha(fs.readFileSync(marker)),
+    manifest: readJson(manifest), book: inventory(h.book), neighbour: inventory(h.neighbour), names: fs.readdirSync(h.library).sort() };
+  const initial = h.state();
+  const start = h.trace.length;
+  let prompts = 0;
+  h.context.window.confirm = text => {
+    prompts++;
+    assert.match(text, /Text chars: 10485753[.] Lines: 2[.]/u);
+    assert.deepEqual(h.state(), initial);
+    return true;
+  };
+
+  await h.context.runImportSurfaceFormat('txt');
+  assert.equal(prompts, 1);
+  assert.equal(h.pickerCount(), 1);
+  const [preview, confirm, opened] = h.trace.slice(start);
+  assert.deepEqual(h.trace.slice(start).map(row => row.id), [previewId, confirmId, 'cmd.project.document.open']);
+  assert.deepEqual([preview.wire.value.target, preview.wire.value.writeEffects, preview.wire.value.txtImportPreviewPlan],
+    ['existing-project', false, null]);
+  assert.match(preview.wire.value.txtImportPreviewRef, /^txp_[a-f0-9]{24}$/u);
+  assert.deepEqual(confirm.payload, { requestId: preview.payload.requestId, txtImportPreviewRef: preview.wire.value.txtImportPreviewRef });
+  assert.ok(Buffer.byteLength(JSON.stringify(confirm.payload)) < 512);
+  assert.equal(confirm.wire.ok, true, JSON.stringify(confirm.wire));
+  const { receipt, publicSceneLocator } = confirm.wire.value;
+  assert.equal(receipt.projectId, h.current.projectId);
+  assert.equal(publicSceneLocator.projectId, h.current.projectId);
+  assert.equal(receipt.createdScenes.length, 1);
+  assert.notEqual(receipt.createdSceneIds[0], publicSceneLocator.nodeId);
+  assert.deepEqual([receipt.createdScenes[0].bytesWritten, receipt.createdScenes[0].outputHash], [expected.length, sha(expected)]);
+  assert.deepEqual(opened.payload, { projectId: h.current.projectId, nodeId: publicSceneLocator.nodeId });
+  assert.equal(opened.wire.ok, true, JSON.stringify(opened.wire));
+  assert.equal(opened.wire.value.documentId, publicSceneLocator.nodeId);
+  assert.equal(h.host.editor.projectId, h.current.projectId);
+  assert.equal(h.host.editor.documentId, publicSceneLocator.nodeId);
+  assert.equal(h.host.editor.content.length, 10485753);
+  assert.equal(sha(h.host.editor.content), sha(expected));
+  const newPath = h.sceneAt(h.book, publicSceneLocator.nodeId);
+  assert.ok(fs.readFileSync(newPath).equals(expected));
+  const newFiles = Object.keys(inventory(h.book)).filter(name => name.startsWith('roman/') && name.endsWith('.txt')
+    && !Object.hasOwn(original.book, name));
+  assert.deepEqual(newFiles, [path.relative(h.book, newPath)]);
+  const nextManifest = readJson(manifest);
+  assert.deepEqual([nextManifest.projectId, nextManifest.projectName], [original.manifest.projectId, original.manifest.projectName]);
+  for (const [id, binding] of Object.entries(original.manifest.treeIdentity.nodes)) {
+    assert.deepEqual(nextManifest.treeIdentity.nodes[id], binding);
+  }
+  assert.equal(sha(fs.readFileSync(oldScene)), original.scene);
+  assert.equal(sha(fs.readFileSync(marker)), original.marker);
+  const { readVerifiedProjectTransaction, journalPathFor } = require('../../src/core/project-transaction-v1.cjs');
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(h.host.root, 'userData', 'stage10-integrity-anchors') });
+  const retained = await readVerifiedProjectTransaction({ scenePath: oldScene, manifestPath: manifest,
+    verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId: h.current.projectId }) });
+  assert.equal(retained.sceneDigest, original.scene);
+  assert.ok(!fs.existsSync(journalPathFor(manifest)));
+  assert.deepEqual(inventory(h.neighbour), original.neighbour);
+  assert.deepEqual(fs.readdirSync(h.library).sort(), original.names);
+  assert.equal(sha(fs.readFileSync(h.sourceFile)), sha(raw));
+});
+
+test('TXT current-book references are owned, cancellable, expiring and consumed once', async t => {
+  const h = await fixture(t);
+  const before = h.state();
+  const compact = requestId => h.ok(previewId, { requestId, target: 'existing-project' });
+  const bind = preview => ({ requestId: preview.requestId, txtImportPreviewRef: preview.txtImportPreviewRef });
+  const refuse = async (target, payload) => {
+    const reply = await h.call(target, payload);
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    return reply;
+  };
+
+  const originalPicker = h.host.dialog.showOpenDialog;
+  const pickerEntered = Promise.withResolvers();
+  const releasePicker = Promise.withResolvers();
+  h.host.dialog.showOpenDialog = async (window, options) => {
+    h.host.dialog.showOpenDialog = originalPicker;
+    pickerEntered.resolve();
+    await releasePicker.promise;
+    return originalPicker(window, options);
+  };
+  const delayed = h.call(previewId, { requestId: 'late-picker', target: 'existing-project' });
+  await Promise.race([pickerEntered.promise, delayed.then(() => assert.fail('The older picker was not opened'))]);
+  const first = bind(await compact('current-first'));
+  releasePicker.resolve();
+  assert.equal((await delayed).ok, false);
+  const second = bind(await compact('current-second'));
+  await refuse(confirmId, { ...first, action: 'cancel' });
+  await refuse(confirmId, { ...second, requestId: 'unknown-owner', action: 'cancel' });
+  await refuse(confirmId, { ...second, txtImportPreviewPlan: {} });
+  await refuse(createId, { ...second, action: 'create' });
+  assert.equal((await h.ok(confirmId, { ...second, action: 'cancel' })).cancelled, true);
+  await refuse(confirmId, second);
+  assert.deepEqual(h.state(), before);
+
+  const clock = t.mock.method(Date, 'now', () => 1800000000000);
+  try {
+    const expired = bind(await compact('current-expired'));
+    clock.mock.mockImplementation(() => 1800000600001);
+    await refuse(confirmId, expired);
+  } finally {
+    clock.mock.restore();
+  }
+
+  const oldView = bind(await compact('current-reopen'));
+  const reopened = await h.ok(openId, { projectId: h.current.projectId });
+  assert.equal(reopened.documentId, h.current.documentId);
+  await refuse(confirmId, oldView);
+  const oldGeneration = bind(await compact('current-old-generation'));
+  const generation = h.host.editor.generation + 1;
+  h.host.editor = { ...h.host.editor, generation };
+  const dirty = await h.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+  assert.ok(dirty.ok);
+  await refuse(confirmId, oldGeneration);
+  assert.deepEqual(h.state(), before);
+
+  const latest = bind(await compact('current-consume'));
+  const [accepted, replay] = await Promise.all([h.call(confirmId, latest), h.call(confirmId, latest)]);
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(replay.ok, false, JSON.stringify(replay));
+  await refuse(confirmId, { ...latest, action: 'cancel' });
+  const node = accepted.value.publicSceneLocator;
+  assert.equal(node.projectId, h.current.projectId);
+  h.checkPhysical(h.book, node.nodeId, plaintext);
+});
+
 test('TXT new-book confirmation uses only the opaque preview and publishes one verified book', async t => {
   const h = await fixture(t, 'New book Unicode.txt');
   const before = h.state(), names = fs.readdirSync(h.library).sort();
@@ -600,6 +749,48 @@ test('TXT new-book confirmation uses only the opaque preview and publishes one v
   const reopened = await h.ok(openId, { projectId });
   assert.equal(reopened.documentId, stableId);
   await h.checkExport(edited);
+});
+
+test('TXT legacy inline Confirm still uses its own exact recent Preview only', async t => {
+  const h = await fixture(t);
+  const first = await h.ok(previewId, { requestId: 'legacy-first' });
+  const replyTo = (preview, extras = {}) => h.call(confirmId, { requestId: preview.requestId,
+    txtImportPreviewPlan: preview.txtImportPreviewPlan, ...extras });
+  const before = h.state();
+  const newest = await h.ok(previewId, {});
+  const rejected = await replyTo(first);
+  assert.equal(rejected.value?.error?.code, 'E_TXT_SAFE_CREATE_PREVIEW_NOT_ADMITTED');
+  const tampered = structuredClone(newest.txtImportPreviewPlan);
+  tampered.candidateCreatePlan.entries[0].content += 'modified';
+  const altered = await replyTo(newest, { txtImportPreviewPlan: tampered });
+  assert.equal(altered.value?.error?.code, 'E_TXT_SAFE_CREATE_PREVIEW_NOT_ADMITTED');
+  assert.deepEqual(h.state(), before);
+  const ui = h.context;
+  const confirmed = await ui.dispatchUiCommand(ui.EXTRA_COMMAND_IDS.PROJECT_TXT_IMPORT_SAFE_CREATE, {
+    txtImportPreviewPlan: newest.txtImportPreviewPlan,
+  });
+  assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
+  const direct = h.trace.at(-1);
+  assert.equal(direct.id, confirmId);
+  assert.deepEqual(Object.keys(direct.payload), ['txtImportPreviewPlan']);
+  assert.equal(direct.wire.value.requestId, 'txt-import-safe-create-request');
+  assert.equal(confirmed.value.publicSceneLocator.projectId, h.current.projectId);
+  h.checkPhysical(h.book, confirmed.value.publicSceneLocator.nodeId, plaintext);
+  assert.equal((await replyTo(newest)).ok, false);
+
+  const changed = 'A different legacy scene Ω';
+  fs.writeFileSync(h.sourceFile, changed, 'utf8');
+  const next = await h.ok(previewId, {});
+  const generic = await ui.dispatchUiCommand(ui.COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {
+    accept: true, txtImportPreviewPlan: next.txtImportPreviewPlan,
+  });
+  assert.equal(generic.ok, true, JSON.stringify(generic));
+  const genericConfirm = h.trace.at(-1);
+  assert.equal(genericConfirm.id, confirmId);
+  assert.deepEqual(Object.keys(genericConfirm.payload), ['txtImportPreviewPlan']);
+  assert.equal(genericConfirm.wire.value.requestId, 'txt-import-safe-create-request');
+  assert.equal(generic.value.publicSceneLocator.projectId, h.current.projectId);
+  h.checkPhysical(h.book, generic.value.publicSceneLocator.nodeId, changed);
 });
 
 test('TXT scene confirmation refuses a disappeared open book before writing', async t => {

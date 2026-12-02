@@ -27209,16 +27209,6 @@ async function openImportedDocxSceneAfterAccept(plan, createdSceneIds, acceptedV
   return { opened: false, reason: 'imported-scene-open-failed' };
 }
 
-function getTxtImportPreviewPlanFromValue(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const direct = value.txtImportPreviewPlan;
-  if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
-  const localPreview = value.localFilePreview;
-  if (!localPreview || typeof localPreview !== 'object' || Array.isArray(localPreview)) return null;
-  const nested = localPreview.txtImportPreviewPlan;
-  return nested && typeof nested === 'object' && !Array.isArray(nested) ? nested : null;
-}
-
 async function openImportedTxtSceneAfterAccept(locator, isCurrent) {
   if (!isCurrent()) return { opened: false, reason: 'imported-txt-scene-context-changed' };
   if (locator?.projectId !== currentProjectId || !isProjectTreeDocumentId(locator?.nodeId)) {
@@ -27557,24 +27547,8 @@ async function confirmDocxImportPreviewAndRun() {
   }
 }
 
-function summarizeTxtImportPreview(value) {
-  const plan = getTxtImportPreviewPlanFromValue(value);
-  const entry = Array.isArray(plan?.candidateCreatePlan?.entries)
-    ? plan.candidateCreatePlan.entries[0]
-    : null;
-  const source = value?.sourceSummary && typeof value.sourceSummary === 'object'
-    ? value.sourceSummary
-    : (value?.localFilePreview?.sourceSummary && typeof value.localFilePreview.sourceSummary === 'object'
-      ? value.localFilePreview.sourceSummary
-      : null);
-  if (!plan || plan.ok !== true || !entry || typeof entry.content !== 'string') {
-    return 'TXT preview is not importable.';
-  }
-  const lineCount = Number.isInteger(source?.lineCount) ? source.lineCount : entry.content.split('\n').length;
-  const sourceName = typeof source?.sourceName === 'string' && source.sourceName.trim()
-    ? source.sourceName.trim()
-    : 'import.txt';
-  return `Ready to create 1 scene from ${sourceName}. Text chars: ${entry.content.length}. Lines: ${lineCount}.`;
+function summarizeTxtImportPreview(source) {
+  return `Ready to create 1 scene from ${source.sourceName}. Text chars: ${source.textLength}. Lines: ${source.lineCount}.`;
 }
 
 const TXT_IMPORT_PREVIEW_NOTICE_CODES = [
@@ -27594,82 +27568,85 @@ function beginTxtImportPreviewStatus(message) {
     && statusElement?.textContent === message;
 }
 
+let pendingTxtCurrentProjectImport = null;
+
 async function openTxtImportPreviewFlow() {
-  const projectId = currentProjectId;
-  const publicationEpoch = atlasPublicationEpoch;
-  const isCurrent = () => currentProjectId === projectId && atlasPublicationEpoch === publicationEpoch;
+  const attempt = { requestId: crypto.randomUUID(), projectId: currentProjectId, documentId: currentDocumentId,
+    epoch: atlasPublicationEpoch, generation: localEditGeneration, window };
+  pendingTxtCurrentProjectImport = attempt;
+  const ownsAttempt = () => pendingTxtCurrentProjectImport === attempt && window === attempt.window
+    && !attempt.window.closed && currentProjectId === attempt.projectId;
+  const isCurrent = () => ownsAttempt() && currentDocumentId === attempt.documentId
+    && atlasPublicationEpoch === attempt.epoch && localEditGeneration === attempt.generation;
   let ownsStatus = () => true;
   const canPresent = () => isCurrent() && ownsStatus();
-  const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {}, {
-    isCurrentPresentation: canPresent,
-    prepareStatus() { ownsStatus = beginTxtImportPreviewStatus('Preparing TXT import preview'); },
-  });
-  if (!isCurrent() || result?.ok !== true) return;
-  const previewValue = result.value && typeof result.value === 'object' && !Array.isArray(result.value)
-    ? result.value
-    : {};
-  const localFilePreview = previewValue.localFilePreview && typeof previewValue.localFilePreview === 'object'
-    ? previewValue.localFilePreview
-    : null;
-  if (localFilePreview && localFilePreview.status === 'cancelled') {
-    if (canPresent()) updateStatusText('TXT import cancelled');
-    return;
-  }
-  const plan = getTxtImportPreviewPlanFromValue(previewValue);
-  if (!plan || plan.ok !== true) {
-    if (canPresent()) updateStatusText('TXT import preview unavailable');
-    return;
-  }
+  try {
+    const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {
+      requestId: attempt.requestId, target: 'existing-project',
+    }, {
+      isCurrentPresentation: canPresent,
+      prepareStatus() { ownsStatus = beginTxtImportPreviewStatus('Preparing TXT import preview'); },
+    });
+    if (!isCurrent() || result?.ok !== true) return;
+    const preview = result.value?.localFilePreview;
+    if (preview?.status === 'cancelled') {
+      if (canPresent()) updateStatusText('TXT import cancelled');
+      return;
+    }
+    const source = preview?.sourceSummary;
+    if (preview?.target !== 'existing-project' || preview.status !== 'preview' || preview.writeEffects !== false
+      || preview.importPreviewOk !== true || preview.requestId !== attempt.requestId
+      || !/^txp_[a-f0-9]{24}$/u.test(preview.txtImportPreviewRef ?? '')
+      || typeof source?.sourceName !== 'string' || !source.sourceName
+      || !Number.isSafeInteger(source.textLength) || !Number.isSafeInteger(source.lineCount)) {
+      if (canPresent()) updateStatusText('TXT import preview unavailable');
+      return;
+    }
 
-  const previewSummary = summarizeTxtImportPreview(previewValue);
-  const confirmed = typeof window.confirm === 'function'
-    ? window.confirm(`${previewSummary}\n\nCreate imported TXT scene?`)
-    : true;
-  if (!confirmed) {
-    if (canPresent()) updateStatusText('TXT import preview ready');
-    return;
+    const intent = { requestId: attempt.requestId, txtImportPreviewRef: preview.txtImportPreviewRef };
+    const confirmed = typeof window.confirm === 'function'
+      && window.confirm(`${summarizeTxtImportPreview(source)}\n\nCreate imported TXT scene?`);
+    if (!isCurrent()) return;
+    if (!confirmed) {
+      try {
+        await invokePreloadUiCommandBridge('cmd.project.txt.importSafeCreate', { ...intent, action: 'cancel' });
+      } catch {
+        // Main also retires abandoned previews when their context changes or their deadline expires.
+      }
+      if (canPresent()) updateStatusText('TXT import preview ready');
+      return;
+    }
+
+    const confirmStatusOwner = {};
+    let statusPrepared = false;
+    const acceptResult = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, { accept: true, ...intent }, {
+      isCurrentPresentation() {
+        return isCurrent() && (!statusPrepared || statusElement?.txtImportConfirmStatusOwner === confirmStatusOwner);
+      },
+      prepareStatus() {
+        updateStatusText('Importing TXT', { clear: true });
+        if (statusElement) statusElement.txtImportConfirmStatusOwner = confirmStatusOwner;
+        statusPrepared = true;
+      },
+    });
+    if (!isCurrent() || acceptResult?.ok !== true) return;
+
+    const resultValue = acceptResult.value && typeof acceptResult.value === 'object' && !Array.isArray(acceptResult.value)
+      ? acceptResult.value
+      : {};
+    const createdSceneIds = Array.isArray(resultValue.visibleCreatedSceneIds)
+      ? resultValue.visibleCreatedSceneIds
+      : (Array.isArray(resultValue.createdSceneIds) ? resultValue.createdSceneIds : []);
+    await loadTree();
+    const openResult = await openImportedTxtSceneAfterAccept(resultValue.publicSceneLocator, isCurrent);
+    if (!ownsAttempt() || (!openResult.opened && !isCurrent())) return;
+    const openSuffix = openResult.opened
+      ? '; opened imported TXT scene'
+      : (createdSceneIds.length > 0 ? `; ${openResult.reason}` : '');
+    updateStatusText(`Imported TXT scenes: ${createdSceneIds.length}${openSuffix}`);
+  } finally {
+    if (pendingTxtCurrentProjectImport === attempt) pendingTxtCurrentProjectImport = null;
   }
-
-  if (!isCurrent()) return;
-  const confirmWindow = window;
-  let confirmDocumentId;
-  const confirmStatusOwner = {};
-  let statusPrepared = false;
-  const acceptResult = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_TXT_V1, {
-    accept: true,
-    localFilePreview,
-    sourceSummary: previewValue.sourceSummary
-      || localFilePreview?.sourceSummary
-      || null,
-    txtImportPreviewPlan: plan,
-  }, {
-    isCurrentPresentation() {
-      return window === confirmWindow && !confirmWindow.closed && isCurrent()
-        && (!statusPrepared || (currentDocumentId === confirmDocumentId
-          && statusElement?.txtImportConfirmStatusOwner === confirmStatusOwner));
-    },
-    prepareStatus() {
-      confirmDocumentId = currentDocumentId;
-      updateStatusText('Importing TXT', { clear: true });
-      if (statusElement) statusElement.txtImportConfirmStatusOwner = confirmStatusOwner;
-      statusPrepared = true;
-    },
-  });
-  if (currentProjectId !== projectId || acceptResult?.ok !== true) return;
-
-  const resultValue = acceptResult.value && typeof acceptResult.value === 'object' && !Array.isArray(acceptResult.value)
-    ? acceptResult.value
-    : {};
-  const createdSceneIds = Array.isArray(resultValue.visibleCreatedSceneIds)
-    ? resultValue.visibleCreatedSceneIds
-    : (Array.isArray(resultValue.createdSceneIds) ? resultValue.createdSceneIds : []);
-  await loadTree();
-  const openResult = await openImportedTxtSceneAfterAccept(resultValue.publicSceneLocator, isCurrent);
-  if (currentProjectId !== projectId) return;
-  const openSuffix = openResult.opened
-    ? '; opened imported TXT scene'
-    : (createdSceneIds.length > 0 ? `; ${openResult.reason}` : '');
-  updateStatusText(`Imported TXT scenes: ${createdSceneIds.length}${openSuffix}`);
 }
 
 let pendingTxtNewProjectImport = null;
