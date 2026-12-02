@@ -20031,7 +20031,18 @@ function makeAtlasProductSceneProjectionError(code, reason, nodeId = '') {
   return error;
 }
 
-async function buildProductCoreStateForCurrentProject() {
+function findUnreadRegisteredAtlasSceneId(registry, scenes, identity) {
+  if (registry?.schemaVersion !== identity.PROJECT_TREE_IDENTITY_SCHEMA_VERSION || !isPlainObjectValue(registry.nodes)) return '';
+  for (const [nodeId, record] of Object.entries(registry.nodes)) {
+    if (!/^tree-node-[a-f0-9]{32}$/u.test(nodeId) || record?.kind !== 'scene' || record.present !== true
+      || Object.hasOwn(scenes, nodeId)) continue;
+    const bindingKey = identity.normalizeTreeBindingKey(record.bindingKey);
+    if (bindingKey.startsWith('file:roman/') && bindingKey.toLowerCase().endsWith('.txt')) return nodeId;
+  }
+  return '';
+}
+
+async function buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage = false } = {}) {
   const {
     projectId,
     roots,
@@ -20046,7 +20057,8 @@ async function buildProductCoreStateForCurrentProject() {
     );
   }
   // Validate original author bytes before JSON copying can normalize non-finite numbers to null.
-  const rawAtlas = JSON.parse(manifestRaw).atlas;
+  const rawManifest = JSON.parse(manifestRaw);
+  const rawAtlas = rawManifest.atlas;
   if (rawAtlas && Object.hasOwn(rawAtlas, 'authoredTimeKnowledge')) {
     const { readAtlasAuthoredTimeKnowledgeRecords } = await loadCoreRuntimeModule();
     readAtlasAuthoredTimeKnowledgeRecords(rawAtlas);
@@ -20158,6 +20170,19 @@ async function buildProductCoreStateForCurrentProject() {
       'E_ATLAS_PRODUCT_SCENE_ORDER_INVALID',
       'ATLAS_PRODUCT_SCENE_ORDER_EXACT_COVERAGE_REQUIRED',
     );
+  }
+  if (requireRegisteredSceneCoverage) {
+    // Reconciliation can mark an undiscovered scene inactive in memory.
+    // Only the stored registry can say which scene reads this snapshot owes.
+    const identity = await loadProjectTreeIdentityModule();
+    const unreadSceneId = findUnreadRegisteredAtlasSceneId(rawManifest.treeIdentity, scenes, identity);
+    if (unreadSceneId) {
+      throw makeAtlasProductSceneProjectionError(
+        'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
+        'ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
+        unreadSceneId,
+      );
+    }
   }
   const revisionBridgeModule = await loadAtlasProductRevisionBridgeModule();
   const revisionBridge = requireAtlasProductRevisionBridgeValue(
@@ -21274,7 +21299,7 @@ async function handleWorkspaceAtlasGlobalCompositeGraphQuery(payload = {}) {
               return window && !window.isDestroyed() && !window.webContents.isDestroyed()
                 && captureContext().every((value, index) => value === context[index]);
             },
-            readCoreState: buildProductCoreStateForCurrentProject,
+            readCoreState: () => buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true }),
             // Payload validation and explicit intent precede the shared scheduler.
             schedule: (safePayload, read, graphRequest) =>
               runScheduledAtlasAnalyticsQuery(ATLAS_GLOBAL_COMPOSITE_GRAPH_QUERY_ID, safePayload, read, graphRequest),

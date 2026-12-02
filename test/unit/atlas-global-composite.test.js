@@ -329,6 +329,67 @@ test('composite query refuses stopped, denied and stale requests before building
   assert.equal(blocked.calls, 0);
 });
 
+test('a live registered scene missing from the snapshot makes Graph unavailable without exposing its identity', async () => {
+  const main = readFileSync(resolve(__dirname, '../../src/main.js'), 'utf8');
+  const definitions = ['isPlainObjectValue', 'findUnreadRegisteredAtlasSceneId', 'makeAtlasProductSceneProjectionError']
+    .map(name => extractMainFunction(main, name));
+  const { findUnreadRegisteredAtlasSceneId, makeAtlasProductSceneProjectionError } = runInThisContext(
+    `(function () {\n${definitions.join('\n')}\nreturn { findUnreadRegisteredAtlasSceneId, makeAtlasProductSceneProjectionError };\n})()`,
+  );
+  const identity = await import('../../src/core/projectTreeIdentity.mjs');
+  const projectId = 'coverage-project';
+  const keptPath = 'roman/Imported/01 Начало.txt';
+  const missingPath = 'roman/Imported/02 Продолжение.TXT';
+  const keptId = identity.createDeterministicTreeNodeId(projectId, `file:${keptPath}`);
+  const missingId = identity.createDeterministicTreeNodeId(projectId, `file:${missingPath}`);
+  const registry = {
+    schemaVersion: identity.PROJECT_TREE_IDENTITY_SCHEMA_VERSION,
+    nodes: {
+      [keptId]: { kind: 'scene', present: true, bindingKey: `file:${keptPath}` },
+      [missingId]: { kind: 'scene', present: true, bindingKey: `file:${missingPath}` },
+    },
+  };
+  const partialScenes = { [keptId]: { id: keptId } };
+  const healthyScenes = { ...partialScenes, [missingId]: { id: missingId } };
+  assert.equal(findUnreadRegisteredAtlasSceneId(registry, healthyScenes, identity), '');
+  const reconciled = identity.reconcileProjectTreeIdentity({
+    projectId, registry, descriptors: [{ kind: 'scene', bindingKey: `file:${keptPath}` }],
+  });
+  assert.equal(reconciled.ok, true);
+  assert.equal(reconciled.value.nodes[missingId].present, false);
+  assert.equal(registry.nodes[missingId].present, true);
+  assert.equal(findUnreadRegisteredAtlasSceneId(registry, partialScenes, identity), missingId);
+
+  const merged = identity.planProjectTreeIdentityCohort({
+    projectId, registry, operationId: 'coverage-merge', operation: 'merge', bindings: [],
+    topology: { leftNodeId: keptId, rightNodeId: missingId, leftRelativePath: keptPath, rightRelativePath: missingPath },
+  });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.value.nodes[missingId].bindingKey, `virtual:retired:${missingId}`);
+  assert.equal(findUnreadRegisteredAtlasSceneId(merged.value, partialScenes, identity), '');
+  assert.equal(findUnreadRegisteredAtlasSceneId(undefined, partialScenes, identity), '');
+  assert.equal(findUnreadRegisteredAtlasSceneId({ nodes: registry.nodes }, partialScenes, identity), '');
+  const legacyImplicit = {
+    ...registry,
+    nodes: { ...registry.nodes, [missingId]: { kind: 'scene', bindingKey: `file:${missingPath}` } },
+  };
+  assert.equal(findUnreadRegisteredAtlasSceneId(legacyImplicit, partialScenes, identity), '');
+
+  let readScenes = partialScenes;
+  const code = 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED';
+  const graph = await fixture({
+    beforeRead() {
+      const unreadId = findUnreadRegisteredAtlasSceneId(registry, readScenes, identity);
+      if (unreadId) throw makeAtlasProductSceneProjectionError(code, 'ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', unreadId);
+    },
+  });
+  assert.deepEqual(await graph.query(), { ok: false, error: { code } });
+  readScenes = healthyScenes;
+  const refreshed = await graph.query();
+  assert.equal(refreshed.ok, true);
+  assert.equal(refreshed.atlasGlobalCompositeGraph.state, 'ready');
+});
+
 test('standalone observation, plot and cross-projection derive their own mention index', async () => {
   const { deriveAtlasObservationAggregate } = await import('../../src/derived/atlas/deriveAtlasObservationAggregate.mjs');
   const { derivePlotProjection } = await import('../../src/derived/plot/derivePlotProjection.mjs');
