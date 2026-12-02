@@ -65,3 +65,6 @@ jobs:
             assert.ok(statFile(process.argv[2], path).size > 0, path);
           }
           NODE
+      - name: Exercise packaged scene Review DOCX export
+        timeout-minutes: 2
+        run: node test/support/packaged-scene-review-docx.mjs dist/mac*/Yalken.app
