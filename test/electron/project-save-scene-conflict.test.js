@@ -96,7 +96,7 @@ function replaceScene(scenePath) {
   assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(newer));
 }
 
-function assertRefusal(book, result, causeCode, causePhase) {
+function assertRefusal(book, result, causeCode, causePhase, expectedScene = newer) {
   assert.deepEqual({
     ok: result.ok,
     reason: result.value?.error?.reason,
@@ -107,7 +107,7 @@ function assertRefusal(book, result, causeCode, causePhase) {
     editorEvents: book.events,
   }, {
     ok: false, reason: 'PROJECT_TRANSACTION_FAILED', details: { causeCode, causePhase },
-    scene: newer, editor: draft, generation: 2, editorEvents: [],
+    scene: expectedScene, editor: draft, generation: 2, editorEvents: [],
   });
   assert.equal(book.host.editor.projectId, book.projectId);
   assert.equal(book.host.editor.documentId, book.documentId);
@@ -205,6 +205,97 @@ if (process.argv[2] === 'cold-readback') {
     assert.deepEqual(fs.readFileSync(book.manifestPath), publishedManifest);
     assert.deepEqual(fs.readFileSync(journalPath), journalBytes);
   });
+
+  test('ordinary Save refuses a replacement inode with the same scene bytes and mode',
+    { skip: process.platform === 'win32' }, async t => {
+      const book = await savedBook(t);
+      const incumbent = fs.lstatSync(book.scenePath);
+      const journalPath = journalPathFor(book.manifestPath);
+      const open = fsp.open;
+      let journalBytes;
+      let replacement;
+      fsp.open = async function (target, flags, ...args) {
+        const handle = await open.call(this, target, flags, ...args);
+        if (typeof target === 'string' && target.startsWith(book.scenePath + '.p2-') && flags === 'wx') {
+          assert.equal(replacement, undefined);
+          assert.equal(fs.fstatSync(handle.fd).size, 0);
+          journalBytes = fs.readFileSync(journalPath);
+          const next = book.scenePath + '.fixture-same';
+          fs.writeFileSync(next, baseline, { flag: 'wx' });
+          fs.chmodSync(next, incumbent.mode & 0o777);
+          fs.renameSync(next, book.scenePath);
+          replacement = fs.lstatSync(book.scenePath);
+        }
+        return handle;
+      };
+      let result;
+      try {
+        result = await command(book.host, 'cmd.project.save');
+      } finally {
+        fsp.open = open;
+      }
+      assert.ok(replacement, 'the ordinary transaction staged a save');
+      assert.notEqual(replacement.ino, incumbent.ino);
+      assert.equal(replacement.mode, incumbent.mode);
+      assertRefusal(book, result, 'E_SAVE_ATOMIC_PUBLISH', 'ATOMIC_PUBLISH', baseline);
+      const after = fs.lstatSync(book.scenePath);
+      assert.deepEqual([after.dev, after.ino, after.mode], [replacement.dev, replacement.ino, replacement.mode]);
+      assertNoOwnTemp(book.scenePath);
+      assert.deepEqual(fs.readFileSync(journalPath), journalBytes);
+    });
+
+  async function refuseSceneChangedDuringFinalRead(t, change, expectedScene, expectedMode) {
+    const book = await savedBook(t);
+    fs.chmodSync(book.scenePath, 0o640);
+    const incumbent = fs.lstatSync(book.scenePath);
+    const journalPath = journalPathFor(book.manifestPath);
+    const { open, readFile } = fsp;
+    let staged = false;
+    let journalBytes;
+    fsp.open = async function (target, flags, ...args) {
+      const handle = await open.call(this, target, flags, ...args);
+      if (typeof target === 'string' && target.startsWith(book.scenePath + '.p2-') && flags === 'wx') staged = true;
+      return handle;
+    };
+    fsp.readFile = async function (target, ...args) {
+      const observed = await readFile.call(this, target, ...args);
+      if (staged && target === book.scenePath && args.length === 0 && !journalBytes) {
+        assert.deepEqual(observed, Buffer.from(baseline));
+        journalBytes = fs.readFileSync(journalPath);
+        change(book.scenePath);
+      }
+      return observed;
+    };
+    let result;
+    try {
+      result = await command(book.host, 'cmd.project.save');
+    } finally {
+      fsp.open = open;
+      fsp.readFile = readFile;
+    }
+    assert.ok(journalBytes, 'the staged publication read the original bytes before the change');
+    assertRefusal(book, result, 'E_SAVE_ATOMIC_PUBLISH', 'ATOMIC_PUBLISH', expectedScene);
+    const after = fs.lstatSync(book.scenePath);
+    assert.deepEqual([after.dev, after.ino, after.mode & 0o777], [incumbent.dev, incumbent.ino, expectedMode]);
+    assert.equal(after.size, incumbent.size);
+    assert.deepEqual(fs.readFileSync(journalPath), journalBytes);
+    assertNoOwnTemp(book.scenePath);
+  }
+
+  test('ordinary Save retains restrictive mode changed during the final scene read',
+    { skip: process.platform === 'win32' }, async t => {
+      await refuseSceneChangedDuringFinalRead(t, scene => fs.chmodSync(scene, 0o600), baseline, 0o600);
+    });
+
+  test('ordinary Save refuses an in-place same-size edit during the final scene read',
+    { skip: process.platform === 'win32' }, async t => {
+      const replacement = baseline.replace('original', 'external');
+      await refuseSceneChangedDuringFinalRead(t, scene => {
+        fs.writeFileSync(scene, replacement);
+        const changedTime = new Date('2001-01-01T00:00:00Z');
+        fs.utimesSync(scene, changedTime, changedTime);
+      }, replacement, 0o640);
+    });
 
   test('unbound scene publication keeps filesystem adapter methods on their original receiver', async t => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'save-adapter-receiver-')));
