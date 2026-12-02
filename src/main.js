@@ -16257,8 +16257,8 @@ function getInternalCommandSurfaceKernel() {
         code: result.error, reason: result.error,
       } } : { ok: true };
     },
-    [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_SAVE]: async () => {
-      const saved = await handleSave();
+    [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_SAVE]: async ({ ordinarySavePresentationId } = {}) => {
+      const saved = await handleSave({ presentOrdinarySceneOutcome: true, ordinarySavePresentationId });
       return saved === true ? { ok: true } : saved;
     },
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PULSE_OPT_IN]: payload => handlePulsePrivacyCommand('cmd.project.pulse.optIn', payload),
@@ -27739,7 +27739,10 @@ function assertTreeRecoverySnapshot(snapshot, admission) {
   if (fence.sourceNodeId) admission.sourceImage = image;
 }
 
-function requestEditorSnapshot(timeoutMs = 2500, recoveryAdmission = null, environmentRequest = null, allowFlowAuthoring = false, readOnly = false) {
+function requestEditorSnapshot(
+  timeoutMs = 2500, recoveryAdmission = null, environmentRequest = null,
+  allowFlowAuthoring = false, readOnly = false, ordinarySaveAttempt = 0, ordinarySavePresentationId,
+) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return Promise.reject(new Error('No active window'));
   }
@@ -27784,7 +27787,10 @@ function requestEditorSnapshot(timeoutMs = 2500, recoveryAdmission = null, envir
         resolve(prepared);
       } catch (error) { reject(error); }
     }, reject, timeoutId });
-    mainWindow.webContents.send('editor:snapshot-request', { requestId, ...(environmentRequest ? {
+    mainWindow.webContents.send('editor:snapshot-request', { requestId,
+      ...(ordinarySaveAttempt ? { ordinarySaveAttempt,
+        ...(ordinarySavePresentationId !== undefined ? { ordinarySavePresentationId } : {}),
+      } : {}), ...(environmentRequest ? {
       environmentConfigurationWindow: environmentRequest.window,
       ...(environmentRequest.projectionOperationId ? { environmentProjectionOperationId: environmentRequest.projectionOperationId,
         environmentProjectionTargetWindow: environmentRequest.targetWindow } : {}),
@@ -39374,9 +39380,16 @@ function sendCanonicalRuntimeCommand(commandId, payload = {}, legacyCommand = ''
   return true;
 }
 
-async function handleNativeMenuSave(invocationContext) {
+async function handleNativeMenuSave(invocationContext, payload) {
   if (invocationContext?.invocationSource !== 'native-menu' || !mainWindow || mainWindow.isDestroyed()) {
-    return dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_SAVE, {});
+    const presentation = {};
+    if (invocationContext?.invocationSource === 'ui-command-bridge' && payload
+      && Object.hasOwn(payload, 'ordinarySavePresentationId')) {
+      const id = payload.ordinarySavePresentationId;
+      presentation.ordinarySavePresentationId = typeof id === 'string'
+        && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(id) ? id : null;
+    }
+    return dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_SAVE, presentation);
   }
   const read = () => [mainWindow, mainWindow?.webContents, getProjectRootPath(), currentFilePath,
     activeStage10ApplicationBootstrap, commentAuthoringSessionId, currentLifecycleSubjectId(),
@@ -42655,7 +42668,9 @@ async function runCreateBackup() {
   }
 }
 
-async function handleSave() {
+let ordinarySceneSaveSequence = 0;
+
+async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePresentationId } = {}) {
   if (projectArchiveOpenCapture) return projectSaveFailure('PROJECT_ARCHIVE_OPEN_IN_PROGRESS');
   if (!mainWindow) {
     return projectSaveFailure('NO_ACTIVE_WINDOW');
@@ -42665,29 +42680,65 @@ async function handleSave() {
   const saveSubjectId = currentLifecycleSubjectId();
   const saveTargetPath = currentFilePath;
   const saveSessionId = commentAuthoringSessionId, saveProjectRoot = getProjectRootPath();
+  const initiatingWindow = mainWindow, initiatingContents = mainWindow.webContents;
+  const saveOwner = activeStage10ApplicationBootstrap;
+  const saveProjectId = normalizeStableProjectId(saveOwner?.getProjectId?.());
+  const isOrdinarySceneSave = presentOrdinarySceneOutcome && saveTargetPath && saveProjectId
+    && getDocumentContextFromPath(saveTargetPath, saveProjectRoot).kind === 'scene';
+  const ordinarySaveAttempt = isOrdinarySceneSave ? ++ordinarySceneSaveSequence : 0;
+  const saveStartGeneration = lastSignaledEditGeneration;
   const isCurrentSaveTarget = () => !projectArchiveOpenCapture && currentLifecycleSubjectId() === saveSubjectId
     && commentAuthoringSessionId === saveSessionId && getProjectRootPath() === saveProjectRoot
     && currentFilePath === saveTargetPath;
+  const ownsOrdinarySavePresentation = () => ordinarySaveAttempt === ordinarySceneSaveSequence
+    && mainWindow === initiatingWindow && !initiatingWindow.isDestroyed()
+    && initiatingWindow.webContents === initiatingContents && !initiatingContents.isDestroyed?.()
+    && isCurrentSaveTarget() && activeStage10ApplicationBootstrap === saveOwner
+    && saveOwner.getProjectId() === saveProjectId;
+  const reportEarlySaveFailure = () => {
+    if (!ordinarySaveAttempt) {
+      updateStatus('Ошибка');
+      return true;
+    }
+    if (!ownsOrdinarySavePresentation() || lastSignaledEditGeneration !== saveStartGeneration) return false;
+    initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome: 'failed-before-write',
+      message: 'Ошибка сохранения', attempt: ordinarySaveAttempt, projectId: saveProjectId });
+    return true;
+  };
   const staleSaveReceipt = () => ({ success: false, code: 'E_SAVE_AUTHORING_TARGET_STALE' });
   const guardSaveTarget = () => {
     if (!isCurrentSaveTarget()) throw Object.assign(Error('SAVE_AUTHORING_TARGET_STALE'), { code: 'E_SAVE_AUTHORING_TARGET_STALE' });
   };
   let snapshot;
   try {
-    snapshot = await requestEditorSnapshot();
+    snapshot = ordinarySaveAttempt
+      ? await requestEditorSnapshot(2500, null, null, false, false, ordinarySaveAttempt, ordinarySavePresentationId)
+      : await requestEditorSnapshot();
   } catch (error) {
-    updateStatus('Ошибка');
+    const canPresent = reportEarlySaveFailure();
     logDevError('handleSave', error);
-    await showCommentSaveFailure(error);
+    if (canPresent) await showCommentSaveFailure(error);
     return projectSaveFailure('SNAPSHOT_UNAVAILABLE', error);
   }
   if (!isCurrentSaveTarget()) return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE');
   const content = snapshot.content;
   const wasUntitled = saveTargetPath === null;
+  const reportSceneSave = (outcome, message) => {
+    if (!ordinarySaveAttempt) {
+      updateStatus(message);
+      return;
+    }
+    if (!ownsOrdinarySavePresentation()
+      || snapshot.projectId !== saveProjectId || typeof snapshot.documentId !== 'string'
+      || !/^tree-node-[a-f0-9]{32}$/u.test(snapshot.documentId)
+      || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < lastSignaledEditGeneration) return;
+    initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome, message, attempt: ordinarySaveAttempt,
+      projectId: saveProjectId, documentId: snapshot.documentId, generation: snapshot.generation });
+  };
 
   if (saveTargetPath) {
     if (!isAllowedFilePath(saveTargetPath)) {
-      updateStatus('Ошибка');
+      reportEarlySaveFailure();
       return projectSaveFailure('TARGET_PATH_NOT_ALLOWED');
     }
     const contentHash = computeHash(content);
@@ -42753,14 +42804,18 @@ async function handleSave() {
         : null;
       await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture });
       const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation);
-      if (saveAck.kind === SAVE_ACK_KINDS.SAVED) updateStatus(saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
-        ? `Сохранено. История Pulse: не удалось подтвердить запись; возможна частичная запись (${saveResult.pulseHistoryOutcome.code}).` : 'Сохранено');
+      if (saveAck.kind === SAVE_ACK_KINDS.SAVED && (!ordinarySaveAttempt || saveAck.savedGeneration === snapshot.generation)) {
+        const status = saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
+          ? `Сохранено. История Pulse: не удалось подтвердить запись; возможна частичная запись (${saveResult.pulseHistoryOutcome.code}).`
+          : 'Сохранено';
+        reportSceneSave('saved', status);
+      }
       return saveAck.kind === SAVE_ACK_KINDS.SAVED
         ? true
         : projectSaveFailure('SAVE_ACK_NOT_DURABLE');
     }
     logDevError('handleSave:projectTransactionResult', saveResult);
-    updateStatus(writerSaveFailureStatus(saveResult));
+    reportSceneSave('failed', writerSaveFailureStatus(saveResult));
     await showCommentSaveFailure(saveResult);
     return projectSaveFailure('PROJECT_TRANSACTION_FAILED', saveResult);
   }
@@ -43448,7 +43503,7 @@ const MENU_COMMAND_HANDLERS = Object.freeze({
   [PROJECT_LIFECYCLE_PERMANENT_DELETE_COMMAND_ID]: async (payload = {}) => {
     return normalizeUiBridgeMenuResult(await handleProjectLifecyclePermanentDeleteCommand(payload));
   },
-  'cmd.project.save': (_payload, invocationContext) => handleNativeMenuSave(invocationContext),
+  'cmd.project.save': (payload, invocationContext) => handleNativeMenuSave(invocationContext, payload),
   'cmd.project.pulse.optIn': payload => dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PULSE_OPT_IN, payload),
   'cmd.project.pulse.optOut': payload => dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PULSE_OPT_OUT, payload),
   'cmd.project.pulse.correctMetric': payload => dispatchCommandSurfaceKernel(COMMAND_SURFACE_KERNEL_COMMAND_IDS.PULSE_CORRECT_METRIC, payload),

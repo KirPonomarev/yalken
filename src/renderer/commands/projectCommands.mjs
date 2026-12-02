@@ -284,7 +284,7 @@ async function runUiAction(uiActions, actionName, commandId, payload = {}) {
   }
 }
 
-async function invokeFileLifecycleBridge(electronAPI, commandId) {
+async function invokeFileLifecycleBridge(electronAPI, commandId, payload = {}) {
   const fallbackMap = {
     [EXTRA_COMMAND_IDS.PROJECT_NEW]: { methodName: 'openFile', payload: { intent: 'new' } },
     [COMMAND_IDS.PROJECT_OPEN]: { methodName: 'openFile', payload: { intent: 'open' } },
@@ -297,7 +297,7 @@ async function invokeFileLifecycleBridge(electronAPI, commandId) {
     {
       effectType: 'electron-bridge-or-legacy',
       commandId,
-      payload: {},
+      payload,
       fallbackMethodName: fallback ? fallback.methodName : '',
       legacyPayload: fallback ? fallback.payload : undefined,
       unavailableCode: 'E_COMMAND_FAILED',
@@ -1367,14 +1367,16 @@ export function registerProjectCommands(registry, options = {}) {
     );
   });
 
-  registerCatalogCommand(registry, COMMAND_IDS.PROJECT_SAVE, async () => {
+  registerCatalogCommand(registry, COMMAND_IDS.PROJECT_SAVE, async (input = {}) => {
     if (!electronAPI || typeof electronAPI !== 'object') {
       return fail('E_COMMAND_FAILED', COMMAND_IDS.PROJECT_SAVE, 'ELECTRON_API_UNAVAILABLE');
     }
 
     let response;
     try {
-      response = await invokeFileLifecycleBridge(electronAPI, COMMAND_IDS.PROJECT_SAVE);
+      const payload = Object.hasOwn(input, 'ordinarySavePresentationId')
+        ? { ordinarySavePresentationId: input.ordinarySavePresentationId } : {};
+      response = await invokeFileLifecycleBridge(electronAPI, COMMAND_IDS.PROJECT_SAVE, payload);
     } catch (error) {
       return fail(
         'E_COMMAND_FAILED',
