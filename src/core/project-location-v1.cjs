@@ -146,24 +146,26 @@ function createProjectLocationAdapter({ fsAdapter: defaultFsAdapter, path, sha25
 
   // The save coordinator's cleanup uses physical filenames. Keep that contract;
   // only the transaction's stored payloads retain their logical namespace.
-  function bindDurableSave(operation, options, replace) {
+  function bindDurableSave(operation, options, verifyPublication) {
     const binding = adapters.get(options.fsAdapter);
+    const replace = (adapter, from, to, verifyTarget) => verifyPublication(adapter, to, async checkDraft => {
+      try {
+        if (verifyTarget) await verifyTarget();
+      } finally {
+        checkDraft();
+      }
+      return adapter.rename(from, to);
+    });
     if (binding) {
       const { location } = binding;
       return operation({ ...options, filePath: location.toPhysical(options.filePath),
-        fsAdapter: replace ? binding.guardPhysicalReplace(replace) : location.physicalAdapter });
+        fsAdapter: location.physicalAdapter,
+        ...(verifyPublication ? { publishWithGuard: binding.guardPhysicalReplace(replace).rename } : {}) });
     }
-    if (!replace) return operation(options);
+    if (!verifyPublication) return operation(options);
     const adapter = options.fsAdapter || defaultFsAdapter;
-    const fsAdapter = {
-      open: (...args) => adapter.open(...args),
-      readFile: (...args) => adapter.readFile(...args),
-      rename: (from, to, ...args) => replace(adapter, from, to, ...args),
-    };
-    if (typeof adapter.syncDirectory === 'function') {
-      fsAdapter.syncDirectory = (...args) => adapter.syncDirectory(...args);
-    }
-    return operation({ ...options, fsAdapter });
+    return operation({ ...options, fsAdapter: adapter,
+      publishWithGuard: (from, to, verifyTarget) => replace(adapter, from, to, verifyTarget) });
   }
 
   function physicalRecord(record, location) {

@@ -58,7 +58,7 @@ function classifySaveArtifacts(filePath) {
   return { classification: 'ROLLBACK_REQUIRED', leftovers, reason: 'TARGET_WITH_TEMP_RESIDUE' };
 }
 
-async function durableSaveTransaction({ filePath, content, revision, fsAdapter = fsp }) {
+async function durableSaveTransaction({ filePath, content, revision, fsAdapter = fsp, publishWithGuard }) {
   if (typeof filePath !== 'string' || filePath.length === 0) {
     throw new SaveCoordinatorError('E_SAVE_TARGET_REQUIRED', SAVE_PHASES.ADMIT);
   }
@@ -74,12 +74,34 @@ async function durableSaveTransaction({ filePath, content, revision, fsAdapter =
   const tempPath = path.join(directory, `${baseName}.p2-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`);
   const expectedDigest = sha256hex(Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'));
 
+  const readTargetStat = () => publishWithGuard
+    ? fsAdapter.lstat(filePath, { bigint: true })
+    : fsAdapter.lstat(filePath);
+  let replacementTarget = null;
+  if (process.platform !== 'win32' && typeof fsAdapter.lstat === 'function') {
+    try {
+      const target = await readTargetStat();
+      if (target.isFile()) replacementTarget = target;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw new SaveCoordinatorError('E_SAVE_TARGET_STAT', SAVE_PHASES.ADMIT, error.message);
+      }
+    }
+  }
+  const replacementMode = replacementTarget === null ? null : Number(replacementTarget.mode) & 0o777;
+  const isSameReplacement = target => target.isFile()
+    && target.dev === replacementTarget.dev && target.ino === replacementTarget.ino
+    && (Number(target.mode) & 0o777) === replacementMode;
+
   let handle;
   let tempAcquired = false;
   try {
-    handle = await fsAdapter.open(tempPath, 'wx');
+    handle = replacementMode === null
+      ? await fsAdapter.open(tempPath, 'wx')
+      : await fsAdapter.open(tempPath, 'wx', replacementMode & 0o600);
     tempAcquired = true;
     await handle.writeFile(content);
+    if (replacementMode !== null) await handle.chmod(replacementMode);
   } catch (error) {
     if (handle) {
       try { await handle.close(); }
@@ -105,7 +127,36 @@ async function durableSaveTransaction({ filePath, content, revision, fsAdapter =
   phases.push(SAVE_PHASES.TEMP_FSYNC);
 
   try {
-    await fsAdapter.rename(tempPath, filePath);
+    let targetConflict;
+    let beforeSceneRead;
+    if (replacementTarget) {
+      try {
+        beforeSceneRead = await readTargetStat();
+        if (!beforeSceneRead.isFile()) throw new Error('Target file changed before replacement');
+        if (!isSameReplacement(beforeSceneRead)) {
+          targetConflict = new Error('Target file changed before replacement');
+        }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+        targetConflict = error;
+      }
+    }
+    if (publishWithGuard) {
+      const verifyTarget = replacementTarget ? async () => {
+        if (targetConflict) throw targetConflict;
+        const latest = await readTargetStat();
+        if (!isSameReplacement(latest) || latest.size !== beforeSceneRead.size
+          || (latest.mtimeNs ?? latest.mtimeMs) !== (beforeSceneRead.mtimeNs ?? beforeSceneRead.mtimeMs)
+          || (latest.ctimeNs ?? latest.ctimeMs) !== (beforeSceneRead.ctimeNs ?? beforeSceneRead.ctimeMs)) {
+          throw new Error('Target file changed during scene verification');
+        }
+      } : undefined;
+      // The scene byte CAS classifies an actual conflict before the final metadata check.
+      await publishWithGuard(tempPath, filePath, verifyTarget);
+    } else {
+      if (targetConflict) throw targetConflict;
+      await fsAdapter.rename(tempPath, filePath);
+    }
   } catch (error) {
     await safeUnlink(tempPath);
     throw new SaveCoordinatorError('E_SAVE_ATOMIC_PUBLISH', SAVE_PHASES.ATOMIC_PUBLISH, error.message);

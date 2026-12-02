@@ -900,7 +900,7 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
     }
   };
   try {
-    await bindDurableSave(savePhysicalTransaction, save, async (adapter, from, to, ...args) => {
+    await bindDurableSave(savePhysicalTransaction, save, async (adapter, to, publish) => {
       const checkDraft = assertCurrent && await guardPublication();
       let observed;
       try {
@@ -913,13 +913,14 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
         refusal = new ProjectTransactionError('E_PROJECT_TRANSACTION_SCENE_CAS', TRANSACTION_PHASES.SCENE_PUBLISH);
         throw refusal;
       }
-      try {
-        checkDraft?.();
-      } catch (error) {
-        refusal = error;
-        throw error;
-      }
-      return adapter.rename(from, to, ...args);
+      return publish(() => {
+        try {
+          checkDraft?.();
+        } catch (error) {
+          refusal = error;
+          throw error;
+        }
+      });
     });
   } catch (error) {
     // The physical saver has already handled its temporary file on refusal.
