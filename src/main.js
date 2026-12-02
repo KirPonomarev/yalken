@@ -26608,6 +26608,102 @@ function archiveHasCopyNativeAnnotations(archivePayload) {
   }
 }
 
+async function verifyArchiveCopyNativeMove({ byPath, directories, names, donor, sourceProjectId, scenes, markers,
+  treeReceipt, chapterIds, decode, pathKey, requireSupported }) {
+  requireSupported(treeReceipt.buffer.length <= 4096 && markers.length === scenes.size
+    && markers.every(marker => marker.buffer.length <= ARCHIVE_COPY_REVIEW_MARKER_BYTES));
+  const receipt = decode(treeReceipt);
+  const receiptFields = Object.keys(receipt).sort();
+  requireSupported(receipt.kind === 'move' && receipt.treeRevision === 1 && receipt.projectId === sourceProjectId
+    && /^[a-f0-9]{64}$/u.test(receipt.transactionId) && /^[a-f0-9]{64}$/u.test(receipt.packetDigest)
+    && receiptFields.join(',') === 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision'
+    && treeReceipt.buffer.equals(Buffer.from(JSON.stringify(receipt, receiptFields) + '\n')));
+  const manifestPath = inferArchiveRestoreManifestPath([...byPath.values()]);
+  requireSupported(manifestPath);
+  const root = path.dirname(manifestPath);
+  const packetPath = path.relative(root, recoveryPacketPathFor(manifestPath, receipt.transactionId));
+  const recovery = path.dirname(packetPath);
+  const inRecovery = name => pathKey(name) === recovery || pathKey(name).startsWith(recovery + '/');
+  const packetEntry = byPath.get(packetPath);
+  requireSupported(packetEntry && [...byPath.keys()].filter(inRecovery).length === 1
+    && directories.filter(entry => inRecovery(entry.relativePath)).map(entry => entry.relativePath).join(',') === recovery);
+  // The receipt binds the canonical packet body. History uses each complete raw archive member.
+  requireSupported(packetEntry.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES && packetEntry.buffer.at(-1) === 10
+    && computeHash(packetEntry.buffer.subarray(0, -1)) === receipt.packetDigest);
+  const fsAdapter = makeArchiveReceiptReadPort(byPath, directories, manifestPath);
+  const result = await readVerifiedProjectTreeMutation({ manifestPath, projectId: sourceProjectId, fsAdapter });
+  requireSupported(result.lastMutation?.canUndo === true);
+  const { retainedPacket: packet } = result;
+  const { plan, entries } = packet;
+  requireSupported(plan.manifestText === donor.buffer.toString('utf8')
+    && plan.input.manifestPath === manifestPath && plan.pathBindings.length === 1 && plan.affectedScenes.length === 1);
+  const [binding] = plan.pathBindings, [affected] = plan.affectedScenes;
+  const { fromRelativePath: from, toRelativePath: to, nodeId } = binding;
+  const fromParent = path.posix.dirname(from), toParent = path.posix.dirname(to);
+  const oldMarkerPath = commitPathFor(from);
+  const old = JSON.parse(plan.beforeManifestText);
+  const { normalizeProjectTreeIdentity, readProjectTreeTrashReservations } = await loadProjectTreeIdentityModule();
+  const before = normalizeProjectTreeIdentity(old.treeIdentity);
+  requireSupported(old.projectId === sourceProjectId && before.ok && readProjectTreeTrashReservations(before.value).size === 0
+    && fromParent !== toParent && chapterIds.has(fromParent) && chapterIds.has(toParent)
+    && !names.has(pathKey(from)) && !names.has(pathKey(oldMarkerPath))
+    && binding.copy === false && binding.newNodeId === nodeId && scenes.get(to)?.nodeId === nodeId
+    && affected.copy === false && affected.from === from && affected.to === to);
+  const beforeBinds = (id, kind, name) => {
+    const node = before.value.nodes[id];
+    return node?.present === true && node.kind === kind && node.bindingKey === 'file:' + name;
+  };
+  requireSupported(beforeBinds(nodeId, 'scene', from)
+    && beforeBinds(chapterIds.get(fromParent), 'chapter-folder', fromParent)
+    && beforeBinds(chapterIds.get(toParent), 'chapter-folder', toParent));
+
+  const liveRows = role => entries.filter(entry => entry.role === role && entry.afterBase64 !== null);
+  const [liveScenes, liveMarkers] = ['scene', 'sceneCommit'].map(liveRows);
+  const markerPaths = new Set(markers.map(marker => marker.relativePath));
+  requireSupported(liveScenes.length === scenes.size && liveMarkers.length === scenes.size
+    && liveScenes.every(entry => scenes.has(entry.relativePath))
+    && liveMarkers.every(entry => markerPaths.has(entry.relativePath)));
+  const beforeMarkers = entries.filter(entry => entry.role === 'sceneCommit' && entry.beforeBase64 !== null);
+  const source = entries.find(entry => entry.role === 'scene' && entry.relativePath === from);
+  const beforeMarker = beforeMarkers[0];
+  requireSupported(typeof source?.beforeBase64 === 'string'
+    && source.afterBase64 === null && beforeMarkers.length === 1 && beforeMarker.relativePath === oldMarkerPath
+    && beforeMarker.afterBase64 === null && source.beforeBase64 === scenes.get(to).entry.buffer.toString('base64'));
+  const rawBeforeMarker = { buffer: Buffer.from(beforeMarker.beforeBase64, 'base64') };
+  const plain = decode(rawBeforeMarker);
+  requireSupported(plain.schemaVersion === COMMIT_SCHEMA_VERSION
+    && Object.keys(plain).sort().join(',') === 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId');
+  const beforeFiles = new Map([
+    [PROJECT_MANIFEST_FILENAME, { buffer: Buffer.from(plan.beforeManifestText) }],
+    [from, { buffer: Buffer.from(source.beforeBase64, 'base64') }],
+    [oldMarkerPath, rawBeforeMarker],
+  ]);
+  await readVerifiedProjectTransaction({ manifestPath, scenePath: path.join(root, from),
+    fsAdapter: makeArchiveReceiptReadPort(beforeFiles, directories, manifestPath) });
+
+  const annotationBinding = (role, relativePath) => {
+    const entry = entries.find(row => row.role === role && row.relativePath === relativePath);
+    requireSupported(typeof entry?.beforeBase64 === 'string' && typeof entry.afterBase64 === 'string');
+    const after = byPath.get(relativePath);
+    requireSupported(after && after.buffer.equals(Buffer.from(entry.afterBase64, 'base64')));
+    return { beforeDigest: computeHash(Buffer.from(entry.beforeBase64, 'base64')), afterDigest: after.sha256 };
+  };
+  const note = annotationBinding('notes', 'notes.craftsman.json');
+  const comment = annotationBinding('comments', ARCHIVE_COPY_NATIVE_COMMENT_PATH);
+  const bindsAnnotation = (state, expected) => isPlainObjectValue(state)
+    && Object.keys(state).sort().join(',') === 'afterDigest,beforeDigest,mode' && state.mode === 'PROJECT_TREE_COHORT_V1'
+    && state.beforeDigest === expected.beforeDigest && state.afterDigest === expected.afterDigest;
+  for (const [name, scene] of scenes) {
+    requireSupported(markerPaths.has(commitPathFor(name)));
+    const marker = await readVerifiedProjectTransaction({ manifestPath, scenePath: path.join(root, name), fsAdapter });
+    requireSupported(Object.keys(marker).sort().join(',') === 'commentState,manifestDigest,manifestPath,noteState,revision,sceneDigest,scenePath,schemaVersion,transactionId'
+      && marker.schemaVersion === 'yalken.project-transaction.commit.v7' && marker.transactionId === receipt.transactionId
+      && marker.manifestDigest === donor.sha256 && marker.sceneDigest === scene.entry.sha256
+      && bindsAnnotation(marker.noteState, note) && bindsAnnotation(marker.commentState, comment));
+  }
+  return [treeReceipt, packetEntry, ...markers];
+}
+
 async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId, projectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
@@ -26633,9 +26729,23 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
     requireSupported(donor && donor.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES);
     const manifest = parse(donor);
     requireSupported(manifest.projectId === sourceProjectId && manifest.schemaVersion === PROJECT_MANIFEST_SCHEMA_VERSION);
-    const { normalizeProjectTreeIdentity } = await loadProjectTreeIdentityModule();
+    const { normalizeProjectTreeIdentity, readProjectTreeTrashReservations } = await loadProjectTreeIdentityModule();
     const tree = normalizeProjectTreeIdentity(manifest.treeIdentity);
     requireSupported(tree.ok);
+    const treePath = treeCommitPathFor(donor.relativePath);
+    const treeReceipt = byPath.get(treePath);
+    requireSupported(!names.has(pathKey(treePath)) || treeReceipt);
+    const chapterIds = new Map();
+    if (treeReceipt) {
+      requireSupported(readProjectTreeTrashReservations(tree.value).size === 0);
+      const directoryPaths = new Set(directories.map(entry => entry.relativePath));
+      for (const [id, node] of Object.entries(tree.value.nodes)) {
+        if (node.present !== true || node.kind !== 'chapter-folder' || !node.bindingKey.startsWith('file:roman/')) continue;
+        const name = node.bindingKey.slice('file:'.length);
+        requireSupported(!chapterIds.has(name) && directoryPaths.has(name));
+        chapterIds.set(name, id);
+      }
+    }
     const envelope = require('./core/document-content-envelope-v1.cjs');
     // Navigator and ordinary Open can expose physical TXT files outside the registry.
     const manuscript = new Map(entries.filter(({ relativePath }) => {
@@ -26653,7 +26763,8 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
       const segments = name.split('/');
       const imported = pathKey(segments[1]) === 'imported';
       requireSupported(entry && !scenes.has(name) && entry.buffer.length <= ARCHIVE_COPY_REVIEW_SCENE_BYTES
-        && (imported ? segments.length === 3 : segments.length === 4));
+        && (imported ? segments.length === 3 : segments.length === 4
+          || (treeReceipt && segments.length === 3 && chapterIds.has(path.posix.dirname(name)))));
       const text = parseText.decode(entry.buffer);
       const parsed = envelope.parseObservablePayload(text);
       requireSupported(!parsed.issue && !pendingTextRevisions.readLedger(parsed.doc));
@@ -26661,7 +26772,7 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
     }
     requireSupported(scenes.size > 0 && scenes.size === manuscript.size);
     const { buildTransactionIntentPath } = await loadMarkdownIoModule();
-    requireSupported(![journalPathFor(donor.relativePath), treeCommitPathFor(donor.relativePath), locationPathFor(donor.relativePath),
+    requireSupported(![journalPathFor(donor.relativePath), locationPathFor(donor.relativePath),
       ...[...manuscript.keys()].map(buildTransactionIntentPath)].some(name => names.has(pathKey(name)))
       && ![...names].some(name => /(?:^|\/)(?:pending-transaction|project-lifecycle-journal)\.v1\.json$/u.test(name)
         || (name.startsWith('roman/') && /\/\.[^/]+\.txt\.tx\.intent\.json$/u.test(name)))
@@ -26733,7 +26844,11 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
     replaced.set(comments, withEntry(comments, comments.relativePath, Buffer.from(commentText)));
 
     const receipts = entries.filter(entry => pathKey(entry.relativePath).endsWith('.wp201-commit.json'));
-    if (receipts.length) {
+    let inherited = receipts;
+    if (treeReceipt) {
+      inherited = await verifyArchiveCopyNativeMove({ byPath, directories, names, donor, sourceProjectId, scenes,
+        markers: receipts, treeReceipt, chapterIds, decode: parse, pathKey, requireSupported });
+    } else if (receipts.length) {
       const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
       const boundMarkerPaths = new Map([...scenes].map(([name, scene]) => [commitPathFor(name), scene]));
       requireSupported(logicalManifestPath);
@@ -26778,9 +26893,11 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
               }));
           }
         }
-        const historicalName = reserveHistory('.yalken-wp201.inherited-' + receipt.sha256 + '.json');
-        replaced.set(receipt, withEntry(receipt, historicalName));
       }
+    }
+    for (const receipt of inherited) {
+      const historicalName = reserveHistory('.yalken-wp201.inherited-' + receipt.sha256 + '.json');
+      replaced.set(receipt, withEntry(receipt, historicalName));
     }
     // Existing history-named entries are carried as opaque bytes, never as admitted provenance.
     const prepared = [...entries.map(entry => replaced.get(entry) || entry), ...historical];
