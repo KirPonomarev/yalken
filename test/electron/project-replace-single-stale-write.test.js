@@ -2,11 +2,12 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { createHash, webcrypto } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
+const vm = require('node:vm');
 const openMain = require('../support/atlas-reader-main.cjs');
 
 const replaceId = 'cmd.project.edit.replaceSingleSafe';
@@ -315,6 +316,119 @@ test('a later durable edit is not replaced in the editor by an older successful 
 const annotatedText = 'alpha followed by a long stable introductory phrase.\nCafe\u0301 🧭 author anchor and stable ending.';
 const annotatedReplacement = annotatedText.replace('alpha', 'elephant');
 
+function replaceRenderer(result, projectId, documentId, invoke, feedback = []) {
+  class Element extends EventTarget {
+    constructor(tag) {
+      super();
+      this.tag = tag;
+      this.children = [];
+      this.attributes = {};
+      this.style = {};
+    }
+    append(...children) {
+      for (const child of children) child.parent = this;
+      this.children.push(...children);
+    }
+    get isConnected() { return this.tag === 'body' || Boolean(this.parent?.isConnected); }
+    getClientRects() { return this.isConnected ? [{}] : []; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent(new Event('close')); }
+    remove() {
+      this.parent.children = this.parent.children.filter(child => child !== this);
+      this.parent = null;
+    }
+    focus() { document.activeElement = this; }
+    select() { this.selected = this.value; }
+  }
+  const body = new Element('body');
+  const trigger = new Element('button');
+  const searchInput = new Element('input');
+  body.append(trigger, searchInput);
+  searchInput.value = result.preview.matchText;
+  const document = {
+    body, activeElement: trigger,
+    createElement: tag => new Element(tag),
+    querySelector: () => body.children.find(child => child.tag === 'dialog' && child.open),
+  };
+  const calls = [];
+  const refreshes = [];
+  let schedulePublicationRefresh = true;
+  const editorSource = fs.readFileSync(require.resolve('../../src/renderer/editor.js'), 'utf8');
+  const start = editorSource.indexOf('async function replaceProjectSearchResult(');
+  const end = editorSource.indexOf('function getReplaceableProjectSearchResults(', start);
+  assert.ok(start >= 0 && end > start);
+  const context = vm.createContext({
+    document, currentLeftTab: 'search', projectSearchWorkspace: { hidden: false },
+    crypto: webcrypto, TextEncoder,
+    currentProjectId: projectId, currentDocumentId: documentId,
+    currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
+    leftSearchInput: searchInput, projectSearchRefreshTimer: null,
+    projectSearchState: { projectId, sequence: 1, state: 'ready', stale: false, results: [result] },
+    getProjectSearchResultById: id => context.projectSearchState.results.find(item => item.id === id),
+    clearProjectSearchSaveFailureStatus() {},
+    invalidateAtlasPublications() { context.atlasPublicationEpoch += 1; },
+    renderProjectSearchResults() {},
+    showEditorPanelFor() { context.projectSearchWorkspace.hidden = true; },
+    renderTree() {
+      if (schedulePublicationRefresh) {
+        context.projectSearchRefreshTimer = () => {
+          context.projectSearchRefreshTimer = null;
+          return context.refreshProjectSearchResults(searchInput.value);
+        };
+      }
+    },
+    EXTRA_COMMAND_IDS: { EDIT_REPLACE_SINGLE_SAFE: replaceId },
+    async invokePreloadUiCommandBridge(id, payload) {
+      const request = structuredClone(payload);
+      calls.push({ id, request });
+      return invoke(id, request);
+    },
+    updateStatusText: status => feedback.push(status),
+    async refreshProjectSearchResults(term) { refreshes.push(term); },
+  });
+  vm.runInContext(editorSource.slice(start, end), context);
+  const publicationStart = editorSource.indexOf('    const replaceSearch = projectSearchReplacePending?.observePublication ?', editorSource.indexOf('window.electronAPI.onEditorSetText('));
+  const publicationEnd = editorSource.indexOf('    renderProjectSearchResults();', publicationStart);
+  const renderStart = editorSource.indexOf("    const resolvedTitle = title || '';", publicationEnd);
+  const renderEnd = editorSource.indexOf("    updateSaveStateText('loaded');", renderStart);
+  assert.ok(publicationStart >= 0 && publicationEnd > publicationStart && renderStart > publicationEnd && renderEnd > renderStart);
+  const publish = (content, scheduleRefresh = true) => {
+    schedulePublicationRefresh = scheduleRefresh;
+    context.nextProjectId = projectId;
+    context.nextDocumentId = documentId;
+    context.content = content;
+    context.title = 'Current scene';
+    context.shouldRevealActiveDocument = false;
+    vm.runInContext(`{${editorSource.slice(publicationStart, publicationEnd)}${editorSource.slice(renderStart, renderEnd)}}`, context);
+  };
+  const open = () => {
+    const done = context.replaceProjectSearchResult(result.id, trigger);
+    const dialog = document.querySelector();
+    assert.ok(dialog?.open);
+    const [title, form] = dialog.children;
+    const [label, input, actions] = form.children;
+    assert.equal(dialog.attributes['aria-labelledby'], title.id);
+    assert.equal(label.htmlFor, input.id);
+    assert.equal(document.activeElement, input);
+    assert.equal(input.selected, result.preview.matchText);
+    function activate(text) {
+      const button = actions.children.find(child => child.textContent === text);
+      assert.ok(button);
+      button.dispatchEvent(new Event('click'));
+    }
+    function enter({ isComposing = false, keyCode = 13 } = {}) {
+      const event = new Event('keydown', { cancelable: true, bubbles: true });
+      Object.assign(event, { key: 'Enter', isComposing, keyCode });
+      Object.defineProperty(event, 'target', { value: input });
+      dialog.dispatchEvent(event);
+      return event;
+    }
+    return { done, dialog, input, activate, enter };
+  };
+  return { calls, refreshes, context, document, trigger, searchInput, open, publish };
+}
+
 async function annotatedFixture(t) {
   const Module = require('node:module');
   const hostPath = require.resolve('../support/atlas-reader-main.cjs');
@@ -386,28 +500,146 @@ async function annotatedFixture(t) {
         expectedText: term, replacementText,
       })).value;
     }
-    const editorSource = fs.readFileSync(require.resolve('../../src/renderer/editor.js'), 'utf8');
-    const start = editorSource.indexOf('async function replaceProjectSearchResult(');
-    const end = editorSource.indexOf('function getReplaceableProjectSearchResults(', start);
-    assert.ok(start >= 0 && end > start);
     let wire;
-    const context = require('node:vm').createContext({
-      currentProjectId: projectId, EXTRA_COMMAND_IDS: { EDIT_REPLACE_SINGLE_SAFE: replaceId },
-      window: { prompt: () => replacementText }, getProjectSearchResultById: id => id === result.id ? result : null,
-      invokePreloadUiCommandBridge: async (id, payload) => {
-        wire = await host.invoke('ui:command-bridge', id, structuredClone(payload));
-        return wire;
-      },
-      updateStatusText: status => feedback.push(status),
-      refreshProjectSearchResults: term => query('query.projectSearch', { projectId, query: term }), leftSearchInput: { value: term },
-    });
-    require('node:vm').runInContext(editorSource.slice(start, end), context);
-    await context.replaceProjectSearchResult(result.id);
+    const renderer = replaceRenderer(result, projectId, nodeId, async (id, payload) => {
+      wire = await host.invoke('ui:command-bridge', id, payload);
+      return wire;
+    }, feedback);
+    renderer.context.refreshProjectSearchResults = term => query('query.projectSearch', { projectId, query: term });
+    const dialog = renderer.open();
+    dialog.input.value = replacementText;
+    dialog.activate('Заменить');
+    await dialog.done;
+    assert.equal(renderer.calls.length, 1);
     return wire.value;
   };
   return { host, binding, command, query, sceneId, scenePath, markerPath, notesPath, journalPath,
     siblingNodeId: sibling.value.nodeId, siblingPath, replace, readNote, snapshot, sends, feedback };
 }
+
+test('Single Replace leaves Escape and stale Search without IPC, and IME Enter does not submit', async () => {
+  const result = {
+    id: 'hit',
+    source: { type: 'document', kind: 'scene', field: 'body', nodeId: 'scene', contentHash: digest('alpha') },
+    preview: { from: 0, to: 5, matchText: 'alpha' },
+  };
+  const renderer = replaceRenderer(result, 'book', 'scene', async () => ({ ok: true, value: { ok: true } }));
+  const cancel = renderer.open();
+  cancel.input.value = '你好 🧭';
+  cancel.input.dispatchEvent(new Event('compositionstart'));
+  cancel.enter({ isComposing: true });
+  cancel.input.dispatchEvent(new Event('compositionend'));
+  cancel.enter({ keyCode: 229 });
+  assert.equal(cancel.dialog.open, true);
+  assert.equal(renderer.calls.length, 0);
+  const escape = new Event('cancel', { cancelable: true });
+  cancel.dialog.dispatchEvent(escape);
+  await cancel.done;
+  assert.equal(escape.defaultPrevented, true);
+  assert.equal(renderer.document.activeElement, renderer.trigger);
+  assert.equal(renderer.calls.length, 0);
+
+  const stale = renderer.open();
+  renderer.context.projectSearchRefreshTimer = 1;
+  stale.activate('Заменить');
+  await stale.done;
+  assert.equal(renderer.document.activeElement, renderer.searchInput);
+  assert.equal(renderer.calls.length, 0);
+
+  renderer.context.projectSearchRefreshTimer = null;
+  const updatedSource = renderer.open();
+  const initialHash = result.source.contentHash;
+  result.source.contentHash = digest('new alpha');
+  updatedSource.activate('Заменить');
+  await updatedSource.done;
+  assert.equal(renderer.calls.length, 0);
+  result.source.contentHash = initialHash;
+
+  const empty = renderer.open();
+  empty.input.value = '';
+  assert.equal(empty.enter().defaultPrevented, true);
+  await empty.done;
+  assert.equal(renderer.calls.length, 1);
+  assert.equal(renderer.calls[0].request.replacementText, '');
+});
+
+test('Single Replace replies leave a newer search with the same query untouched', async () => {
+  const result = {
+    id: 'hit',
+    source: { type: 'document', kind: 'scene', field: 'body', nodeId: 'scene', contentHash: digest('alpha') },
+    preview: { from: 0, to: 5, matchText: 'alpha' },
+  };
+  for (const reply of [
+    { ok: false, reason: 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED' },
+    { ok: true, value: { ok: true, applied: false, unchanged: true } },
+  ]) {
+    const feedback = [];
+    let respond;
+    const renderer = replaceRenderer(result, 'book', 'scene', () => new Promise(resolve => { respond = resolve; }), feedback);
+    const dialog = renderer.open();
+    dialog.activate('Заменить');
+    await Promise.resolve();
+    assert.equal(renderer.calls.length, 1);
+    const newerSearch = {
+      ...renderer.context.projectSearchState, sequence: 2, state: 'loading', results: [],
+    };
+    renderer.context.projectSearchState = newerSearch;
+    respond(reply);
+    await dialog.done;
+    assert.equal(renderer.searchInput.value, 'alpha');
+    assert.equal(renderer.context.projectSearchState, newerSearch);
+    assert.deepEqual(feedback, []);
+    assert.deepEqual(renderer.refreshes, []);
+  }
+});
+
+test('an applied Single Replace can refresh its own same-scene publication', async () => {
+  const result = {
+    id: 'hit',
+    source: { type: 'document', kind: 'scene', field: 'body', nodeId: 'scene', contentHash: digest('alpha') },
+    preview: { from: 0, to: 5, matchText: 'alpha' },
+  };
+  for (const { published, schedule, superseded, accepted } of [
+    { published: 'elephant', schedule: true, accepted: true },
+    { published: 'elephant', schedule: false, accepted: true },
+    { published: 'unrelated scene bytes', schedule: true, accepted: false },
+    { published: 'elephant', schedule: true, superseded: 'sequence', accepted: false },
+    { published: 'elephant', schedule: true, superseded: 'timer', accepted: false },
+  ]) {
+    const feedback = [];
+    let respond;
+    const renderer = replaceRenderer(result, 'book', 'scene', () => new Promise(resolve => { respond = resolve; }), feedback);
+    const dialog = renderer.open();
+    dialog.input.value = 'elephant';
+    dialog.activate('Заменить');
+    await Promise.resolve();
+    assert.equal(renderer.calls.length, 1);
+    renderer.publish(published, schedule);
+    assert.equal(renderer.context.projectSearchState.sequence, 2);
+    assert.equal(renderer.context.projectSearchState.state, 'loading');
+    assert.equal(renderer.context.projectSearchWorkspace.hidden, true);
+    const stockRefresh = renderer.context.projectSearchRefreshTimer;
+    assert.equal(typeof stockRefresh, schedule ? 'function' : 'object');
+    if (superseded === 'sequence') renderer.context.projectSearchState = { ...renderer.context.projectSearchState, sequence: 3 };
+    if (superseded === 'timer') renderer.context.projectSearchRefreshTimer = () => {};
+    respond({ ok: true, value: {
+      ok: true, applied: true,
+      receipt: {
+        schemaVersion: 'replace-single-safe-receipt.v1', commandId: replaceId, projectId: 'book', nodeId: 'scene',
+        searchResultId: 'hit', range: { from: 0, to: 5 },
+        contentHashBefore: digest('alpha'), contentHashAfter: digest('elephant'),
+      },
+    } });
+    await dialog.done;
+    assert.deepEqual(feedback, accepted ? ['Замена применена'] : []);
+    assert.deepEqual(renderer.refreshes, accepted && !schedule ? ['alpha'] : []);
+    if (accepted && stockRefresh) {
+      assert.equal(renderer.context.projectSearchRefreshTimer, stockRefresh);
+      await stockRefresh();
+      assert.deepEqual(renderer.refreshes, ['alpha']);
+    }
+  }
+});
 
 test('registered Unicode Single Replace rebases the same footnote and its synced scene history can restore it', async t => {
   const f = await annotatedFixture(t);
