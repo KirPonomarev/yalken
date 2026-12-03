@@ -2169,28 +2169,77 @@ async function createSameHostReceiptDonor(root, h) {
 
 function assertSameHostHistory(donor, book) {
   const history = path.join(book, '.yalken-wp201.inherited-' + donor.markerSha + '.json');
-  const original = fs.readFileSync(path.join(donor.book, donor.scene + suffix));
+  const archive = readProjectArchivePayload(fs.readFileSync(donor.file));
+  const original = archive.entries.find(row => row.relativePath === donor.scene + suffix).buffer;
   assert.equal(sha(original), donor.markerSha);
   assert.deepEqual(fs.readFileSync(history), original);
 }
 
-async function copyAndSaveSameHostReceipt(root, h, donor) {
+function makeRecoverableDuplicatePending(h, label) {
+  const tempRoot = path.join(h.library, 'Synthetic Pending Duplicate ' + label);
+  const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  fs.mkdirSync(tempRoot);
+  fs.writeFileSync(path.join(tempRoot, 'pending-copy.txt'), 'Independent pending duplicate');
+  return {
+    tempRoot,
+    journal,
+    publishJournal() {
+      fs.writeFileSync(journal, JSON.stringify({ schemaVersion: 'project-lifecycle-journal.v1',
+        commandId: 'cmd.project.lifecycle.duplicate', projectId: 'project-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        phase: 'copying-to-temp', tempRoot, targetRoot: path.join(h.library, 'Synthetic Duplicate Final ' + label) }), { flag: 'wx' });
+    },
+  };
+}
+
+async function copyAndSaveEarlierReceipt(root, h, donor, phase = 'saved') {
+  const portable = phase === 'portable';
   const unchanged = inputGuard(donor, donor.file), donorAuthority = archiveFixtureRoster(donor.authority);
   assert.equal(h.host.editor.content, '');
-  const request = { requestId: 'same-host-copy', mode: 'copy' };
+  const request = { requestId: phase + '-earlier-receipt', mode: 'copy' };
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
   const preview = await h.command('cmd.project.importFullArchiveV1', request);
-  assert.deepEqual([preview.copyAvailable, preview.collision, preview.archiveManifest.archiveSha256], [true, true, donor.archiveSha]);
+  assert.deepEqual([preview.copyAvailable, preview.collision, preview.archiveManifest.archiveSha256], [true, !portable, donor.archiveSha]);
+  // This independent legacy pending object appears after Preview, is observed
+  // by Confirm, and is removed by stock recovery before the new donor proof.
+  const pendingDuplicate = portable ? null : makeRecoverableDuplicatePending(h, 'Before Same Host Confirm');
+  pendingDuplicate?.publishJournal();
   const copy = await h.command('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
     openAfterImport: false, projectName: sameHostRecipientName });
   assert.deepEqual([copy.imported, copy.sourceProjectId, copy.publication.publicationOutcome, copy.publication.readbackVerified],
     [true, donor.projectId, 'PUBLISHED', true]);
+  if (pendingDuplicate) {
+    assert.equal(fs.existsSync(pendingDuplicate.tempRoot), false);
+    assert.equal(fs.existsSync(pendingDuplicate.journal), false);
+  }
   assert.notEqual(copy.projectId, donor.projectId);
   const book = projectById(h.library, copy.projectId), scenePath = path.join(book, donor.scene), manifestPath = manifestAt(book);
   const before = fs.readFileSync(scenePath);
   assert.equal(before.toString('utf8'), beforeText);
   assert.equal(fs.existsSync(scenePath + suffix), false);
   assertSameHostHistory(donor, book);
+  if (portable) {
+    assertPortableDonorPathsAbsent(donor);
+    const archive = readProjectArchivePayload(fs.readFileSync(donor.file));
+    const received = archiveFixtureRoster(book);
+    const originalMarker = donor.scene + suffix;
+    const inertMarker = '.yalken-wp201.inherited-' + donor.markerSha + '.json';
+    for (const { relativePath, sha256 } of archive.entries) {
+      if (relativePath === manifestName || relativePath.startsWith(stateDir + '/')) continue;
+      assert.equal(received[relativePath === originalMarker ? inertMarker : relativePath], sha256, relativePath);
+    }
+    for (const { relativePath } of archive.directories) assert.equal(received[relativePath], 'directory', relativePath);
+    const historyRoot = path.join(book, stateDir, 'recovery', 'import-copy-source');
+    const historyFolders = fs.readdirSync(historyRoot);
+    assert.equal(historyFolders.length, 1);
+    const historical = path.join(historyRoot, historyFolders[0]);
+    const provenance = json(path.join(historical, 'provenance.v1.json'));
+    assert.deepEqual([provenance.role, provenance.sourceProjectId, provenance.projectId],
+      ['HISTORICAL_ONLY', donor.projectId, copy.projectId]);
+    for (const { relativePath, buffer } of archive.entries.filter(row => row.relativePath.startsWith(stateDir + '/'))) {
+      assert.deepEqual(fs.readFileSync(path.join(historical, path.basename(relativePath))), buffer);
+    }
+    assert.deepEqual(Object.keys(json(path.join(book, stateDir, sessionName)).coreState.data.projects), [copy.projectId]);
+  }
 
   const opened = await h.command('cmd.project.lifecycle.open', { projectId: copy.projectId });
   assert.deepEqual([opened.opened, opened.documentId, h.host.editor.projectId, h.host.editor.content],
@@ -2212,11 +2261,12 @@ async function copyAndSaveSameHostReceipt(root, h, donor) {
   assertSameHostHistory(donor, book);
   assert.deepEqual(archiveFixtureRoster(donor.authority), donorAuthority);
   unchanged();
-  fs.writeFileSync(sameHostEvidence(root, 'saved'), JSON.stringify({ root: h.root, projectId: copy.projectId, documentId: donor.documentId,
+  if (portable) assertPortableDonorPathsAbsent(donor);
+  fs.writeFileSync(sameHostEvidence(root, phase), JSON.stringify({ root: h.root, projectId: copy.projectId, documentId: donor.documentId,
     book, pid: process.pid, draft, markerSha: sha(fs.readFileSync(scenePath + suffix)), mode }), { flag: 'wx' });
 }
 
-async function reopenSameHostReceipt(root, h, donor, saved) {
+async function reopenEarlierReceipt(root, h, donor, saved, phase = 'reopened') {
   const unchanged = inputGuard(donor, donor.file), before = archiveFixtureRoster(saved.book);
   const authority = archiveFixtureRoster(donor.authority);
   assert.notEqual(process.pid, saved.pid);
@@ -2233,7 +2283,8 @@ async function reopenSameHostReceipt(root, h, donor, saved) {
   assert.deepEqual(archiveFixtureRoster(saved.book), before);
   assert.deepEqual(archiveFixtureRoster(donor.authority), authority);
   unchanged();
-  fs.writeFileSync(sameHostEvidence(root, 'reopened'), JSON.stringify({ pid: process.pid,
+  if (phase === 'portable-cold') assertPortableDonorPathsAbsent(donor);
+  fs.writeFileSync(sameHostEvidence(root, phase), JSON.stringify({ pid: process.pid,
     projectId: opened.projectId, documentId: opened.documentId, sceneSha: marker.sceneDigest, markerSha: saved.markerSha }), { flag: 'wx' });
 }
 
@@ -2356,20 +2407,244 @@ async function refuseCopyAfterSameHostDonorSave(h, donor, journal) {
   } finally { storage.writeFileAtomic = write; }
 }
 
-async function copyEarlierReceiptWithoutLocalOwner(root, h, donor) {
-  const unchanged = inputGuard(donor, donor.file);
+function assertPortableDonorPathsAbsent(donor) {
+  for (const file of donor.oldPaths) assert.throws(() => fs.lstatSync(file), { code: 'ENOENT' });
+}
+
+function holdPortableDonorOutsideItsOriginalPath(root, donor) {
+  const archive = readProjectArchivePayload(fs.readFileSync(donor.file));
+  const record = JSON.parse(archive.entries.find(row => row.relativePath === donor.scene + suffix).buffer);
+  assert.deepEqual([record.manifestPath, record.scenePath], [manifestAt(donor.book), path.join(donor.book, donor.scene)]);
+  const before = archiveFixtureRoster(donor.book);
+  const book = path.join(root, 'portable-donor-custody');
+  fs.renameSync(donor.book, book);
+  assert.deepEqual(archiveFixtureRoster(book), before);
+  const held = { ...donor, book, oldPaths: [record.manifestPath, record.scenePath] };
+  assertPortableDonorPathsAbsent(held);
+  fs.writeFileSync(path.join(root, 'portable-donor-custody.json'), JSON.stringify(held), { flag: 'wx' });
+  return held;
+}
+
+async function portableArchiveWithChangedRecovery(root, donor, label, patch) {
+  const archive = readProjectArchivePayload(fs.readFileSync(donor.file));
+  const recoveryPath = stateDir + '/recovery/project-truth.latest.v1.json';
+  const previous = archive.entries.find(row => row.relativePath === recoveryPath);
+  const buffer = Buffer.from(JSON.stringify({ ...JSON.parse(previous.buffer), ...patch }));
+  const files = archive.entries.map(row => row === previous ? { ...row, buffer, size: buffer.length, sha256: sha(buffer) } : row);
+  const manifest = { ...archive.manifest, entries: files.map(({ buffer, ...row }) => row) };
+  const sourceManifest = files.find(row => row.relativePath === manifestName);
+  const source = JSON.parse(sourceManifest.buffer);
+  const { hashCanonicalValue } = await import('../../src/derived/deriveView.mjs');
+  const { buildAtlasGraphPackage } = await import('../../src/export/atlas/v1/atlasGraphPackageV1.mjs');
+  // Preview verifies Graph against every physical project entry, including
+  // recovery metadata. Keep author facts while binding the changed roster.
+  const snapshotRevision = hashCanonicalValue({ manifestSha256: sourceManifest.sha256,
+    files: files.map(row => [row.relativePath, row.size, row.sha256])
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+    directories: archive.directories.map(row => row.relativePath).sort() });
+  const project = { id: donor.projectId, title: source.projectName, atlas: source.atlas, snapshotRevision,
+    ...(Object.hasOwn(source, 'unknownFields') ? { unknownFields: source.unknownFields } : {}) };
+  const graph = buildAtlasGraphPackage({ projectId: donor.projectId, coreState: { data: { projects: { [donor.projectId]: project } } } });
+  assert.equal(graph.ok, true, JSON.stringify(graph));
+  const bytes = graphArchiveWithAttachments({ ...archive, manifest, entries: files }, serializeAtlasGraphArchiveEntries(graph.value));
+  assert.equal(readProjectArchivePayload(bytes).manifest.project.projectId, donor.projectId);
+  const file = archiveAt(root, label);
+  fs.writeFileSync(file, bytes, { flag: 'wx' });
+  return file;
+}
+
+async function rejectUnverifiedPortableReceipt(root, h, donor) {
+  const commandId = 'cmd.project.importFullArchiveV1';
+  const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  let journalWrites = 0;
+  storage.writeFileAtomic = function(file, content) {
+    if (file === journal) journalWrites++;
+    return write.call(this, file, content);
+  };
+  const choose = file => {
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  };
+  const refused = async (request, code) => {
+    const reply = await h.call(commandId, { ...request, confirmed: true, openAfterImport: false });
+    assert.equal(reply.value?.error?.code, code, JSON.stringify(reply));
+  };
+  try {
+    assertPortableDonorPathsAbsent(donor);
+    const initial = archiveFixtureRoster(h.root);
+    choose(donor.file);
+    await refused({ requestId: 'portable-no-preview', mode: 'copy' }, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+    assert.deepEqual(archiveFixtureRoster(h.root), initial);
+    for (const [label, patch] of [
+      ['portable-wrong-owner', { projectId: 'project-ffffffff-ffff-4fff-8fff-ffffffffffff' }],
+      ['portable-bad-continuation', { previousText: '{}' }],
+    ]) {
+      choose(await portableArchiveWithChangedRecovery(root, donor, label, patch));
+      const request = { requestId: label, mode: 'copy' };
+      assert.equal((await h.command(commandId, request)).copyAvailable, false);
+      await refused(request, 'E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+      assert.deepEqual(archiveFixtureRoster(h.root), initial);
+    }
+
+    // The old generic duplicate recovery would remove this staged object and
+    // clear the journal. This Confirm has permission for neither operation.
+    const pendingDuplicate = makeRecoverableDuplicatePending(h, 'Awaiting Portable Confirm');
+    const foreign = pendingDuplicate.tempRoot;
+    const selected = archiveAt(root, 'portable-selected');
+    fs.copyFileSync(donor.file, selected, fs.constants.COPYFILE_EXCL);
+    choose(selected);
+    const request = { requestId: 'portable-bound-with-foreign-pending', mode: 'copy' };
+    const preview = await h.command(commandId, request);
+    assert.deepEqual([preview.copyAvailable, preview.collision], [true, false]);
+    pendingDuplicate.publishJournal();
+    const withPending = archiveFixtureRoster(h.root);
+    const journalIdentity = fs.lstatSync(journal).ino, foreignIdentity = fs.lstatSync(foreign).ino;
+    await refused({ ...request, requestId: 'portable-wrong-token' }, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+    await refused(request, 'E_PROJECT_ARCHIVE_IMPORT_JOURNAL_STALE');
+    const replacement = archiveAt(root, 'portable-same-zip-different-inode');
+    fs.copyFileSync(selected, replacement, fs.constants.COPYFILE_EXCL);
+    fs.renameSync(replacement, selected);
+    await refused(request, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+    assert.equal(journalWrites, 0);
+    assert.deepEqual(archiveFixtureRoster(h.root), withPending);
+    assert.equal(fs.lstatSync(journal).ino, journalIdentity);
+    assert.equal(fs.lstatSync(foreign).ino, foreignIdentity);
+    assert.equal(sha(fs.readFileSync(donor.file)), donor.archiveSha);
+    fs.writeFileSync(sameHostEvidence(root, 'portable-refused'), JSON.stringify({ pid: process.pid, journalWrites }), { flag: 'wx' });
+  } finally { storage.writeFileAtomic = write; }
+}
+
+const portableCrashExits = new Map([['portable-crash-before', 73], ['portable-crash-after', 74]]);
+const portableImportCommand = 'cmd.project.importFullArchiveV1';
+
+async function portableHandoffRequest(h, donor, phase) {
+  assertPortableDonorPathsAbsent(donor);
   assert.deepEqual(fs.readdirSync(h.library), []);
-  const request = { requestId: 'portable-earlier-receipt', mode: 'copy' };
+  const request = { requestId: phase, mode: 'copy' };
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
-  const preview = await h.command('cmd.project.importFullArchiveV1', request);
-  assert.deepEqual([preview.copyAvailable, preview.collision], [true, false]);
-  const copy = await h.command('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false });
-  const book = projectById(h.library, copy.projectId);
-  assert.equal(sha(fs.readFileSync(path.join(book, donor.scene + suffix))), donor.markerSha);
-  assert.equal(fs.existsSync(path.join(book, '.yalken-wp201.inherited-' + donor.markerSha + '.json')), false);
+  const preview = await h.command(portableImportCommand, request);
+  assert.deepEqual([preview.copyAvailable, preview.collision, preview.archiveManifest.archiveSha256],
+    [true, false, donor.archiveSha]);
+  return { ...request, confirmed: true, openAfterImport: false };
+}
+
+function observePortableHandoff(h, donor) {
+  const file = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  const bytes = fs.readFileSync(file, 'utf8'), journal = JSON.parse(bytes);
+  const marker = '.yalken-wp201.inherited-' + donor.markerSha + '.json';
+  assert.deepEqual([journal.phase, journal.sourceProjectId, journal.portableHistory.archiveSha256,
+    journal.portableHistory.originalPath, journal.portableHistory.historicalPath, journal.portableHistory.markerSha256],
+  ['importing-to-temp', donor.projectId, donor.archiveSha, donor.scene + suffix, marker, donor.markerSha]);
+  assert.notEqual(journal.projectId, donor.projectId);
+  assert.equal(path.dirname(journal.tempRoot), h.library);
+  assert.equal(path.dirname(journal.targetRoot), h.library);
+  return { file, bytes, journal, marker };
+}
+
+async function rejectStalePortableHandoff(root, h, donor) {
+  const unchanged = inputGuard(donor, donor.file);
+  const reader = fs.promises, read = reader.readFile;
+  for (const kind of ['occupied-target', 'staging', 'journal-without-witness', 'journal-digest']) {
+    const request = await portableHandoffRequest(h, donor, 'portable-stale-' + kind);
+    let held;
+    reader.readFile = async function(file, ...args) {
+      const bytes = await read.call(this, file, ...args);
+      if (typeof file === 'string' && file.endsWith('/dist/native/project-archive-fs')) {
+        assert.equal(held, undefined);
+        held = observePortableHandoff(h, donor);
+        if (kind === 'occupied-target') {
+          fs.writeFileSync(held.journal.targetRoot, 'Independent destination', { flag: 'wx' });
+          held.targetInode = fs.lstatSync(held.journal.targetRoot).ino;
+        } else if (kind === 'staging') {
+          const marker = path.join(held.journal.tempRoot, held.marker);
+          const replacement = path.join(root, 'staged-inert-new-inode');
+          fs.copyFileSync(marker, replacement, fs.constants.COPYFILE_EXCL);
+          fs.renameSync(replacement, marker);
+        } else {
+          const { portableHistory, ...foreign } = held.journal;
+          assert.equal(portableHistory.markerSha256, donor.markerSha);
+          // The legacy tuple stays exact while the authority witness is lost or replaced.
+          if (kind === 'journal-digest') foreign.portableHistory = { ...portableHistory, markerSha256: '0'.repeat(64) };
+          fs.writeFileSync(held.file, JSON.stringify(foreign) + '\n');
+        }
+        held.stage = archiveFixtureRoster(held.journal.tempRoot);
+        held.journalBytes = fs.readFileSync(held.file);
+      }
+      return bytes;
+    };
+    let reply;
+    try { reply = await h.call(portableImportCommand, request); }
+    finally { reader.readFile = read; }
+    assert.ok(held);
+    if (kind === 'occupied-target') {
+      assert.equal(reply.value?.error?.code, 'E_PROJECT_ARCHIVE_IMPORT_TARGET_EXISTS', JSON.stringify(reply));
+      assert.deepEqual([reply.value.error.details.publication.namePublished, reply.value.error.details.cleanup],
+        [false, 'OWNED_STAGING_REMOVED']);
+      assert.equal(fs.readFileSync(held.journal.targetRoot, 'utf8'), 'Independent destination');
+      assert.equal(fs.lstatSync(held.journal.targetRoot).ino, held.targetInode);
+      assert.equal(fs.existsSync(held.journal.tempRoot), false);
+      assert.equal(fs.existsSync(held.file), false);
+      fs.renameSync(held.journal.targetRoot, path.join(root, 'portable-held-occupied-target'));
+      unchanged();
+      continue;
+    }
+    assert.equal(reply.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(reply));
+    assert.deepEqual([reply.value.error.details.publication.namePublished, reply.value.error.details.cleanup],
+      [false, 'STAGING_OWNERSHIP_UNCONFIRMED']);
+    assert.equal(fs.existsSync(held.journal.targetRoot), false);
+    assert.deepEqual(archiveFixtureRoster(held.journal.tempRoot), held.stage);
+    assert.deepEqual(fs.readFileSync(held.file), held.journalBytes);
+    unchanged();
+    // Park the retained test objects intact before selecting an independent guard.
+    if (kind !== 'journal-digest') {
+      fs.renameSync(held.journal.tempRoot, path.join(root, 'portable-held-stage-' + kind));
+      fs.renameSync(held.file, path.join(root, 'portable-held-journal-' + kind + '.json'));
+    }
+  }
+  fs.writeFileSync(sameHostEvidence(root, 'portable-handoff-refused'), JSON.stringify({ pid: process.pid }), { flag: 'wx' });
+}
+
+async function interruptPortablePublication(root, h, donor, phase) {
+  const unchanged = inputGuard(donor, donor.file);
+  const request = await portableHandoffRequest(h, donor, phase);
+  const reader = fs.promises, read = reader.readFile;
+  const after = phase === 'portable-crash-after';
+  let reads = 0;
+  reader.readFile = async function(file, ...args) {
+    const bytes = await read.call(this, file, ...args);
+    if (typeof file !== 'string' || !file.endsWith('/dist/native/project-archive-fs') || ++reads !== (after ? 2 : 1)) return bytes;
+    const held = observePortableHandoff(h, donor);
+    const { tempRoot, targetRoot, projectId } = held.journal;
+    const book = after ? targetRoot : tempRoot;
+    assert.equal(fs.existsSync(after ? tempRoot : targetRoot), false);
+    assert.equal(json(manifestAt(book)).projectId, projectId);
+    assert.equal(sha(fs.readFileSync(path.join(book, held.marker))), donor.markerSha);
+    assert.equal(fs.existsSync(path.join(book, donor.scene + suffix)), false);
+    unchanged();
+    fs.writeFileSync(sameHostEvidence(root, phase), JSON.stringify({ pid: process.pid, root: h.root, after,
+      journal: held.file, journalBytes: held.bytes, tempRoot, targetRoot, book, roster: archiveFixtureRoster(book) }), { flag: 'wx' });
+    // Deliberately lose the Main process without its catch/finally or a return.
+    process.exit(portableCrashExits.get(phase));
+  };
+  try { await h.call(portableImportCommand, request); }
+  finally { reader.readFile = read; }
+  assert.fail('The native publication checkpoint was not reached');
+}
+
+async function verifyInterruptedPortablePublication(root, h, donor, phase, held) {
+  assert.notEqual(process.pid, held.pid);
+  assertPortableDonorPathsAbsent(donor);
+  const unchanged = inputGuard(donor, donor.file);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+  const request = { requestId: phase, mode: 'copy' };
+  assert.equal((await h.command(portableImportCommand, request)).copyAvailable, true);
+  const blocked = await h.call(portableImportCommand, { ...request, confirmed: true, openAfterImport: false });
+  assert.equal(blocked.value?.error?.code, 'E_PROJECT_ARCHIVE_IMPORT_JOURNAL_STALE', JSON.stringify(blocked));
+  assert.equal(fs.readFileSync(held.journal, 'utf8'), held.journalBytes);
+  assert.equal(fs.existsSync(held.after ? held.tempRoot : held.targetRoot), false);
+  assert.deepEqual(archiveFixtureRoster(held.book), held.roster);
   unchanged();
-  fs.writeFileSync(sameHostEvidence(root, 'portable'), JSON.stringify({ pid: process.pid,
-    projectId: copy.projectId, markerSha: donor.markerSha }), { flag: 'wx' });
+  fs.writeFileSync(sameHostEvidence(root, phase), JSON.stringify({ pid: process.pid, originalPid: held.pid }), { flag: 'wx' });
 }
 
 if (process.argv[2] === '--archive-copy-phase') {
@@ -2378,10 +2653,29 @@ if (process.argv[2] === '--archive-copy-phase') {
     if (phase === 'same-host-donor') return createSameHostReceiptDonor(root, await openHost());
     if (phase.startsWith('same-host-')) {
       const donor = json(sameHostEvidence(root, 'donor'));
-      if (phase === 'same-host-portable') return copyEarlierReceiptWithoutLocalOwner(root, await openHost(), donor);
+      if (phase === 'same-host-portable-refused') {
+        return rejectUnverifiedPortableReceipt(root, await openHost(), holdPortableDonorOutsideItsOriginalPath(root, donor));
+      }
+      if (phase.startsWith('same-host-portable')) {
+        const held = json(path.join(root, 'portable-donor-custody.json'));
+        const portablePhase = phase.slice('same-host-'.length);
+        assertPortableDonorPathsAbsent(held);
+        if (portablePhase === 'portable') return copyAndSaveEarlierReceipt(root, await openHost(), held, portablePhase);
+        if (portablePhase === 'portable-cold') {
+          const saved = json(sameHostEvidence(root, 'portable'));
+          return reopenEarlierReceipt(root, await openHost(saved.root), held, saved, portablePhase);
+        }
+        if (portablePhase === 'portable-handoff-refused') return rejectStalePortableHandoff(root, await openHost(), held);
+        if (portableCrashExits.has(portablePhase)) return interruptPortablePublication(root, await openHost(), held, portablePhase);
+        if (portablePhase.endsWith('-restart')) {
+          const interrupted = json(sameHostEvidence(root, portablePhase.slice(0, -'-restart'.length)));
+          return verifyInterruptedPortablePublication(root, await openHost(interrupted.root), held, portablePhase, interrupted);
+        }
+        throw Error('Unknown portable Archive Copy phase: ' + phase);
+      }
       const h = await openHost(donor.root);
-      if (phase === 'same-host-saved') return copyAndSaveSameHostReceipt(root, h, donor);
-      if (phase === 'same-host-reopened') return reopenSameHostReceipt(root, h, donor, json(sameHostEvidence(root, 'saved')));
+      if (phase === 'same-host-saved') return copyAndSaveEarlierReceipt(root, h, donor);
+      if (phase === 'same-host-reopened') return reopenEarlierReceipt(root, h, donor, json(sameHostEvidence(root, 'saved')));
       if (phase === 'same-host-refused') return rejectUnverifiedSameHostReceipt(root, h, donor);
       throw Error('Unknown same-host Archive Copy phase: ' + phase);
     }
@@ -2433,7 +2727,7 @@ if (process.argv[2] === '--archive-copy-phase') {
         env: { ...process.env, TMPDIR: root }, encoding: 'utf8', timeout: 15000,
       });
       if (child.error) throw child.error;
-      assert.equal(child.status, 0, phase + '\n' + child.stderr);
+      assert.equal(child.status, portableCrashExits.get(phase.slice('same-host-'.length)) ?? 0, phase + '\n' + child.stderr);
       if (phase === 'native-move-reopen') assertNativeMoveReopenReceipt(root, child.pid);
       if (phase.startsWith('same-host-')) assert.equal(json(sameHostEvidence(root, phase.slice('same-host-'.length))).pid, child.pid);
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
@@ -2444,7 +2738,10 @@ if (process.argv[2] === '--archive-copy-phase') {
   archiveTest('Registered Native V3 Archive Copy preserves the first annotated Move across Save and cold Open',
     ['native-move-donor', 'native-move-copy-save', 'native-move-reopen']);
   archiveTest('Registered V3 same-host Copy retires an independently verified earlier Save receipt before Save and cold Open',
-    ['same-host-donor', 'same-host-saved', 'same-host-reopened', 'same-host-portable', 'same-host-refused']);
+    ['same-host-donor', 'same-host-saved', 'same-host-reopened', 'same-host-refused',
+      'same-host-portable-refused', 'same-host-portable', 'same-host-portable-cold', 'same-host-portable-handoff-refused',
+      'same-host-portable-crash-before', 'same-host-portable-crash-before-restart',
+      'same-host-portable-crash-after', 'same-host-portable-crash-after-restart']);
   archiveTest('No-ledger DOCX Full Archive Copy keeps an authored synopsis and Review in a new book',
     ['review-docx-synopsis-donor', 'review-docx-synopsis-copy', 'review-docx-synopsis-cold',
       'review-docx-synopsis-second', 'review-docx-synopsis-unsupported']);
