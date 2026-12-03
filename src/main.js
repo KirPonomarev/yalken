@@ -27138,7 +27138,7 @@ function archiveCopyLocalStamp(target) {
   }
 }
 
-async function readArchiveCopyLocalJson(target, stamp) {
+async function readArchiveCopyLocalBytes(target, stamp) {
   // Use the existing manifest and Stage10 metadata size boundary.
   if (!stamp.isFile() || stamp.nlink !== 1n || stamp.size > 32n * 1024n * 1024n) throw Error('LOCAL_COPY_METADATA');
   const handle = await fs.open(target, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK);
@@ -27153,7 +27153,7 @@ async function readArchiveCopyLocalJson(target, stamp) {
     }
     if (size !== Number(stamp.size) || !sameArchiveCopyLocalStamp(stamp, await handle.stat({ bigint: true }))
       || !sameArchiveCopyLocalStamp(stamp, archiveCopyLocalStamp(target))) throw Error('LOCAL_COPY_METADATA_STALE');
-    return decodeArchiveCopyLocalJson(bytes.subarray(0, size));
+    return bytes.subarray(0, size);
   } finally { await handle.close(); }
 }
 
@@ -27192,7 +27192,7 @@ async function inspectArchiveCopyLibrary(root, projectId) {
   const indexed = new Map();
   files.set(indexPath, indexStamp);
   if (indexStamp) {
-    const index = await readArchiveCopyLocalJson(indexPath, indexStamp);
+    const index = decodeArchiveCopyLocalJson(await readArchiveCopyLocalBytes(indexPath, indexStamp));
     if (index?.schemaVersion !== 'project-library-index.v1' || !Array.isArray(index.entries)) throw Error('LOCAL_COPY_INDEX');
     for (const row of index.entries) {
       const entry = normalizeProjectLibraryIndexEntry(row, root);
@@ -27216,10 +27216,11 @@ async function inspectArchiveCopyLibrary(root, projectId) {
       if (index?.projectId === projectId) throw Error('LOCAL_COPY_STALE_INDEX');
       continue;
     }
-    const raw = await readArchiveCopyLocalJson(manifestPath, stamp);
+    const bytes = await readArchiveCopyLocalBytes(manifestPath, stamp);
+    const raw = decodeArchiveCopyLocalJson(bytes);
     if (!raw?.projectId || normalizeStableProjectId(raw.projectId) !== raw.projectId) throw Error('LOCAL_COPY_PROJECT_ID');
     if (index?.projectId === projectId && raw.projectId !== projectId) throw Error('LOCAL_COPY_STALE_INDEX');
-    if (raw.projectId === projectId) matches.push({ projectRoot: candidate, manifestPath,
+    if (raw.projectId === projectId) matches.push({ projectRoot: candidate, manifestPath, manifestDigest: computeHash(bytes),
       status: resolveProjectLibraryScanStatus(status, index?.status) });
   }
   const assertCurrent = ownedStaging => {
@@ -27242,6 +27243,73 @@ async function inspectArchiveCopyLibrary(root, projectId) {
   return { owner: matches[0], assertCurrent };
 }
 
+async function verifyArchiveCopyAdvancedLocalOwner(registry, { scenePath, sceneId, relativePath, archivedManifestDigest,
+  archivedReceiptDigest, liveIntentPath, projectId }) {
+  const { projectRoot, manifestPath, manifestDigest } = registry.owner;
+  const markerPath = commitPathFor(scenePath);
+  const stage10Root = path.join(projectRoot, STAGE10_LOCAL_STATE_DIRNAME);
+  const sessionPath = path.join(stage10Root, 'product-session.v2.json');
+  const authorityPath = path.join(stage10Root, 'command-receipt-authority-store.v2.json');
+  const required = [manifestPath, scenePath, markerPath, sessionPath, authorityPath];
+  const prohibited = [journalPathFor(manifestPath), treeCommitPathFor(manifestPath),
+    locationPathFor(manifestPath), liveIntentPath];
+  const directories = new Map([...new Set([...required, ...prohibited].map(file => path.dirname(file)))].map(directory => {
+    const stamp = archiveCopyLocalStamp(directory);
+    if (!stamp?.isDirectory()) throw Error('LOCAL_COPY_LATER_DONOR');
+    return [directory, stamp];
+  }));
+  const tracked = new Map(required.map(file => {
+    const stamp = archiveCopyLocalStamp(file);
+    if (!stamp?.isFile() || stamp.nlink !== 1n) throw Error('LOCAL_COPY_LATER_DONOR');
+    return [file, stamp];
+  }));
+  const assertCurrent = () => {
+    registry.assertCurrent();
+    const entries = new Map([...directories].map(([directory, stamp]) => {
+      if (!sameArchiveCopyLocalStamp(stamp, archiveCopyLocalStamp(directory))) throw Error('LOCAL_COPY_LATER_DONOR_STALE');
+      return [directory, fsSync.readdirSync(directory)];
+    }));
+    for (const file of [...required, ...prohibited]) {
+      const directory = path.dirname(file), name = path.basename(file);
+      const matches = entries.get(directory).filter(value => value.normalize('NFC').toLowerCase() === name.normalize('NFC').toLowerCase());
+      const previous = tracked.get(file);
+      if (previous ? matches.length !== 1 || matches[0] !== name
+        || !sameArchiveCopyLocalStamp(previous, archiveCopyLocalStamp(file)) : matches.length !== 0) {
+        throw Error('LOCAL_COPY_LATER_DONOR_STALE');
+      }
+    }
+  };
+  assertCurrent();
+  const currentBytes = await readArchiveCopyLocalBytes(manifestPath, tracked.get(manifestPath));
+  const current = decodeArchiveCopyLocalJson(currentBytes);
+  const currentScene = current.treeIdentity?.nodes?.[sceneId];
+  if (computeHash(currentBytes) !== manifestDigest || current.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
+    || current.projectId !== projectId || current.treeIdentity?.schemaVersion !== 1 || currentScene?.present !== true
+    || !['scene', 'chapter-file'].includes(currentScene.kind) || currentScene.bindingKey !== 'file:' + relativePath) {
+    throw Error('LOCAL_COPY_LATER_DONOR_PROOF');
+  }
+  const sessionBytes = await readArchiveCopyLocalBytes(sessionPath, tracked.get(sessionPath));
+  const authorityBytes = await readArchiveCopyLocalBytes(authorityPath, tracked.get(authorityPath));
+  const { inspectStage10ArchiveRestoreAdmission } = await loadStage10MainPersistenceAdapterModule();
+  const anchorCurrent = inspectStage10ArchiveRestoreAdmission({ projectId,
+    anchorRoot: path.join(app.getPath('userData'), 'stage10-integrity-anchors'), sessionBytes, authorityBytes });
+  if (!anchorCurrent) throw Error('LOCAL_COPY_LATER_DONOR_PROOF');
+  const authority = await getMainProjectManifestAuthority();
+  const earlier = await authority.verifyManifestContinuation({ projectId, manifestPath, captureCurrent: true,
+    fromDigest: archivedReceiptDigest, toDigest: archivedManifestDigest });
+  const forward = await authority.verifyManifestContinuation({ projectId, manifestPath, captureCurrent: true,
+    fromDigest: archivedManifestDigest, toDigest: manifestDigest });
+  if (!earlier.isCurrent || !forward.isCurrent) throw Error('LOCAL_COPY_LATER_DONOR_PROOF');
+  let retained;
+  const active = await readVerifiedProjectTransaction({ manifestPath, scenePath, verifyManifestContinuation: async request => {
+    retained = await authority.verifyManifestContinuation({ ...request, projectId, captureCurrent: true });
+    return retained;
+  } });
+  if (active.schemaVersion !== COMMIT_SCHEMA_VERSION || (active.manifestDigest !== manifestDigest && !retained?.isCurrent?.())
+    || !anchorCurrent() || !earlier.isCurrent() || !forward.isCurrent()) throw Error('LOCAL_COPY_LATER_DONOR_PROOF');
+  assertCurrent();
+}
+
 async function planArchiveCopyFromLocalOwner(archive, candidate, projectId) {
   const registry = await inspectArchiveCopyLibrary(fileManager.getDocumentsPath(), projectId);
   if (!registry.owner) return null;
@@ -27253,10 +27321,12 @@ async function planArchiveCopyFromLocalOwner(archive, candidate, projectId) {
   const prohibited = new Set([journalPathFor(PROJECT_MANIFEST_FILENAME), treeCommitPathFor(PROJECT_MANIFEST_FILENAME),
     locationPathFor(PROJECT_MANIFEST_FILENAME), buildTransactionIntentPath(scene.relativePath)].map(key));
   const names = [...archive.entries, ...archive.directories].map(row => key(row.relativePath));
+  const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
   if (names.some(name => prohibited.has(name)) || names.filter(name => name.endsWith('.wp201-commit.json')).length !== 1
     || marker.relativePath !== commitPathFor(scene.relativePath) || record?.schemaVersion !== COMMIT_SCHEMA_VERSION
     || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
-    || record.manifestPath !== manifestPath || record.scenePath !== scenePath || record.sceneDigest !== scene.sha256) {
+    || !digest(record.transactionId) || !digest(record.manifestDigest) || !Number.isSafeInteger(record.revision)
+    || record.revision < 0 || record.manifestPath !== manifestPath || record.scenePath !== scenePath || record.sceneDigest !== scene.sha256) {
     throw Error('LOCAL_COPY_MARKER');
   }
   const source = decodeArchiveCopyLocalJson(manifest.buffer);
@@ -27268,6 +27338,14 @@ async function planArchiveCopyFromLocalOwner(archive, candidate, projectId) {
     || scenes[0][1].bindingKey !== 'file:' + scene.relativePath
     || nodes.filter(([id, row]) => /^tree-node-[a-f0-9]{32}$/u.test(id) && row?.present === true
       && row.kind === 'chapter-folder' && row.bindingKey === chapterKey).length !== 1) throw Error('LOCAL_COPY_SCENE');
+  if (registry.owner.manifestDigest !== manifest.sha256) {
+    // An independently selected historical V3 still has the ordinary Copy
+    // route. A later owner can prove history, never retire the archived marker.
+    await verifyArchiveCopyAdvancedLocalOwner(registry, { scenePath, sceneId: scenes[0][0], relativePath: scene.relativePath,
+      archivedManifestDigest: manifest.sha256, archivedReceiptDigest: record.manifestDigest,
+      liveIntentPath: buildTransactionIntentPath(scenePath), projectId });
+    return { historical: true };
+  }
   // Bracket the checked content read, Core proof and anchor read with the
   // same physical stamps that Confirm will use at its synchronous handoff.
   const donorStamp = archiveCopyLocalStamp(donorRoot);
@@ -36367,17 +36445,21 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
   }
   const earlierReceipt = mode === 'copy' && !reviewedCopy ? findArchiveCopyEarlierReceipt(archivePayload) : null;
-  let sameHostCopy = null, sameHostRefusal = null;
+  let sameHostCopy = null, sameHostRefusal = null, historicalCopy = false;
   if (earlierReceipt) {
-    try { sameHostCopy = await planArchiveCopyFromLocalOwner(archivePayload, earlierReceipt, archiveProjectId); }
+    try {
+      const local = await planArchiveCopyFromLocalOwner(archivePayload, earlierReceipt, archiveProjectId);
+      if (local?.historical) historicalCopy = true;
+      else sameHostCopy = local;
+    }
     catch (error) {
       sameHostRefusal = error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION' ? error
         : projectLocationFailure('E_PROJECT_ARCHIVE_COPY_LOCAL_SOURCE_UNVERIFIED');
     }
   }
   if (payload.confirmed && mode === 'copy') {
-    if (sameHostRefusal) return makeTypedProjectArchiveImportError(sameHostRefusal.code, sameHostRefusal.message);
-    if ((sameHostCopy || selectedArchivePreview?.requestId === payload.requestId && selectedArchivePreview.sameHostSourceKey)
+    const sameHostPreview = selectedArchivePreview?.requestId === payload.requestId && selectedArchivePreview.sameHostSourceKey;
+    if ((sameHostCopy || sameHostPreview)
       && (!sameHostCopy || pendingProjectArchiveImportPreview !== selectedArchivePreview
         || selectedArchivePreview?.requestId !== payload.requestId
         || selectedArchivePreview.sameHostSourceKey !== sameHostCopy.sourceKey
@@ -36386,9 +36468,10 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       const error = reviewSourceStale();
       return makeTypedProjectArchiveImportError(error.code, error.message);
     }
+    if (sameHostRefusal) return makeTypedProjectArchiveImportError(sameHostRefusal.code, sameHostRefusal.message);
   }
   const existingBinding = earlierReceipt ? null : await findProjectBindingByProjectId(archiveProjectId);
-  const collision = Boolean(sameHostCopy || sameHostRefusal || existingBinding?.projectRoot);
+  const collision = Boolean(sameHostCopy || sameHostRefusal || historicalCopy || existingBinding?.projectRoot);
   let isRestoreTrustCurrent;
   const assertRestoreTrustCurrent = () => {
     if (isRestoreTrustCurrent && !isRestoreTrustCurrent()) throw archiveRestoreIntegrityRequired();

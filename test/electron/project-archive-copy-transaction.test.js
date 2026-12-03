@@ -1502,6 +1502,14 @@ async function checkGraphArchiveFullArchivePreview(t) {
   });
   assert.notEqual(copied.projectId, projectId);
   const copiedBook = projectById(h.library, copied.projectId);
+  const sceneBinding = JSON.parse(authorBytes).treeIdentity.nodes[documentId].bindingKey;
+  assert.match(sceneBinding, /^file:/u);
+  const sceneRelative = sceneBinding.slice('file:'.length);
+  const sceneA = zipped.payload.entries.find(row => row.relativePath === sceneRelative).buffer;
+  const sceneB = later.payload.entries.find(row => row.relativePath === sceneRelative).buffer;
+  assert.notDeepEqual(sceneA, sceneB);
+  assert.deepEqual(fs.readFileSync(path.join(copiedBook, sceneRelative)), sceneA);
+  assert.deepEqual(fs.readFileSync(path.join(book, sceneRelative)), sceneB);
   assert.equal(json(manifestAt(copiedBook)).atlas.entities.lena.name, 'Лена');
   assert.equal(fs.existsSync(path.join(copiedBook, 'atlas')), false);
 
@@ -2305,8 +2313,47 @@ async function rejectUnverifiedSameHostReceipt(root, h, donor) {
     assert.equal(sha(fs.readFileSync(marker)), donor.markerSha);
     assert.equal(sha(fs.readFileSync(donor.file)), donor.archiveSha);
   } finally { reader.readFile = read; }
+  const afterDonorSaveRefused = await refuseCopyAfterSameHostDonorSave(h, donor, journal);
   fs.writeFileSync(sameHostEvidence(root, 'refused'), JSON.stringify({ pid: process.pid, journalWrites,
-    beforeSpawnRefused: changed }), { flag: 'wx' });
+    beforeSpawnRefused: changed, afterDonorSaveRefused }), { flag: 'wx' });
+}
+
+async function refuseCopyAfterSameHostDonorSave(h, donor, journal) {
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: donor.projectId });
+  assert.deepEqual([opened.opened, opened.documentId, h.host.editor.content],
+    [true, donor.documentId, beforeText]);
+  const manifestPath = manifestAt(donor.book), scenePath = path.join(donor.book, donor.scene);
+  const sourceManifest = fs.readFileSync(manifestPath);
+  assert.equal(sha(sourceManifest), donor.donorDigest);
+  const request = { requestId: 'same-host-advanced-after-preview', mode: 'copy' };
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.deepEqual([preview.copyAvailable, preview.collision], [true, true]);
+  assert.deepEqual(await h.save(afterText), { ok: true });
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), afterText);
+  const later = fs.readFileSync(manifestPath);
+  assert.notDeepEqual(later, sourceManifest);
+  const active = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.deepEqual([active.manifestDigest, active.sceneDigest], [sha(later), sha(afterText)]);
+
+  const books = fs.readdirSync(h.library).sort(), box = archiveFixtureRoster(h.root);
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  let attempts = 0;
+  storage.writeFileAtomic = function(file, content) {
+    if (file === journal) attempts++;
+    return write.call(this, file, content);
+  };
+  try {
+    const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false,
+      projectName: 'Synthetic Advanced Donor Refused' });
+    assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(wire));
+    assert.equal(attempts, 0);
+    assert.equal(fs.existsSync(journal), false);
+    assert.deepEqual(fs.readdirSync(h.library).sort(), books);
+    assert.deepEqual(archiveFixtureRoster(h.root), box);
+    assert.equal(sha(fs.readFileSync(donor.file)), donor.archiveSha);
+    return true;
+  } finally { storage.writeFileAtomic = write; }
 }
 
 async function copyEarlierReceiptWithoutLocalOwner(root, h, donor) {
