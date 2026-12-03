@@ -27203,6 +27203,7 @@ async function inspectArchiveCopyLibrary(root, projectId) {
       if (!candidates.has(entry.projectRoot)) candidates.set(entry.projectRoot, entry.status);
     }
   }
+  const projectIds = new Set([...indexed.values()].map(entry => entry.projectId));
   const matches = [];
   for (const [candidate, status] of candidates) {
     const rootStamp = archiveCopyLocalStamp(candidate);
@@ -27220,6 +27221,7 @@ async function inspectArchiveCopyLibrary(root, projectId) {
     const raw = decodeArchiveCopyLocalJson(bytes);
     if (!raw?.projectId || normalizeStableProjectId(raw.projectId) !== raw.projectId) throw Error('LOCAL_COPY_PROJECT_ID');
     if (index?.projectId === projectId && raw.projectId !== projectId) throw Error('LOCAL_COPY_STALE_INDEX');
+    projectIds.add(raw.projectId);
     if (raw.projectId === projectId) matches.push({ projectRoot: candidate, manifestPath, manifestDigest: computeHash(bytes),
       status: resolveProjectLibraryScanStatus(status, index?.status) });
   }
@@ -27240,7 +27242,7 @@ async function inspectArchiveCopyLibrary(root, projectId) {
   };
   assertCurrent();
   if (matches.length > 1 || (matches.length && matches[0].status !== 'available')) throw Error('LOCAL_COPY_OWNER');
-  return { owner: matches[0], assertCurrent };
+  return { owner: matches[0], assertCurrent, projectIds };
 }
 
 async function verifyArchiveCopyAdvancedLocalOwner(registry, { scenePath, sceneId, relativePath, archivedManifestDigest,
@@ -27310,9 +27312,82 @@ async function verifyArchiveCopyAdvancedLocalOwner(registry, { scenePath, sceneI
   assertCurrent();
 }
 
-async function planArchiveCopyFromLocalOwner(archive, candidate, projectId) {
-  const registry = await inspectArchiveCopyLibrary(fileManager.getDocumentsPath(), projectId);
-  if (!registry.owner) return null;
+async function planPortableArchiveReceiptHistory(archive, { manifest, marker, record, scene }, projectId, registry) {
+  const invalid = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+  const key = name => name.normalize('NFC').toLowerCase();
+  const names = [...archive.entries, ...archive.directories].map(row => key(row.relativePath));
+  const history = readArchiveRestoreHistoryMembers(archive);
+  const recoveryPath = STAGE10_LOCAL_STATE_DIRNAME + '/recovery/project-truth.latest.v1.json';
+  const recovery = archive.entries.find(row => row.relativePath === recoveryPath);
+  const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+  const reserved = [journalPathFor(PROJECT_MANIFEST_FILENAME), treeCommitPathFor(PROJECT_MANIFEST_FILENAME),
+    locationPathFor(PROJECT_MANIFEST_FILENAME), buildTransactionIntentPath(scene.relativePath)].map(key);
+  if (!history?.canonical || !recovery || new Set(names).size !== names.length || reserved.some(name => names.includes(name))
+    || names.filter(name => name.endsWith('.wp201-commit.json')).length !== 1
+    || archive.entries.filter(row => key(row.relativePath).startsWith(STAGE10_LOCAL_STATE_DIRNAME + '/')).length !== 3
+    || marker.relativePath !== commitPathFor(scene.relativePath) || record?.schemaVersion !== COMMIT_SCHEMA_VERSION
+    || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId') {
+    throw invalid();
+  }
+  const logicalManifestPath = inferArchiveRestoreManifestPath(archive.entries);
+  if (!logicalManifestPath) throw invalid();
+  const prior = decodeArchiveCopyLocalJson(recovery.buffer);
+  if (prior?.schemaVersion !== 'yalken.stage10.projectTruthRecovery.v1'
+    || Object.keys(prior).sort().join(',') !== 'intendedNextHash,previousHash,previousIntegrityAnchorDigest,previousText,projectId,reason,schemaVersion'
+    || prior.projectId !== projectId || !/^[a-f0-9]{64}$/u.test(prior.previousIntegrityAnchorDigest)
+    || typeof prior.previousText !== 'string' || Buffer.byteLength(prior.previousText) > 32 * 1024 * 1024
+    || computeHash(prior.previousText) !== prior.previousHash || record.manifestDigest !== prior.previousHash
+    || manifest.sha256 !== prior.intendedNextHash) throw invalid();
+
+  const before = JSON.parse(prior.previousText), after = decodeArchiveCopyLocalJson(manifest.buffer);
+  const tree = after?.treeIdentity;
+  const nodes = Object.entries(tree?.nodes || {});
+  const scenes = nodes.filter(([, row]) => row?.present === true && ['scene', 'chapter-file'].includes(row.kind));
+  const chapterKey = 'file:' + path.dirname(scene.relativePath);
+  if (before?.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION || after?.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
+    || before.projectId !== projectId || after.projectId !== projectId || tree?.schemaVersion !== 1
+    || stableRtkReviewTransportJson(before.treeIdentity) !== stableRtkReviewTransportJson(tree)
+    || scenes.length !== 1 || !/^tree-node-[a-f0-9]{32}$/u.test(scenes[0][0]) || scenes[0][1].bindingKey !== 'file:' + scene.relativePath
+    || nodes.filter(([id, row]) => /^tree-node-[a-f0-9]{32}$/u.test(id) && row?.present === true
+      && row.kind === 'chapter-folder' && row.bindingKey === chapterKey).length !== 1) throw invalid();
+
+  const session = decodeArchiveCopyLocalJson(history.session.buffer), store = decodeArchiveCopyLocalJson(history.authority.buffer);
+  const { validateStage10MissingAnchorRecoveryPair } = await import('./product/stage10ProductWiring.mjs');
+  validateStage10MissingAnchorRecoveryPair(session, store, projectId);
+  const event = session.eventLog.events.at(-1), receipt = store.receipts.find(row => row.operationId === event?.opId);
+  const provenance = event?.operationEnvelope?.recoveryProvenance;
+  const sourceProject = provenance?.coreState?.data?.projects?.[projectId];
+  const sceneId = scenes[0][0], sourceScene = sourceProject?.scenes?.[sceneId];
+  if (typeof prior.reason !== 'string' || event?.commandId !== prior.reason || receipt?.commandId !== prior.reason
+    || receipt?.status !== 'APPLIED' || receipt.storageWritten !== true || provenance?.sourceHash !== prior.previousHash
+    || receipt.details?.projectTruthMutation !== true || receipt.details.recoveryProvenanceDigest !== provenance.provenanceDigest
+    || sourceProject?.sceneOrder?.length !== 1 || sourceProject.sceneOrder[0] !== sceneId
+    || sourceScene?.id !== sceneId || typeof sourceScene.text !== 'string' || computeHash(sourceScene.text) !== scene.sha256) throw invalid();
+
+  // Check the archived receipt against the prior manifest in a read-only
+  // virtual namespace. Nothing here opens the donor's absolute paths.
+  const entries = new Map(archive.entries.map(row => [row.relativePath, row]));
+  entries.set(manifest.relativePath, { ...manifest, buffer: Buffer.from(prior.previousText) });
+  await readVerifiedProjectTransaction({ manifestPath: logicalManifestPath, scenePath: record.scenePath,
+    fsAdapter: makeArchiveReceiptReadPort(entries, archive.directories, logicalManifestPath) });
+  registry.assertCurrent();
+  const payload = retireArchiveCopyReceipts(archive, [marker]);
+  return {
+    payload,
+    assertCurrent: registry.assertCurrent,
+    projectIds: registry.projectIds,
+    witness: {
+      archiveSha256: archive.archiveSha256,
+      originalPath: marker.relativePath,
+      historicalPath: '.yalken-wp201.inherited-' + marker.sha256 + '.json',
+      markerSha256: marker.sha256,
+      previousManifestSha256: prior.previousHash,
+      archiveManifestSha256: manifest.sha256,
+    },
+  };
+}
+
+async function planArchiveCopyFromLocalOwner(archive, candidate, projectId, registry) {
   const { manifest, marker, record, scene } = candidate;
   const { projectRoot: donorRoot, manifestPath } = registry.owner;
   const scenePath = path.join(donorRoot, scene.relativePath);
@@ -27486,10 +27561,30 @@ async function verifyProjectArchiveImportStaging(archivePayload, tempRoot, owner
   await ownership.assertOwned();
 }
 
+function captureArchiveCopyStamps(targets) {
+  return new Map(targets.map(target => {
+    const stamp = archiveCopyLocalStamp(target);
+    if (!stamp) throw reviewPortableCopyStale();
+    return [target, stamp];
+  }));
+}
+
+function assertArchiveCopyStampsCurrent(stamps) {
+  for (const [target, stamp] of stamps) {
+    if (!sameArchiveCopyLocalStamp(stamp, archiveCopyLocalStamp(target))) throw reviewPortableCopyStale();
+  }
+}
+
+function reviewPortableCopyStale() {
+  return projectLocationFailure('E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+}
+
 function sameProjectArchiveImportJournal(current, expected) {
   return current?.schemaVersion === 'project-lifecycle-journal.v1'
     && ['commandId', 'projectId', 'sourceProjectId', 'phase', 'targetRoot', 'tempRoot']
-      .every(key => current[key] === expected[key]);
+      .every(key => current[key] === expected[key])
+    && Object.hasOwn(current, 'portableHistory') === Object.hasOwn(expected, 'portableHistory')
+    && stableRtkReviewTransportJson(current.portableHistory) === stableRtkReviewTransportJson(expected.portableHistory);
 }
 
 function projectArchiveImportJournalStale() {
@@ -36275,8 +36370,7 @@ async function openImportedArchiveProject(binding, captured, preparedStage10 = n
   }
 }
 
-function isArchiveLibraryPreviewCurrent(preview) {
-  const captured = preview?.libraryRestoreContext;
+function isArchiveLibraryPreviewCurrent(preview, captured = preview?.libraryRestoreContext) {
   return !!captured && !!mainWindow && pendingProjectArchiveImportPreview === preview
     && mainWindow === captured.window && !mainWindow.isDestroyed()
     && mainWindow?.webContents === captured.contents && !captured.contents?.isDestroyed()
@@ -36314,7 +36408,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   const selectedArchivePreview = pendingProjectArchiveImportPreview;
   const openContext = { window: mainWindow, contents: mainWindow?.webContents, projectName: currentProjectName,
     filePath: currentFilePath, projectRoot: getProjectRootPath(), session: commentAuthoringSessionId, owner: activeStage10ApplicationBootstrap,
-    generation: lastSignaledEditGeneration };
+    generation: lastSignaledEditGeneration, dirty: isDirty };
   const recoverImportJournal = async () => {
     const recovered = await recoverProjectLifecycleJournal();
     return recovered.ok ? null : makeTypedProjectArchiveImportError(recovered.code || 'E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED',
@@ -36322,14 +36416,30 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   };
   const payload = normalizeProjectArchiveImportPayload(payloadRaw);
   const explicitLibraryIntent = isPlainObjectValue(payloadRaw) && Object.hasOwn(payloadRaw, 'restoreToLibrary');
+  const boundPortableConfirm = selectedArchivePreview?.portableCopy && payload?.confirmed && payload.mode === 'copy';
+  const portableStale = () => {
+    const error = reviewPortableCopyStale();
+    return makeTypedProjectArchiveImportError(error.code, error.message);
+  };
+  // Only the server's pending Preview can protect or authorize this branch.
+  // Read the selected V3 before allowing legacy recovery on other Copy routes.
+  const deferCopyRecovery = payload?.confirmed && payload.mode === 'copy' && !payload.pathBoundaryError;
+  if (boundPortableConfirm) {
+    const previewContext = selectedArchivePreview.portableCopy.context;
+    if (payload.requestId !== selectedArchivePreview.requestId
+      || payload.archivePath && payload.archivePath !== selectedArchivePreview.archivePath
+      || !isArchiveLibraryPreviewCurrent(selectedArchivePreview, previewContext)
+      || previewContext.projectRoot !== openContext.projectRoot || previewContext.dirty || isDirty) return portableStale();
+  }
   const deferUnboundRecovery = !explicitLibraryIntent && payload && payload.ok !== false && !payload.pathBoundaryError
     && (!payload.confirmed || payload.mode === 'restore');
-  if (!explicitLibraryIntent && !deferUnboundRecovery) {
+  if (!explicitLibraryIntent && !deferUnboundRecovery && !deferCopyRecovery && !selectedArchivePreview?.portableCopy) {
     const recoveryFailure = await recoverImportJournal();
     if (recoveryFailure) return recoveryFailure;
   }
   const finishUnclassifiedImport = async result => {
-    if (!deferUnboundRecovery) return result;
+    if (boundPortableConfirm) return portableStale();
+    if (!deferUnboundRecovery && !deferCopyRecovery) return result;
     return await recoverImportJournal() || result;
   };
 
@@ -36399,6 +36509,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     ));
   }
 
+  if (boundPortableConfirm && (pendingProjectArchiveImportPreview !== selectedArchivePreview
+    || !sameExternalFileIdentity(selectedArchivePreview.reviewedCopySource, loaded.identity))) return portableStale();
+
   let archivePayload, graphPackagePreview, restoreHistory;
   try {
     archivePayload = readProjectArchivePayload(loaded.bytes);
@@ -36428,10 +36541,6 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     return restoreHistory ? invalid : finishUnclassifiedImport(invalid);
   }
   const mode = normalizeProjectArchiveImportMode(payload.mode);
-  if (!restoreHistory && (libraryPreview || deferUnboundRecovery)) {
-    const recoveryFailure = await recoverImportJournal();
-    if (recoveryFailure) return recoveryFailure;
-  }
   const nativeCopy = (mode === 'copy' || payload.confirmed !== true) && archiveHasCopyNativeAnnotations(archivePayload);
   const reviewedCopy = nativeCopy || (mode === 'copy' && archiveHasCopyLocalReview(archivePayload));
   const reviewSourceStale = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
@@ -36445,17 +36554,56 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
   }
   const earlierReceipt = mode === 'copy' && !reviewedCopy ? findArchiveCopyEarlierReceipt(archivePayload) : null;
-  let sameHostCopy = null, sameHostRefusal = null, historicalCopy = false;
+  let sameHostCopy = null, sameHostRefusal = null, historicalCopy = false, portableCopy = null, portableRefusal = null;
   if (earlierReceipt) {
+    let registry;
     try {
-      const local = await planArchiveCopyFromLocalOwner(archivePayload, earlierReceipt, archiveProjectId);
-      if (local?.historical) historicalCopy = true;
-      else sameHostCopy = local;
+      const libraryRoot = fileManager.getDocumentsPath();
+      registry = await inspectArchiveCopyLibrary(libraryRoot, archiveProjectId);
+      if (registry.owner && deferCopyRecovery && !boundPortableConfirm) {
+        // Legacy local Copy can recover a journal that changes Library
+        // membership. Its donor proof must observe the post-recovery roster.
+        const recoveryFailure = await recoverImportJournal();
+        if (recoveryFailure) return recoveryFailure;
+        registry = await inspectArchiveCopyLibrary(libraryRoot, archiveProjectId);
+        if (!registry.owner) return portableStale();
+      }
+      if (registry.owner) {
+        const local = await planArchiveCopyFromLocalOwner(archivePayload, earlierReceipt, archiveProjectId, registry);
+        if (local.historical) historicalCopy = true;
+        else sameHostCopy = local;
+      } else {
+        portableCopy = await planPortableArchiveReceiptHistory(archivePayload, earlierReceipt, archiveProjectId, registry);
+      }
+    } catch (error) {
+      const collision = error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION';
+      if (registry && !registry.owner) {
+        portableRefusal = collision ? error : projectLocationFailure('E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+      } else {
+        sameHostRefusal = collision ? error : projectLocationFailure('E_PROJECT_ARCHIVE_COPY_LOCAL_SOURCE_UNVERIFIED');
+      }
     }
-    catch (error) {
-      sameHostRefusal = error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION' ? error
-        : projectLocationFailure('E_PROJECT_ARCHIVE_COPY_LOCAL_SOURCE_UNVERIFIED');
+  }
+  if (boundPortableConfirm && portableRefusal && !selectedArchivePreview.portableCopy.witness) {
+    return makeTypedProjectArchiveImportError(portableRefusal.code, portableRefusal.message);
+  }
+  if (boundPortableConfirm || (portableCopy && payload.confirmed)) {
+    if (!boundPortableConfirm || !portableCopy || pendingProjectArchiveImportPreview !== selectedArchivePreview
+      || selectedArchivePreview.projectId !== archiveProjectId
+      || stableRtkReviewTransportJson(selectedArchivePreview.portableCopy.witness) !== stableRtkReviewTransportJson(portableCopy.witness)) {
+      return portableStale();
     }
+    try { selectedArchivePreview.portableCopy.assertCurrent(); }
+    catch { return portableStale(); }
+    if (await readProjectLifecycleJournal()) {
+      const error = projectArchiveImportJournalStale();
+      return makeTypedProjectArchiveImportError(error.code, error.message);
+    }
+  } else if (portableRefusal && payload.confirmed) {
+    return makeTypedProjectArchiveImportError(portableRefusal.code, portableRefusal.message);
+  } else if (!earlierReceipt && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
+    const recoveryFailure = await recoverImportJournal();
+    if (recoveryFailure) return recoveryFailure;
   }
   if (payload.confirmed && mode === 'copy') {
     const sameHostPreview = selectedArchivePreview?.requestId === payload.requestId && selectedArchivePreview.sameHostSourceKey;
@@ -36503,7 +36651,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       { projectId: archiveProjectId, copyAvailable: false, restoreAvailable: !collision },
     );
   }
-  let copyAvailable = !unsupportedSplitCopy && !sameHostRefusal;
+  let copyAvailable = !unsupportedSplitCopy && !sameHostRefusal && !portableRefusal;
   if (nativeCopy && payload.confirmed !== true && copyAvailable) {
     try { await planArchiveCopyNativeAnnotations(archivePayload, archiveProjectId, archiveProjectId); }
     catch { copyAvailable = false; }
@@ -36519,8 +36667,10 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       projectId: archiveProjectId,
       createdAtUtc: new Date().toISOString(),
       libraryRestoreContext: payload.archivePath ? null : openContext,
-      ...(reviewedCopy || sameHostCopy ? { reviewedCopySource: loaded.identity } : {}),
+      ...(reviewedCopy || sameHostCopy || portableCopy || portableRefusal ? { reviewedCopySource: loaded.identity } : {}),
       ...(sameHostCopy ? { sameHostSourceKey: sameHostCopy.sourceKey } : {}),
+      ...(portableCopy ? { portableCopy: { witness: portableCopy.witness, assertCurrent: portableCopy.assertCurrent, context: openContext } }
+        : portableRefusal ? { portableCopy: { witness: null, context: openContext } } : {}),
     };
     return {
       ok: true,
@@ -36657,7 +36807,13 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     catch { throw reviewSourceStale(); }
     assertSameHostCopyCurrent();
   };
-  const requiresOwnedImportJournal = Boolean(libraryPreview || reviewedCopyPayload || sameHostCopy || isRestoreTrustCurrent);
+  const assertPortableCopyCurrent = () => {
+    if (!portableCopy) return;
+    assertReviewedCopyCurrent();
+    try { portableCopy.assertCurrent(ownedStagingForDonor()); }
+    catch { throw reviewPortableCopyStale(); }
+  };
+  const requiresOwnedImportJournal = Boolean(libraryPreview || reviewedCopyPayload || sameHostCopy || portableCopy || isRestoreTrustCurrent);
   let ownedImportJournal = null;
   const assertCurrent = async () => {
     await ownership.assertOwned();
@@ -36673,6 +36829,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       || context.session !== commentAuthoringSessionId) throw Error('PROJECT_ARCHIVE_IMPORT_CONTEXT_STALE');
     assertRestoreTrustCurrent();
     assertSameHostCopyCurrent();
+    assertPortableCopyCurrent();
   };
   let publication = { namePublished: false, publicationOutcome: 'NOT_STARTED', directorySynced: false, readbackVerified: false };
   let publishedBinding = null;
@@ -36680,10 +36837,12 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
 
   try {
     assertRestoreTrustCurrent();
+    assertPortableCopyCurrent();
     const imported = await authority.withProjectLease(newProjectId, async (lease) => {
       await lease.assertOwned();
-      const racedBinding = await findProjectBindingByProjectId(newProjectId);
-      if (racedBinding?.projectRoot) {
+      const idTaken = portableCopy ? portableCopy.projectIds.has(newProjectId)
+        : Boolean((await findProjectBindingByProjectId(newProjectId))?.projectRoot);
+      if (idTaken) {
         const error = new Error('PROJECT_ARCHIVE_IMPORT_PROJECT_ID_COLLISION');
         error.code = 'E_PROJECT_ARCHIVE_IMPORT_PROJECT_ID_COLLISION';
         error.reason = 'project_archive_import_project_id_collision';
@@ -36693,7 +36852,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       assertTrustedRestoreHandoffCurrent();
       let stagedArchivePayload = archivePayload;
       if (mode === 'copy') {
-        stagedArchivePayload = reviewedCopyPayload || sameHostCopy?.payload
+        stagedArchivePayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
           || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
         await lease.assertOwned();
       }
@@ -36704,10 +36863,14 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         phase: 'importing-to-temp',
         targetRoot,
         tempRoot,
+        ...(portableCopy ? { portableHistory: portableCopy.witness } : {}),
       };
       const assertBeforeJournal = sameHostCopy ? async () => {
         await assertLibraryRestoreCurrent();
         await verifySameHostCopyCurrent();
+      } : portableCopy ? async () => {
+        await lease.assertOwned();
+        assertPortableCopyCurrent();
       } : reviewedCopyPayload ? assertReviewedCopyCurrent
         : libraryPreview || isRestoreTrustCurrent ? async () => {
           await assertLibraryRestoreCurrent();
@@ -36815,18 +36978,39 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (typeof options.afterExtractBeforeFinalMove === 'function') {
         await options.afterExtractBeforeFinalMove({ tempRoot, targetRoot });
       }
+      const portableStageStamps = portableCopy && captureArchiveCopyStamps(
+        [...ownership.directories.keys(), ...[...ownership.files.keys()].map(name => path.join(tempRoot, name))],
+      );
       await verifyProjectArchiveImportStaging(stagedArchivePayload, tempRoot, ownership, expectedManifest);
+      if (portableStageStamps) assertArchiveCopyStampsCurrent(portableStageStamps);
       const publishDirectory = options.publishArchiveDirectory || createProjectArchiveDarwinPublisher();
       publication = await lease.publish(async () => {
         await assertCurrent(); await lease.assertOwned();
         await verifySameHostCopyCurrent();
+        // Bind the lease and journal stamps to their checked contents before
+        // the native wrapper yields to read its executable.
+        const portableAuthorityStamps = portableCopy && captureArchiveCopyStamps(
+          [getProjectLifecycleJournalPath(), lease.paths.metadata, lease.paths.fence],
+        );
+        if (portableAuthorityStamps) {
+          await lease.assertOwned();
+          if (!sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedImportJournal)) {
+            throw projectArchiveImportJournalStale();
+          }
+          assertArchiveCopyStampsCurrent(portableAuthorityStamps);
+        }
         return publishDirectory({ tempRoot: path.join(parent, path.basename(tempRoot)), targetRoot: path.join(parent, path.basename(targetRoot)),
           parentIdentity, stagingIdentity: ownership.identity, assertCurrent,
-          ...(libraryPreview || reviewedCopyPayload || sameHostCopy || isRestoreTrustCurrent ? { assertBeforeSpawn: () => {
+          ...(libraryPreview || reviewedCopyPayload || sameHostCopy || portableCopy || isRestoreTrustCurrent ? { assertBeforeSpawn: () => {
             if (libraryPreview && !isArchiveLibraryPreviewCurrent(libraryPreview)) throw archiveLibraryPreviewStale();
             if (reviewedCopyPayload) assertReviewedCopyCurrent();
             assertTrustedRestoreHandoffCurrent();
             assertSameHostCopyCurrent();
+            if (portableCopy) {
+              assertPortableCopyCurrent();
+              assertArchiveCopyStampsCurrent(portableAuthorityStamps);
+              assertArchiveCopyStampsCurrent(portableStageStamps);
+            }
           } } : {}),
         });
       });
@@ -36837,6 +37021,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         phase: 'final-moved',
         targetRoot,
         tempRoot,
+        ...(portableCopy ? { portableHistory: portableCopy.witness } : {}),
         publication,
         parentIdentity: { dev: String(parentIdentity.dev), ino: String(parentIdentity.ino) },
         stagingIdentity: { dev: String(ownership.identity.dev), ino: String(ownership.identity.ino) },
@@ -36959,7 +37144,10 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       publication.publicationOutcome = 'PUBLISHED_UNVERIFIED';
     }
     let cleanup = 'NO_OWNED_STAGING';
-    if (ownership.identity && publication.publicationOutcome !== 'UNKNOWN') {
+    const portableJournalLost = portableCopy && ownedImportJournal
+      && !sameProjectArchiveImportJournal(await readProjectLifecycleJournal(), ownedImportJournal);
+    if (portableJournalLost) cleanup = 'STAGING_OWNERSHIP_UNCONFIRMED';
+    if (ownership.identity && !portableJournalLost && publication.publicationOutcome !== 'UNKNOWN') {
       try {
         await ownership.assertOwned();
         const snapshot = await collectProjectArchiveSourceEntries(tempRoot);
@@ -36969,6 +37157,14 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         if (snapshot.files.length !== ownership.files.size || snapshot.files.some(entry => {
           const own = ownership.files.get(entry.relativePath); return !own || !entry.buffer.equals(own.buffer);
         })) throw Error('PROJECT_ARCHIVE_IMPORT_CLEANUP_UNCONFIRMED');
+        if (portableCopy) {
+          for (const [relative, own] of ownership.files) {
+            const stat = archiveCopyLocalStamp(path.join(tempRoot, relative));
+            if (!sameArchiveObject(stat, own.identity) || !stat.isFile() || stat.nlink !== 1n) {
+              throw Error('PROJECT_ARCHIVE_IMPORT_CLEANUP_UNCONFIRMED');
+            }
+          }
+        }
         for (const [relative, own] of ownership.files) {
           await ownership.assertOwned();
           const target = path.join(tempRoot, relative), stat = await fs.lstat(target, { bigint: true });
