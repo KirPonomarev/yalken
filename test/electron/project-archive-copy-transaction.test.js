@@ -2116,9 +2116,228 @@ function assertNativeMoveReopenReceipt(root, pid) {
   });
 }
 
+const sameHostEvidence = (root, phase) => path.join(root, 'same-host-' + phase + '.json');
+const sameHostRecipientName = 'Synthetic Same Host Receipt Copy';
+
+async function createSameHostReceiptDonor(root, h) {
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
+  assert.deepEqual(await h.save(beforeText), { ok: true });
+  const book = projectById(h.library, projectId), manifestPath = manifestAt(book);
+  const manifestBefore = fs.readFileSync(manifestPath);
+  const scene = fs.readdirSync(book, { recursive: true }).find(name => name.startsWith('roman/') && name.endsWith('.txt'));
+  const scenePath = path.join(book, scene);
+  const marker = fs.readFileSync(scenePath + suffix);
+  const original = JSON.parse(marker);
+  assert.deepEqual([original.schemaVersion, original.scenePath, original.manifestPath, original.manifestDigest],
+    ['yalken.project-transaction.commit.v1', scenePath, manifestPath, sha(manifestBefore)]);
+  const entity = await h.command('atlas.entity.create', { projectId, editorMode: 'tiptap',
+    entityId: 'lena', name: 'Лена', entityKind: 'character' });
+  assert.deepEqual([entity.receipt.status, entity.receipt.storageWritten], ['APPLIED', true]);
+  const donorDigest = sha(fs.readFileSync(manifestPath));
+  assert.notEqual(donorDigest, original.manifestDigest);
+  assert.deepEqual(fs.readFileSync(scenePath + suffix), marker);
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), beforeText);
+
+  const file = archiveAt(root, 'same-host-receipt');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: file });
+  const exported = await h.command('cmd.project.exportFullArchiveV1', { requestId: 'same-host-export', confirmed: true });
+  const archive = readProjectArchivePayload(fs.readFileSync(file));
+  assert.equal(archive.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.equal(archive.manifest.project.projectId, projectId);
+  assert.equal(archive.entries.find(row => row.relativePath === manifestName).sha256, donorDigest);
+  assert.deepEqual(archive.entries.find(row => row.relativePath === scene + suffix).buffer, marker);
+  const archiveSha = sha(fs.readFileSync(file));
+  assert.equal(exported.archiveSha256, archiveSha);
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const anchorRoot = path.join(h.root, 'userData', 'stage10-integrity-anchors');
+  const authority = path.join(anchorRoot, stage10ProjectPathIdentity(projectId).canonicalKey);
+  const transition = path.join(anchorRoot, 'manifest-transitions', sha(projectId + '\0' + manifestPath),
+    original.manifestDigest, donorDigest + '.json');
+  assert.deepEqual(json(transition), { schemaVersion: 'yalken.manifest-transition.v1', projectId,
+    targetPath: manifestPath, previousHash: original.manifestDigest, nextHash: donorDigest });
+  fs.writeFileSync(sameHostEvidence(root, 'donor'), JSON.stringify({ root: h.root, book, projectId, documentId, scene,
+    pid: process.pid, file, archiveSha, markerSha: sha(marker), donorDigest, authority, transition }), { flag: 'wx' });
+}
+
+function assertSameHostHistory(donor, book) {
+  const history = path.join(book, '.yalken-wp201.inherited-' + donor.markerSha + '.json');
+  const original = fs.readFileSync(path.join(donor.book, donor.scene + suffix));
+  assert.equal(sha(original), donor.markerSha);
+  assert.deepEqual(fs.readFileSync(history), original);
+}
+
+async function copyAndSaveSameHostReceipt(root, h, donor) {
+  const unchanged = inputGuard(donor, donor.file), donorAuthority = archiveFixtureRoster(donor.authority);
+  assert.equal(h.host.editor.content, '');
+  const request = { requestId: 'same-host-copy', mode: 'copy' };
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.deepEqual([preview.copyAvailable, preview.collision, preview.archiveManifest.archiveSha256], [true, true, donor.archiveSha]);
+  const copy = await h.command('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
+    openAfterImport: false, projectName: sameHostRecipientName });
+  assert.deepEqual([copy.imported, copy.sourceProjectId, copy.publication.publicationOutcome, copy.publication.readbackVerified],
+    [true, donor.projectId, 'PUBLISHED', true]);
+  assert.notEqual(copy.projectId, donor.projectId);
+  const book = projectById(h.library, copy.projectId), scenePath = path.join(book, donor.scene), manifestPath = manifestAt(book);
+  const before = fs.readFileSync(scenePath);
+  assert.equal(before.toString('utf8'), beforeText);
+  assert.equal(fs.existsSync(scenePath + suffix), false);
+  assertSameHostHistory(donor, book);
+
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: copy.projectId });
+  assert.deepEqual([opened.opened, opened.documentId, h.host.editor.projectId, h.host.editor.content],
+    [true, donor.documentId, copy.projectId, beforeText]);
+  const mode = fs.lstatSync(scenePath).mode & 0o777;
+  const draft = beforeText + '\nЛена развернула карту.';
+  const contents = h.host.window.webContents, send = contents.send, events = [];
+  contents.send = function(channel, payload) { events.push({ channel, payload }); return send.call(this, channel, payload); };
+  try { assert.deepEqual(await h.save(draft), { ok: true }); } finally { contents.send = send; }
+  assert.equal(events.filter(row => row.channel === 'editor:snapshot-request').length, 1);
+  assert.deepEqual(events.filter(row => row.channel === 'set-dirty' && row.payload.ack?.kind === 'SAVED')
+    .map(row => row.payload.ack.savedGeneration), [h.host.editor.generation]);
+  assert.equal(fs.lstatSync(scenePath).mode & 0o777, mode);
+  assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(draft));
+  const record = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.deepEqual([record.schemaVersion, record.scenePath, record.manifestPath, record.revision, record.sceneDigest, record.manifestDigest],
+    ['yalken.project-transaction.commit.v1', scenePath, manifestPath, h.host.editor.generation, sha(draft), sha(fs.readFileSync(manifestPath))]);
+  assert.equal(fs.existsSync(path.join(book, pendingName)), false);
+  assertSameHostHistory(donor, book);
+  assert.deepEqual(archiveFixtureRoster(donor.authority), donorAuthority);
+  unchanged();
+  fs.writeFileSync(sameHostEvidence(root, 'saved'), JSON.stringify({ root: h.root, projectId: copy.projectId, documentId: donor.documentId,
+    book, pid: process.pid, draft, markerSha: sha(fs.readFileSync(scenePath + suffix)), mode }), { flag: 'wx' });
+}
+
+async function reopenSameHostReceipt(root, h, donor, saved) {
+  const unchanged = inputGuard(donor, donor.file), before = archiveFixtureRoster(saved.book);
+  const authority = archiveFixtureRoster(donor.authority);
+  assert.notEqual(process.pid, saved.pid);
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: saved.projectId });
+  assert.deepEqual([opened.opened, opened.projectId, opened.documentId, h.host.editor.projectId,
+    h.host.editor.documentId, h.host.editor.content], [true, saved.projectId, donor.documentId,
+    saved.projectId, donor.documentId, saved.draft]);
+  const scenePath = path.join(saved.book, donor.scene);
+  const marker = await readVerifiedProjectTransaction({ manifestPath: manifestAt(saved.book), scenePath });
+  assert.equal(marker.sceneDigest, sha(saved.draft));
+  assert.equal(sha(fs.readFileSync(scenePath + suffix)), saved.markerSha);
+  assert.equal(fs.lstatSync(scenePath).mode & 0o777, saved.mode);
+  assertSameHostHistory(donor, saved.book);
+  assert.deepEqual(archiveFixtureRoster(saved.book), before);
+  assert.deepEqual(archiveFixtureRoster(donor.authority), authority);
+  unchanged();
+  fs.writeFileSync(sameHostEvidence(root, 'reopened'), JSON.stringify({ pid: process.pid,
+    projectId: opened.projectId, documentId: opened.documentId, sceneSha: marker.sceneDigest, markerSha: saved.markerSha }), { flag: 'wx' });
+}
+
+async function rejectUnverifiedSameHostReceipt(root, h, donor) {
+  const journal = path.join(h.library, '.project-lifecycle-journal.v1.json');
+  const storage = require('../../src/utils/fileManager.js'), write = storage.writeFileAtomic;
+  let journalWrites = 0;
+  storage.writeFileAtomic = function(file, content) {
+    if (file === journal) journalWrites++;
+    return write.call(this, file, content);
+  };
+  const duplicate = path.join(h.library, 'Synthetic Duplicate Donor');
+  const alias = path.join(h.library, 'Synthetic Linked Donor');
+  const removed = path.join(root, 'held-transition.json');
+  const pending = path.join(donor.book, pendingName);
+  try {
+    const variants = [
+      ['duplicate', () => { fs.mkdirSync(duplicate); fs.copyFileSync(manifestAt(donor.book), manifestAt(duplicate)); },
+        () => { fs.unlinkSync(manifestAt(duplicate)); fs.rmdirSync(duplicate); }],
+      ['alias', () => fs.symlinkSync(donor.book, alias), () => fs.unlinkSync(alias)],
+      ['missing-continuation', () => fs.renameSync(donor.transition, removed), () => fs.renameSync(removed, donor.transition)],
+      ['pending-donor', () => fs.writeFileSync(pending, '{}', { flag: 'wx' }), () => fs.unlinkSync(pending)],
+    ];
+    for (const [label, prepare, restore] of variants) {
+      prepare();
+      try {
+        const request = { requestId: 'same-host-' + label, mode: 'copy' };
+        const library = fs.readdirSync(h.library).sort();
+        h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+        const preview = await h.command('cmd.project.importFullArchiveV1', request);
+        assert.equal(preview.copyAvailable, false);
+        const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false });
+        assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_LOCAL_SOURCE_UNVERIFIED', JSON.stringify(wire));
+        assert.deepEqual(fs.readdirSync(h.library).sort(), library);
+        assert.equal(fs.existsSync(journal), false);
+        assert.equal(journalWrites, 0);
+      } finally { restore(); }
+    }
+    const request = { requestId: 'same-host-changed-after-preview', mode: 'copy' };
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+    assert.equal((await h.command('cmd.project.importFullArchiveV1', request)).copyAvailable, true);
+    const manifest = manifestAt(donor.book), original = path.join(root, 'held-manifest');
+    fs.renameSync(manifest, original);
+    try {
+      fs.copyFileSync(original, manifest, fs.constants.COPYFILE_EXCL);
+      const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false });
+      assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(wire));
+      assert.equal(journalWrites, 0);
+    } finally { fs.renameSync(original, manifest); }
+  } finally { storage.writeFileAtomic = write; }
+  const request = { requestId: 'same-host-changed-before-spawn', mode: 'copy' };
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+  assert.equal((await h.command('cmd.project.importFullArchiveV1', request)).copyAvailable, true);
+  const reader = fs.promises, read = reader.readFile;
+  const marker = path.join(donor.book, donor.scene + suffix), replacement = path.join(root, 'same-marker-new-inode');
+  const libraryBefore = fs.readdirSync(h.library).sort();
+  let changed = false;
+  reader.readFile = async function(file, ...args) {
+    const data = await read.call(this, file, ...args);
+    if (typeof file === 'string' && file.endsWith('/dist/native/project-archive-fs')) {
+      assert.equal(changed, false);
+      fs.copyFileSync(marker, replacement, fs.constants.COPYFILE_EXCL);
+      fs.renameSync(replacement, marker);
+      changed = true;
+    }
+    return data;
+  };
+  try {
+    const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
+      openAfterImport: false, projectName: 'Synthetic Unpublished Recipient' });
+    assert.equal(changed, true);
+    assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE', JSON.stringify(wire));
+    assert.equal(wire.value.error.details.publication.namePublished, false);
+    assert.equal(wire.value.error.details.cleanup, 'OWNED_STAGING_REMOVED');
+    assert.deepEqual(fs.readdirSync(h.library).sort(), libraryBefore);
+    assert.equal(fs.existsSync(journal), false);
+    assert.equal(sha(fs.readFileSync(marker)), donor.markerSha);
+    assert.equal(sha(fs.readFileSync(donor.file)), donor.archiveSha);
+  } finally { reader.readFile = read; }
+  fs.writeFileSync(sameHostEvidence(root, 'refused'), JSON.stringify({ pid: process.pid, journalWrites,
+    beforeSpawnRefused: changed }), { flag: 'wx' });
+}
+
+async function copyEarlierReceiptWithoutLocalOwner(root, h, donor) {
+  const unchanged = inputGuard(donor, donor.file);
+  assert.deepEqual(fs.readdirSync(h.library), []);
+  const request = { requestId: 'portable-earlier-receipt', mode: 'copy' };
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [donor.file] });
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.deepEqual([preview.copyAvailable, preview.collision], [true, false]);
+  const copy = await h.command('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false });
+  const book = projectById(h.library, copy.projectId);
+  assert.equal(sha(fs.readFileSync(path.join(book, donor.scene + suffix))), donor.markerSha);
+  assert.equal(fs.existsSync(path.join(book, '.yalken-wp201.inherited-' + donor.markerSha + '.json')), false);
+  unchanged();
+  fs.writeFileSync(sameHostEvidence(root, 'portable'), JSON.stringify({ pid: process.pid,
+    projectId: copy.projectId, markerSha: donor.markerSha }), { flag: 'wx' });
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
+    if (phase === 'same-host-donor') return createSameHostReceiptDonor(root, await openHost());
+    if (phase.startsWith('same-host-')) {
+      const donor = json(sameHostEvidence(root, 'donor'));
+      if (phase === 'same-host-portable') return copyEarlierReceiptWithoutLocalOwner(root, await openHost(), donor);
+      const h = await openHost(donor.root);
+      if (phase === 'same-host-saved') return copyAndSaveSameHostReceipt(root, h, donor);
+      if (phase === 'same-host-reopened') return reopenSameHostReceipt(root, h, donor, json(sameHostEvidence(root, 'saved')));
+      if (phase === 'same-host-refused') return rejectUnverifiedSameHostReceipt(root, h, donor);
+      throw Error('Unknown same-host Archive Copy phase: ' + phase);
+    }
     if (phase.startsWith('review-docx-')) return runReviewedArchive(root, phase);
     if (phase === 'native-move-donor') return createNativeMoveArchive(root, await openHost('', true));
     if (phase === 'native-move-copy-save' || phase === 'native-move-reopen') {
@@ -2169,6 +2388,7 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.error) throw child.error;
       assert.equal(child.status, 0, phase + '\n' + child.stderr);
       if (phase === 'native-move-reopen') assertNativeMoveReopenReceipt(root, child.pid);
+      if (phase.startsWith('same-host-')) assert.equal(json(sameHostEvidence(root, phase.slice('same-host-'.length))).pid, child.pid);
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
@@ -2176,6 +2396,8 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['native-archive-copy-registered']);
   archiveTest('Registered Native V3 Archive Copy preserves the first annotated Move across Save and cold Open',
     ['native-move-donor', 'native-move-copy-save', 'native-move-reopen']);
+  archiveTest('Registered V3 same-host Copy retires an independently verified earlier Save receipt before Save and cold Open',
+    ['same-host-donor', 'same-host-saved', 'same-host-reopened', 'same-host-portable', 'same-host-refused']);
   archiveTest('No-ledger DOCX Full Archive Copy keeps an authored synopsis and Review in a new book',
     ['review-docx-synopsis-donor', 'review-docx-synopsis-copy', 'review-docx-synopsis-cold',
       'review-docx-synopsis-second', 'review-docx-synopsis-unsupported']);

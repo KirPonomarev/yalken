@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -131,27 +131,47 @@ export function createMainProjectManifestAuthority(input = {}) {
     }
   }
 
-  async function verifyManifestContinuation({ projectId, manifestPath, fromDigest, toDigest }) {
+  async function verifyManifestContinuation({ projectId, manifestPath, fromDigest, toDigest, captureCurrent = false }) {
     const no = { ok: false };
     if (normalizeStage10ProjectId(projectId) !== projectId || !path.isAbsolute(manifestPath)
       || !/^[a-f0-9]{64}$/u.test(fromDigest) || !/^[a-f0-9]{64}$/u.test(toDigest)) return no;
     const root = transitionRoot(projectId, manifestPath);
     const pending = [fromDigest], visited = new Set();
+    const observed = captureCurrent ? new Map() : null;
+    const options = captureCurrent ? { bigint: true } : undefined;
+    const sameFile = (a, b) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'nlink']
+      .every(key => a[key] === b[key])
+      && (!captureCurrent || (a.mode === b.mode && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs));
     try {
       const anchor = await fs.realpath(anchorRoot), actualRoot = await fs.realpath(root);
       if (actualRoot !== path.join(anchor, 'manifest-transitions', hashText(`${projectId}\0${manifestPath}`))) return no;
-      const sameFile = (a, b) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'nlink'].every(key => a[key] === b[key]);
+      if (observed) {
+        const stamp = await fs.lstat(root, options);
+        if (!stamp.isDirectory() || stamp.isSymbolicLink()) return no;
+        observed.set(root, stamp);
+      }
       while (pending.length && visited.size < 4096) {
         const previousHash = pending.shift();
         if (visited.has(previousHash)) continue;
         visited.add(previousHash);
-        if (previousHash === toDigest) return { ok: true, projectId, manifestPath, fromDigest, toDigest };
+        if (previousHash === toDigest) {
+          const result = { ok: true, projectId, manifestPath, fromDigest, toDigest };
+          if (!observed) return result;
+          const isCurrent = () => {
+            try {
+              return realpathSync(anchorRoot) === anchor && realpathSync(root) === actualRoot
+                && [...observed].every(([file, stamp]) => sameFile(stamp, lstatSync(file, options)));
+            } catch { return false; }
+          };
+          return isCurrent() ? { ...result, isCurrent } : no;
+        }
         const dir = path.join(root, previousHash);
         let entries;
         try {
-          const st = await fs.lstat(dir);
+          const st = await fs.lstat(dir, options);
           if (!st.isDirectory() || st.isSymbolicLink()) return no;
           entries = await fs.readdir(dir);
+          if (observed) observed.set(dir, st);
         } catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
         if (entries.length > 256) return no;
         for (const entry of entries) {
@@ -160,11 +180,15 @@ export function createMainProjectManifestAuthority(input = {}) {
           const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
           let record;
           try {
-            const st = await handle.stat();
-            if (!st.isFile() || st.nlink !== 1 || st.size > 4096) return no;
+            const st = await handle.stat(options);
+            if (!st.isFile() || Number(st.nlink) !== 1 || st.size > 4096) return no;
             record = JSON.parse(await handle.readFile('utf8'));
-            if (!sameFile(st, await handle.stat()) || !sameFile(st, await fs.lstat(file))
+            if (!sameFile(st, await handle.stat(options)) || !sameFile(st, await fs.lstat(file, options))
               || await fs.realpath(dir) !== path.join(actualRoot, previousHash)) return no;
+            if (observed) {
+              if (observed.size >= 4096) return no;
+              observed.set(file, st);
+            }
           } finally { await handle.close(); }
           const nextHash = entry.slice(0, -5);
           if (record.schemaVersion !== 'yalken.manifest-transition.v1' || record.projectId !== projectId
