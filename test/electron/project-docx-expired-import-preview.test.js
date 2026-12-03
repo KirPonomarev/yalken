@@ -593,10 +593,161 @@ test('DOCX ready Cancel returns the next key to the same dirty draft', async t =
   fixture.assertNoWrites();
 });
 
+test('DOCX preview confines keyboard input and restores the original chooser invoker', async () => {
+  let active;
+  class Element {
+    constructor(tagName, parentElement) {
+      this.tagName = tagName;
+      this.parentElement = parentElement;
+      this.children = [];
+      this.isConnected = true;
+      this.hidden = this.disabled = this.inert = false;
+      this.tabIndex = tagName === 'DIV' || tagName === 'BODY' ? -1 : 0;
+      this.listeners = new Map();
+      parentElement?.children.push(this);
+    }
+    getClientRects() {
+      return !this.hidden && (!this.parentElement || this.parentElement.getClientRects().length) ? [{}] : [];
+    }
+    contains(node) { return node === this || !!node?.parentElement && this.contains(node.parentElement); }
+    closest(selector) {
+      assert.equal(selector, '[inert]');
+      return this.inert ? this : this.parentElement?.closest(selector);
+    }
+    focus() { if (this.getClientRects().length && !this.closest('[inert]')) active = this; }
+    querySelectorAll() { return this.children; }
+    addEventListener(type, listener, capture = false) {
+      const listeners = this.listeners.get(type) ?? [];
+      listeners.push({ listener, capture });
+      this.listeners.set(type, listeners);
+    }
+  }
+  const doc = new Element('DOCUMENT'), body = new Element('BODY', doc);
+  const background = new Element('DIV', body), invoker = new Element('BUTTON', background);
+  const rowB = new Element('BUTTON', background), foreign = new Element('DIV', body);
+  const chooser = new Element('DIV', body), format = new Element('BUTTON', chooser);
+  const modal = new Element('DIV', body);
+  const loss = new Element('TEXTAREA', modal), cancel = new Element('BUTTON', modal);
+  const confirm = new Element('BUTTON', modal);
+  foreign.inert = chooser.hidden = modal.hidden = true;
+  Object.assign(doc, { body, hasFocus: () => true, querySelector: () => null,
+    querySelectorAll: () => [chooser, modal].filter(node => !node.hidden) });
+  Object.defineProperty(doc, 'activeElement', {
+    get() { if (!active.getClientRects().length) active = body; return active; },
+  });
+  const commands = [];
+  const preview = Promise.withResolvers();
+  const context = vm.createContext({
+    document: doc, HTMLElement: Element, editor: null, currentProjectId: 'book', currentDocumentId: 'scene-a',
+    atlasPublicationEpoch: 0, docxImportChooserInvoker: null, importSurfaceModal: chooser,
+    docxImportPreviewModal: modal, docxImportPreviewCancelButtons: [cancel], docxImportPreviewConfirmButtons: [confirm],
+    docxImportPreviewMessage: { textContent: "" }, docxImportPreviewLoss: null,
+    pendingDocxImportAttempt: null, pendingDocxImportPreviewPlan: null, pendingDocxImportPreviewValue: null,
+    fullEnvironmentComposing: false, legacyCompositionActive: false,
+    crypto: { randomUUID }, COMMAND_IDS: {
+      PROJECT_IMPORT_DOCX_V1: 'docx', PROJECT_OPEN: 'cmd.project.open', PROJECT_SAVE: 'cmd.project.save',
+    },
+    isMac: true, isLinkDialogOpen: () => false, configuratorPanel: null,
+    leftRailOverlayOpen: false, rightRailOverlayOpen: false, flowModeState: { active: false },
+    setLeftRailOverlayOpen(open) { context.leftRailOverlayOpen = open; },
+    setImportSurfaceStatus() {}, updateStatusText() {},
+    getDocxImportPreviewPlanFromValue: () => ({ ok: true }),
+    summarizeDocxImportPreview: () => 'Ready',
+    dispatchUiCommand(id, payload) { commands.push({ id, payload }); return preview.promise; },
+  });
+  vm.runInContext([
+    sourceBetween('function openSimpleModal(', 'function filterCommandPaletteEntries('),
+    sourceBetween('function normalizeSurfaceCommandId(', 'function setExportSurfaceStatus('),
+    sourceBetween('function closeDocxImportPreviewModal(', 'function summarizeTxtImportPreview('),
+    sourceBetween("document.addEventListener('keydown', handleDocxImportPreviewInput", 'docxImportPreviewConfirmButtons.forEach((button) => {\n  button.addEventListener'),
+    sourceBetween("document.addEventListener('keydown', (event) => {\n  if (isLinkDialogOpen())",
+      "document.addEventListener('selectionchange', syncAlignmentButtonsToSelection);"),
+  ].join('\n'), context);
+  assert.deepEqual(doc.listeners.get('keydown').map(entry => entry.capture), [true, true]);
+  assert.deepEqual(doc.listeners.get('click').map(entry => entry.capture), [true]);
+  const send = (target, key, options = {}) => {
+    const event = {
+      type: key ? 'keydown' : 'click', key, target, prevented: false, stopped: false, ...options,
+      preventDefault() { this.prevented = true; },
+      stopPropagation() { this.stopped = true; },
+    };
+    // stopPropagation still lets both listeners on the same document node see this event.
+    for (const { listener } of doc.listeners.get(event.type)) listener(event);
+    if (!event.stopped && key && modal.contains(target)) {
+      for (const { listener } of modal.listeners.get('keydown')) listener(event);
+    }
+    return [event.prevented, event.stopped];
+  };
+
+  invoker.focus();
+  context.openImportSurfaceModal();
+  format.focus();
+  context.openImportSurfaceModal();
+  const pending = context.runImportSurfaceFormat('docx');
+  assert.equal(chooser.hidden, true);
+  assert.equal(modal.hidden, false);
+  assert.equal(doc.activeElement, cancel);
+  assert.equal(background.inert, true);
+  rowB.focus();
+  assert.equal(doc.activeElement, cancel);
+  assert.deepEqual(send(rowB), [true, true]);
+  for (const [isMac, modifier] of [[true, 'metaKey'], [false, 'ctrlKey']]) {
+    context.isMac = isMac;
+    for (const key of ['o', 's']) {
+      assert.deepEqual(send(cancel, key, { [modifier]: true }), [false, true]);
+      assert.deepEqual(send(rowB, key, { [modifier]: true }), [true, true]);
+    }
+  }
+  assert.deepEqual(commands.map(({ id }) => id), ['docx']);
+  assert.deepEqual(send(cancel, 'Enter'), [false, true]);
+  assert.deepEqual(send(cancel, ' '), [false, true]);
+
+  loss.focus();
+  preview.resolve({ ok: true, value: {
+    target: 'new-project', localFilePreview: { requestId: 'issued', status: 'ready' },
+    newProjectPreview: { ok: true },
+  } });
+  await pending;
+  assert.equal(doc.activeElement, loss);
+  assert.equal(confirm.disabled, false);
+  assert.equal(context.pendingDocxImportAttempt.invoker.element, invoker);
+  assert.deepEqual(send(loss, 'Tab', { shiftKey: true }), [true, true]);
+  assert.equal(doc.activeElement, confirm);
+  assert.deepEqual(send(confirm, 'Tab'), [true, true]);
+  assert.equal(doc.activeElement, loss);
+  assert.deepEqual(send(loss, 'Escape', { isComposing: true }), [false, true]);
+  assert.equal(modal.hidden, false);
+  context.leftRailOverlayOpen = true;
+  assert.deepEqual(send(loss, 'Escape'), [true, true]);
+  assert.equal(modal.hidden, true);
+  assert.equal(context.leftRailOverlayOpen, true, 'the Escape which closed DOCX cannot close the rail');
+  assert.equal(doc.activeElement, invoker);
+  assert.equal(background.inert, false);
+  assert.equal(foreign.inert, true);
+  assert.deepEqual(send(rowB), [false, false]);
+  assert.equal(commands.length, 1);
+  assert.deepEqual(send(invoker, 'Escape'), [true, true]);
+  assert.equal(context.leftRailOverlayOpen, false, 'a fresh Escape can close the rail');
+  context.isMac = true;
+  assert.deepEqual(send(invoker, 'o', { metaKey: true }), [true, false]);
+  context.isMac = false;
+  assert.deepEqual(send(invoker, 's', { ctrlKey: true }), [true, false]);
+  assert.deepEqual(commands.map(({ id }) => id), ['docx', 'cmd.project.open', 'cmd.project.save']);
+
+  cancel.focus = () => { throw new Error('injected focus failure'); };
+  await context.openDocxImportPreviewFlow();
+  assert.equal(modal.hidden, true);
+  assert.equal(background.inert, false);
+  assert.equal(foreign.inert, true);
+  assert.equal(context.pendingDocxImportAttempt, null);
+  assert.equal(commands.length, 3);
+});
+
 test('expired DOCX preview reselects the source instead of retrying the same import', async t => {
   const fixture = await setup(t);
   const { context } = fixture;
-  await context.openDocxImportPreviewFlow();
+  const invoker = Object.freeze({});
+  await context.openDocxImportPreviewFlow(invoker);
   const expiredRequestId = context.pendingDocxImportAttempt.requestId;
   assert.equal(context.pendingDocxImportAttempt.phase, 'ready');
   assert.equal(fixture.picks, 1);
@@ -617,6 +768,7 @@ test('expired DOCX preview reselects the source instead of retrying the same imp
   assert.equal(fixture.picks, 2);
   assert.equal(fixture.createRequests.length, 1);
   assert.notEqual(context.pendingDocxImportAttempt.requestId, expiredRequestId);
+  assert.equal(context.pendingDocxImportAttempt.invoker, invoker);
   assert.equal(context.pendingDocxImportAttempt.phase, 'ready');
   assert.equal(fixture.button.textContent, 'Create new project');
   fixture.assertNoWrites();
