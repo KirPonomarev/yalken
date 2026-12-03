@@ -46,7 +46,7 @@ function sourceBetween(start, end) {
   return renderer.slice(first, last);
 }
 
-async function setup(t, mockCreateFailures = [], invokeLocalPreview = null) {
+async function setup(t, mockCreateFailures = [], invokeLocalPreview = null, invokeLifecycle = null) {
   const realNow = Date.now;
   let clockOffset = 0;
   Date.now = () => realNow() + clockOffset;
@@ -94,7 +94,9 @@ async function setup(t, mockCreateFailures = [], invokeLocalPreview = null) {
         const accepting = commandId === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_CREATE && payload.action === 'create';
         if (accepting) createRequests.push(payload);
         if (accepting && mockCreateFailures.length > 0) return mockCreateFailures.shift();
-        const result = await command(commandId, payload);
+        const invoke = () => command(commandId, payload);
+        const opening = commandId === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN;
+        const result = await (invokeLifecycle && (accepting || opening) ? invokeLifecycle({ opening, invoke, host }) : invoke());
         if (accepting) lastMainCreate = result.value ?? result;
         return result;
       },
@@ -113,19 +115,21 @@ async function setup(t, mockCreateFailures = [], invokeLocalPreview = null) {
     docxImportPreviewModal: {}, docxImportPreviewMessage: {}, docxImportPreviewLoss: null,
     docxImportPreviewConfirmButtons: [button],
     summarizeDocxImportPreview() { return 'Synthetic preview'; },
-    openSimpleModal() {}, closeSimpleModal() {}, async loadTree() {},
+    openSimpleModal() {}, closeSimpleModal() {}, async loadTree() {}, async loadTreeForPresentation() {},
+    heldCommandStatusMessage: false, statusElement: { style: {} },
     updateStatusText(message) { messages.push(message); },
     async dispatchUiCommand(id, payload) {
       const result = await runCommandThroughBus(runner, id, { ...payload, editorMode: 'tiptap' }, { route: 'command.bus' });
       if (id === COMMAND_IDS.PROJECT_IMPORT_DOCX_V1 && payload.accept) lastImport = result;
-      if (id === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN && result.value?.opened) {
-        context.currentProjectId = result.value.projectId;
+      if (!invokeLifecycle && id === EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN && result.value?.opened) {
+        context.adoptDocxTestScene(host.editor);
       }
       return result;
     },
   });
   vm.runInContext(sourceBetween('function getDocxImportPreviewPlanFromValue(', 'function normalizeDocxImportCreatedSceneIds('), context);
   vm.runInContext(sourceBetween('function closeDocxImportPreviewModal(', 'function summarizeTxtImportPreview('), context);
+  installDocxAdoptionModel(context);
 
   return {
     context, button, messages, bridgeRequests, createRequests, host, library, originalProjectId,
@@ -800,4 +804,230 @@ test('generic or nested DOCX failures keep retry and a valid retry creates one b
   assert.deepEqual(newBooks, ['Word-' + imported]);
   assert.equal(fixture.picks, 1);
   assert.deepEqual(fixture.createRequests.map(payload => payload.requestId), [requestId, requestId, requestId]);
+});
+
+function installDocxAdoptionModel(context) {
+  Object.assign(context, {
+    normalizeProjectId: value => typeof value === 'string' ? value.trim() : '',
+    navigatorSelectionState: null, createNavigatorSelectionState: () => ({}), restoreSpatialLayoutState() {},
+    adoptToolbarConfiguratorState() {}, toolbarConfiguratorProjectId: '',
+    fullEnvironmentReadyProject: '', fullEnvironmentHydratedProject: '', fullEnvironmentToolbarProjection: null,
+    invalidateAtlasSemanticDiffForProjectChange() {}, clearPeriodicBackupStatus() {},
+    expandedNodesByTab: new Map(),
+  });
+  const receiver = sourceBetween('window.electronAPI.onEditorSetText((payload) => {', 'window.electronAPI.onEditorTextRequest(');
+  const adoptionStart = receiver.indexOf('    if (hasDocumentId) {');
+  const adoptionEnd = receiver.indexOf('    if (hasBookProfile) {', adoptionStart);
+  const witnessStart = receiver.indexOf('    const docxOpening = recordDocxOpeningPublication(');
+  const witnessEnd = receiver.indexOf('    if (previousProjectId !== currentProjectId) {', witnessStart);
+  assert(adoptionStart >= 0 && adoptionEnd > adoptionStart && witnessStart >= 0 && witnessEnd > witnessStart);
+  vm.runInContext(sourceBetween('function isProjectTreeDocumentId(', 'function findTreeNodeById(')
+    + sourceBetween('function invalidateAtlasPublications(', 'function captureAtlasPublication(')
+    + `function adoptDocxTestScene(payload) {
+      const parsed = { issue: null }, treeContentParsed = null;
+      const { projectId, documentId, kind } = payload;
+      const hasProjectId = true, hasDocumentId = true, hasKind = true;
+      invalidateAtlasPublications();
+      ${receiver.slice(adoptionStart, adoptionEnd)}
+      ${receiver.slice(witnessStart, witnessEnd)}
+    }`, context);
+}
+
+function installDocxTerminalPresentation(context, readTree) {
+  Object.assign(context, {
+    window: { electronAPI: { invokeWorkspaceQueryBridge() {} } },
+    invokeWorkspaceQueryBridge: readTree,
+    PROJECT_TREE_QUERY_ID: 'query.project.tree', treeQueryGeneration: 0, activeTab: 'project',
+    treeRoot: null, treeMutationProjection: null, treeContainer: null, activeDocumentRevealRequested: false,
+    renderTree() {}, withEditorModeCommandPayload: payload => ({ ...payload, editorMode: 'tiptap' }),
+    statusElement: { style: {} }, captureOrdinarySaveView: () => null,
+    mapCommandErrorToUi: () => ({ userMessage: 'Generic failure' }),
+  });
+  vm.runInContext(sourceBetween('async function dispatchUiCommand(', 'async function invokePreloadUiCommandBridge(')
+    + sourceBetween('async function loadTreeForPresentation(', 'function unwrapBridgeResult('), context);
+}
+
+test('DOCX completion follows the owned Open scene in either publication order and ignores stale outcomes', async t => {
+  const success = 'Word manuscript imported into a new project';
+  const fallback = 'New project saved. Open it from the project library when ready.';
+  let seed;
+  for (const treeFirst of [false, true]) {
+    await t.test(treeFirst ? 'tree first' : 'editor first', { timeout: 10000 }, async t => {
+      let context;
+      let actualOpen;
+      const fixture = await setup(t, [], null, async ({ opening, invoke, host }) => {
+        const response = await invoke();
+        if (!opening) return response;
+        actualOpen = response.value ?? response;
+        assert.equal(actualOpen.opened, true);
+        assert.equal(host.editor.documentId, actualOpen.documentId);
+        assert.deepEqual([host.editor.projectId, host.editor.kind], [actualOpen.projectId, 'scene']);
+        if (treeFirst) await context.loadTreeForPresentation();
+        assert.equal(context.pendingDocxImportAttempt.opening.scene, undefined);
+        context.adoptDocxTestScene(host.editor);
+        if (!treeFirst) await context.loadTreeForPresentation();
+        context.updateStatusText('Проект открыт с первой сцены');
+        assert.equal(context.pendingDocxImportAttempt.opening.scene.documentId, actualOpen.documentId);
+        assert(!fixture.messages.includes(success));
+        return response;
+      });
+      context = fixture.context;
+      installDocxTerminalPresentation(context, () => ({ ok: true, projectId: actualOpen.projectId, root: null }));
+      const presentation = [];
+      context.updateStatusText = (message, options) => {
+        fixture.messages.push(message);
+        presentation.push([message, options]);
+      };
+      await context.openDocxImportPreviewFlow();
+      await context.confirmDocxImportPreviewAndRun();
+      assert.equal(context.pendingDocxImportAttempt, null);
+      assert.deepEqual([context.currentProjectId, context.currentDocumentId], [actualOpen.projectId, actualOpen.documentId]);
+      const shown = presentation.filter(([message]) => message === success);
+      assert.equal(shown.length, 1);
+      assert.equal(shown[0][1].visible, true);
+      assert.equal(shown[0][1].transient, true);
+      const book = path.join(fixture.library, 'Word-' + actualOpen.projectId);
+      assert.equal(fs.readFileSync(path.join(book, 'roman', 'Imported', '0001 Imported DOCX.txt'), 'utf8'), fixture.host.editor.content);
+      assert.deepEqual(fs.readdirSync(fixture.library).filter(name => name.startsWith('Word-')), [path.basename(book)]);
+      assert.equal(fixture.createRequests.length, 1);
+      assert.equal(fixture.bridgeRequests.filter(row => row.commandId === 'cmd.project.lifecycle.open').length, 1);
+      assert.equal(fixture.picks, 1);
+      seed = {
+        sourceProjectId: fixture.originalProjectId, projectId: actualOpen.projectId,
+        documentId: actualOpen.documentId, publication: structuredClone(fixture.host.editor),
+      };
+    });
+  }
+
+  for (const variant of ['source changes before Create returns', 'cancelled Open', 'refused Open', 'tree without adopted scene',
+    'foreign project then late success', 'foreign project then late refusal', 'replacement scene before reply',
+    'same scene republished before reply', 'replacement during awaited tree error', 'replacement during awaited tree rejection',
+    'closed attempt', 'replaced attempt',
+    'wrong Open scene ID', 'missing Open scene ID', 'visible Save before cancelled Open',
+    'visible Save during awaited tree', 'visible Save during rejected tree', 'visible warning before target Open reply']) {
+    await t.test(variant, { timeout: 5000 }, async () => {
+      const attempt = { requestId: 'original', projectId: seed.sourceProjectId, phase: 'ready' };
+      const replacement = { requestId: 'newer', projectId: seed.projectId, phase: 'ready' };
+      const create = Promise.withResolvers(), opening = Promise.withResolvers(), tree = Promise.withResolvers();
+      const enteredOpen = Promise.withResolvers(), enteredTree = Promise.withResolvers();
+      const statuses = [], calls = [];
+      const context = vm.createContext({
+        COMMAND_IDS: { PROJECT_IMPORT_DOCX_V1: 'create' }, EXTRA_COMMAND_IDS: { PROJECT_LIFECYCLE_OPEN: 'open' },
+        COMMAND_BUS_ROUTE: 'command.bus', runCommand: null, currentProjectId: seed.sourceProjectId,
+        currentDocumentId: 'tree-node-' + '0'.repeat(32), atlasPublicationEpoch: 0, heldCommandStatusMessage: false,
+        pendingDocxImportAttempt: attempt, pendingDocxImportPreviewValue: { target: 'new-project', docxImportPreviewRef: 'issued' },
+        pendingDocxImportPreviewPlan: { ok: true }, docxImportPreviewModal: null, hideDocxImportPreview() {},
+        updateStatusText(message, options) { if (message) statuses.push([message, options]); },
+        runCommandThroughBus(_runner, id) {
+          calls.push(id);
+          if (id === 'create') return create.promise;
+          enteredOpen.resolve();
+          return opening.promise;
+        },
+      });
+      installDocxAdoptionModel(context);
+      installDocxTerminalPresentation(context, () => { enteredTree.resolve(); return tree.promise; });
+      if (variant.startsWith('visible ')) {
+        Object.assign(context, { currentDocumentKind: 'scene', localEditGeneration: 3, lastAckedGeneration: 3,
+          localDirty: false, initialDocumentFailureStatus: null, updateStatusIndicators() {} });
+        const record = context.updateStatusText;
+        vm.runInContext(sourceBetween('function updateStatusText(', 'function clearPeriodicBackupStatus(')
+          + sourceBetween('function captureOrdinarySaveView(', 'function clearAcknowledgedSaveStatuses('), context);
+        const updateStatusText = context.updateStatusText;
+        context.updateStatusText = (message, options) => {
+          updateStatusText(message, options);
+          record(message, options);
+        };
+      }
+      const showNewerSave = () => {
+        context.rememberOrdinarySaveAttempt({ ordinarySaveAttempt: 1 });
+        context.presentOrdinarySaveOutcome({ outcome: 'saved', attempt: 1, projectId: context.currentProjectId,
+          documentId: context.currentDocumentId, generation: context.localEditGeneration, message: 'Сохранено' });
+        assert.equal(context.statusElement.textContent, 'Сохранено');
+        assert.equal(context.statusElement.style.visibility, 'visible');
+        assert.equal(context.heldCommandStatusMessage, false);
+        return context.statusElement.commandStatusRevision;
+      };
+      vm.runInContext(sourceBetween('function invalidateDocxImportAttempt(', 'function isMalformedDocxPackagePreview(')
+        + sourceBetween('async function confirmDocxImportPreviewAndRun(', 'function summarizeTxtImportPreview('), context);
+      const running = context.confirmDocxImportPreviewAndRun();
+      const newerScene = { ...seed.publication, documentId: 'tree-node-' + 'e'.repeat(32) };
+      if (variant === 'source changes before Create returns') {
+        context.adoptDocxTestScene({ ...newerScene, projectId: seed.sourceProjectId });
+      }
+      create.resolve({ ok: true, value: { projectId: seed.projectId } });
+      if (variant === 'source changes before Create returns') {
+        await running;
+        assert.deepEqual(calls, ['create']);
+        assert.deepEqual(statuses.map(row => row[0]), ['Importing DOCX']);
+        assert.equal(context.pendingDocxImportAttempt, null);
+        return;
+      }
+      await enteredOpen.promise;
+      if (variant === 'tree without adopted scene') {
+        const projected = context.loadTreeForPresentation();
+        tree.resolve({ ok: true, projectId: seed.projectId, root: null });
+        await projected;
+      } else if (['foreign project then late success', 'foreign project then late refusal'].includes(variant)) {
+        context.adoptDocxTestScene({ ...newerScene, projectId: 'foreign' });
+      } else if (!['cancelled Open', 'refused Open', 'visible Save before cancelled Open'].includes(variant)) {
+        context.adoptDocxTestScene(seed.publication);
+      }
+      if (variant === 'replacement scene before reply') context.adoptDocxTestScene(newerScene);
+      if (variant === 'same scene republished before reply') context.adoptDocxTestScene(seed.publication);
+      if (variant === 'closed attempt') context.invalidateDocxImportAttempt();
+      if (variant === 'replaced attempt') context.pendingDocxImportAttempt = replacement;
+      let newerStatusRevision;
+      let newerStatusText = 'Сохранено';
+      if (variant === 'visible Save before cancelled Open') newerStatusRevision = showNewerSave();
+      if (variant === 'visible warning before target Open reply') {
+        newerStatusText = 'Предупреждение о сцене';
+        context.updateStatusText(newerStatusText, { visible: true, transient: true });
+        newerStatusRevision = context.statusElement.commandStatusRevision;
+      }
+      if (['cancelled Open', 'visible Save before cancelled Open'].includes(variant)) {
+        opening.resolve({ ok: true, value: { opened: false, projectId: seed.projectId } });
+      }
+      else if (['refused Open', 'foreign project then late refusal'].includes(variant)) {
+        opening.resolve({ ok: false, error: { code: 'OPEN_FAILED' } });
+      } else {
+        const documentId = variant === 'wrong Open scene ID' ? newerScene.documentId
+          : variant === 'missing Open scene ID' ? undefined : seed.documentId;
+        opening.resolve({ ok: true, value: { opened: true, projectId: seed.projectId, documentId } });
+      }
+      if (variant.startsWith('replacement during awaited tree')) {
+        await enteredTree.promise;
+        context.adoptDocxTestScene(newerScene);
+        if (variant.endsWith('rejection')) tree.reject(new Error('late tree failure'));
+        else tree.resolve({ ok: false });
+      }
+      if (variant === 'visible warning before target Open reply') {
+        await enteredTree.promise;
+        tree.resolve({ ok: true, projectId: seed.projectId, root: null });
+      }
+      if (['visible Save during awaited tree', 'visible Save during rejected tree'].includes(variant)) {
+        await enteredTree.promise;
+        newerStatusRevision = showNewerSave();
+        if (variant === 'visible Save during rejected tree') tree.reject(new Error('late tree failure'));
+        else tree.resolve({ ok: true, projectId: seed.projectId, root: null });
+      }
+      await running;
+      const expected = ['cancelled Open', 'refused Open'].includes(variant) ? [fallback] : [];
+      const newerStatus = newerStatusRevision ? [newerStatusText] : [];
+      assert.deepEqual(statuses.map(row => row[0]), ['Importing DOCX', ...expected, ...newerStatus]);
+      if (newerStatusRevision) {
+        assert.equal(context.statusElement.commandStatusRevision, newerStatusRevision);
+        assert.equal(context.statusElement.textContent, newerStatusText);
+        assert.equal(context.statusElement.style.visibility, 'visible');
+        assert.equal(context.currentDocumentId,
+          variant === 'visible Save before cancelled Open' ? 'tree-node-' + '0'.repeat(32) : seed.documentId);
+      }
+      if (expected.length) {
+        assert.equal(statuses.at(-1)[1].visible, true);
+        assert.equal(statuses.at(-1)[1].transient, true);
+      }
+      assert.deepEqual(calls, ['create', 'open']);
+      assert.equal(context.pendingDocxImportAttempt, variant === 'replaced attempt' ? replacement : null);
+    });
+  }
 });

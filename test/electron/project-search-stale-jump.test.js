@@ -119,9 +119,8 @@ async function createHarness() {
   vm.runInContext(sourceBetween('function normalizeProjectSearchReadModel(', 'function setProjectSearchStatus('), sandbox);
   vm.runInContext(sourceBetween('function getProjectSearchResultById(', 'async function replaceProjectSearchResult('), sandbox);
   sandbox.projectSearchState = sandbox.normalizeProjectSearchReadModel(projection);
-  const applyPublication = new vm.Script(sourceBetween(
-    '    applyPendingProjectSearchJump(', '    if (previousProjectId !== currentProjectId)',
-  ));
+  const publicationCall = sourceBetween('    applyPendingProjectSearchJump(', ';\n');
+  const applyPublication = new vm.Script(publicationCall + ';');
 
   function click(nodeId, matchIndex) {
     const result = projection.results.filter(item => item.source.nodeId === nodeId)[matchIndex];
