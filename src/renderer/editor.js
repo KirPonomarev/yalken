@@ -825,6 +825,7 @@ let atlasGlobalCompositePublication = null;
 let pendingDocxImportPreviewValue = null;
 let pendingDocxImportPreviewPlan = null;
 let pendingDocxImportAttempt = null;
+let docxImportChooserInvoker = null;
 let pendingMarkdownImportAttempt = null;
 let toolbarColorPickerState = {
   open: false,
@@ -25873,6 +25874,7 @@ function normalizeSurfaceCommandId(input = '') {
 }
 
 function openImportSurfaceModal(commandId = '') {
+  if (importSurfaceModal?.hidden) docxImportChooserInvoker = captureDocxImportInvoker();
   const normalizedCommandId = normalizeSurfaceCommandId(commandId);
   const currentFormat = normalizedCommandId === COMMAND_IDS.PROJECT_IMPORT_DOCX_V1
     ? 'DOCX'
@@ -25896,10 +25898,13 @@ function closeImportSurfaceModal() {
 function runImportSurfaceFormat(format) {
   const normalizedFormat = typeof format === 'string' ? format.trim().toLowerCase() : '';
   const focusTarget = ['archive', 'txt-new-project'].includes(normalizedFormat) ? document.activeElement : null;
-  closeImportSurfaceModal();
   if (normalizedFormat === 'docx') {
-    return openDocxImportPreviewFlow();
+    const invoker = importSurfaceModal?.hidden === false ? docxImportChooserInvoker : null;
+    docxImportChooserInvoker = null;
+    closeImportSurfaceModal();
+    return openDocxImportPreviewFlow(invoker);
   }
+  closeImportSurfaceModal();
   if (normalizedFormat === 'txt') {
     return openTxtImportPreviewFlow();
   }
@@ -27311,6 +27316,77 @@ function closeDocxImportPreviewModal() {
   invalidateDocxImportAttempt();
 }
 
+// Track the preview's own inert marks separately from workbench overlays.
+const docxImportInertSiblings = new Set();
+
+function getDocxPreviewCancelButton() {
+  return docxImportPreviewCancelButtons.find(control => control.tagName === 'BUTTON'
+    && !control.disabled && control.getClientRects().length > 0);
+}
+
+function hideDocxImportPreview() {
+  for (const element of docxImportInertSiblings) element.inert = false;
+  docxImportInertSiblings.clear();
+  closeSimpleModal(docxImportPreviewModal);
+}
+
+function showDocxImportPreview() {
+  const modal = docxImportPreviewModal;
+  const initialShow = modal?.hidden;
+  try {
+    openSimpleModal(modal);
+    if (!initialShow || !modal.parentElement) return;
+    for (const sibling of modal.parentElement.children) {
+      if (sibling === modal || sibling.inert) continue;
+      docxImportInertSiblings.add(sibling);
+      sibling.inert = true;
+    }
+    if (document.hasFocus()) getDocxPreviewCancelButton()?.focus({ preventScroll: true });
+  } catch (error) {
+    hideDocxImportPreview();
+    throw error;
+  }
+}
+
+function handleDocxImportPreviewInput(event) {
+  const modal = docxImportPreviewModal;
+  if (!pendingDocxImportAttempt || modal?.hidden !== false) return;
+  // Escape can close the preview before the application shortcut listener sees this keydown.
+  if (event.type === 'keydown') event.docxImportPreviewOwnsKeydown = true;
+  const withinPreview = modal.contains(event.target);
+  if (!withinPreview) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  if (event.type !== 'keydown' || event.isComposing || fullEnvironmentComposing || legacyCompositionActive) return;
+
+  if (event.key === 'Escape' && !(event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)) {
+    event.preventDefault();
+    event.stopPropagation();
+    const button = getDocxPreviewCancelButton();
+    if (button) cancelDocxImportPreviewFromControl(event, button);
+    return;
+  }
+  if (event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey) return;
+  const stops = Array.from(modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+    .filter(element => element.tabIndex >= 0 && !element.disabled && element.getClientRects().length > 0);
+  const first = stops[0], last = stops.at(-1), active = document.activeElement;
+  if (!stops.includes(active) || (event.shiftKey ? active === first : active === last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first)?.focus({ preventScroll: true });
+  }
+}
+
+function captureDocxImportInvoker() {
+  const element = document.activeElement;
+  if (!(element instanceof HTMLElement) || element === document.body || !element.isConnected
+    || importSurfaceModal?.contains(element) || docxImportPreviewModal?.contains(element)) return null;
+  const projectId = currentProjectId, documentId = currentDocumentId, epoch = atlasPublicationEpoch;
+  return { element, isCurrent: () => projectId === currentProjectId && documentId === currentDocumentId
+    && epoch === atlasPublicationEpoch && element.isConnected && !element.disabled
+    && !element.closest('[inert]') && element.getClientRects().length > 0 };
+}
+
 function captureDocxCancelEditor() {
   if (!editor || currentMode !== 'write' || !currentProjectId || !currentDocumentId
     || !['scene', 'chapter-file'].includes(currentDocumentKind)) return null;
@@ -27334,22 +27410,32 @@ function captureDocxCancelEditor() {
   return isCurrent() ? isCurrent : null;
 }
 
-function cancelDocxImportPreviewFromControl(event) {
+function cancelDocxImportPreviewFromControl(event, escapeButton = null) {
   const attempt = pendingDocxImportAttempt;
-  const button = event.currentTarget;
+  const button = escapeButton || event.currentTarget;
   const active = document.activeElement;
-  const ownsCancel = attempt?.phase === 'ready' && button.tagName === 'BUTTON' && !button.disabled
+  const sameEditor = attempt?.isCancelEditorCurrent;
+  const invoker = attempt?.invoker;
+  const ownsCancel = attempt && button.tagName === 'BUTTON' && !button.disabled
     && button.isConnected && button.getClientRects().length > 0 && docxImportPreviewModal?.hidden === false
     && docxImportPreviewModal.contains(button)
-    && (button.contains(active) || active === document.body && event.detail > 0 && button.contains(event.target))
-    && document.hasFocus() && attempt.isCancelEditorCurrent?.()
+    && (escapeButton ? docxImportPreviewModal.contains(active)
+      : button.contains(active) || active === document.body && event.detail > 0 && button.contains(event.target))
+    && document.hasFocus() && !fullEnvironmentComposing && !legacyCompositionActive
+    && (!sameEditor || sameEditor())
     && !Array.from(document.querySelectorAll('dialog[open], .modal:not([hidden])'))
       .some(modal => modal !== docxImportPreviewModal);
   closeDocxImportPreviewModal();
   if (!ownsCancel || pendingDocxImportAttempt || !docxImportPreviewModal.hidden || !document.hasFocus()
-    || !attempt.isCancelEditorCurrent() || document.querySelector('dialog[open], .modal:not([hidden])')) return;
+    || sameEditor && !sameEditor() || document.querySelector('dialog[open], .modal:not([hidden])')) return;
   const latestFocus = document.activeElement;
-  if (latestFocus === active || latestFocus === document.body) focusEditorSurface('current', { immediate: true });
+  const focusMoved = latestFocus !== active && latestFocus !== document.body;
+  if (focusMoved || (invoker && !invoker.isCurrent())) return;
+  if (invoker && !invoker.element.isContentEditable) {
+    invoker.element.focus({ preventScroll: true });
+  } else if (sameEditor && (attempt.phase === 'ready' || invoker)) {
+    focusEditorSurface('current', { immediate: true });
+  }
 }
 
 function invalidateDocxImportAttempt() {
@@ -27357,7 +27443,7 @@ function invalidateDocxImportAttempt() {
   pendingDocxImportPreviewValue = null;
   pendingDocxImportPreviewPlan = null;
   if (docxImportPreviewModal) docxImportPreviewModal.ariaBusy = 'false';
-  closeSimpleModal(docxImportPreviewModal);
+  hideDocxImportPreview();
 }
 
 function isCurrentDocxImportAttempt(attempt) {
@@ -27397,14 +27483,14 @@ function openDocxImportPreviewModal(value, message) {
     button.textContent = pendingDocxImportAttempt?.phase === 'reselect' ? 'Select file again'
       : pendingDocxImportAttempt?.phase === 'retry' ? 'Retry import' : value?.target === 'new-project' ? 'Create new project' : 'Import DOCX';
   });
-  openSimpleModal(docxImportPreviewModal);
+  showDocxImportPreview();
 }
 
-async function openDocxImportPreviewFlow() {
+async function openDocxImportPreviewFlow(invoker = null) {
   if (['previewing', 'accepting', 'opening'].includes(pendingDocxImportAttempt?.phase)) return;
   invalidateDocxImportAttempt();
   const attempt = { requestId: 'docx-import-' + crypto.randomUUID(), projectId: currentProjectId, phase: 'previewing',
-    isCancelEditorCurrent: captureDocxCancelEditor() };
+    isCancelEditorCurrent: captureDocxCancelEditor(), invoker };
   pendingDocxImportAttempt = attempt;
   const documentId = currentDocumentId;
   const publicationEpoch = atlasPublicationEpoch;
@@ -27415,8 +27501,8 @@ async function openDocxImportPreviewFlow() {
   if (docxImportPreviewLoss) docxImportPreviewLoss.value = '';
   docxImportPreviewConfirmButtons.forEach(button => { button.disabled = true; button.textContent = 'Create new project'; });
   if (docxImportPreviewModal) docxImportPreviewModal.ariaBusy = 'true';
-  openSimpleModal(docxImportPreviewModal);
   try {
+    showDocxImportPreview();
     const result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, { requestId: attempt.requestId, target: 'new-project' },
       { isCurrentPresentation });
     if (!isCurrentDocxImportAttempt(attempt)) return;
@@ -27456,7 +27542,7 @@ async function openDocxImportPreviewFlow() {
 async function confirmDocxImportPreviewAndRun() {
   const attempt = pendingDocxImportAttempt;
   if (!attempt || !isCurrentDocxImportAttempt(attempt)) return;
-  if (attempt.phase === 'reselect') return openDocxImportPreviewFlow();
+  if (attempt.phase === 'reselect') return openDocxImportPreviewFlow(attempt.invoker);
   if (!['ready', 'retry'].includes(attempt.phase)) return;
   const plan = pendingDocxImportPreviewPlan;
   const previewValue = pendingDocxImportPreviewValue;
@@ -27466,7 +27552,7 @@ async function confirmDocxImportPreviewAndRun() {
     return;
   }
   attempt.phase = 'accepting';
-  closeSimpleModal(docxImportPreviewModal);
+  hideDocxImportPreview();
   updateStatusText('Importing DOCX');
   let result;
   try {
@@ -27492,7 +27578,13 @@ async function confirmDocxImportPreviewAndRun() {
       || (result?.error?.code === 'E_DOCX_IMPORT_SAFE_CREATE_FAILED'
         && [result.error.reason, result.error.details?.message].some(reason => staleReasons.has(reason)));
     attempt.phase = staleReference ? 'reselect' : 'retry';
-    openDocxImportPreviewModal(previewValue);
+    try {
+      openDocxImportPreviewModal(previewValue);
+    } catch {
+      invalidateDocxImportAttempt();
+      updateStatusText('DOCX import preview unavailable');
+      return;
+    }
     const recoveryMessage = staleReference
       ? 'The preview expired or its project changed. Select the source file again.'
       : 'The import could not be confirmed. Retry to check or finish this attempt.';
@@ -30570,7 +30662,10 @@ selectedScenesTxtExportConfirmButtons.forEach((button) => {
   });
 });
 importSurfaceCloseButtons.forEach((button) => {
-  button.addEventListener('click', () => closeImportSurfaceModal());
+  button.addEventListener('click', () => {
+    docxImportChooserInvoker = null;
+    closeImportSurfaceModal();
+  });
 });
 importSurfaceFormatButtons.forEach((button) => {
   const runImportSurfaceButtonFormat = () => {
@@ -30585,6 +30680,9 @@ importSurfaceFormatButtons.forEach((button) => {
     runImportSurfaceButtonFormat();
   });
 });
+document.addEventListener('keydown', handleDocxImportPreviewInput, true);
+document.addEventListener('click', handleDocxImportPreviewInput, true);
+docxImportPreviewModal?.addEventListener('keydown', event => event.stopPropagation());
 docxImportPreviewCancelButtons.forEach((button) => {
   button.addEventListener('click', cancelDocxImportPreviewFromControl);
 });
@@ -30599,6 +30697,7 @@ diagnosticsCloseButtons.forEach((button) => {
 
 document.addEventListener('keydown', (event) => {
   if (isLinkDialogOpen()) return;
+  if (event.docxImportPreviewOwnsKeydown === true) return;
   if (event.key === 'Escape' && configuratorPanel && !configuratorPanel.hidden) {
     event.preventDefault();
     setConfiguratorOpen(false);
