@@ -508,6 +508,17 @@ test('Pulse history allows a bound opt-out when the history is unreadable', asyn
   assert.equal(unknown.state, 'unavailable');
   assert.equal(unknown.privacy.collectionStatus, undefined);
   assert.deepEqual(render(unknown).buttons.map(button => button.dataset.pulseHistoryAction), ['reload']);
+  assert.equal(render(unknown).status.textContent, unknown.unavailableReason);
+  const directoryUnavailable = { ...unknown, unavailableReason: 'E_WP806_PRIVACY_DIRECTORY' };
+  const directoryPresentation = normalizePulseHistoryPresentation(directoryUnavailable);
+  assert.equal(directoryPresentation.privacyStatus, 'UNKNOWN');
+  assert.equal(directoryPresentation.privacyRevision, null);
+  assert.deepEqual(directoryPresentation.rows, []);
+  const directoryPanel = render(directoryUnavailable);
+  assert.equal(directoryPanel.status.textContent, 'Writing history is unavailable.');
+  assert.deepEqual(directoryPanel.buttons.map(button => [
+    button.dataset.pulseHistoryAction, button.disabled,
+  ]), [['reload', false]]);
   const rejected = await host.command(optOut, request(after));
   assert.equal(rejected.reason, 'E_WP804_STATE_SCHEMA');
   assert.deepEqual(snapshotFiles(pulse), damagedConsent);

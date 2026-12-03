@@ -72,13 +72,16 @@ export function normalizePulseHistoryPresentation(source = {}) {
   const totalRows = count(summary.totalRows);
   const visibleRows = Math.min(count(summary.visibleRows), rows.length);
   const omittedRows = count(summary.omittedRows);
+  const directoryUnavailable = projection.state === 'unavailable'
+    && projection.unavailableReason === 'E_WP806_PRIVACY_DIRECTORY';
   const statusText = state === 'optedOut'
     ? (currentPrivacy ? 'Writing history is off. Local history remains unread.' : 'Writing history is unavailable.')
     : state === 'empty'
       ? 'No local aggregate history has been recorded.'
       : state === 'unavailable'
         ? currentPrivacy ? 'Writing history is unavailable. Collection consent is on.'
-          : (typeof projection.unavailableReason === 'string' && projection.unavailableReason) || 'Writing history is unavailable.'
+          : (!directoryUnavailable && typeof projection.unavailableReason === 'string' && projection.unavailableReason)
+            || 'Writing history is unavailable.'
         : state === 'loading'
           ? 'Writing history is loading after explicit open.'
           : `${visibleRows} of ${totalRows} revisions shown · ${count(summary.recordedFields)} complete · ${count(summary.partialFields)} partial · ${count(summary.notRecordedFields)} not recorded`;
