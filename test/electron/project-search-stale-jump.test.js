@@ -2,153 +2,108 @@
 
 const assert = require('node:assert/strict');
 const { createHash, webcrypto } = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const test = require('node:test');
-const vm = require('node:vm');
+const { mountRenderer } = require('../support/search-publication-renderer.cjs');
 
-const editorSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/editor.js'), 'utf8');
 const projectId = 'synthetic-book';
 const sceneText = { first: 'alpha beta alpha', second: 'Next alpha scene' };
 
-function sourceBetween(start, end) {
-  const first = editorSource.indexOf(start);
-  const last = editorSource.indexOf(end, first);
-  assert.ok(first >= 0 && last > first, start);
-  return editorSource.slice(first, last);
-}
-
-async function createHarness() {
+async function createHarness({ openReply } = {}) {
   const { buildProjectSearchReadModel } = await import('../../src/derived/projectSearchReadModel.mjs');
-  const { sha256Hex } = await import('../../src/core/browser-safe-hash.mjs');
-  const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
-  const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
-  const { COMMAND_BUS_ROUTE, runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
-  const { registerProjectCommands, EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
   const projection = buildProjectSearchReadModel({
-    projectId,
-    options: { query: 'alpha' },
+    projectId, options: { query: 'alpha' },
     sources: Object.entries(sceneText).map(([nodeId, text]) => ({
       nodeId, text, kind: 'scene', field: 'body', contentHash: createHash('sha256').update(text).digest('hex'),
     })),
   });
-  const frames = [];
+  const ipc = new EventEmitter();
   const effects = [];
   const statusMessages = [];
-  const statusElement = { textContent: '', style: {} };
-  const opening = [];
   const commandTargets = [];
+  const opening = [];
   const digests = [];
-  const registry = createCommandRegistry();
-  registerProjectCommands(registry, {
-    electronAPI: {
-      invokeUiCommandBridge({ commandId, payload }) {
-        assert.equal(commandId, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
-        commandTargets.push({ projectId: payload.projectId, nodeId: payload.nodeId });
-        return new Promise(resolve => opening.push({ nodeId: payload.nodeId, resolve }));
-      },
-    },
-  });
-  const runCommand = createCommandRunner(registry, {
-    capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' },
-  });
-  let liveText = sceneText.first;
-  let liveSelection = { from: 4, to: 4 };
-  let notifyStatus;
-  const sandbox = vm.createContext({
-    projectSearchState: { sequence: 0 },
-    pendingProjectSearchJump: null,
-    currentProjectId: projectId,
-    currentDocumentId: 'first',
-    currentDocumentKind: 'scene',
-    currentRightTab: '',
-    currentLeftTab: 'search',
-    atlasPublicationEpoch: 0,
-    localEditGeneration: 0,
-    lastAckedGeneration: 0,
-    localDirty: false,
-    activeDocumentRevealRequested: false,
-    metaEnabled: false,
-    EXTRA_COMMAND_IDS,
-    COMMAND_BUS_ROUTE,
-    runCommand,
-    runCommandThroughBus,
-    isTiptapMode: true,
-    statusElement,
-    initialDocumentFailureStatus: null,
-    heldCommandStatusMessage: false,
-    uiErrorMapDoc: require('../../src/runtime-governance/renderer/ui-errors.json'),
-    window: { electronAPI: { onStatusUpdate(listener) { notifyStatus = listener; } } },
-    sha256Hex,
-    TextEncoder,
+  const frames = new Map();
+  let nextFrame = 0;
+  let nextTree = null;
+  ipc.send = () => {};
+  ipc.invoke = async (channel, request) => {
+    if (channel === 'ui:workspace-query-bridge' && request.queryId === 'query.projectSearch') return projection;
+    if (channel === 'ui:workspace-query-bridge' && request.queryId === 'query.projectTree') {
+      const result = nextTree;
+      nextTree = null;
+      return result;
+    }
+    if (channel === 'ui:command-bridge' && request.commandId === 'cmd.project.document.open') {
+      commandTargets.push({ projectId: request.payload.projectId, nodeId: request.payload.nodeId });
+      if (openReply) return openReply;
+      return new Promise(resolve => opening.push({ nodeId: request.payload.nodeId, resolve }));
+    }
+    return null;
+  };
+  const { renderer, status } = mountRenderer({
+    ipc,
     crypto: { subtle: { digest(algorithm, bytes) {
       const digest = webcrypto.subtle.digest(algorithm, bytes);
       digests.push(digest);
       return digest;
     } } },
-    getEffectiveDocumentId: node => node.nodeId,
-    getEffectiveDocumentKind: node => node.kind,
-    normalizeProjectId: value => typeof value === 'string' ? value.trim() : '',
-    invalidateAtlasPublications() { sandbox.atlasPublicationEpoch += 1; },
-    requestAnimationFrame: callback => frames.push(callback),
-    getPlainText: () => liveText,
-    focusEditorSurface: () => effects.push('focus'),
-    setSelectionRange(from, to) {
-      liveSelection = { from, to };
-      effects.push({ from, to, text: liveText.slice(from, to) });
+    requestFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+    cancelFrame(id) { frames.delete(id); },
+    onFocus() { effects.push('focus'); },
+    onRange(from, to, text) {
+      if (from === to) return;
+      const { projectId: book, documentId } = renderer.composeEditorSnapshot();
+      effects.push({ book, documentId, from, to, text });
     },
-    updateMetaVisibility() {},
-    updateInspectorSnapshot() {},
-    refreshMetadataInspector() {},
-    applyLeftTab() {},
-    updateWarningStateText() {},
-    updatePerfHintText() {},
+    onStatus(message) { statusMessages.push(message); },
   });
-  vm.runInContext([
-    sourceBetween('const UI_ERROR_MAP_SCHEMA_VERSION =', 'const ZOOM_DEFAULT ='),
-    sourceBetween('function sanitizeUiErrorMap(', 'async function invokePreloadUiCommandBridge('),
-    sourceBetween('function updateStatusText(', 'function holdInitialDocumentFailure('),
-    sourceBetween('  window.electronAPI.onStatusUpdate(', '  window.electronAPI.onSetDirty('),
-  ].join('\n'), sandbox);
-  const updateStatusText = sandbox.updateStatusText;
-  sandbox.updateStatusText = (message, options) => {
-    if (message) statusMessages.push(message);
-    updateStatusText(message, options);
-  };
-  vm.runInContext(sourceBetween('async function openDocumentNode(', 'function captureNodeNameTarget('), sandbox);
-  vm.runInContext(sourceBetween('function normalizeProjectSearchReadModel(', 'function setProjectSearchStatus('), sandbox);
-  vm.runInContext(sourceBetween('function getProjectSearchResultById(', 'async function replaceProjectSearchResult('), sandbox);
-  sandbox.projectSearchState = sandbox.normalizeProjectSearchReadModel(projection);
-  const publicationCall = sourceBetween('    applyPendingProjectSearchJump(', ';\n');
-  const applyPublication = new vm.Script(publicationCall + ';');
-
+  assert.equal(ipc.listenerCount('editor:set-text'), 1);
+  function publish(nodeId, content = sceneText[nodeId], bookId = projectId, liveText = content) {
+    ipc.emit('editor:set-text', {}, { documentId: nodeId, projectId: bookId, content, kind: 'scene' });
+    if (liveText !== content) renderer.setPlainText(liveText);
+  }
   function click(nodeId, matchIndex) {
     const result = projection.results.filter(item => item.source.nodeId === nodeId)[matchIndex];
     assert.ok(result);
-    return sandbox.activateProjectSearchResult(result.id);
+    return renderer.activateProjectSearchResult(result.id);
   }
-
+  publish('first');
+  renderer.applyLeftTab('search');
+  await renderer.refreshProjectSearchResults('alpha');
+  effects.length = 0;
+  statusMessages.length = 0;
   return {
-    effects,
-    commandTargets,
-    statusMessages,
-    get status() { return statusElement.textContent; },
-    get statusVisibility() { return statusElement.style.visibility || 'hidden'; },
-    get pendingNodeId() { return sandbox.pendingProjectSearchJump?.nodeId ?? null; },
+    effects, commandTargets, statusMessages,
+    get status() { return status.textContent; },
+    get statusVisibility() { return status.style.visibility || 'hidden'; },
+    get pendingNodeId() { return renderer.pendingProjectSearchJump?.nodeId ?? null; },
     get draft() {
-      return { projectId: sandbox.currentProjectId, documentId: sandbox.currentDocumentId,
-        text: liveText, generation: sandbox.localEditGeneration, selection: liveSelection };
+      const snapshot = renderer.composeEditorSnapshot();
+      return { projectId: snapshot.projectId, documentId: snapshot.documentId, text: snapshot.plainText,
+        generation: snapshot.generation, selection: { ...snapshot.selectionRange } };
     },
-    notifyStatus,
-    visibleStatus(text) { sandbox.updateStatusText(text, { visible: true }); },
-    clearSearchSaveFailure(text) { sandbox.clearProjectSearchSaveFailureStatus(text); },
-    acknowledge() {
-      sandbox.lastAckedGeneration = sandbox.localEditGeneration;
-      sandbox.localDirty = false;
+    setCaret(offset) { renderer.setSelectionRange(offset, offset); },
+    notifyStatus(message) { ipc.emit('status-update', {}, message); },
+    visibleStatus(text) { renderer.updateStatusText(text, { visible: true }); },
+    clearSearchSaveFailure: renderer.clearProjectSearchSaveFailureStatus,
+    acknowledge() { ipc.emit('set-dirty', {}, { state: false, ack: { kind: 'SAVED', savedGeneration: renderer.composeEditorSnapshot().generation } }); },
+    leaveSearch() { renderer.applyLeftTab('project'); },
+    changeQuery() { return renderer.refreshProjectSearchResults(''); },
+    publish,
+    activate: renderer.activateProjectSearchResult,
+    getSearchRow(id) {
+      const state = renderer.projectSearchState;
+      const row = id ? renderer.getProjectSearchResultById(id) : state.results[0];
+      return row && { book: state.projectId, nodeId: row.source.nodeId, id: row.id };
     },
-    leaveSearch() { sandbox.currentLeftTab = 'project'; },
-    changeQuery() { sandbox.projectSearchState.sequence += 1; },
-    click,
+    async loadBookTree(book) {
+      nextTree = { ok: true, projectId: book, treeRevision: 0, lastMutation: null,
+        root: { kind: 'roman-root', nodeId: 'roman', label: 'Рукопись', children: [] } };
+      await renderer.loadTree();
+      assert.equal(nextTree, null, 'the renderer must consume the new project tree');
+    },
+    async refresh() { renderer.applyLeftTab('search'); await renderer.refreshProjectSearchResults('alpha'); },
     async start(nodeId, matchIndex = 0) {
       const completed = click(nodeId, matchIndex);
       await new Promise(resolve => setImmediate(resolve));
@@ -156,29 +111,14 @@ async function createHarness() {
       assert.equal(request?.nodeId, nodeId);
       return { completed, reply: (answer = { ok: true, documentId: nodeId }) => request.resolve(answer) };
     },
-    publish(nodeId, content = sceneText[nodeId], bookId = projectId, text = content) {
-      sandbox.currentProjectId = bookId;
-      sandbox.currentDocumentId = nodeId;
-      sandbox.invalidateAtlasPublications();
-      liveText = text;
-      Object.assign(sandbox, { hasProjectId: true, projectId: bookId, documentId: nodeId, content });
-      applyPublication.runInContext(sandbox);
-    },
-    publishWithoutIdentity(content) {
-      sandbox.invalidateAtlasPublications();
-      liveText = content;
-      Object.assign(sandbox, { hasProjectId: false, projectId: '', documentId: '', content });
-      applyPublication.runInContext(sandbox);
-    },
-    edit(text) {
-      liveText = text;
-      sandbox.localEditGeneration += 1;
-      sandbox.localDirty = true;
-    },
-    async flushDigests() { await Promise.allSettled(digests.splice(0)); },
+    publishWithoutIdentity(content) { ipc.emit('editor:set-text', {}, { content }); },
+    edit(text) { renderer.setPlainText(text); renderer.markAsModified(); },
+    async flushDigests() { await Promise.all(digests.splice(0)); },
     async paint() {
       await this.flushDigests();
-      for (const frame of frames.splice(0)) frame();
+      for (const [id, callback] of [...frames]) {
+        if (frames.delete(id)) callback();
+      }
     },
   };
 }
@@ -199,7 +139,9 @@ const unavailableOpen = {
 test('a cancelled Search jump keeps the pre-switch Save error and the active draft', async () => {
   const h = await createHarness();
   h.edit('Черновик 🧭 в первой сцене');
+  h.setCaret(4);
   const draft = h.draft;
+  assert.deepEqual(draft.selection, { start: 4, end: 4 });
   const opening = await h.start('second');
   assert.equal(h.pendingNodeId, 'second');
   h.notifyStatus('Ошибка сохранения');
@@ -214,7 +156,7 @@ test('a cancelled Search jump keeps the pre-switch Save error and the active dra
   assert.equal(h.pendingNodeId, null);
   assert.equal(h.status, 'Ошибка сохранения');
   assert.equal(h.statusVisibility, 'visible');
-  assert.deepEqual(h.statusMessages, ['Ошибка сохранения', 'Ошибка сохранения']);
+  assert.deepEqual(h.statusMessages, ['Изменено', 'Ошибка сохранения', 'Ошибка сохранения']);
 });
 
 test('an earlier or missing Save message cannot make an ordinary Search cancellation visible', async () => {
@@ -265,7 +207,7 @@ test('a stale Search cancellation cannot reveal a Save message over a changed dr
 
   assert.equal(h.status, 'Источник открыт');
   assert.equal(h.statusVisibility, 'hidden');
-  assert.deepEqual(h.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+  assert.deepEqual(h.effects, ['focus', { book: projectId, documentId: 'second', from: 5, to: 10, text: 'alpha' }]);
 });
 
 test('a Search Save message can clear its own status and leaves another visible owner intact', async () => {
@@ -300,15 +242,16 @@ test('a Search Save message can clear its own status and leaves another visible 
 });
 
 test('search locate focuses the exact match in the current scene or a newly opened scene', async () => {
-  const h = await createHarness();
   for (const [nodeId, from, to] of [['first', 0, 5], ['second', 5, 10]]) {
+    const h = await createHarness();
     const opening = await h.start(nodeId);
     if (nodeId === 'first') h.publish(nodeId);
     opening.reply();
     await opening.completed;
     if (nodeId === 'second') h.publish(nodeId);
     await h.paint();
-    assert.deepEqual(h.effects.splice(0), ['focus', { from, to, text: 'alpha' }]);
+    assert.deepEqual(h.effects, ['focus', { book: projectId, documentId: nodeId, from, to, text: 'alpha' }]);
+    assert.deepEqual(h.draft.selection, { start: from, end: to });
   }
 });
 
@@ -352,13 +295,38 @@ test('search locate checks the live editor text even when the raw scene revision
   }
 });
 
+test('Locate leaves a foreign publication unselected even when its text and offsets match', async () => {
+  for (const [book, node] of [[projectId, 'third'], ['another-book', 'second']]) {
+    const h = await createHarness();
+    const opening = await h.start('second');
+    opening.reply();
+    await opening.completed;
+    h.publish(node, sceneText.second, book);
+    await h.paint();
+
+    assert.deepEqual(h.commandTargets, [{ projectId, nodeId: 'second' }]);
+    const draft = h.draft;
+    assert.equal(draft.projectId, book);
+    assert.equal(draft.documentId, node);
+    assert.equal(draft.text.slice(5, 10), 'alpha');
+    assert.deepEqual(h.effects, [], 'Locate must not focus or select inside the foreign publication');
+    assert.deepEqual(draft.selection, { start: 0, end: 0 });
+  }
+});
+
 test('a result from a different project cannot dispatch an open in the active project', async () => {
-  const h = await createHarness();
-  h.publish('first', sceneText.first, 'another-book');
-  const click = h.click('first', 0);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(h.commandTargets, []);
-  await click;
+  const h = await createHarness({ openReply: cancelledOpen });
+  const result = h.getSearchRow();
+  assert.ok(result?.id);
+  assert.equal(result.book, projectId);
+  assert.equal(result.nodeId, 'first');
+
+  // A tree reply can change the active book before Search refreshes its rows.
+  await h.loadBookTree('another-book');
+  assert.equal(h.draft.projectId, 'another-book');
+  assert.deepEqual(h.getSearchRow(result.id), result);
+  await h.activate(result.id);
+  assert.deepEqual(h.commandTargets, [], 'a retained Search result cannot open a node in another book');
 });
 
 test('leaving and returning to the target cannot revive the jump while its old reply is pending', async () => {
@@ -408,7 +376,7 @@ test('a cancelled open cannot select and an old failed reply cannot clear a late
     newer.reply();
     await newer.completed;
     await current.paint();
-    assert.deepEqual(current.effects, ['focus', { from: 5, to: 10, text: 'alpha' }]);
+    assert.deepEqual(current.effects, ['focus', { book: projectId, documentId: 'second', from: 5, to: 10, text: 'alpha' }]);
   }
 });
 
@@ -422,7 +390,8 @@ test('a current Search jump still reports a genuine Open refusal', async () => {
   assert.equal(h.pendingNodeId, null);
   assert.deepEqual(h.effects, []);
   assert.equal(h.status, 'Команда завершилась с ошибкой');
-  assert.deepEqual(h.statusMessages, ['Команда завершилась с ошибкой', 'Источник недоступен']);
+  assert.equal(h.statusVisibility, 'visible');
+  assert.deepEqual(h.statusMessages, ['Команда завершилась с ошибкой']);
 });
 
 test('a later click supersedes an already queued selection in the same scene', async () => {
@@ -433,10 +402,11 @@ test('a later click supersedes an already queued selection in the same scene', a
   await first.completed;
   await h.flushDigests();
 
+  await h.refresh();
   const latest = await h.start('first', 1);
   h.publish('first');
   latest.reply();
   await latest.completed;
   await h.paint();
-  assert.deepEqual(h.effects, ['focus', { from: 11, to: 16, text: 'alpha' }]);
+  assert.deepEqual(h.effects, ['focus', { book: projectId, documentId: 'first', from: 11, to: 16, text: 'alpha' }]);
 });
