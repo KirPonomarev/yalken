@@ -8233,7 +8233,7 @@ async function dispatchUiCommand(commandId, payload = {}, options = {}) {
   const ownsPresentation = () => (!options.isCurrentPresentation || options.isCurrentPresentation())
     && (!saveOwner || (statusElement.ordinarySaveCommandOwner === saveOwner && isOrdinarySaveViewCurrent(saveOwner)
       && (saveOwner.attempt ?? saveOwner.attemptAtDispatch) === (statusElement.lastOrdinarySaveAttempt || 0)));
-  if (ownsPresentation()) {
+  if (!options.deferStatusPresentation && ownsPresentation()) {
     if (options.prepareStatus) options.prepareStatus();
     else if (!saveView) updateStatusText('', { clear: true });
   }
@@ -8246,8 +8246,10 @@ async function dispatchUiCommand(commandId, payload = {}, options = {}) {
   if (!result.ok && !deferredMetadataError && !sceneSaveOutcomeExpected && ownsPresentation()
     && (!saveView || (!heldCommandStatusMessage && saveOwner.statusRevision === (statusElement.commandStatusRevision || 0)))) {
     const mapped = mapCommandErrorToUi(result.error);
-    updateStatusText(mapped.userMessage, { visible: true });
-    if (saveOwner) statusElement.ordinarySaveFailureOwner = saveOwner;
+    if (!options.deferStatusPresentation) {
+      updateStatusText(mapped.userMessage, { visible: true });
+      if (saveOwner) statusElement.ordinarySaveFailureOwner = saveOwner;
+    }
     if (mapped.severity === 'ERROR') {
       const opSuffix = mapped.op ? ` op=${mapped.op}` : '';
       console.error(`UI_COMMAND_ERROR code=${mapped.code}${opSuffix}`);
@@ -11516,32 +11518,37 @@ function renderTree({ revealActive = false, restoreEditorFocus = false } = {}) {
   updateWriterHomeSurface();
 }
 
-function refreshTreeForProjectPublication(previousProjectId) {
+function refreshTreeForProjectPublication(previousProjectId, isCurrentPresentation, ownsStatus) {
   if (previousProjectId === currentProjectId) return;
   treeRoot = null;
   treeMutationProjection = null;
   renderTree();
-  void loadTree();
+  void loadTreeForPresentation(isCurrentPresentation, ownsStatus);
 }
 
 async function loadTree() {
+  return loadTreeForPresentation();
+}
+
+async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsStatus = isCurrentPresentation) {
   if (!window.electronAPI || typeof window.electronAPI.invokeWorkspaceQueryBridge !== 'function') return;
   const generation = ++treeQueryGeneration;
   const requestedProjectId = currentProjectId;
   const requestedTab = activeTab;
   try {
     const result = await invokeWorkspaceQueryBridge(PROJECT_TREE_QUERY_ID, { tab: requestedTab });
-    if (generation !== treeQueryGeneration || currentProjectId !== requestedProjectId || activeTab !== requestedTab) return;
+    if (!isCurrentPresentation() || generation !== treeQueryGeneration || currentProjectId !== requestedProjectId
+      || activeTab !== requestedTab) return;
     if (!result || result.ok === false) {
       treeMutationProjection = null;
-      updateStatusText('Ошибка');
+      if (ownsStatus()) updateStatusText('Ошибка');
       return;
     }
     if (typeof result.projectId === 'string' && result.projectId.trim()) {
       const nextProjectId = normalizeProjectId(result.projectId);
       if (nextProjectId !== currentProjectId) {
         invalidateAtlasPublications();
-        invalidateDocxImportAttempt();
+        invalidateDocxImportAttempt(nextProjectId);
         clearPeriodicBackupStatus();
         currentProjectId = nextProjectId;
         invalidateAtlasSemanticDiffForProjectChange();
@@ -11591,9 +11598,10 @@ async function loadTree() {
       restoreEditorFocus: revealResult.found,
     });
   } catch {
-    if (generation !== treeQueryGeneration || currentProjectId !== requestedProjectId || activeTab !== requestedTab) return;
+    if (!isCurrentPresentation() || generation !== treeQueryGeneration || currentProjectId !== requestedProjectId
+      || activeTab !== requestedTab) return;
     treeMutationProjection = null;
-    updateStatusText('Ошибка');
+    if (ownsStatus()) updateStatusText('Ошибка');
   }
 }
 
@@ -12388,6 +12396,7 @@ function updateStatusText(text, { visible = false, clear = false, transient = fa
   delete statusElement.ordinarySaveFailureOwner;
   statusElement.textContent = text;
   if (visible) {
+    statusElement.lastVisibleCommandStatusRevision = statusElement.commandStatusRevision;
     heldCommandStatusMessage = !transient;
     if (transient) statusElement.transientCommandStatusVisible = true;
     // This one product message overrides the inherited baseline visibility;
@@ -27438,7 +27447,9 @@ function cancelDocxImportPreviewFromControl(event, escapeButton = null) {
   }
 }
 
-function invalidateDocxImportAttempt() {
+function invalidateDocxImportAttempt(nextProjectId) {
+  const attempt = pendingDocxImportAttempt;
+  if (attempt?.opening && currentProjectId === attempt.projectId && nextProjectId === attempt.opening.projectId) return;
   pendingDocxImportAttempt = null;
   pendingDocxImportPreviewValue = null;
   pendingDocxImportPreviewPlan = null;
@@ -27448,11 +27459,40 @@ function invalidateDocxImportAttempt() {
 
 function isCurrentDocxImportAttempt(attempt) {
   if (pendingDocxImportAttempt !== attempt) return false;
-  if (currentProjectId !== attempt.projectId && !(attempt.phase === 'opening' && currentProjectId === attempt.targetProjectId)) {
+  if (currentProjectId !== attempt.projectId && currentProjectId !== attempt.opening?.projectId) {
     invalidateDocxImportAttempt();
     return false;
   }
   return true;
+}
+
+function ownsDocxOpeningPresentation(attempt) {
+  const opening = attempt.opening;
+  if (!opening || pendingDocxImportAttempt !== attempt) return false;
+  if (opening.scene) {
+    return currentProjectId === opening.projectId && currentDocumentId === opening.scene.documentId
+      && currentDocumentKind === 'scene' && atlasPublicationEpoch === opening.scene.epoch;
+  }
+  return currentProjectId === attempt.projectId && currentDocumentId === opening.sourceDocumentId
+    && atlasPublicationEpoch === opening.sourceEpoch;
+}
+
+function ownsDocxOpeningStatus(attempt) {
+  return ownsDocxOpeningPresentation(attempt) && !heldCommandStatusMessage
+    && (statusElement?.lastVisibleCommandStatusRevision || 0) === attempt.opening.visibleStatusRevision;
+}
+
+function recordDocxOpeningPublication(projectId, documentId, kind) {
+  const attempt = pendingDocxImportAttempt;
+  const opening = attempt?.opening;
+  if (!opening) return null;
+  if (opening.scene || projectId !== opening.projectId || currentProjectId !== projectId || kind !== 'scene'
+    || currentDocumentId !== documentId || !isProjectTreeDocumentId(documentId)) {
+    invalidateDocxImportAttempt();
+    return null;
+  }
+  opening.scene = { documentId, epoch: atlasPublicationEpoch };
+  return attempt;
 }
 
 function isMalformedDocxPackagePreview(value) {
@@ -27551,12 +27591,18 @@ async function confirmDocxImportPreviewAndRun() {
     closeDocxImportPreviewModal();
     return;
   }
+  const newProject = previewValue?.target === 'new-project';
+  const visibleStatusRevision = statusElement?.lastVisibleCommandStatusRevision || 0;
+  const sourceDocumentId = currentDocumentId;
+  const sourceEpoch = atlasPublicationEpoch;
+  const ownsSource = () => pendingDocxImportAttempt === attempt && currentProjectId === attempt.projectId
+    && currentDocumentId === sourceDocumentId && atlasPublicationEpoch === sourceEpoch;
   attempt.phase = 'accepting';
   hideDocxImportPreview();
   updateStatusText('Importing DOCX');
   let result;
   try {
-    result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, previewValue?.target === 'new-project' ? {
+    result = await dispatchUiCommand(COMMAND_IDS.PROJECT_IMPORT_DOCX_V1, newProject ? {
       requestId: attempt.requestId, target: 'new-project', accept: true,
       docxImportPreviewRef: previewValue.docxImportPreviewRef,
     } : {
@@ -27567,9 +27613,13 @@ async function confirmDocxImportPreviewAndRun() {
         || previewValue?.localFilePreview?.docxContentPreviewReport
         || null,
       docxImportPreviewPlan: plan,
-    });
+    }, newProject ? { isCurrentPresentation: ownsSource } : undefined);
   } catch { result = null; }
   if (!isCurrentDocxImportAttempt(attempt)) return;
+  if (newProject && !ownsSource()) {
+    invalidateDocxImportAttempt();
+    return;
+  }
   if (!result || result.ok !== true) {
     const staleReasons = new Set(['DOCX_IMPORT_PLAN_REFERENCE_EXPIRED', 'DOCX_IMPORT_REFERENCE_CONTEXT_CHANGED',
       'DOCX_IMPORT_CONTENT_REFERENCE_INVALID', 'DOCX_IMPORT_PLAN_REFERENCE_INVALID']);
@@ -27597,16 +27647,32 @@ async function confirmDocxImportPreviewAndRun() {
   const resultValue = result.value && typeof result.value === 'object' && !Array.isArray(result.value)
     ? result.value
     : {};
-  if (previewValue?.target === 'new-project') {
-    attempt.targetProjectId = resultValue.projectId;
+  if (newProject) {
+    const projectId = resultValue.projectId;
+    attempt.opening = { projectId, sourceDocumentId, sourceEpoch, visibleStatusRevision };
+    const isCurrentPresentation = () => ownsDocxOpeningPresentation(attempt);
+    const ownsStatus = () => ownsDocxOpeningStatus(attempt);
+    const showOutcome = text => {
+      if (ownsStatus()) updateStatusText(text, { visible: true, transient: true });
+    };
+    const savedInLibrary = 'New project saved. Open it from the project library when ready.';
     try {
-      const opened = await dispatchUiCommand(EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN, { projectId: resultValue.projectId });
-      if (!isCurrentDocxImportAttempt(attempt)) return;
-      if (opened?.ok === true) { await loadTree(); updateStatusText('Word manuscript imported into a new project'); }
-      else updateStatusText('New project saved. Open it from the project library when ready.');
+      const opened = await dispatchUiCommand(EXTRA_COMMAND_IDS.PROJECT_LIFECYCLE_OPEN, { projectId },
+        { isCurrentPresentation, deferStatusPresentation: true });
+      if (!isCurrentPresentation()) return;
+      if (opened?.ok !== true || opened.value?.opened !== true || opened.value.projectId !== projectId
+        || !attempt.opening.scene) {
+        showOutcome(savedInLibrary);
+        return;
+      }
+      if (opened.value.documentId !== attempt.opening.scene.documentId) return;
+      await loadTreeForPresentation(isCurrentPresentation, ownsStatus);
+      showOutcome('Word manuscript imported into a new project');
     } catch {
-      if (isCurrentDocxImportAttempt(attempt)) updateStatusText('New project saved. Open it from the project library when ready.');
-    } finally { if (isCurrentDocxImportAttempt(attempt)) invalidateDocxImportAttempt(); }
+      showOutcome(savedInLibrary);
+    } finally {
+      if (pendingDocxImportAttempt === attempt) invalidateDocxImportAttempt();
+    }
     return;
   }
   const createdSceneIds = Array.isArray(resultValue.visibleCreatedSceneIds)
@@ -31158,7 +31224,7 @@ if (window.electronAPI) {
     if (hasProjectId) {
       const nextProjectId = normalizeProjectId(projectId);
       if (nextProjectId !== currentProjectId) {
-        invalidateDocxImportAttempt();
+        invalidateDocxImportAttempt(nextProjectId);
         currentProjectId = nextProjectId;
         invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
@@ -31254,7 +31320,17 @@ if (window.electronAPI) {
       }
     }
     applyPendingProjectSearchJump(documentId, content, normalizeProjectId(projectId));
-    if (previousProjectId !== currentProjectId) refreshTreeForProjectPublication(previousProjectId);
+    const docxOpening = recordDocxOpeningPublication(
+      !parsed.issue && !treeContentParsed && typeof payload?.content === 'string' ? normalizeProjectId(projectId) : '',
+      documentId, kind,
+    );
+    if (previousProjectId !== currentProjectId) {
+      refreshTreeForProjectPublication(
+        previousProjectId,
+        docxOpening ? () => ownsDocxOpeningPresentation(docxOpening) : undefined,
+        docxOpening ? () => ownsDocxOpeningStatus(docxOpening) : undefined,
+      );
+    }
     if (!initialDocumentAdopted) {
       initialDocumentAdopted = true;
       const failure = initialDocumentFailureStatus;

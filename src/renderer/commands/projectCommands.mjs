@@ -1874,6 +1874,9 @@ export function registerProjectCommands(registry, options = {}) {
         return ok({
           opened: true,
           projectId,
+          ...(bridged.ok === true && bridged.opened === true && bridged.projectId === projectId
+            && typeof bridged.documentId === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(bridged.documentId)
+            ? { documentId: bridged.documentId } : {}),
           continuationSource: typeof bridged.continuationSource === 'string' ? bridged.continuationSource : '',
           readOnlyProject: Boolean(bridged.readOnlyProject),
         });
