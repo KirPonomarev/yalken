@@ -241,6 +241,7 @@ const guardedProtocolHandle = (channel, handler) => guardedHandle(channel, async
   return normalizeProtocolResult(result);
 });
 const {
+  EXTERNAL_FILE_AUTHORITY_ERROR,
   inspectExternalReadSource,
   readExternalFileBounded,
   sameIdentity: sameExternalFileIdentity,
@@ -4604,14 +4605,9 @@ async function resolveDocxReviewPacketExportPath(payload) {
   const fromPayload = normalizeDocxExportPath(payload.outPath);
   if (fromPayload) return fromPayload;
 
-  const defaultBase = currentFilePath
-    ? `${currentFilePath.replace(/\.[^/.]+$/i, '')}.review`
-    : path.join(fileManager.getDocumentsPath(), 'review-export');
-  const defaultPath = normalizeDocxExportPath(defaultBase);
-
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Экспорт Review DOCX',
-    defaultPath,
+    defaultPath: await buildDocxExportDefaultPath('.review', 'review-export'),
     filters: [{ name: 'DOCX', extensions: ['docx'] }],
   });
   if (result.canceled) return '';
@@ -35440,18 +35436,33 @@ async function resolveMarkdownExportPath(payload) {
   return { canceled: false, outPath: pathGuard.payload.outPath };
 }
 
+async function buildDocxExportDefaultPath(suffix, fallbackName) {
+  const sceneName = currentFilePath ? path.parse(currentFilePath).name : '';
+  const fileName = normalizeDocxExportPath(sceneName ? `${sceneName}${suffix}` : fallbackName);
+  const directories = new Set([fileManager.getDocumentsPath(), app.getPath('documents')]);
+
+  for (const directory of directories) {
+    try {
+      if (!(await fs.stat(directory)).isDirectory()) continue;
+      const candidate = path.join(directory, fileName);
+      if ((await validateDocxExportTarget(candidate)).ok) return candidate;
+    } catch (error) {
+      if (error?.code !== EXTERNAL_FILE_AUTHORITY_ERROR
+        && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error?.code)) throw error;
+    }
+  }
+
+  // The chosen path is validated independently even when only a name is suggested.
+  return fileName;
+}
+
 async function resolveDocxExportPath(payload) {
   const fromPayload = normalizeDocxExportPath(payload.outPath);
   if (fromPayload) return fromPayload;
 
-  const defaultBase = currentFilePath
-    ? currentFilePath.replace(/\.[^/.]+$/i, '')
-    : path.join(fileManager.getDocumentsPath(), 'export');
-  const defaultPath = normalizeDocxExportPath(defaultBase);
-
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'Экспорт текущей сцены в DOCX',
-    defaultPath,
+    defaultPath: await buildDocxExportDefaultPath('', 'export'),
     filters: [{ name: 'DOCX', extensions: ['docx'] }],
   });
   if (result.canceled) return '';
