@@ -3,22 +3,9 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
-const Module = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
-const harnessPath = require.resolve('../support/atlas-reader-main.cjs');
-const harnessSource = fs.readFileSync(harnessPath, 'utf8');
-const pendingLoad = 'h.url = url.href; return new Promise(() => {});';
-const editorSnapshot = "if (channel === 'editor:snapshot-request')";
-assert.equal(harnessSource.split(pendingLoad).length, 2);
-assert.equal(harnessSource.split(editorSnapshot).length, 2);
-const startupHarness = new Module(harnessPath, module);
-startupHarness.filename = harnessPath;
-startupHarness.paths = Module._nodeModulePaths(path.dirname(harnessPath));
-startupHarness._compile(harnessSource
-  .replace(pendingLoad, 'h.url = url.href; return Promise.resolve();')
-  .replace(editorSnapshot, "if (channel === 'set-dirty' && h.editor.kind === 'empty') h.notifyStartup?.();\n        " + editorSnapshot),
-harnessPath);
+const selectedKnowledgeActualMain = require('../support/atlas-reader-main.cjs');
 const {
   composeObservablePayload, createDefaultDocumentMeta, parseObservablePayload,
 } = require('../../src/core/document-content-envelope-v1.cjs');
@@ -45,14 +32,28 @@ function physical(root) {
 }
 
 async function setup(t) {
-  const host = await startupHarness.exports(t);
+  const host = await selectedKnowledgeActualMain(t, { completeStartup: true });
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Stock startup empty publication was not observed')), 3500);
-    host.notifyStartup = () => { clearTimeout(timer); resolve(); };
-    if (host.editor.kind === 'empty') host.notifyStartup();
-  });
-  assert.equal(host.editor.documentId, '');
+  let timer;
+  try {
+    await Promise.race([host.startup.ready, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Stock startup publication and clean signal were not observed')), 3500);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+  const blank = {
+    content: '', title: '', documentId: '', kind: 'empty', metaEnabled: false, projectId: '', bookProfile: null,
+  };
+  const expectedStartup = [
+    { channel: 'load-file-fulfilled' },
+    { channel: 'editor:set-text', payload: blank },
+    { channel: 'set-dirty', payload: { state: false, ack: null } },
+  ];
+  assert.equal(host.startup.receiveCount, 1);
+  assert.deepEqual(host.startup.events, expectedStartup);
+  assert.deepEqual(host.editor, { ...blank, generation: 0 });
+  assert.equal(host.startup.receiveCount, 1);
   t.diagnostic('MAIN_EMPTY_STARTUP');
   let sequence = 0;
   const invoke = async (channel, id, payload) => {
@@ -72,6 +73,9 @@ async function setup(t) {
   };
   const bookName = 'Synthetic promotion book';
   const neighbor = await ok('cmd.project.lifecycle.create', { projectName: 'Synthetic other book' });
+  assert.equal(host.editor.documentId, neighbor.documentId);
+  assert.equal(host.startup.receiveCount, 2);
+  assert.deepEqual(host.startup.events, expectedStartup);
   const { projectId, documentId } = await ok('cmd.project.lifecycle.create', { projectName: bookName });
   const book = path.join(host.documents, 'craftsman', bookName);
   const tree = () => query('query.projectTree', { tab: 'roman' });
@@ -99,6 +103,34 @@ async function setup(t) {
 function refusal(wire) {
   return wire.value?.error?.code || wire.code || wire.error?.code || wire.reason;
 }
+
+test('Atlas reader host defaults to pending startup and forwards its stock snapshot', async t => {
+  const host = await selectedKnowledgeActualMain(t);
+  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.startup, undefined);
+  assert.deepEqual(host.editor, { content: '', generation: 0 });
+
+  const responseChannel = 'editor:snapshot-response';
+  const originalResponse = host.listeners.get(responseChannel);
+  assert.equal(typeof originalResponse, 'function');
+  const snapshot = { content: 'Pending startup snapshot', generation: 3 };
+  host.editor = snapshot;
+  const received = [];
+  const requestId = 'startup-pilot-default-snapshot';
+  host.listeners.set(responseChannel, (event, payload) => {
+    received.push({ event, payload });
+    originalResponse(event, payload);
+  });
+  try {
+    host.window.webContents.send('editor:snapshot-request', { requestId });
+    await Promise.resolve();
+  } finally {
+    host.listeners.set(responseChannel, originalResponse);
+  }
+  assert.deepEqual(received, [{ event: host.event(), payload: { requestId, snapshot } }]);
+  assert.equal(received[0].payload.snapshot, snapshot);
+});
 
 test('registered Preview, Cancel and Confirm own one recoverable scene and Undo protects the editor', async t => {
   const f = await setup(t);
