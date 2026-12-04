@@ -366,6 +366,7 @@ function replaceRenderer(result, projectId, documentId, invoke, feedback = []) {
     currentProjectId: projectId, currentDocumentId: documentId, currentDocumentKind: 'scene',
     statusElement: { textContent: '', style: { visibility: '' } },
     currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
+    incomingSelectionRange: null,
     leftSearchInput: searchInput, projectSearchRefreshTimer: null,
     projectSearchState: { projectId, sequence: 1, state: 'ready', stale: false, results: [result] },
     getProjectSearchResultById: id => context.projectSearchState.results.find(item => item.id === id),

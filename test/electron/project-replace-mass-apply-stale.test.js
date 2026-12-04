@@ -365,6 +365,7 @@ function bulkReplaceRenderer(projectId, results, invoke) {
     projectSearchState: { projectId, results, sequence: 1, state: 'ready', stale: false },
     currentProjectId: projectId, currentDocumentId: results[0].source.nodeId,
     currentTreeContentPublicationId: 'original-publication', atlasPublicationEpoch: 0, localEditGeneration: 1,
+    incomingSelectionRange: null,
     currentLeftTab: 'search', currentDocumentTitle: '', projectSearchWorkspace: workspace,
     projectSearchRefreshTimer: null, projectSearchFocusFrame: null,
     projectSearchScopeSelect: scope,

@@ -1251,6 +1251,7 @@ const activeTab = 'roman';
 let currentDocumentId = null;
 let treeDetachedOrigin = null;
 let currentTreeContentPublicationId = '';
+let editorTextPublicationSequence = 0;
 let currentDocumentKind = null;
 let currentDocumentTitle = '';
 let currentProjectId = '';
@@ -10202,7 +10203,7 @@ function showWriterHomeSurface() {
   });
 }
 
-function showEditorPanelFor(title, { preserveEditorContext = false } = {}) {
+function showEditorPanelFor(title, { preserveEditorContext = false, moveCaretToEnd = true } = {}) {
   hideManualMapPlanWorkspace();
   hideNotesWorkspace();
   hideProjectSearchWorkspace();
@@ -10230,7 +10231,7 @@ function showEditorPanelFor(title, { preserveEditorContext = false } = {}) {
         editor.scrollTop = 0;
         if (!isTiptapMode) {
           focusEditorSurface('current');
-          positionCaretForCurrentText();
+          if (moveCaretToEnd) positionCaretForCurrentText();
         }
       }
       scheduleCentralSheetStripProofRefresh();
@@ -31408,15 +31409,23 @@ if (window.electronAPI) {
     if (!useLargePayloadFastPath) {
       scheduleCentralSheetStripProofRefresh();
     }
+    const publicationSequence = ++editorTextPublicationSequence;
     if (incomingSelectionRange) {
+      const selectionProjectId = currentProjectId;
+      const selectionDocumentId = currentDocumentId;
+      const selectionGeneration = localEditGeneration;
       requestAnimationFrame(() => {
+        if (publicationSequence !== editorTextPublicationSequence
+          || selectionProjectId !== currentProjectId
+          || selectionDocumentId !== currentDocumentId
+          || selectionGeneration !== localEditGeneration || !editor?.isConnected) return;
         setSelectionRange(incomingSelectionRange.start, incomingSelectionRange.end);
       });
     }
 
     const resolvedTitle = title || '';
     if (resolvedTitle) {
-      showEditorPanelFor(resolvedTitle);
+      showEditorPanelFor(resolvedTitle, { moveCaretToEnd: incomingSelectionRange === null });
     }
     const revealResult = shouldRevealActiveDocument
       ? revealActiveDocumentAncestors({ persist: true })
