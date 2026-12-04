@@ -186,6 +186,7 @@ export const CORE_EVENT_SOURCE_RULES = Object.freeze({
   ], [
     CORE_REDUCER_COMMANDS.MANUAL_MAP_NODE_ADD,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_NODE_UPDATE,
+    CORE_EVENT_SYSTEM_SOURCE_TYPES.MANUAL_MAP_NODE_PROMOTE,
   ]),
   [CORE_EVENT_IDS.DECISION_COMMITTED]: freezeRule('coreReducer', [
     CORE_REDUCER_COMMANDS.ATLAS_AUTHOR_DECISION_RECORD,
@@ -563,6 +564,19 @@ function boundaryEvent(type, payload, input, commandType) {
       previousStateHash,
       nextStateHash,
     },
+  });
+}
+
+export function buildCommittedMapScenePromotionEvent(input) {
+  const fact = mapNodePromotion({ ...input, targetKind: 'scene', targetId: input.sceneId })[0];
+  const commandType = CORE_EVENT_SYSTEM_SOURCE_TYPES.MANUAL_MAP_NODE_PROMOTE;
+  return eventFor({
+    type: fact.type,
+    payload: fact.payload,
+    command: { type: commandType },
+    commandSeq: input.commandSeq,
+    previousStateHash: input.previousStateHash,
+    nextStateHash: input.nextStateHash,
   });
 }
 

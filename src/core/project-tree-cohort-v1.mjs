@@ -23,6 +23,7 @@ import sections from './word-sections-v1.cjs';
 import { applyFreeEditProDataInvalidation } from './proRoundtripPreservation.mjs';
 
 export const TREE_COHORT_MODE = 'PROJECT_TREE_COHORT_V1';
+export const MANUAL_MAP_SCENE_PROMOTION_KIND = 'manual-map-promote-scene';
 export const TREE_COHORT_LIMITS = Object.freeze({ files: 2048, bytes: 32 * 1024 * 1024, scenes: 512 });
 const NOVEL_WORD_RETURN_BYTES=256*1024*1024;
 // A larger bounded envelope is not admission: the normal planner rederives the
@@ -1011,6 +1012,75 @@ export function planProjectDocxImportCohort(input) {
   plan.planDigest=sha(stable(plan));need(Buffer.byteLength(stable(plan))<=TREE_COHORT_LIMITS.bytes,'E_TREE_COHORT_BUDGET');return frozen(plan);
 }
 
+export function readManualMapScenePromotionSource(manifest, { projectId, mapId, nodeId }) {
+  need(manifest?.projectId === projectId, 'E_MAP_PROMOTION_PROJECT');
+  const maps = manifest.manualMaps?.schemaVersion === 'manualMap.author.v1' ? manifest.manualMaps.maps : null;
+  const map = maps && Object.hasOwn(maps, mapId) ? maps[mapId] : null;
+  const node = map?.nodes && Object.hasOwn(map.nodes, nodeId) ? map.nodes[nodeId] : null;
+  need(node?.id === nodeId && node.nodeKind === 'note' && node.target?.kind === '' && node.target.id === '',
+    'E_MAP_PROMOTION_SOURCE');
+  const label = node.label;
+  need(typeof label === 'string' && label.trim() && Buffer.byteLength(label) <= 64 * 1024, 'E_MAP_PROMOTION_TEXT');
+  const content = envelope.composeObservablePayload({ doc: envelope.buildParagraphDocumentFromText(label) });
+  const parsed = envelope.parseObservablePayload(content);
+  need(!parsed.issue && parsed.text === label, 'E_MAP_PROMOTION_TEXT');
+  return { label, content, sourceDigest: sha(stable(node)) };
+}
+
+export function planManualMapScenePromotion(input) {
+  need(hasExactTrashFields(input, 'beforeManifestText,commentsText,expectedTreeRevision,manifestPath,mapId,nodeId,notesText,operationId,parentNodeId,projectId,relativePath,sourceDigest')
+    && [input.projectId, input.mapId, input.nodeId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 1024)
+    && typeof input.manifestPath === 'string' && path.isAbsolute(input.manifestPath)
+    && path.basename(input.manifestPath) === 'project.craftsman.json'
+    && typeof input.operationId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(input.operationId)
+    && Number.isSafeInteger(input.expectedTreeRevision) && input.expectedTreeRevision >= 0
+    && typeof input.beforeManifestText === 'string'
+    && [input.notesText, input.commentsText].every(value => value === null || typeof value === 'string'),
+  'E_MAP_PROMOTION_INPUT');
+  const manifest = JSON.parse(input.beforeManifestText);
+  const source = readManualMapScenePromotionSource(manifest, input);
+  need(source.sourceDigest === input.sourceDigest, 'E_MAP_PROMOTION_SOURCE_STALE');
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  need(registry.ok, 'E_TREE_COHORT_IDENTITY');
+  const parent = Object.hasOwn(registry.value.nodes, input.parentNodeId) ? registry.value.nodes[input.parentNodeId] : null;
+  const relativePath = treeRelativePath(input.relativePath);
+  need(parent?.present === true && parent.kind === 'chapter-folder'
+    && parent.bindingKey === 'file:' + path.posix.dirname(relativePath)
+    && relativePath.startsWith('roman/') && !relativePath.split('/').some(part => part.startsWith('.'))
+    && /^\d+[_ ].+\.txt$/u.test(path.posix.basename(relativePath)), 'E_MAP_PROMOTION_PARENT');
+  const bindingKey = 'file:' + relativePath;
+  const targetKey = projectTreeTrashReservationKey(relativePath);
+  const sceneId = createDeterministicTreeNodeId(input.projectId, bindingKey);
+  need(sceneId && !Object.hasOwn(registry.value.nodes, sceneId)
+    && !Object.values(registry.value.nodes).some(row => row.present && row.bindingKey.startsWith('file:')
+      && projectTreeTrashReservationKey(row.bindingKey.slice(5)) === targetKey), 'E_MAP_PROMOTION_COLLISION');
+  const priorSequence = manifest.lastCommandId ?? 0;
+  need(Number.isSafeInteger(priorSequence) && priorSequence >= 0 && priorSequence < Number.MAX_SAFE_INTEGER,
+    'E_MAP_PROMOTION_INPUT');
+
+  const next = clone(manifest);
+  next.treeIdentity.nodes[sceneId] = { bindingKey, kind: 'scene', present: true };
+  next.manualMaps.maps[input.mapId].nodes[input.nodeId].target = { kind: 'scene', id: sceneId };
+  next.lastCommandId = priorSequence + 1;
+  const entries = [
+    { relativePath, role: 'scene', beforeBase64: null, afterBase64: b64(source.content) },
+    { relativePath: NOTE_PATH, role: 'notes', beforeBase64: b64(input.notesText), afterBase64: b64(input.notesText) },
+    { relativePath: COMMENT_PATH, role: 'comments', beforeBase64: b64(input.commentsText), afterBase64: b64(input.commentsText) },
+  ];
+  const plan = {
+    mode: TREE_COHORT_MODE, kind: MANUAL_MAP_SCENE_PROMOTION_KIND, projectId: input.projectId,
+    operationId: input.operationId, expectedTreeRevision: input.expectedTreeRevision, changed: true,
+    code: 'TREE_COHORT_READY', beforeManifestText: input.beforeManifestText, manifestText: json(next),
+    entries, directories: [], affectedScenes: [], pathBindings: [],
+    identityMap: { nodes: {}, scenes: {}, notes: {}, bookmarks: {}, threads: {}, messages: {} },
+    createdNodeIds: [sceneId], input: clone(input),
+  };
+  assertTreeCohortTargetsUnreserved(plan);
+  plan.planDigest = sha(stable(plan));
+  need(Buffer.byteLength(stable(plan)) <= TREE_COHORT_LIMITS.bytes, 'E_TREE_COHORT_BUDGET');
+  return frozen(plan);
+}
+
 function hasExactTrashFields(value, fields) {
   return value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).sort().join(',') === fields;
@@ -1160,6 +1230,10 @@ export function unclaimedTreeReservationLeaves(plan) {
 export function validateProjectTreeCohort(plan) {
   need(plan?.mode === TREE_COHORT_MODE, 'E_TREE_COHORT_MODE');
   if (plan.kind === 'trash-scene') { need(same(planSceneTrash(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
+  if (plan.kind === MANUAL_MAP_SCENE_PROMOTION_KIND) {
+    need(same(planManualMapScenePromotion(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
+    return plan;
+  }
   if (plan.kind === 'word-generic-import') { need(same(planProjectDocxImportCohort(plan.input),plan),'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
   // Structural equality avoids canonical-string copies for ordinary JSON. The
   // complete old comparison preserves canonical -0 and prototype semantics.
@@ -1204,6 +1278,7 @@ export function planProjectTreeUndo(input) {
     pathBindings: original.pathBindings.map(x => ({ nodeId: x.newNodeId, newNodeId: x.nodeId, fromRelativePath: x.toRelativePath, toRelativePath: x.fromRelativePath, copy: false, removedCopy: x.copy })),
     identityMap: { nodes: Object.fromEntries(Object.entries(original.identityMap.nodes).map(([a,b])=>[b,a])), scenes: {}, notes: {}, bookmarks: {}, threads: {}, messages: {} },
     input: clone(input) };
+  if (original.kind === MANUAL_MAP_SCENE_PROMOTION_KIND) inverse.removedNodeIds = original.createdNodeIds;
   if (original.scenePartitions) {
     inverse.scenePartitions = original.scenePartitions.map(p => ({ sourceNodeId: p.targetNodeId,
       sourceRelativePath: p.targetRelativePath, rootFrom: p.targetRootFrom,

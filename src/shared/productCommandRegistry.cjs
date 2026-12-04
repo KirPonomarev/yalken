@@ -210,6 +210,15 @@ const PRODUCT_COMMAND_ROWS = Object.freeze([
     capabilityId: 'cap.manualMap.edit',
   },
   {
+    key: 'MANUAL_MAP_NODE_PROMOTE',
+    id: 'manualMap.node.promote',
+    label: 'Create Scene from Map Node',
+    group: 'manualMap',
+    domain: 'manualMap',
+    capabilityId: 'cap.manualMap.edit',
+    surface: ['product'],
+  },
+  {
     key: 'MANUAL_MAP_NODE_UPDATE',
     id: 'manualMap.node.update',
     label: 'Manual Map Node Update',

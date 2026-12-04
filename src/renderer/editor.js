@@ -10935,7 +10935,13 @@ async function handleUndoTreeMutation(expectedProjection = treeMutationProjectio
       projectId: projection.projectId, expectedTreeRevision: projection.treeRevision,
       mutationId: projection.lastMutation.id,
     });
-    if (result?.ok && currentProjectId === projection.projectId) await loadTree();
+    if (result?.ok && currentProjectId === projection.projectId) {
+      await loadTree();
+      if (projection.lastMutation?.kind === 'manual-map-promote-scene') void refreshManualMapWorkbench({ force: true });
+    } else if (currentProjectId === projection.projectId
+      && (result?.error?.reason === 'E_MAP_PROMOTION_UNDO_ACTIVE_SCENE' || result?.error?.code === 'E_MAP_PROMOTION_UNDO_ACTIVE_SCENE')) {
+      updateStatusText('Откройте другую сцену, чтобы отменить создание этой.', { visible: true });
+    }
   } finally {
     treeMutationPending = false;
   }
@@ -10980,19 +10986,19 @@ async function handleDeleteNode(node) {
   updateInspectorSnapshot();
 }
 
-function collectSceneMoveDestinations(sourceNodeId) {
+function collectSceneMoveDestinations(sourceNodeId, root = treeRoot) {
   const destinations = [];
   const visit = (node, labels) => {
     if (!node) return;
     const nextLabels = ['part', 'chapter-folder'].includes(node.kind) && node.label
       ? [...labels, node.label] : labels;
     if (node.kind === 'chapter-folder' && getEffectiveDocumentId(node)
-      && !(node.children || []).some(child => getEffectiveDocumentId(child) === sourceNodeId)) {
+      && (!sourceNodeId || !(node.children || []).some(child => getEffectiveDocumentId(child) === sourceNodeId))) {
       destinations.push({ nodeId: getEffectiveDocumentId(node), label: nextLabels.join(' › ') });
     }
     for (const child of node.children || []) visit(child, nextLabels);
   };
-  visit(treeRoot, []);
+  visit(root, []);
   return destinations;
 }
 
@@ -15583,6 +15589,8 @@ function normalizeManualMapWorkbench(result = {}) {
     projectId: typeof source.projectId === 'string' ? source.projectId : '',
     mapId: typeof source.mapId === 'string' ? source.mapId : '',
     mapRows: Array.isArray(source.mapRows) ? source.mapRows.filter(reviewSurfaceIsPlainObject) : [],
+    promotionAvailable: Array.isArray(source.authority?.commandIds)
+      ? source.authority.commandIds.includes('manualMap.node.promote') : source.promotionAvailable === true,
     nodeEditRevisions: reviewSurfaceIsPlainObject(source.nodeEditRevisions) ? source.nodeEditRevisions : {},
     edgeEditRevisions: reviewSurfaceIsPlainObject(source.edgeEditRevisions) ? source.edgeEditRevisions : {},
     graph: {
@@ -15996,6 +16004,7 @@ function openManualMapCommandDraft(config = {}) {
 
 function cancelManualMapCommandDraft() {
   if (!manualMapCommandDraft) return;
+  if (manualMapCommandDraft.promotionPreview) releaseMapScenePreview(manualMapCommandDraft.promotionPreview);
   manualMapDraftOwnership += 1;
   manualMapCommandDraft = {
     ...manualMapCommandDraft,
@@ -16030,8 +16039,15 @@ function syncManualMapCommandDraftControls() {
         const value = draft.payload?.[input.dataset.manualMapCommandField];
         if (!editing && typeof value === 'string' && input.value !== value) input.value = value;
       }
+      const promotion = draft.commandId === 'manualMap.node.promote';
+      if (promotion) {
+        const impact = form.querySelector('[data-manual-map-impact-preview]');
+        if (impact) impact.textContent = draft.promotionPreview?.initialText ?? draft.impactPreview;
+        const placement = form.querySelector('[data-manual-map-promotion-placement]');
+        if (placement) renderMapScenePreviewPlacement(placement, draft.promotionPreview?.placement);
+      }
       for (const confirm of form.querySelectorAll('[data-manual-map-confirm-risk]')) {
-        confirm.disabled = !!manualMapDraftEffect;
+        confirm.disabled = !!manualMapDraftEffect || (promotion && !draft.promotionPreview);
         if (confirm !== document.activeElement && confirm.checked !== draft.confirmChecked) confirm.checked = draft.confirmChecked;
       }
       let result = form.querySelector('[data-manual-map-operation-result]');
@@ -16045,8 +16061,11 @@ function syncManualMapCommandDraftControls() {
         result.textContent = draft.result.reason ? `${draft.result.status}: ${draft.result.reason}` : draft.result.status || 'READY';
       }
       for (const apply of form.querySelectorAll('[data-manual-map-command-apply]')) {
-        apply.disabled = !!manualMapDraftEffect || draft.state !== 'draft' || ['loading', 'unavailable'].includes(manualMapWorkbenchState.state);
-        apply.textContent = manualMapDraftEffect ? 'Applying' : 'Apply';
+        apply.disabled = !!manualMapDraftEffect || draft.state !== 'draft'
+          || (promotion && !!draft.promotionPreview && !draft.confirmChecked)
+          || ['loading', 'unavailable'].includes(manualMapWorkbenchState.state);
+        apply.textContent = promotion ? (draft.promotionPreview ? 'Создать сцену' : 'Предпросмотр')
+          : manualMapDraftEffect ? 'Applying' : 'Apply';
       }
       for (const cancel of form.querySelectorAll('[data-manual-map-command-cancel]')) {
         cancel.disabled = !!manualMapDraftEffect || !['draft', 'failed'].includes(draft.state);
@@ -16060,10 +16079,13 @@ function updateManualMapCommandDraftField(fieldName, fieldValue) {
   const name = manualMapText(fieldName);
   if (!name) return;
   const resetTarget = name === 'targetMapId' && manualMapCommandDraft.commandId === 'manualMap.portal.add';
+  const resetPromotion = manualMapCommandDraft.commandId === 'manualMap.node.promote';
+  if (resetPromotion && manualMapCommandDraft.promotionPreview) releaseMapScenePreview(manualMapCommandDraft.promotionPreview);
   manualMapDraftRevision += 1;
   manualMapCommandDraft = {
     ...manualMapCommandDraft,
     state: 'draft',
+    ...(resetPromotion ? { promotionPreview: null, confirmChecked: false } : {}),
     payload: {
       ...manualMapCommandDraft.payload,
       [name]: fieldValue,
@@ -16193,6 +16215,57 @@ async function refreshManualMapPortalTargets() {
   syncManualMapCommandDraftControls();
 }
 
+function releaseMapScenePreview({ projectId, mapId, nodeId, previewRef }) {
+  void invokeWorkspaceQueryBridge(MANUAL_MAP_WORKBENCH_QUERY_ID, {
+    projectId, mapId, promotion: { phase: 'cancel', nodeId, previewRef },
+  }).catch(error => console.warn('Manual Map scene preview release failed', error));
+}
+
+function renderMapScenePreviewPlacement(element, placement) {
+  element.hidden = !placement;
+  if (!placement) { element.textContent = ''; return; }
+  const neighbors = [];
+  if (placement.previous) neighbors.push('после «' + placement.previous.label + '»');
+  if (placement.next) neighbors.push('перед «' + placement.next.label + '»');
+  element.textContent = 'Позиция ' + (placement.index + 1) + ' · «' + placement.sceneLabel + '»'
+    + (neighbors.length ? ' ' + neighbors.join(', ') : '');
+}
+
+async function prepareMapSceneDraft(draft, current) {
+  const { mapId, nodeId, parentNodeId, name } = draft.payload;
+  const projectId = currentProjectId;
+  if (!parentNodeId || !name.trim()) {
+    manualMapCommandDraft = { ...draft, result: { status: 'Укажите главу и название сцены' } };
+    syncManualMapCommandDraftControls();
+    return;
+  }
+  const effect = {};
+  manualMapDraftEffect = effect;
+  syncManualMapCommandDraftControls();
+  try {
+    const reply = await invokeWorkspaceQueryBridge(MANUAL_MAP_WORKBENCH_QUERY_ID, {
+      projectId, mapId, promotion: { phase: 'prepare', nodeId, parentNodeId, name },
+    });
+    const result = reply?.promotionPreview;
+    const preview = reply?.ok && result?.projectId === projectId && result.mapId === mapId && result.nodeId === nodeId
+      && result.parentNodeId === parentNodeId && result.name === name && typeof result.initialText === 'string'
+      && typeof result.previewRef === 'string' && Number.isSafeInteger(result.placement?.index)
+      && result.placement.index >= 0 && typeof result.placement.sceneLabel === 'string' ? result : null;
+    if (current()) manualMapCommandDraft = {
+      ...draft, promotionPreview: preview, confirmChecked: false,
+      result: { status: preview ? 'Начальный текст сцены' : 'Предпросмотр недоступен' },
+    };
+    else if (preview) releaseMapScenePreview(preview);
+  } catch {
+    if (current()) manualMapCommandDraft = { ...draft, result: { status: 'Предпросмотр недоступен' } };
+  } finally {
+    if (manualMapDraftEffect === effect) {
+      manualMapDraftEffect = null;
+      syncManualMapCommandDraftControls();
+    }
+  }
+}
+
 async function applyManualMapCommandDraft() {
   const draft = manualMapCommandDraft;
   if (!draft || draft.state !== 'draft' || manualMapDraftEffect || !manualMapDraftContext?.()
@@ -16210,6 +16283,8 @@ async function applyManualMapCommandDraft() {
     renderManualMapWorkbenchState();
     return;
   }
+  const promotion = commandId === 'manualMap.node.promote';
+  if (promotion && !draft.promotionPreview) return prepareMapSceneDraft(draft, context);
   const editKind = commandId === 'manualMap.node.update' ? 'node'
     : commandId === 'manualMap.edge.update' ? 'edge' : '';
   const editIntent = payload[`${editKind}EditIntent`];
@@ -16236,7 +16311,9 @@ async function applyManualMapCommandDraft() {
   manualMapDraftEffect = effect;
   manualMapCommandDraft = { ...draft, state: 'applying', result: null };
   renderManualMapWorkbenchState();
-  const pending = runProductJourneyCommand(commandId, payload);
+  const pending = runProductJourneyCommand(commandId, promotion ? {
+    mapId: payload.mapId, nodeId: payload.nodeId, previewRef: draft.promotionPreview.previewRef,
+  } : payload);
   const sequence = atlasCommandPublicationSequence;
   const current = () => context() && sequence === atlasCommandPublicationSequence;
   let result;
@@ -16256,6 +16333,11 @@ async function applyManualMapCommandDraft() {
   await refreshManualMapWorkbench({ force: true, isCurrent: current });
   if (!current()) return result;
   const commandApplied = result && result.ok === true;
+  const promotionCommitted = promotion && (commandApplied || result?.error?.details?.committed === true);
+  if (promotionCommitted) {
+    await loadTreeForPresentation(current);
+    if (!current()) return result;
+  }
   const commandReason = commandApplied
     ? ''
     : manualMapText(result?.reason || result?.error?.reason || result?.error || 'NO_COMMAND_RESULT');
@@ -16270,10 +16352,12 @@ async function applyManualMapCommandDraft() {
   }
   manualMapCommandDraft = {
     ...draft,
-    state: commandApplied ? 'applied' : 'failed',
+    state: commandApplied || promotionCommitted ? 'applied' : promotion ? 'draft' : 'failed',
+    ...(promotion ? { promotionPreview: null, confirmChecked: false } : {}),
     result: {
-      status: commandApplied ? 'APPLIED' : 'FAILED',
-      mutationDispatched: commandApplied,
+      status: promotion ? (promotionCommitted ? 'Сцена создана' : 'Не удалось создать сцену')
+        : commandApplied ? 'APPLIED' : 'FAILED',
+      mutationDispatched: commandApplied || promotionCommitted,
       commandId,
       reason: commandReason,
     },
@@ -17061,11 +17145,21 @@ function renderManualMapCommandDraft(parent, options = {}) {
   target.className = 'manual-map-workspace__command-meta';
   target.dataset.manualMapSelectionTarget = draft.targetId || '';
   target.textContent = `${draft.targetKind || 'target'}: ${draft.targetId || 'none'} · ${draft.commandId || 'command'}`;
-  const impact = document.createElement('div');
+  const promotion = draft.commandId === 'manualMap.node.promote';
+  const impact = document.createElement(promotion ? 'pre' : 'div');
   impact.className = 'manual-map-workspace__impact-preview';
   impact.dataset.manualMapImpactPreview = 'true';
-  impact.textContent = draft.impactPreview || 'Preview unavailable';
-  panel.append(title, target, impact);
+  if (promotion) impact.style.whiteSpace = 'pre-wrap';
+  impact.textContent = draft.promotionPreview?.initialText ?? draft.impactPreview;
+  panel.append(title, target);
+  if (promotion) {
+    const placement = document.createElement('div');
+    placement.className = 'manual-map-workspace__command-meta';
+    placement.dataset.manualMapPromotionPlacement = 'true';
+    renderMapScenePreviewPlacement(placement, draft.promotionPreview?.placement);
+    panel.appendChild(placement);
+  }
+  panel.appendChild(impact);
 
   for (const field of draft.fields || []) {
     const label = document.createElement('label');
@@ -17104,14 +17198,14 @@ function renderManualMapCommandDraft(parent, options = {}) {
     const confirm = document.createElement('input');
     confirm.type = 'checkbox';
     confirm.checked = draft.confirmChecked === true;
+    confirm.disabled = promotion && !draft.promotionPreview;
     confirm.dataset.manualMapConfirmRisk = draft.risk;
     confirm.addEventListener('change', () => {
       if (isCurrentDraft() && !manualMapDraftEffect) setManualMapCommandDraftConfirmation(confirm.checked);
     });
     const text = document.createElement('span');
-    text.textContent = draft.risk === 'destructive'
-      ? 'Confirm destructive change'
-      : 'Confirm structural change';
+    text.textContent = promotion ? 'Создать сцену с этим текстом'
+      : draft.risk === 'destructive' ? 'Confirm destructive change' : 'Confirm structural change';
     confirmLabel.append(confirm, text);
     panel.appendChild(confirmLabel);
   }
@@ -17140,8 +17234,9 @@ function renderManualMapCommandDraft(parent, options = {}) {
   apply.type = 'submit';
   apply.className = 'manual-map-workspace__action';
   apply.dataset.manualMapCommandApply = 'true';
-  apply.textContent = draft.state === 'applying' ? 'Applying' : 'Apply';
-  apply.disabled = draft.state === 'applying';
+  apply.textContent = promotion ? (draft.promotionPreview ? 'Создать сцену' : 'Предпросмотр')
+    : draft.state === 'applying' ? 'Applying' : 'Apply';
+  apply.disabled = draft.state === 'applying' || (promotion && !!draft.promotionPreview && !draft.confirmChecked);
   actions.append(cancel, apply);
   panel.appendChild(actions);
   parent.appendChild(panel);
@@ -17184,6 +17279,26 @@ async function openManualMapScene(target, isCurrent) {
   return openDocumentNode(scene);
 }
 
+async function openMapSceneDraft(state, nodeId, current) {
+  const tree = await invokeWorkspaceQueryBridge(PROJECT_TREE_QUERY_ID, { tab: 'roman' });
+  if (!current()) return;
+  const choices = tree?.ok && tree.projectId === state.projectId ? collectSceneMoveDestinations(null, tree.root) : [];
+  if (!choices.length) {
+    holdAuthorActionStatus('Создайте главу со сценами, затем выберите её для новой сцены.');
+    return;
+  }
+  openManualMapCommandDraft({
+    commandId: 'manualMap.node.promote', title: 'Создать сцену из узла', targetKind: 'node',
+    targetId: nodeId, risk: 'structural', payload: { mapId: state.mapId, nodeId, parentNodeId: '', name: '' },
+    fields: [
+      { name: 'parentNodeId', label: 'Глава', type: 'select', options: [{ value: '', label: 'Выберите главу' },
+        ...choices.map(chapter => ({ value: chapter.nodeId, label: chapter.label }))] },
+      { name: 'name', label: 'Название сцены', type: 'text' },
+    ],
+    impactPreview: 'Проверьте текст и место новой сцены в выбранной главе.',
+  });
+}
+
 function renderManualMapInspector(parent, state, runtime, options = {}) {
   const panel = document.createElement('aside');
   panel.className = 'manual-map-workspace__inspector';
@@ -17208,6 +17323,26 @@ function renderManualMapInspector(parent, state, runtime, options = {}) {
   status.className = 'manual-map-workspace__inspector-meta';
   status.textContent = `ViewState transient · ${manualMapLayoutMode === MANUAL_MAP_LAYOUT_MODES.HIERARCHY ? 'hierarchy' : 'manual'} · ${runtime.resourceBudgetProof?.planned?.nodes || 0}/${runtime.resourceBudgetProof?.input?.nodes || 0}`;
   panel.append(title, meta, status);
+  if (state.promotionAvailable && selectedNode?.kind === 'note' && !selectedNode.target?.kind
+    && isNavigatorContextCommandAvailable('manualMap.node.promote')) {
+    const promote = document.createElement('button');
+    promote.type = 'button';
+    promote.className = 'manual-map-workspace__action';
+    promote.dataset.manualMapPromoteScene = 'true';
+    promote.textContent = 'Создать сцену';
+    promote.disabled = manualMapHasRetainedDraft();
+    const publication = captureAtlasPublication();
+    const current = () => promote.isConnected && publication() && !manualMapHasRetainedDraft()
+      && manualMapWorkbenchState.mapId === state.mapId && getManualMapSelectedNodeId() === selectedNodeId;
+    promote.addEventListener('click', async () => {
+      if (promote.disabled || !current()) return;
+      promote.disabled = true;
+      try { await openMapSceneDraft(state, selectedNodeId, current); }
+      catch { if (current()) holdAuthorActionStatus('Главы сейчас недоступны.'); }
+      finally { if (current()) promote.disabled = false; }
+    });
+    panel.appendChild(promote);
+  }
   if (selectedNode?.target?.kind === 'scene') {
     const target = getManualMapSceneNavigationTarget(state, selectedNodeId);
     // A text edit does not change this stable reference. Main's existing
