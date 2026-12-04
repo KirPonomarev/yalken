@@ -71,3 +71,6 @@ jobs:
       - name: Exercise packaged MAC-14 Workbench promotion and cold reopen
         timeout-minutes: 3
         run: node test/support/packaged-scene-review-docx.mjs --mac14 dist/mac*/Yalken.app
+      - name: Observe packaged MAC-14 Tiptap clean and dirty boundaries
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac14-boundaries dist/mac*/Yalken.app

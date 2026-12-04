@@ -1057,5 +1057,338 @@ async function mainMac14() {
   receipt('mac14-complete', { head, tree, asarSha256, warmPid: warm.pid, coldPid: cold.pid });
 }
 
-if (process.argv[2] === '--mac14') await mainMac14();
+const mac14BoundaryEdit = ' — несохранённая правка 🔎';
+
+function mac14BoundaryWindows(beforeInput, observed, beforeLaunch, received) {
+  const rendererMs = Number.isFinite(beforeInput) && Number.isFinite(observed) ? observed - beforeInput : null;
+  const launchUpperBoundMs = received - beforeLaunch;
+  return { rendererMs, launchUpperBoundMs,
+    measuredEditDebounceExcluded: rendererMs !== null && rendererMs >= 0 && rendererMs < 600,
+    mainIntervalExcluded: launchUpperBoundMs >= 0 && launchUpperBoundMs < 15000,
+    autoSaveAdmissionObservable: false };
+}
+
+function mac14BoundaryPhysical(root, book, projectId, sourceId) {
+  const { manifestPath, manifestSha256, nodes, mapNode } = mac14Book(book, projectId);
+  const source = nodes[sourceId];
+  assert.deepEqual([source?.kind, source?.present], ['scene', true]);
+  assert.match(source.bindingKey, /^file:roman\/[^\r\n]+\.txt$/u);
+  const wireId = source.bindingKey.slice(5);
+  const file = resolve(book, wireId);
+  assert.ok(isWithin(book, file) && relative(book, file) === wireId, 'bounded literal source leaf');
+  const bytes = readOwnedFile(file);
+  const decoded = documentCodec.parseObservablePayload(bytes.toString('utf8'));
+  assert.equal(decoded.issue, null);
+  const marker = stopFileEvidence(`${file}.wp201-commit.json`);
+  const sourceWithMarker = marker.state === 'read' ? mac14Scene(book, nodes, sourceId, decoded.text, !!decoded.doc) : null;
+  return { manifestPath, manifestSha256, mapNode, nodeIds: Object.keys(nodes).sort(),
+    source: { id: sourceId, wireId, file, text: decoded.text, rich: !!decoded.doc, bytes: bytes.length,
+      sha256: shaField(bytes), marker, sourceWithMarker },
+    bookRoster: inventory(book),
+    recoveryAutoSave: stopFileEvidence(join(root, 'Documents', 'craftsman', '.autosave', 'autosave.txt')) };
+}
+
+function mac14BoundaryOutcome(clean0, before, after, beforeConfirm, terminal, draftText) {
+  const sameSource = JSON.stringify(before.source) === JSON.stringify(after.source);
+  const sameCohort = JSON.stringify(before.mapNode) === JSON.stringify(after.mapNode)
+    && JSON.stringify(before.nodeIds) === JSON.stringify(after.nodeIds);
+  const sameBook = JSON.stringify(before.bookRoster) === JSON.stringify(after.bookRoster);
+  const sameRecovery = JSON.stringify(before.recoveryAutoSave) === JSON.stringify(after.recoveryAutoSave);
+  const ownedSource = before.source.wireId;
+  const otherRoman = roster => Object.fromEntries(Object.entries(roster).filter(([leaf]) =>
+    leaf.startsWith('roman/') && leaf !== ownedSource && leaf !== `${ownedSource}.wp201-commit.json`));
+  const sameOtherRoman = JSON.stringify(otherRoman(before.bookRoster)) === JSON.stringify(otherRoman(after.bookRoster));
+  const sourceSavedBeforeConfirm = !clean0 && beforeConfirm.source.text === draftText
+    && beforeConfirm.source.sourceWithMarker !== null;
+  const sourceSavedByTerminal = !clean0 && after.source.text === draftText
+    && after.source.sourceWithMarker !== null;
+  const retainedDraft = !clean0 && terminal.editorText === draftText && terminal.saveState === 'Save: unsaved';
+  const autoSaveCompletionObserved = terminal.events.some(event => event.kind === 'autosave-status'
+    && Number.isFinite(event.at) && event.at <= terminal.observedAt
+    && (clean0 || Number.isFinite(terminal.startedAt) && event.at >= terminal.startedAt));
+  return { sameSource, sameCohort, sameBook, sameRecovery, sameOtherRoman, retainedDraft, sourceSavedBeforeConfirm,
+    sourceSavedByTerminal, autoSaveCompletionObserved, productAcceptance: false };
+}
+
+function verifyMac14BoundaryCommit(book, projectId, before, after, mapText) {
+  const actual = mac14Book(book, projectId);
+  const target = actual.mapNode?.target;
+  assert.equal(target?.kind, 'scene');
+  assert.match(target.id, /^tree-node-[a-f0-9]{32}$/u);
+  assert.deepEqual(actual.mapNode, { ...before.mapNode, target });
+  assert.deepEqual(after.nodeIds, [...before.nodeIds, target.id].sort(), 'promotion must retain every old stable ID');
+  const promoted = mac14Scene(book, actual.nodes, target.id, mapText, false);
+  assert.equal(dirname(promoted.wireId), dirname(before.source.wireId));
+  const newRomanLeaves = Object.keys(after.bookRoster).filter(leaf =>
+    /^roman\/[^\r\n]+\.txt$/u.test(leaf) && !Object.hasOwn(before.bookRoster, leaf));
+  assert.deepEqual(newRomanLeaves, [promoted.wireId]);
+  const treeReceipt = JSON.parse(readOwnedFile(`${actual.manifestPath}.wp201-tree-commit.json`));
+  assert.deepEqual([treeReceipt.kind, treeReceipt.projectId, treeReceipt.transactionId],
+    ['manual-map-promote-scene', projectId, promoted.transactionId]);
+  return { promoted, treeReceipt };
+}
+
+async function mac14BoundaryForm(driver, nodeId, chapterId, sceneName) {
+  const { click, evaluate } = driver;
+  const form = `${mac14MapHost} [data-manual-map-command-form]`;
+  await click('[data-right-tab="atlas"]');
+  await click('[data-atlas-surface-button="manualMap"]');
+  await click(`${mac14MapHost} [data-row-kind="node"][data-item-id="${nodeId}"]`);
+  await click(`${mac14MapHost} [data-manual-map-promote-scene]`);
+  const chapterLabel = await until(timeout => evaluate(`(({ form, chapterId, sceneName }) => {
+    const host = document.querySelector(form);
+    const folder = host?.querySelector('[data-manual-map-command-field="parentNodeId"]');
+    const name = host?.querySelector('[data-manual-map-command-field="name"]');
+    const option = Array.from(folder?.options ?? []).find(option => option.value === chapterId);
+    if (!host?.getClientRects().length || !option || !name) return null;
+    folder.value = chapterId;
+    folder.dispatchEvent(new Event('change', { bubbles: true }));
+    name.value = sceneName;
+    name.dispatchEvent(new Event('input', { bubbles: true }));
+    return option.textContent;
+  })(${JSON.stringify({ form, chapterId, sceneName })})`, timeout), 'MAC-14 boundary ordinary Workbench form');
+  return { form, chapterLabel, apply: `${form} [data-manual-map-command-apply]` };
+}
+
+function observeMac14Boundary() {
+  const watch = { startedAt: null, events: [], droppedEvents: 0 };
+  const add = (kind, fields) => {
+    if (watch.events.length < 48) watch.events.push({ kind, at: performance.now(), ...fields });
+    else watch.droppedEvents += 1;
+  };
+  for (const kind of ['beforeinput', 'input']) {
+    document.addEventListener(kind, event => {
+      if (event.isTrusted && event.target?.closest('#editor .tiptap.ProseMirror')) {
+        add(kind, { inputType: event.inputType, data: event.data });
+      }
+    }, { capture: true, passive: true });
+  }
+  window.electronAPI.onStatusUpdate(value => {
+    if (value === 'Автосохранено') add('autosave-status', { value });
+  });
+  window.electronAPI.onSetDirty(({ state, ack } = {}) => {
+    if (ack?.kind) add('save-ack', { state, ack });
+  });
+  window.__mac14BoundaryWatch = watch;
+}
+
+function readMac14BoundaryRenderer() {
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.getClientRects().length);
+  const editor = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  if (rows.length !== 1 || !editor?.getClientRects().length || editor.editor?.view.dom !== editor) return null;
+  return { documentId: rows[0].dataset.documentId, editorText: editor.textContent,
+    saveState: document.querySelector('[data-save-state]')?.textContent,
+    startedAt: window.__mac14BoundaryWatch.startedAt, observedAt: performance.now(),
+    events: window.__mac14BoundaryWatch.events, droppedEvents: window.__mac14BoundaryWatch.droppedEvents };
+}
+
+async function exerciseMac14Boundary(driver, root, name, beforeLaunch, phase, observe, recordAfterExit, recordPreEof) {
+  const clean0 = name === 'clean0';
+  const { mapId, nodeId, mapText, sourceText } = mac14Fixture;
+  const { command, evaluate, readTree, send, click, waitSave } = driver;
+  const projectName = `MAC14 packaged ${name}`;
+  const sceneName = `MAC14 ${name} сцена из карты`;
+  const readEditor = timeout => evaluate(`(${readMac14BoundaryRenderer})()`, timeout);
+  const focusEditor = () => until(timeout => evaluate(`(() => {
+    const view = document.querySelector('#editor .tiptap.ProseMirror[contenteditable="true"]');
+    if (!view?.getClientRects().length || view.editor?.isDestroyed !== false) return false;
+    view.editor.commands.focus('end');
+    return document.activeElement === view;
+  })()`, timeout), 'focused editable MAC-14 Tiptap');
+
+  phase('boundary-holder');
+  await evaluate(`(${observeMac14Boundary})()`);
+  const created = await command('mac14-boundary-create', 'cmd.project.lifecycle.create', { projectName });
+  const { projectId, documentId: sourceId } = created;
+  assert.ok(created.created && created.stage10Bootstrap?.ok && projectId && sourceId);
+  const book = join(root, 'Documents', 'craftsman', projectName);
+  assert.equal(realpathSync(book), book);
+  const physical = () => mac14BoundaryPhysical(root, book, projectId, sourceId);
+  recordAfterExit(physical);
+  await until(async timeout => {
+    const view = await readEditor(timeout);
+    return view?.documentId === sourceId && view.editorText === '' && view.saveState === 'Save: saved';
+  }, `MAC-14 ${name} new active scene`);
+  const createdDisk = physical();
+  observe(createdDisk.manifestPath, createdDisk.source.file, `${createdDisk.source.file}.wp201-commit.json`);
+  assert.equal(createdDisk.source.bytes, 0);
+  assert.equal(createdDisk.source.marker.state, 'missing');
+  if (!clean0) {
+    phase('boundary-saved-rich-setup');
+    await focusEditor();
+    await send('Input.insertText', { text: sourceText });
+    await waitSave('Save: unsaved', 'MAC-14 dirty holder baseline edit');
+    await command('mac14-boundary-setup-save', 'cmd.project.save');
+    await waitSave('Save: saved', 'MAC-14 dirty holder baseline Save');
+  }
+  const tree = await readFreshTree(readTree, `mac14-boundary-tree-${name}`);
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
+  const roman = tree.root.children.find(node => node.kind === 'roman-root');
+  const chapter = roman?.children.find(node => node.kind === 'chapter-folder'
+    && node.children.some(child => child.nodeId === sourceId));
+  assert.ok(chapter?.nodeId);
+  const owned = { projectId, mapId, editorMode: 'tiptap' };
+  await command('mac14-boundary-map-create', 'manualMap.create', { ...owned, title: 'MAC14 owned map' });
+  await command('mac14-boundary-note-add', 'manualMap.node.add', { ...owned, nodeId, nodeKind: 'note', label: mapText,
+    position: { x: 52, y: 85 } });
+  const { form, apply, chapterLabel } = await mac14BoundaryForm(driver, nodeId, chapter.nodeId, sceneName);
+  const before = physical();
+  assertMac14UnlinkedTarget(before.mapNode?.target);
+  assert.equal(before.mapNode.label, mapText);
+  if (clean0) assert.deepEqual(before.source, createdDisk.source);
+  else assert.ok(before.source.rich && before.source.text === sourceText && before.source.sourceWithMarker);
+  const draftText = clean0 ? '' : sourceText + mac14BoundaryEdit;
+  const boundEditor = await readEditor();
+  assert.deepEqual([boundEditor?.documentId, boundEditor?.editorText, boundEditor?.saveState],
+    [sourceId, before.source.text, 'Save: saved']);
+  receipt('mac14-boundary-preimage', { name, projectId, mapId, nodeId, chapterId: chapter.nodeId, chapterLabel,
+    sourceId, asCreated: createdDisk.source, before });
+
+  if (!clean0) {
+    phase('boundary-measured-edit');
+    await focusEditor();
+    await evaluate('window.__mac14BoundaryWatch.startedAt = performance.now()');
+    await send('Input.insertText', { text: mac14BoundaryEdit });
+    const changed = await until(async timeout => {
+      const view = await readEditor(timeout);
+      if (view?.documentId !== sourceId || view.editorText !== draftText) return null;
+      const trustedEdit = view.events.some(event => event.at >= view.startedAt && event.inputType === 'insertText'
+        && event.data === mac14BoundaryEdit);
+      return trustedEdit ? view : null;
+    }, 'MAC-14 one trusted edit in the same Tiptap');
+    receipt('mac14-boundary-edit', { name, ...changed });
+  }
+
+  phase('boundary-preview');
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(apply)})?.textContent`), 'Предпросмотр');
+  await click(apply);
+  const preview = await until(timeout => evaluate(`(form => {
+    const host = document.querySelector(form);
+    const result = host?.querySelector('[data-manual-map-operation-result]');
+    if (!result?.getClientRects().length) return null;
+    const status = result.dataset.manualMapOperationResult;
+    if (status === 'Предпросмотр недоступен') return { status, text: result.textContent };
+    const impact = host.querySelector('[data-manual-map-impact-preview]');
+    const placement = host.querySelector('[data-manual-map-promotion-placement]');
+    const risk = host.querySelector('[data-manual-map-confirm-risk]');
+    return status === 'Начальный текст сцены'
+      ? { status, text: impact?.getClientRects().length ? impact.textContent : null,
+        placement: placement?.getClientRects().length ? placement.textContent : null,
+        checked: risk?.getClientRects().length ? risk.checked : null } : null;
+  })(${JSON.stringify(form)})`, timeout), `MAC-14 ${name} first Preview result`);
+  receipt('mac14-boundary-preview', { name, projectId, mapId, nodeId, ...preview });
+  assert.equal(preview.status, 'Начальный текст сцены', preview.text);
+  assert.equal(preview.text, mapText);
+  assert.ok(preview.placement?.includes(sceneName), 'visible placement must name the prospective scene');
+  assert.equal(preview.checked, false);
+  const afterPreview = physical();
+  assertMac14UnlinkedTarget(afterPreview.mapNode?.target);
+  assert.deepEqual(afterPreview.nodeIds, before.nodeIds);
+  if (clean0) assert.deepEqual(afterPreview, before);
+
+  phase('boundary-confirm');
+  await click(`${form} [data-manual-map-confirm-risk]`);
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(apply)})?.textContent`), 'Создать сцену');
+  const beforeConfirm = physical();
+  const confirmInput = await readEditor();
+  assert.deepEqual([confirmInput?.documentId, confirmInput?.editorText], [sourceId, draftText]);
+  await click(apply);
+  const terminal = await until(timeout => evaluate(`(() => {
+    const result = document.querySelector(${JSON.stringify(mac14MapHost)})?.querySelector('[data-manual-map-operation-result]');
+    const status = result?.dataset.manualMapOperationResult;
+    if (!result?.getClientRects().length || !['Сцена создана','Не удалось создать сцену'].includes(status)) return null;
+    const view = (${readMac14BoundaryRenderer})();
+    return view ? { status, visibleText: result.textContent, ...view } : null;
+  })()`, timeout), `MAC-14 ${name} first Confirm result`);
+  const received = performance.now();
+  const timing = mac14BoundaryWindows(terminal.startedAt, terminal.observedAt, beforeLaunch, received);
+  receipt('mac14-boundary-terminal', { name, projectId, sourceId, mapId, nodeId, confirmInput, terminal, timing });
+  const after = physical();
+  recordPreEof({ beforeConfirm, after });
+  assert.equal(terminal.documentId, sourceId);
+  const outcome = mac14BoundaryOutcome(clean0, before, after, beforeConfirm, terminal, draftText);
+  if (terminal.status === 'Не удалось создать сцену') {
+    assertMac14UnlinkedTarget(after.mapNode?.target);
+    assert.ok(outcome.sameCohort && outcome.sameOtherRoman, 'refusal must not create a promotion cohort or another roman leaf');
+    for (const key of new Set([...Object.keys(before.bookRoster), ...Object.keys(after.bookRoster)])) {
+      if (key.includes('.wp201-tree-')) assert.deepEqual(after.bookRoster[key], before.bookRoster[key], key);
+    }
+    if (clean0) assert.ok(outcome.sameSource && outcome.sameBook && outcome.sameRecovery);
+    receipt('mac14-boundary-observation', { name, status: 'visible-refusal', visibleText: terminal.visibleText, ...outcome });
+    return;
+  }
+
+  const { promoted, treeReceipt } = verifyMac14BoundaryCommit(book, projectId, before, after, mapText);
+  if (clean0) assert.ok(outcome.sameSource && outcome.sameRecovery);
+  receipt('mac14-boundary-observation', { name, status: 'physical-commit', visibleText: terminal.visibleText,
+    promoted, treeReceipt, ...outcome });
+}
+
+async function mainMac14Boundaries() {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.arch, 'arm64');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true', 'run only in the packaged public Product step');
+  assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+  assert.equal(process.argv.length, 4, 'expected --mac14-boundaries and one verified app bundle');
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+  assert.equal(head, process.env.GITHUB_SHA);
+  const app = realpathSync(process.argv[3]);
+  assert.equal(basename(app), 'Yalken.app');
+  assert.ok(isWithin(realpathSync('dist'), app));
+  const executable = join(app, 'Contents', 'MacOS', 'Yalken');
+  const asar = join(app, 'Contents', 'Resources', 'app.asar');
+  assert.ok(lstatSync(executable).isFile());
+  const asarSha256 = shaField(readOwnedFile(asar));
+  const tmp = realpathSync(tmpdir());
+  const deadline = performance.now() + 120000;
+  receipt('mac14-boundaries-binding', { head, tree, app, asarSha256 });
+  const pids = [];
+  const failures = [];
+  for (const name of ['clean0', 'dirty']) {
+    const root = mkdtempSync(join(tmp, `yalken-mac14-${name}-`));
+    const beforeLaunch = performance.now();
+    let physical;
+    let preEofRecorded = false;
+    const recordPreEof = fields => {
+      receipt('mac14-boundary-pre-eof', { name, ...fields });
+      preEofRecorded = true;
+    };
+    try {
+      receipt('mac14-boundary-holder', { name, root, beforeLaunch });
+      const { pid } = await runMac14Session({ executable, asar, asarSha256, root, tmp, deadline }, name,
+        async (driver, phase, observe) => {
+          try {
+            await exerciseMac14Boundary(driver, root, name, beforeLaunch, phase, observe,
+              readPhysical => { physical = readPhysical; }, recordPreEof);
+          } catch (error) {
+            if (!preEofRecorded && physical) {
+              try { recordPreEof({ after: physical(), stopped: true }); }
+              catch (readbackError) {
+                receipt('mac14-boundary-pre-eof-read-stop', { name, reason: readbackError.message });
+              }
+            }
+            throw error;
+          }
+        });
+      pids.push(pid);
+    } catch (error) {
+      failures.push(error);
+    } finally {
+      try {
+        receipt('mac14-boundary-post-exit', { name, physical: physical?.() ?? null, observedAt: performance.now() });
+      } catch (error) {
+        receipt('mac14-boundary-post-exit-stop', { name, reason: error.message });
+        failures.push(error);
+      }
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, 'MAC-14 one-shot boundary observation incomplete');
+  assert.equal(new Set(pids).size, 2);
+  receipt('mac14-boundaries-complete', { head, tree, asarSha256, pids, productAcceptance: false });
+}
+
+if (process.argv[2] === '--mac14-boundaries') await mainMac14Boundaries();
+else if (process.argv[2] === '--mac14') await mainMac14();
 else await main();
