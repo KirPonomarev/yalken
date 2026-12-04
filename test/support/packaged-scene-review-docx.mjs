@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -793,8 +794,75 @@ function mac14Continuity(root, projectId, book, wireId) {
   return { projectId, wireId, revision: sessionContinuityV1.revision };
 }
 
-async function exerciseMac14Warm(driver, root, setPhase, observe) {
-  const { projectName, mapId, nodeId, sourceText, mapText, sceneName, edit } = mac14Fixture;
+function readMac14EmptyEditor() {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const editor = view?.editor;
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.getClientRects().length);
+  return {
+    active: rows.map(row => row.dataset.documentId),
+    projectId: window.__mac14Publication?.projectId,
+    visibleStock: Boolean(view?.getClientRects().length && editor?.view.dom === view
+      && editor.isDestroyed === false && editor.isEditable),
+    text: view?.textContent,
+    doc: editor?.getJSON(),
+    saveState: document.querySelector('[data-save-state]')?.textContent,
+  };
+}
+
+function assertMac14EmptyEditor(snapshot, projectId, sourceId) {
+  assert.deepEqual([snapshot.active, snapshot.projectId, snapshot.visibleStock, snapshot.text, snapshot.saveState],
+    [[sourceId], projectId, true, '', 'Save: saved']);
+  assert.deepEqual([snapshot.doc?.type, snapshot.doc?.content?.length], ['doc', 1]);
+  const [paragraph] = snapshot.doc.content;
+  assert.equal(paragraph.type, 'paragraph');
+  assert.deepEqual(paragraph.content ?? [], []);
+}
+
+function mac14EmptyScene(book, nodes, id, observe) {
+  const node = nodes[id];
+  assert.deepEqual([node?.kind, node?.present], ['scene', true]);
+  assert.match(node.bindingKey, /^file:roman\/[^\r\n]+\.txt$/u);
+  const wireId = node.bindingKey.slice(5);
+  const file = resolve(book, wireId);
+  assert.ok(isWithin(book, file) && relative(book, file) === wireId, 'empty scene leaf must be owned and literal');
+  const marker = file + '.wp201-commit.json';
+  observe?.(file, marker);
+  const bytes = readOwnedFile(file);
+  const wp201 = stopFileEvidence(marker);
+  assert.equal(bytes.length, 0, 'clean0 source must stay zero bytes');
+  assert.equal(wp201.state, 'missing', 'clean0 source must have no WP201');
+  const stat = lstatSync(file, { bigint: true });
+  return { id, wireId, file, bytes: bytes.length, sha256: shaField(bytes), wp201,
+    inode: String(stat.ino), modified: String(stat.mtimeNs), mode: Number(stat.mode & 0o777n) };
+}
+
+function assertMac14Clean0Cohort(before, after, scene, beforeRoman, afterRoman, treeReceipt, projectId) {
+  assert.equal(Object.hasOwn(before.nodes, scene.id), false, 'promotion needs a new stable scene id');
+  assert.deepEqual(after.nodes, { ...before.nodes, [scene.id]: {
+    bindingKey: 'file:' + scene.wireId, kind: 'scene', present: true,
+  } });
+  assert.deepEqual(after.mapNode, { ...before.mapNode, target: { kind: 'scene', id: scene.id } });
+  assert.equal(scene.text, before.mapNode.label);
+  assert.equal(scene.manifestSha256, after.manifestSha256, 'scene WP201 must bind the promoted manifest');
+  assert.deepEqual([treeReceipt.kind, treeReceipt.projectId, treeReceipt.transactionId],
+    ['manual-map-promote-scene', projectId, scene.transactionId]);
+
+  const leaf = scene.wireId.slice('roman/'.length);
+  const added = [leaf, leaf + '.wp201-commit.json'].sort();
+  assert.deepEqual(Object.keys(afterRoman).filter(name => !Object.hasOwn(beforeRoman, name)).sort(), added);
+  assert.ok(added.every(name => afterRoman[name].kind === 'file'));
+  assert.deepEqual(Object.fromEntries(Object.entries(afterRoman).filter(([name]) => !added.includes(name))), beforeRoman);
+}
+
+function mac14PackagedMainProof(packedMain, gitMain) {
+  return { asarMainSha256: shaField(packedMain), gitMainSha256: shaField(gitMain), exact: packedMain.equals(gitMain) };
+}
+
+async function exerciseMac14Warm(driver, root, setPhase, observe, clean0 = false) {
+  const { mapId, nodeId, sourceText, mapText, sceneName, edit } = mac14Fixture;
+  const projectName = clean0 ? 'MAC14 packaged Workbench clean0' : mac14Fixture.projectName;
+  const step = name => clean0 ? 'mac14-clean0-' + name : 'mac14-' + name;
   const { evaluate, send, click, command, readTree, waitSave } = driver;
   await evaluate(`window.__mac14Publication = null;
     window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
@@ -817,20 +885,25 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
   };
 
   setPhase('source-setup');
-  const created = await command('mac14-create', 'cmd.project.lifecycle.create', { projectName });
+  const created = await command(step('create'), 'cmd.project.lifecycle.create', { projectName });
   const { projectId, documentId: sourceId } = created;
   assert.ok(created.created && created.stage10Bootstrap?.ok && projectId && sourceId);
   const book = join(root, 'Documents', 'craftsman', projectName);
   assert.equal(realpathSync(book), book);
   observe(join(book, 'project.craftsman.json'));
   await published(projectId, sourceId);
-  await append(sourceText);
-  await command('mac14-source-save', 'cmd.project.save');
-  await waitSave('Save: saved', 'MAC-14 setup Save');
+  if (!clean0) {
+    await append(sourceText);
+    await command('mac14-source-save', 'cmd.project.save');
+    await waitSave('Save: saved', 'MAC-14 setup Save');
+  }
   const before = mac14Book(book, projectId);
-  const source = mac14Scene(book, before.nodes, sourceId, sourceText, true);
+  const source = clean0 ? mac14EmptyScene(book, before.nodes, sourceId, observe)
+    : mac14Scene(book, before.nodes, sourceId, sourceText, true);
   observe(source.file, `${source.file}.wp201-commit.json`);
-  receipt('mac14-source-rich', { projectId, source });
+  const treeReceiptPath = before.manifestPath + '.wp201-tree-commit.json';
+  if (clean0) observe(treeReceiptPath);
+  receipt(step(clean0 ? 'source' : 'source-rich'), { projectId, source });
   const tree = await readFreshTree(readTree, 'mac14-source-tree');
   assert.equal(tree?.ok, true);
   assert.equal(tree.projectId, projectId);
@@ -839,8 +912,8 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
     && node.children.some(child => child.nodeId === sourceId));
   assert.ok(chapter?.nodeId);
   const owned = { projectId, mapId, editorMode: 'tiptap' };
-  await command('mac14-map-create', 'manualMap.create', { ...owned, title: 'MAC14 owned map' });
-  await command('mac14-node-add', 'manualMap.node.add', { ...owned, nodeId, nodeKind: 'note', label: mapText,
+  await command(step('map-create'), 'manualMap.create', { ...owned, title: 'MAC14 owned map' });
+  await command(step('node-add'), 'manualMap.node.add', { ...owned, nodeId, nodeKind: 'note', label: mapText,
     position: { x: 52, y: 85 } });
 
   setPhase('workbench-preview');
@@ -867,7 +940,21 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
   const prePreview = mac14Book(book, projectId);
   assert.equal(prePreview.mapNode?.label, mapText);
   assertMac14UnlinkedTarget(prePreview.mapNode.target);
-  const beforePreviewFiles = inventory(join(book, 'roman'));
+  const romanRoot = join(book, 'roman');
+  const beforePreviewFiles = inventory(romanRoot);
+  const checkClean0Start = async action => {
+    const snapshot = await evaluate(`(${readMac14EmptyEditor})()`);
+    const current = mac14Book(book, projectId);
+    receipt(step('before-' + action), { projectId, sourceId, snapshot,
+      source: stopFileEvidence(source.file), wp201: stopFileEvidence(source.file + '.wp201-commit.json'),
+      manifestSha256: current.manifestSha256, target: current.mapNode?.target });
+    assertMac14EmptyEditor(snapshot, projectId, sourceId);
+    assert.deepEqual(mac14EmptyScene(book, current.nodes, sourceId), source);
+    assert.equal(current.manifestSha256, prePreview.manifestSha256);
+    assert.deepEqual(inventory(romanRoot), beforePreviewFiles);
+    assert.equal(stopFileEvidence(treeReceiptPath).state, 'missing');
+  };
+  if (clean0) await checkClean0Start('preview');
   await click(apply);
   const preview = await until(timeout => evaluate(`(({ form, mapText, sceneName }) => {
     const host = document.querySelector(form);
@@ -880,7 +967,7 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
     return impact.textContent === mapText && placement.textContent.includes(sceneName)
       ? { text: impact.textContent, placement: placement.textContent, checked: risk.checked } : null;
   })(${JSON.stringify({ form, mapText, sceneName })})`, timeout), 'literal visible MAC-14 preview');
-  receipt('mac14-preview', { projectId, mapId, nodeId, chapterId: chapter.nodeId, chapterLabel, ...preview });
+  receipt(step('preview'), { projectId, mapId, nodeId, chapterId: chapter.nodeId, chapterLabel, ...preview });
   assert.equal(preview.refusal, undefined, preview.refusal);
   assert.equal(preview.checked, false);
   assert.equal(mac14Book(book, projectId).manifestSha256, prePreview.manifestSha256);
@@ -889,20 +976,24 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
   setPhase('workbench-confirm');
   await click(`${form} [data-manual-map-confirm-risk]`);
   assert.equal(await evaluate(`document.querySelector(${JSON.stringify(apply)})?.textContent`), 'Создать сцену');
+  if (clean0) await checkClean0Start('confirm');
   await click(apply);
-  const confirm = await until(timeout => evaluate(`(selector => {
+  const confirm = await until(timeout => evaluate(`((selector, requireVisible) => {
     const result = document.querySelector(selector)?.querySelector('[data-manual-map-operation-result]');
     const status = result?.dataset.manualMapOperationResult;
+    if (requireVisible && !result?.getClientRects().length) return null;
     return status === 'Сцена создана' || status === 'Не удалось создать сцену'
       ? { status, text: result.textContent } : null;
-  })(${JSON.stringify(mac14MapHost)})`, timeout), 'visible MAC-14 Confirm result');
-  receipt('mac14-confirm-result', { projectId, mapId, nodeId, ...confirm });
+  })(${JSON.stringify(mac14MapHost)}, ${clean0})`, timeout), 'visible MAC-14 Confirm result');
+  receipt(step('confirm-result'), { projectId, mapId, nodeId, ...confirm });
   assert.equal(confirm.text, 'Сцена создана');
   const open = `${mac14MapHost} [data-manual-map-open-scene]`;
-  await until(timeout => evaluate(`(() => {
-    const button = document.querySelector(${JSON.stringify(open)});
-    return !!button?.getClientRects().length && !button.disabled;
-  })()`, timeout), 'ordinary Open from the promoted map node');
+  if (!clean0) {
+    await until(timeout => evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(open)});
+      return !!button?.getClientRects().length && !button.disabled;
+    })()`, timeout), 'ordinary Open from the promoted map node');
+  }
   const confirmed = mac14Book(book, projectId);
   assert.equal(confirmed.mapNode?.label, mapText);
   const target = confirmed.mapNode?.target;
@@ -914,9 +1005,20 @@ async function exerciseMac14Warm(driver, root, setPhase, observe) {
   const scene = mac14Scene(book, confirmed.nodes, sceneId, mapText, false);
   assert.equal(dirname(scene.wireId), dirname(source.wireId), 'Confirm must create the scene in the selected chapter');
   observe(scene.file, `${scene.file}.wp201-commit.json`);
-  const treeReceipt = JSON.parse(readOwnedFile(`${confirmed.manifestPath}.wp201-tree-commit.json`));
+  const treeReceipt = JSON.parse(readOwnedFile(treeReceiptPath));
   assert.deepEqual([treeReceipt.kind, treeReceipt.projectId, treeReceipt.transactionId],
     ['manual-map-promote-scene', projectId, scene.transactionId]);
+  if (clean0) {
+    setPhase('clean0-confirmed-physical');
+    const afterRoman = inventory(romanRoot);
+    assert.deepEqual(mac14EmptyScene(book, confirmed.nodes, sourceId), source);
+    assertMac14Clean0Cohort(prePreview, confirmed, scene, beforePreviewFiles, afterRoman, treeReceipt, projectId);
+    receipt('mac14-clean0-confirmed', { projectId, mapId, nodeId, source, scene, target, treeReceipt,
+      manifestSha256: confirmed.manifestSha256, beforeIds: Object.keys(prePreview.nodes),
+      afterIds: Object.keys(confirmed.nodes) });
+    return { book, projectId, source, scene, confirmed, afterRoman,
+      treeReceiptSha256: shaField(readOwnedFile(treeReceiptPath)) };
+  }
   assert.deepEqual(mac14Scene(book, confirmed.nodes, sourceId, sourceText, true), source);
   receipt('mac14-confirmed', { projectId, mapId, nodeId, scene, target, treeReceipt });
 
@@ -968,9 +1070,15 @@ async function exerciseMac14Cold(driver, root, expected, observe) {
     source, edited, visible, continuity, manifestSha256: physical.manifestSha256, wireObserved: false });
 }
 
+function mac14EofAccepted(cleanup, outcome, alreadyExited, inBudget) {
+  return cleanup === 'eof' && outcome?.code === 0 && outcome.signal === null && !alreadyExited && inBudget;
+}
+
 async function runMac14Session(session, name, exercise) {
   const { executable, asar, asarSha256, root, tmp, deadline } = session;
-  assert.equal(shaField(readOwnedFile(asar)), asarSha256, 'both launches must use the same verified ASAR');
+  const clean0 = name === 'clean0';
+  if (clean0) workTimeout(deadline, 30000);
+  assert.equal(shaField(readOwnedFile(asar)), asarSha256, 'MAC-14 launches must use the same verified ASAR');
   const child = spawn(executable, ['--remote-debugging-pipe'], {
     cwd: root,
     env: { HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
@@ -1002,9 +1110,12 @@ async function runMac14Session(session, name, exercise) {
     receipt('mac14-first-stop-physical', Object.fromEntries([...observed].map(file => [file, stopFileEvidence(file)])));
     throw error;
   } finally {
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
     child.stdio[3].end();
     let cleanup = 'eof';
-    let outcome = await Promise.race([exited, delay(quitWindowMs, null, { ref: false })]);
+    const quitWait = clean0 ? Math.max(0, Math.min(quitWindowMs, deadline - performance.now())) : quitWindowMs;
+    let outcome = await Promise.race([exited, delay(quitWait, null, { ref: false })]);
+    const inBudget = !clean0 || performance.now() <= deadline;
     if (!outcome) {
       cleanup = 'SIGTERM';
       child.kill('SIGTERM');
@@ -1020,10 +1131,52 @@ async function runMac14Session(session, name, exercise) {
       child.unref();
     }
     receipt('mac14-exit', { name, pid, cleanup, outcome });
-    if (verified && (cleanup !== 'eof' || outcome?.code !== 0 || outcome.signal !== null)) {
+    if (clean0) {
+      receipt('mac14-clean0-post-exit-physical', { pid, cleanup, outcome, alreadyExited, inBudget,
+        files: Object.fromEntries([...observed].map(file => [file, stopFileEvidence(file)])) });
+    }
+    if (verified && !mac14EofAccepted(cleanup, outcome, clean0 && alreadyExited, inBudget)) {
       receipt('mac14-first-stop', { name, pid, step: 'close', cleanup, outcome });
       throw new Error('MAC-14 packaged app did not quit cleanly after EOF');
     }
+  }
+}
+
+async function runMac14Clean0(session, head, tree, previousPids) {
+  const started = performance.now();
+  const deadline = Math.min(session.deadline, started + 30000);
+  const root = mkdtempSync(join(session.tmp, 'yalken-mac14-clean0-'));
+  let phase = 'binding';
+  try {
+    const { extractFile } = createRequire(import.meta.url)('@electron/asar');
+    const mainProof = mac14PackagedMainProof(extractFile(session.asar, 'src/main.js'),
+      execFileSync('git', ['show', head + ':src/main.js'], { maxBuffer: 32 * 1024 * 1024 }));
+    receipt('mac14-clean0-binding', { head, tree, asarSha256: session.asarSha256, root,
+      budgetMs: Math.max(0, deadline - started), ...mainProof });
+    assert.ok(mainProof.exact, 'packaged Main bytes must equal the exact checked-out Git blob');
+    assert.equal(shaField(readOwnedFile(session.asar)), session.asarSha256);
+    workTimeout(deadline, 30000);
+    phase = 'session';
+    const { pid, result } = await runMac14Session({ ...session, root, deadline }, 'clean0',
+      (driver, setPhase, observe) => exerciseMac14Warm(driver, root, setPhase, observe, true));
+    phase = 'post-eof';
+    assert.ok(!previousPids.includes(pid), 'clean0 must run in a separate packaged process');
+    assert.equal(shaField(readOwnedFile(session.asar)), session.asarSha256);
+    const { book, projectId, source, scene, confirmed, afterRoman, treeReceiptSha256 } = result;
+    const physical = mac14Book(book, projectId);
+    assert.deepEqual(physical, confirmed);
+    const sourceAfterExit = mac14EmptyScene(book, physical.nodes, source.id);
+    assert.deepEqual(sourceAfterExit, source);
+    assert.deepEqual(mac14Scene(book, physical.nodes, scene.id, scene.text, false), scene);
+    assert.deepEqual(inventory(join(book, 'roman')), afterRoman);
+    assert.equal(shaField(readOwnedFile(physical.manifestPath + '.wp201-tree-commit.json')), treeReceiptSha256);
+    workTimeout(deadline, 30000);
+    receipt('mac14-clean0-complete', { head, tree, asarSha256: session.asarSha256, pid, projectId,
+      source: sourceAfterExit, scene, manifestSha256: physical.manifestSha256, treeReceiptSha256,
+      elapsedMs: performance.now() - started });
+  } catch (error) {
+    receipt('mac14-clean0-stop', { step: phase, reason: error.message, head, tree });
+    throw error;
   }
 }
 
@@ -1055,6 +1208,7 @@ async function mainMac14() {
   });
   assert.notEqual(warm.pid, cold.pid);
   receipt('mac14-complete', { head, tree, asarSha256, warmPid: warm.pid, coldPid: cold.pid });
+  await runMac14Clean0(session, head, tree, [warm.pid, cold.pid]);
 }
 
 if (process.argv[2] === '--mac14') await mainMac14();
