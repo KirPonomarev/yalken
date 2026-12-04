@@ -66,6 +66,7 @@ const ATLAS_SURFACE_CONTRIBUTIONS = Object.freeze([
     commandIds: [
       'manualMap.create',
       'manualMap.node.add',
+      'manualMap.node.promote',
       'manualMap.node.update',
       'manualMap.node.delete',
       'manualMap.edge.add',

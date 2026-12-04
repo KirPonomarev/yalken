@@ -16359,6 +16359,7 @@ function getInternalCommandSurfaceKernel() {
     return internalCommandSurfaceKernel;
   }
   internalCommandSurfaceKernel = createCommandSurfaceKernel({
+    [MANUAL_MAP_SCENE_PROMOTE_COMMAND]: handleManualMapScenePromotionCommand,
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_RECOVER_MISSING_INTEGRITY_ANCHOR]: handleMissingIntegrityAnchorRecovery,
     [COMMAND_SURFACE_KERNEL_COMMAND_IDS.PROJECT_OPEN]: async () => {
       let result;
@@ -20595,9 +20596,15 @@ function normalizeAtlasDiagnosticsStageAcceptancePayload(payload = {}) {
   };
 }
 
+const MANUAL_MAP_SCENE_PROMOTE_COMMAND = 'manualMap.node.promote';
+// Retain the cohort reader, recovery and Undo when new promotion is retired.
+const MANUAL_MAP_SCENE_PROMOTION_ENABLED = true;
+let manualMapScenePromotionPreview = null;
+
 const MANUAL_MAP_WORKBENCH_COMMAND_IDS = Object.freeze([
   'manualMap.create',
   'manualMap.node.add',
+  ...(MANUAL_MAP_SCENE_PROMOTION_ENABLED ? [MANUAL_MAP_SCENE_PROMOTE_COMMAND] : []),
   'manualMap.node.update',
   'manualMap.node.delete',
   'manualMap.edge.add',
@@ -38672,14 +38679,13 @@ async function readDirectoryEntries(folderPath, options = {}) {
       prefix: extractNumericPrefix(entry.name),
       baseName: getDisplayNameForEntry(entry.name)
     }))
-    .sort((a, b) => {
-      const prefixA = a.prefix ?? Number.MAX_SAFE_INTEGER;
-      const prefixB = b.prefix ?? Number.MAX_SAFE_INTEGER;
-      if (prefixA !== prefixB) {
-        return prefixA - prefixB;
-      }
-      return a.baseName.localeCompare(b.baseName, 'ru');
-    });
+    .sort(compareProjectDirectoryEntries);
+}
+
+function compareProjectDirectoryEntries(a, b) {
+  const prefixA = a.prefix ?? Number.MAX_SAFE_INTEGER;
+  const prefixB = b.prefix ?? Number.MAX_SAFE_INTEGER;
+  return prefixA === prefixB ? a.baseName.localeCompare(b.baseName, 'ru') : prefixA - prefixB;
 }
 
 function buildNode({ name, label, kind, nodePath, children = [], ...metadata }) {
@@ -40577,6 +40583,10 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
     });
   }
 
+  if (commandId === MANUAL_MAP_SCENE_PROMOTE_COMMAND && _?.sender !== mainWindow?.webContents) {
+    return makeCommandBridgeFailure('E_MAP_PROMOTION_OWNER');
+  }
+
   // This host object is never read from the renderer payload or persisted with a command.
   const nativeDialogCommand = commandId.startsWith('manualMap.export.')
     || commandId === DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID && payload.target === 'new-project';
@@ -40672,6 +40682,11 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
       error: profileAccess.reason,
       profileId: profileAccess.profileId,
     };
+  }
+
+  if (queryId === MANUAL_MAP_WORKBENCH_QUERY_ID && Object.hasOwn(payload, 'promotion')) {
+    if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_MAP_PROMOTION_OWNER' };
+    return handleManualMapScenePromotionQuery(payload);
   }
 
   const handler = WORKSPACE_QUERY_BRIDGE_HANDLERS.get(queryId);
@@ -42105,7 +42120,7 @@ async function refuseCleanLedgerSplit(context, payload, disk) {
   throw treeCohortError('E_TREE_TOPOLOGY_PENDING_UNSUPPORTED');
 }
 
-async function captureTreeMutationContext(commandId, payload) {
+async function captureTreeMutationContext(commandId, payload, { requireClean = false } = {}) {
   userBookmarkCapability(commandId);
   const projectRoot = getProjectRootPath(), projectName = currentProjectName || DEFAULT_PROJECT_NAME;
   const owner = activeStage10ApplicationBootstrap, subject = currentLifecycleSubjectId();
@@ -42116,6 +42131,7 @@ async function captureTreeMutationContext(commandId, payload) {
   const admission = await readProjectManifestRawAtPath(manifestPath);
   if (admission.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION || admission.manifest.projectId !== payload.projectId) throw treeCohortError('E_TREE_COHORT_PROJECT_READ_ONLY');
   if (activePendingRecording) throw treeCohortError('RECORDING_STOP_BEFORE_TREE_MUTATION');
+  if (requireClean && (isDirty || autoSaveInProgress || activeAutoSavePromise)) throw treeCohortError('E_MAP_PROMOTION_WORKING_TEXT');
   if (activeAutoSavePromise) await activeAutoSavePromise;
   let editorSnapshotContent = null, editorSnapshotGeneration = null, editorSnapshot = null;
   if (mainWindow && currentFilePath && isPathInside(projectRoot, currentFilePath)) {
@@ -42147,13 +42163,17 @@ async function captureTreeMutationContext(commandId, payload) {
       const review = await loadRtkNonTextReturnModule();
       const materialize = value => value && typeof value === 'object'
         ? userBookmarkModel.materializeInternalLinkSchemaDefaults(value) : value;
-      cleanSame = !saved.issue && !live.issue && saved.hasMetaBlock === live.hasMetaBlock
-        && JSON.stringify(saved.meta) === JSON.stringify(live.meta) && JSON.stringify(saved.cards) === JSON.stringify(live.cards)
+      // Promotion and its Undo preserve the original serialization of a clean scene.
+      const metadataMatches = requireClean
+        ? mediaReturnEnvelopeMetadataEqual(live, saved, envelope)
+        : userBookmarkEnvelopeMetadataEqual(saved, live);
+      cleanSame = !saved.issue && !live.issue && metadataMatches
         && JSON.stringify(saved.doc ? userBookmarkModel.readRegistry(saved.doc) : null) === JSON.stringify(live.doc ? userBookmarkModel.readRegistry(live.doc) : null)
         && review.commentSceneSnapshotsEqual(materialize(saved.doc || saved.text), materialize(live.doc || live.text));
     }
     // Avoid rewriting an unchanged scene commit: exact tree Undo binds it too.
     if (isDirty || !cleanSame) {
+      if (requireClean) throw treeCohortError('E_MAP_PROMOTION_WORKING_TEXT');
       const saved = await handleSave();
       if (saved !== true) throw treeCohortError('E_TREE_SAVE_SCENE_FIRST');
       snapshot = await requestEditorSnapshot();
@@ -42372,21 +42392,239 @@ async function publishTreeTopologyContext(bound) {
   if (saved?.ok !== true) throw treeCohortError('E_SESSION_CONTINUITY_PERSIST_FAILED');
 }
 
+function captureManualMapScenePromotionGuard(projectId) {
+  const commandId = MANUAL_MAP_SCENE_PROMOTE_COMMAND;
+  const guard = captureManualMapPreparationGuard(commandId, getProductCommandRecord(commandId), 'MAP_PROMOTION');
+  const assertCurrent = () => {
+    if (!MANUAL_MAP_SCENE_PROMOTION_ENABLED) throw treeCohortError('E_MAP_PROMOTION_DISABLED');
+    if (activeStage10ApplicationBootstrap?.getProjectId() !== projectId) throw treeCohortError('E_MAP_PROMOTION_PROJECT');
+    userBookmarkCapability('cmd.project.tree.createNode');
+    guard();
+  };
+  assertCurrent();
+  return assertCurrent;
+}
+
+function getManualMapSceneAppendLeaf(entries, name) {
+  const scenes = entries.filter(row => row.isFile && /\.txt$/iu.test(row.name));
+  const spaced = scenes.filter(row => row.prefix === null);
+  const number = row => row.prefix ?? Number(/^(\d+) /u.exec(row.name)?.[1]);
+  if (scenes.some(row => !Number.isSafeInteger(number(row)))) {
+    // TXT Import can publish an unnumbered scene. Use ordinary New Scene
+    // naming for a mixed chapter, and preview the resulting stock slot.
+    return formatPrefixedName(name, entries.length + 1) + '.txt';
+  }
+  const ordinal = scenes.reduce((max, row) => Math.max(max, number(row)), entries.length) + 1;
+  if (!Number.isSafeInteger(ordinal)) throw treeCohortError('E_MAP_PROMOTION_PLACEMENT');
+  if (!spaced.length) return formatPrefixedName(name, ordinal) + '.txt';
+
+  // Existing spaces are already sorted by the full name after underscore
+  // entries. Keep that order and append within the same naming convention.
+  const tail = spaced.at(-1).baseName;
+  let leaf = String(ordinal).padStart(2, '0') + ' ' + name + '.txt';
+  if (getDisplayNameForEntry(leaf).localeCompare(tail, 'ru') <= 0) {
+    const prefix = /^(\d+) /u.exec(tail)[1] + '0';
+    if (!Number.isSafeInteger(Number(prefix))) throw treeCohortError('E_MAP_PROMOTION_PLACEMENT');
+    leaf = prefix + ' ' + name + '.txt';
+  }
+  if (getDisplayNameForEntry(leaf).localeCompare(tail, 'ru') <= 0) throw treeCohortError('E_MAP_PROMOTION_PLACEMENT');
+  return leaf;
+}
+
+async function readManualMapScenePromotionPlacement(binding, projectId, parentNodeId, name) {
+  const parent = await resolveTreeCohortNode(parentNodeId, projectId, binding);
+  if (parent.kind !== 'chapter-folder' || !parent.relativePath.startsWith('roman/')
+    || parent.relativePath.split('/').some(part => part.startsWith('.'))) throw treeCohortError('E_MAP_PROMOTION_PARENT');
+  const entries = await readDirectoryEntries(parent.nodePath, { throwOnError: true });
+  const leaf = getManualMapSceneAppendLeaf(entries, name);
+  const relativePath = parent.relativePath + '/' + leaf;
+  const identity = await loadProjectTreeIdentityModule();
+  const key = identity.projectTreeTrashReservationKey(leaf);
+  const siblings = await fs.readdir(parent.nodePath);
+  if (siblings.some(sibling => identity.projectTreeTrashReservationKey(identity.projectTreeTrashCompanionOwner(sibling)) === key)) {
+    throw treeCohortError('E_MAP_PROMOTION_COLLISION');
+  }
+  if (identity.readProjectTreeTrashReservations(binding.manifest.treeIdentity)
+    .has(identity.projectTreeTrashReservationKey(relativePath))) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+  const tree = await buildProjectTreeRootsWithIdentitiesReadOnly();
+  if (tree.projectId !== projectId || tree.manifestRaw !== binding.beforeManifestText) {
+    throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+  }
+  const pending = [tree.roots.roman];
+  let chapter;
+  while (pending.length && !chapter) {
+    const node = pending.pop();
+    if (node.nodeId === parentNodeId) chapter = node;
+    else pending.push(...node.children);
+  }
+  if (chapter?.path !== parent.nodePath || chapter.kind !== 'chapter-folder') throw treeCohortError('E_MAP_PROMOTION_PARENT');
+
+  const candidate = { prefix: extractNumericPrefix(leaf), baseName: getDisplayNameForEntry(leaf) };
+  const entryByPath = new Map(entries.map(row => [row.path, row]));
+  const comparisons = chapter.children.map(node => {
+    const physical = entryByPath.get(node.path);
+    if (!physical) throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+    const order = compareProjectDirectoryEntries(candidate, physical);
+    if (order === 0) throw treeCohortError('E_MAP_PROMOTION_PLACEMENT');
+    return order;
+  });
+  const firstLater = comparisons.findIndex(order => order < 0);
+  const index = firstLater < 0 ? chapter.children.length : firstLater;
+  const publicNeighbor = node => node ? { nodeId: node.nodeId, label: node.label } : null;
+  const previous = chapter.children[index - 1], next = chapter.children[index];
+  const placement = { index, sceneLabel: candidate.baseName, previous: publicNeighbor(previous), next: publicNeighbor(next) };
+  const parentStat = await fs.lstat(parent.nodePath);
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw treeCohortError('E_MAP_PROMOTION_PARENT');
+  const adjacent = await Promise.all([previous, next].filter(Boolean).map(async node => {
+    const relative = path.relative(binding.projectRoot, node.path).split(path.sep).join('/');
+    const physical = await readTreeCohortPath(binding.projectRoot, relative, true);
+    return [node.nodeId, physical.directory ? null : computeHash(physical.bytes)];
+  }));
+  const placementDigest = computeHash(JSON.stringify({
+    parent: [parentStat.dev, parentStat.ino],
+    entries: entries.map(row => [row.name, row.isFile, row.isDirectory]),
+    chapterOrder: chapter.children.map(publicNeighbor), placement, adjacent,
+  }));
+  return { relativePath, placementDigest, placement };
+}
+
+function isMapPromotionId(value) {
+  return typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 1024;
+}
+
+async function handleManualMapScenePromotionQuery(payload) {
+  const { projectId, mapId, promotion } = payload;
+  if (Object.keys(payload).sort().join(',') !== 'mapId,projectId,promotion'
+    || !isPlainObjectValue(promotion) || !isMapPromotionId(projectId) || !isMapPromotionId(mapId)
+    || !isMapPromotionId(promotion.nodeId)) return { ok: false, error: 'E_MAP_PROMOTION_INPUT' };
+  const { nodeId, phase, parentNodeId, name, previewRef } = promotion;
+  let reference;
+  try {
+    const guard = captureManualMapScenePromotionGuard(projectId);
+    if (phase === 'cancel') {
+      if (Object.keys(promotion).sort().join(',') !== 'nodeId,phase,previewRef') throw treeCohortError('E_MAP_PROMOTION_INPUT');
+      const current = manualMapScenePromotionPreview;
+      if (current?.previewRef === previewRef && current.projectId === projectId
+        && current.mapId === mapId && current.nodeId === nodeId) manualMapScenePromotionPreview = null;
+      return { ok: true };
+    }
+    if (phase !== 'prepare' || Object.keys(promotion).sort().join(',') !== 'name,nodeId,parentNodeId,phase'
+      || !isMapPromotionId(parentNodeId) || typeof name !== 'string' || name.trim().length === 0
+      || sanitizeFilename(name) !== name || name.startsWith('.') || Buffer.from(name).toString('utf8') !== name) {
+      throw treeCohortError('E_MAP_PROMOTION_INPUT');
+    }
+
+    reference = { projectId, mapId, nodeId, parentNodeId, name, guard, previewRef: crypto.randomUUID() };
+    manualMapScenePromotionPreview = reference;
+    const manifestPath = getProjectManifestPath(), projectRoot = getProjectRootPath();
+    const before = await readProjectManifestRawAtPath(manifestPath);
+    if (before.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) throw treeCohortError('E_TREE_COHORT_PROJECT_READ_ONLY');
+    const cohort = await loadProjectTreeCohortModule();
+    const source = cohort.readManualMapScenePromotionSource(before.manifest, reference);
+    const tree = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+    const placement = await readManualMapScenePromotionPlacement({
+      projectRoot, manifest: before.manifest, beforeManifestText: before.raw,
+    }, projectId, parentNodeId, name);
+    guard();
+    if (manualMapScenePromotionPreview !== reference || await fs.readFile(manifestPath, 'utf8') !== before.raw) {
+      throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+    }
+    guard();
+    Object.assign(reference, { manifestDigest: computeHash(before.raw), sourceDigest: source.sourceDigest,
+      expectedTreeRevision: tree.treeRevision, placement });
+    return { ok: true, promotionPreview: { previewRef: reference.previewRef, projectId, mapId, nodeId,
+      parentNodeId, name, initialText: source.label, treeRevision: tree.treeRevision, placement: placement.placement } };
+  } catch (error) {
+    if (reference && manualMapScenePromotionPreview === reference) manualMapScenePromotionPreview = null;
+    return { ok: false, error: error.code || 'E_MAP_PROMOTION_PREVIEW' };
+  }
+}
+
+async function handleManualMapScenePromotionCommand(payload) {
+  const { projectId, mapId, nodeId, previewRef, editorMode } = payload;
+  if (!isPlainObjectValue(payload) || Object.keys(payload).some(key => !['projectId', 'mapId', 'nodeId', 'previewRef', 'editorMode'].includes(key))
+    || ![projectId, mapId, nodeId, previewRef].every(isMapPromotionId)
+    || editorMode !== undefined && !['tiptap', 'legacy'].includes(editorMode)) {
+    return makeManualMapScenePromotionError('E_MAP_PROMOTION_INPUT');
+  }
+  let reference;
+  try {
+    captureManualMapScenePromotionGuard(projectId);
+    reference = manualMapScenePromotionPreview;
+    if (!reference?.placement || reference.previewRef !== previewRef || reference.projectId !== projectId
+      || reference.mapId !== mapId || reference.nodeId !== nodeId) throw treeCohortError('E_MAP_PROMOTION_PREVIEW_REQUIRED');
+    manualMapScenePromotionPreview = null;
+    reference.guard();
+    const result = await runTreeCohortIntent(MANUAL_MAP_SCENE_PROMOTE_COMMAND,
+      { projectId, expectedTreeRevision: reference.expectedTreeRevision }, async context => {
+        if (computeHash(context.beforeManifestText) !== reference.manifestDigest) throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+        const placement = await readManualMapScenePromotionPlacement(context, projectId, reference.parentNodeId, reference.name);
+        if (!isDeepStrictEqual(placement, reference.placement)) throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+        return { promotion: { projectId, mapId, nodeId, parentNodeId: reference.parentNodeId,
+          sourceDigest: reference.sourceDigest, relativePath: placement.relativePath } };
+      }, { requireClean: true, promotionGuard: reference.guard });
+    if (result.ok) return result;
+    return { ok: false, error: {
+      code: result.code, reason: result.reason, op: MANUAL_MAP_SCENE_PROMOTE_COMMAND,
+      details: result.committed === true ? { committed: true, treeRevision: result.treeRevision }
+        : result.code === 'E_MAP_PROMOTION_RECOVERY_REQUIRED' ? { recoveryRequired: true } : { committed: false },
+    } };
+  } catch (error) {
+    return makeManualMapScenePromotionError(error.code || 'E_MAP_PROMOTION_FAILED');
+  }
+}
+
+function makeManualMapScenePromotionError(code) {
+  return { ok: false, error: { code, reason: code, op: MANUAL_MAP_SCENE_PROMOTE_COMMAND, details: { committed: false } } };
+}
+
+function assertMapScenePromotionUndoTargetInactive(state, projectRoot) {
+  const target = state.retainedPacket?.plan?.input?.relativePath;
+  if (!target || currentFilePath === path.join(projectRoot, target)) throw treeCohortError('E_MAP_PROMOTION_UNDO_ACTIVE_SCENE');
+}
+
+async function readMapScenePromotionInventory(projectRoot, packet) {
+  const read = relativePath => readTreeCohortPath(projectRoot, relativePath, false, true);
+  const notes = await read('notes.craftsman.json');
+  const comments = await read('.yalken/word-review/non-text-return-state.v1.json');
+  const inventory = [];
+  for (const entry of packet?.entries || []) {
+    if (entry.role !== 'scene' && entry.role !== 'sceneCommit') continue;
+    const physical = await read(entry.relativePath);
+    if (physical) inventory.push({ relativePath: entry.relativePath, role: entry.role, contentBase64: physical.bytes.toString('base64') });
+  }
+  return { inventory, notesText: notes?.bytes.toString('utf8') ?? null, commentsText: comments?.bytes.toString('utf8') ?? null };
+}
+
 async function runTreeCohortIntent(commandId, payload, build, options = {}) {
   treeBackupCaptureDepth++;
   let publication = null, committedOutcome = null;
   try {
     if (activeBackupPromise) await activeBackupPromise;
-    const context = await captureTreeMutationContext(commandId, payload);
+    const context = await captureTreeMutationContext(commandId, payload, options);
+    if (options.promotionGuard) {
+      const guard = context.guard;
+      context.guard = () => { options.promotionGuard(); guard(); };
+    }
     // Complete the current scene's missing periodic checkpoint before binding
     // the exact cohort; identical later timers then dedupe against this hash.
-    if (mainWindow && context.filePath && commandId !== 'cmd.project.tree.undoLastMutation') {
+    if (mainWindow && context.filePath && commandId !== 'cmd.project.tree.undoLastMutation'
+      && commandId !== MANUAL_MAP_SCENE_PROMOTE_COMMAND) {
       const checkpoint = await runCreateBackup();
       if (checkpoint?.success !== true) throw treeCohortError(checkpoint?.code || 'E_TREE_BACKUP_REQUIRED');
     }
     context.guard();
     const outcome = await queueDiskOperation(async () => {
       context.guard();
+      const promotion = commandId === MANUAL_MAP_SCENE_PROMOTE_COMMAND;
+      if (promotion) {
+        const before = await fs.readFile(context.manifestPath, 'utf8');
+        if (before !== context.beforeManifestText) throw treeCohortError('E_MAP_PROMOTION_PREVIEW_STALE');
+        const tree = await readVerifiedProjectTreeMutation({ manifestPath: context.manifestPath, projectId: payload.projectId });
+        if (payload.expectedTreeRevision !== tree.treeRevision) throw treeCohortError('E_TREE_REVISION_CAS');
+        await build(context, tree);
+        context.guard();
+      }
       const authority = await getMainProjectManifestAuthority();
       context.guard();
       return authority.withProjectLease(payload.projectId, lease => lease.publish(async () => {
@@ -42397,8 +42635,13 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
         const state = await readVerifiedProjectTreeMutation({ manifestPath: context.manifestPath, projectId: payload.projectId });
         context.guard();
         if (payload.expectedTreeRevision !== undefined && payload.expectedTreeRevision !== state.treeRevision) throw treeCohortError('E_TREE_REVISION_CAS');
-        const inventory = await captureTreeCohortInventory(context.projectRoot,
-          path.dirname(state.transactionManifestPath || context.manifestPath), JSON.parse(beforeManifestText).treeIdentity);
+        const undo = commandId === 'cmd.project.tree.undoLastMutation';
+        const promotionUndo = undo && state.lastMutation?.kind === 'manual-map-promote-scene';
+        if (promotionUndo) assertMapScenePromotionUndoTargetInactive(state, context.projectRoot);
+        const inventory = promotion || promotionUndo
+          ? await readMapScenePromotionInventory(context.projectRoot, promotionUndo ? state.retainedPacket : null)
+          : await captureTreeCohortInventory(context.projectRoot,
+            path.dirname(state.transactionManifestPath || context.manifestPath), JSON.parse(beforeManifestText).treeIdentity);
         const activeBeforeContent = context.filePath && isPathInside(context.projectRoot, context.filePath)
           ? await fs.readFile(context.filePath, 'utf8') : null;
         const cohort = await loadProjectTreeCohortModule();
@@ -42406,19 +42649,28 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
         const request = await build(context, state);
         context.guard();
         const operationId = `tree-${crypto.randomUUID()}`;
-        const plan = commandId === 'cmd.project.tree.undoLastMutation'
+        const plan = undo
           ? cohort.planProjectTreeUndo({ projectId: payload.projectId, expectedTreeRevision: state.treeRevision,
             lastMutation: state.lastMutation?.id, receipt: state.receipt, retainedPacket: state.retainedPacket,
             currentManifestText: beforeManifestText, currentInventory: inventory.inventory,
             notesText: inventory.notesText, commentsText: inventory.commentsText, operationId })
-          : cohort.planProjectTreeCohort({ projectId: payload.projectId, manifestPath: state.transactionManifestPath || context.manifestPath,
+          : promotion ? cohort.planManualMapScenePromotion({
+            ...request.promotion, manifestPath: context.manifestPath, operationId, beforeManifestText,
+            expectedTreeRevision: state.treeRevision, notesText: inventory.notesText, commentsText: inventory.commentsText,
+          }) : cohort.planProjectTreeCohort({ projectId: payload.projectId, manifestPath: state.transactionManifestPath || context.manifestPath,
             operationId, operation: request.operation, beforeManifestText, ...inventory,
             expectedTreeRevision: state.treeRevision, bindings: request.bindings,
             ...(request.topology ? { topology: request.topology } : {}), now: new Date().toISOString() });
         context.guard();
         if (plan.changed === false) return { ok: true, nodeId: payload.nodeId, moved: false, changed: false };
         cohort.assertTreeCohortTargetsUnreserved(plan);
-        const expired = await expireProjectWordRoundsBeforeTree(context.projectRoot, context.guard);
+        const promotionEvent = promotion ? (await import('./core/domainEvents.mjs')).buildCommittedMapScenePromotionEvent({
+          projectId: plan.projectId, mapId: plan.input.mapId, nodeId: plan.input.nodeId, sceneId: plan.createdNodeIds[0],
+          commandSeq: JSON.parse(plan.manifestText).lastCommandId, previousStateHash: computeHash(plan.beforeManifestText),
+          nextStateHash: computeHash(plan.manifestText),
+        }) : null;
+        const expired = promotion || promotionUndo ? { expiredCount: 0 }
+          : await expireProjectWordRoundsBeforeTree(context.projectRoot, context.guard);
         context.guard();
         const backup = await backupManager.createBackup(context.manifestPath, beforeManifestText, { basePath: context.projectRoot });
         context.guard();
@@ -42445,9 +42697,17 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
           // UI generation/project has changed. Never replay stale UI intent.
           try {
             const pending = await readPendingProjectTransactionBinding({ manifestPath: context.manifestPath });
-            if (pending.pending) await recoverProjectTransaction({ ...transactionRequest, revalidate: () => lease.assertOwned() });
+            if (pending.pending) {
+              const recoveryResult = await recoverProjectTransaction({ ...transactionRequest, revalidate: () => lease.assertOwned() });
+              if (promotion && recoveryResult.outcome === 'COMMITTED_ROLLED_FORWARD') {
+                committedOutcome = { treeRevision: state.treeRevision + 1 };
+              }
+            }
           }
-          catch (recoveryError) { throw treeCohortError(recoveryError.code || 'E_TREE_RECOVERY_REQUIRED'); }
+          catch (recoveryError) {
+            if (promotion) throw treeCohortError('E_MAP_PROMOTION_RECOVERY_REQUIRED');
+            throw treeCohortError(recoveryError.code || 'E_TREE_RECOVERY_REQUIRED');
+          }
           throw treeCohortError(typeof options.afterFsMoveBeforeIdentity === 'function' ? 'E_TREE_MOVE_FILESYSTEM_FAILED'
             : error.code || 'E_TREE_COHORT_FAILED');
         }
@@ -42499,6 +42759,9 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
           if (workingChanged && removedCopy) Object.assign(publication, { detached: true, removedCopy, treeRevision: result.treeRevision });
         }
         if (workingChanged && !publication?.detached) throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
+        if (promotion) return { ok: true, projectId: plan.projectId, mapId: plan.input.mapId, nodeId: plan.input.nodeId,
+          sceneId: plan.createdNodeIds[0], treeRevision: result.treeRevision, lastMutation: result.lastMutation,
+          transactionId: result.transactionId, events: [promotionEvent] };
         return { ok: true, changed: true, moved: true, nodeId: result.pathBindings?.find(x => x.copy && x.nodeId === payload.nodeId)?.newNodeId || payload.nodeId,
           targetParentNodeId: request.targetParentNodeId, targetIndex: request.targetIndex,
           treeRevision: result.treeRevision, lastMutation: result.lastMutation,
@@ -42843,10 +43106,18 @@ async function handleUiTreeUndoCommand(payload) {
   try { safe = normalizeTreeCohortIntent(payload, ['projectId', 'expectedTreeRevision', 'mutationId']); }
   catch (error) { return makeTreeMoveError(error.code, error.message); }
   if (!Number.isSafeInteger(safe.expectedTreeRevision) || typeof safe.mutationId !== 'string') return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_UNDO_TOKEN_REQUIRED');
+  let requireClean = false;
+  try {
+    const current = await readVerifiedProjectTreeMutation({ manifestPath: getProjectManifestPath(), projectId: safe.projectId });
+    if (current.lastMutation?.kind === 'manual-map-promote-scene') {
+      assertMapScenePromotionUndoTargetInactive(current, getProjectRootPath());
+      requireClean = true;
+    }
+  } catch (error) { return makeTreeMoveError(error.code || 'E_TREE_UNDO_UNAVAILABLE', error.message); }
   return runTreeCohortIntent('cmd.project.tree.undoLastMutation', safe, async (_context, state) => {
     if (!state.lastMutation?.canUndo || state.lastMutation.id !== safe.mutationId) throw treeCohortError('E_TREE_UNDO_UNAVAILABLE');
     return { operation: 'undo', bindings: [] };
-  });
+  }, { requireClean });
 }
 
 async function handleUiReorderNodeCommand(payload) {
@@ -46766,6 +47037,8 @@ async function dispatchProductCommandBridge(commandId, payload = {}, hostEffectP
       },
     );
   }
+
+  if (commandId === MANUAL_MAP_SCENE_PROMOTE_COMMAND) return dispatchCommandSurfaceKernel(commandId, payload);
 
   if (record.domain === 'blackBox') {
     return dispatchBlackBoxProductCommandBridge(commandId, payload, record);

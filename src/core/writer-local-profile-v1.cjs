@@ -961,17 +961,23 @@ function evaluateRevisionPassAccess(profile, identifier, record) {
 const ALTERNATIVE_PROFILE = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
 const ALTERNATIVE_SCHEMA = 'writer-local-profile.v20';
 const ALTERNATIVE_COMMAND = 'atlas.authoredAlternative.record';
+const MANUAL_MAP_SCENE_PROMOTE_COMMAND = 'manualMap.node.promote';
 
 function createWriterAuthoredAlternativeProfileProjection(options = {}) {
   const previous = createWriterRevisionPassProfileProjection(options);
   if (!previous.active) return previous;
   return Object.freeze({ ...previous, profileId: ALTERNATIVE_PROFILE, schemaVersion: ALTERNATIVE_SCHEMA,
-    admittedCommandIds: Object.freeze([...previous.admittedCommandIds, ALTERNATIVE_COMMAND]) });
+    admittedCommandIds: Object.freeze([...previous.admittedCommandIds, ALTERNATIVE_COMMAND, MANUAL_MAP_SCENE_PROMOTE_COMMAND]) });
 }
 
 function evaluateAlternativeAccess(profile, identifier, record) {
   const settings = { isPackaged: true, platform: 'darwin' };
   const valid = matchesExactAuthoringProfile(profile, createWriterAuthoredAlternativeProfileProjection(settings));
+  if (identifier === MANUAL_MAP_SCENE_PROMOTE_COMMAND) {
+    const allowed = valid && record?.id === identifier && record?.domain === 'manualMap'
+      && record.capabilityId === 'cap.manualMap.edit';
+    return Object.freeze({ allowed, profileId: ALTERNATIVE_PROFILE, reason: allowed ? '' : WRITER_LOCAL_OPTIONAL_SYSTEM_DISABLED });
+  }
   if (valid && identifier !== ALTERNATIVE_COMMAND) {
     const previous = createWriterRevisionPassProfileProjection(settings);
     return Object.freeze({ ...evaluateRevisionPassAccess(previous, identifier, record), profileId: ALTERNATIVE_PROFILE });
