@@ -135,14 +135,23 @@ export function readManuscriptBodyDocument(editor, profile = 'manuscript') {
   return doc;
 }
 
-export function createManuscriptBodyEditor(host, { onChange, onSave, onEscape, bodyLabel = 'Текст сноски', toolbarLabel = 'Форматирование сноски', linkTitle = 'Ссылка в сноске', profile = 'manuscript' } = {}) {
+export function createManuscriptBodyEditor(host, { onChange, onSave, onEscape, saveOnMacEnter = false, bodyLabel = 'Текст сноски', toolbarLabel = 'Форматирование сноски', linkTitle = 'Ссылка в сноске', profile = 'manuscript' } = {}) {
   const controls = document.createElement('div'); controls.className = 'manuscript-note-toolbar';
   controls.setAttribute('role', 'toolbar'); controls.setAttribute('aria-label', toolbarLabel);
   const surface = document.createElement('div'); surface.className = 'manuscript-note-body'; host.append(controls, surface);
+  const isNoteSaveChord = event => saveOnMacEnter && event.key === 'Enter' && event.metaKey
+    && !event.ctrlKey && !event.altKey && !event.shiftKey;
   const editor = new Editor({ element: surface,
     extensions: manuscriptBodyExtensions({ profile }),
     content: { type: 'doc', content: [{ type: 'paragraph' }] },
     editorProps: { attributes: { role: 'textbox', 'aria-label': bodyLabel, 'aria-multiline': 'true' },
+      ...(saveOnMacEnter ? { handleDOMEvents: { keydown(view, event) {
+        if (!isNoteSaveChord(event) || event.defaultPrevented || event.isComposing || view.composing) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        if (view.editable && !event.repeat) onSave?.();
+        return true;
+      } } } : {}),
       handlePaste: (_view, event) => {
         const text = event.clipboardData?.getData('text/plain');
         if (typeof text !== 'string') return false;
@@ -214,6 +223,8 @@ export function createManuscriptBodyEditor(host, { onChange, onSave, onEscape, b
   host.addEventListener('keydown', event => {
     event.stopPropagation();
     if (event.key === 'Escape' && onEscape) { event.preventDefault(); onEscape(); return; }
+    // The local editor handler owns this chord. Leave native composition alone.
+    if (isNoteSaveChord(event) && surface.contains(event.target)) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault(); onSave?.();
     }
