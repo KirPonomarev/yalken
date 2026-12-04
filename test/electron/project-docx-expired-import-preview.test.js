@@ -145,6 +145,122 @@ async function setup(t, mockCreateFailures = [], invokeLocalPreview = null, invo
   };
 }
 
+test('numbered DOCX explains the new-project refusal without changing the saved book or raw loss report', async t => {
+  const fixture = await setup(t);
+  const { host, context, button } = fixture;
+  const { EXTRA_COMMAND_IDS: ids } = context;
+  const { buildDocxMinBuffer } = require('../../src/export/docx/docxMinBuilder.js');
+  const [docxPageSetupBindModule, semanticMappingModule, styleMapModule] = await Promise.all([
+    import('../../src/docxPageSetupBind.mjs'),
+    import('../../src/derived/semanticMapping.mjs'),
+    import('../../src/derived/styleMap.mjs'),
+  ]);
+  const plainText = 'A synthetic numbered paragraph.';
+  const numberedBytes = buildDocxMinBuffer({
+    plainText,
+    bookProfile: { formatId: 'A4' },
+    doc: { type: 'doc', content: [{ type: 'orderedList', attrs: { start: 1 }, content: [
+      { type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: plainText }] }] },
+    ] }] },
+  }, { docxPageSetupBindModule, semanticMappingModule, styleMapModule });
+  const numberedFile = path.join(host.root, 'Synthetic numbered manuscript.docx');
+  fs.writeFileSync(numberedFile, numberedBytes);
+  const chooseSupported = host.openDialog;
+  let numberedPicks = 0;
+  host.openDialog = async () => {
+    numberedPicks += 1;
+    return { canceled: false, filePaths: [numberedFile] };
+  };
+  context.docxImportPreviewModal.hidden = true;
+  context.openSimpleModal = modal => { modal.hidden = false; };
+  context.closeSimpleModal = modal => { modal.hidden = true; };
+  context.docxImportPreviewLoss = { value: '' };
+  vm.runInContext(sourceBetween('function summarizeDocxImportPreview(', 'function closeDocxImportPreviewModal('), context);
+
+  const replies = [];
+  const invoke = host.invoke;
+  host.invoke = async function (channel, id, payload) {
+    const result = await invoke.call(this, channel, id, payload);
+    if (channel === 'ui:command-bridge') replies.push(structuredClone({ id, payload, result }));
+    return result;
+  };
+  const editorBefore = structuredClone(host.editor);
+  const assertPreviewRoute = rows => {
+    assert.deepEqual(rows.map(({ id }) => id), [
+      ids.PROJECT_DOCX_PREVIEW_LOCAL_FILE, ids.PROJECT_DOCX_PREVIEW_IMPORT_PLAN, ids.PROJECT_LIFECYCLE_CREATE,
+    ]);
+    const [local, plan, summary] = rows;
+    assert.equal(local.result.value.status, 'preview');
+    assert.equal(local.result.value.code, 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_READY');
+    assert.equal(plan.result.value.importPreviewOk, true);
+    assert.equal(plan.payload.requestId, local.payload.requestId);
+    assert.equal(summary.payload.requestId, local.payload.requestId);
+    assert.equal(plan.payload.docxContentPreviewRef, local.result.value.docxContentPreviewRef);
+    assert.equal(summary.payload.docxImportPreviewRef, plan.result.value.docxImportPreviewRef);
+    assert.equal(summary.payload.action, 'preview');
+    return [plan.result.value.docxImportPreviewPlan, summary.result.value];
+  };
+
+  await context.openDocxImportPreviewFlow();
+  const [rawPlan, refusal] = assertPreviewRoute(replies);
+  const reason = 'DOCX_NEW_PROJECT_ORDERED_LIST_UNSUPPORTED';
+  assert.equal(refusal.code, 'E_DOCX_NEW_PROJECT_CREATE');
+  assert.equal(refusal.reason, reason);
+  const blocked = context.pendingDocxImportPreviewValue;
+  assert.equal(blocked.newProjectPreview.ok, false);
+  assert.equal(blocked.newProjectPreview.code, reason);
+  assert.deepEqual(blocked.lossReport, rawPlan.lossReport);
+  assert.equal(context.docxImportPreviewModal.hidden, false);
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'Create new project');
+  assert.equal(context.docxImportPreviewMessage.textContent,
+    'This DOCX contains a numbered list, which cannot be imported into a new project. In a copy of the DOCX, convert the list to ordinary paragraphs and try again. No project was created; the original file is unchanged.');
+
+  const numberInfoCode = 'DOCX_IMPORT_PREVIEW_LISTS_HEADINGS_AND_INLINE_MARKS';
+  const { items, itemCount, mode } = rawPlan.lossReport;
+  const note = items.find(item => item.code === numberInfoCode && item.severity === 'info');
+  assert.ok(note, JSON.stringify(rawPlan.lossReport));
+  const otherRefusal = { ...blocked, newProjectPreview: { ok: false, code: 'DOCX_NEW_PROJECT_CONTENT_UNSUPPORTED' } };
+  const originalLoss = context.summarizeDocxImportLoss(otherRefusal);
+  assert.match(context.summarizeDocxImportPreview(otherRefusal), /Tables and embedded objects/u);
+  assert.ok(originalLoss.includes(note.message));
+  const expectedLoss = originalLoss
+    .replace(`Loss report: ${mode}; items: ${itemCount}.`, `Loss report: ${mode}; items: ${itemCount - 1}.`)
+    .replace(`\n\nInfo: ${note.message}`, '');
+  assert.equal(context.docxImportPreviewLoss.value, expectedLoss);
+  assert.deepEqual(blocked.lossReport, rawPlan.lossReport);
+  assert.equal(context.summarizeDocxImportLoss({ ...blocked, target: 'scene' }), originalLoss);
+  assert.equal(context.summarizeDocxImportLoss({ ...blocked, newProjectPreview: { code: reason } }), originalLoss);
+
+  const warning = { ...note, severity: 'warning', message: 'A distinct warning stays visible.' };
+  const mixed = { ...note, code: 'DOCX_IMPORT_PREVIEW_BLOCK_STYLES_HEADINGS_LISTS_AND_INLINE_MARKS',
+    message: 'A distinct block formatting detail stays visible.' };
+  const projected = { ...blocked, lossReport: { mode, itemCount: 3, items: [note, warning, mixed] } };
+  assert.equal(context.summarizeDocxImportLoss(projected),
+    `Loss report: ${mode}; items: 2.\n\nWarning: ${warning.message}\n\nInfo: ${mixed.message}`);
+  assert.equal(numberedPicks, 1);
+  assert.equal(fixture.picks, 0);
+  assert.deepEqual(host.editor, editorBefore);
+  fixture.assertNoWrites();
+  assert.deepEqual(fs.readFileSync(numberedFile), numberedBytes);
+
+  host.openDialog = chooseSupported;
+  context.closeDocxImportPreviewModal();
+  await context.openDocxImportPreviewFlow();
+  const [, ready] = assertPreviewRoute(replies.slice(3));
+  assert.equal(ready.ok, true);
+  assert.equal(context.pendingDocxImportPreviewValue.newProjectPreview.ok, true);
+  const { characters, sceneCount, commentCount, revisionCount, noteCount } = ready.summary;
+  assert.equal(context.docxImportPreviewMessage.textContent,
+    `Ready to create a new project. Text chars: ${characters}; scenes: ${sceneCount}; comments: ${commentCount}; revisions: ${revisionCount}; notes: ${noteCount}.`);
+  assert.equal(context.docxImportPreviewModal.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.equal(fixture.picks, 1);
+  assert.equal(fixture.createRequests.length, 0);
+  assert.deepEqual(host.editor, editorBefore);
+  fixture.assertNoWrites();
+});
+
 test('malformed DOCX Preview explains the blocked file without replacing a newer scene status', async t => {
   // Exact registered Main reply from the harmless 30-byte non-ZIP input on #74.
   // This case replays the reply and never opens a picker for malformed bytes.

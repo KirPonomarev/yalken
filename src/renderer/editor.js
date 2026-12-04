@@ -27385,6 +27385,9 @@ function summarizeDocxImportPreview(value) {
       && item.sourcePart === 'word/document.xml' && item.tagName === 'w:rPr'
       && Number.isSafeInteger(item.paragraphIndex) && item.paragraphIndex >= 0 && item.paragraphIndex < 64000);
   if (colorFailure) return `Cannot import the color or patterned shading in paragraph ${colorFailure.paragraphIndex + 1}. In Word, use a plain RGB color or remove the patterned shading. No project was created; the original file is unchanged.`;
+  if (isDocxNewProjectOrderedListBlocked(value)) {
+    return 'This DOCX contains a numbered list, which cannot be imported into a new project. In a copy of the DOCX, convert the list to ordinary paragraphs and try again. No project was created; the original file is unchanged.';
+  }
   if (value?.target === 'new-project') {
     const prepared = value.newProjectPreview;
     if (prepared?.ok !== true) {
@@ -27426,20 +27429,31 @@ function summarizeDocxImportPreview(value) {
   return `Ready to create ${entryCount || 1} scene from DOCX preview. Text chars: ${textLength}.`;
 }
 
+function isDocxNewProjectOrderedListBlocked(value) {
+  return value?.target === 'new-project'
+    && value.newProjectPreview?.ok === false
+    && value.newProjectPreview.code === 'DOCX_NEW_PROJECT_ORDERED_LIST_UNSUPPORTED';
+}
+
 function summarizeDocxImportLoss(value) {
   const lossReport = value && typeof value === 'object' && !Array.isArray(value)
     ? value.lossReport
     : null;
-  const itemCount = Number.isInteger(lossReport?.itemCount)
+  const reportedCount = Number.isInteger(lossReport?.itemCount)
     ? lossReport.itemCount
     : (Number.isInteger(lossReport?.count) ? lossReport.count : 0);
   const mode = typeof lossReport?.mode === 'string' && lossReport.mode
     ? lossReport.mode
     : 'plain-text-only';
   const items = Array.isArray(lossReport?.items) ? lossReport.items : [];
-  const lines = items.slice(0, 200).map(item => typeof item?.message === 'string'
+  const visibleItems = isDocxNewProjectOrderedListBlocked(value)
+    ? items.filter(item => item?.code !== 'DOCX_IMPORT_PREVIEW_LISTS_HEADINGS_AND_INLINE_MARKS' || item.severity !== 'info')
+    : items;
+  const omittedCount = items.length - visibleItems.length;
+  const itemCount = omittedCount ? Math.max(0, reportedCount - omittedCount) : reportedCount;
+  const lines = visibleItems.slice(0, 200).map(item => typeof item?.message === 'string'
     ? `${item.severity === 'warning' ? 'Warning' : 'Info'}: ${item.message.slice(0, 4096)}` : 'Loss detail unavailable.');
-  if (items.length > 200 || itemCount > items.length) lines.push('Additional loss details are unavailable; inspect the original document before importing.');
+  if (visibleItems.length > 200 || itemCount > visibleItems.length) lines.push('Additional loss details are unavailable; inspect the original document before importing.');
   return [`Loss report: ${mode}; items: ${itemCount}.`, ...lines].join('\n\n');
 }
 
