@@ -42167,9 +42167,13 @@ async function captureTreeMutationContext(commandId, payload, { requireClean = f
       const metadataMatches = requireClean
         ? mediaReturnEnvelopeMetadataEqual(live, saved, envelope)
         : userBookmarkEnvelopeMetadataEqual(saved, live);
+      // Opening a zero-byte scene in Tiptap gives it one default paragraph.
+      // Compare that view without changing what the author has on disk.
+      const savedContentForComparison = requireClean && disk === '' && live.doc && live.text === '' && !live.hasCardsBlock
+        ? envelope.buildParagraphDocumentFromText('') : saved.doc || saved.text;
       cleanSame = !saved.issue && !live.issue && metadataMatches
         && JSON.stringify(saved.doc ? userBookmarkModel.readRegistry(saved.doc) : null) === JSON.stringify(live.doc ? userBookmarkModel.readRegistry(live.doc) : null)
-        && review.commentSceneSnapshotsEqual(materialize(saved.doc || saved.text), materialize(live.doc || live.text));
+        && review.commentSceneSnapshotsEqual(materialize(savedContentForComparison), materialize(live.doc || live.text));
     }
     // Avoid rewriting an unchanged scene commit: exact tree Undo binds it too.
     if (isDirty || !cleanSame) {
