@@ -57,6 +57,7 @@ class Element extends EventTarget {
   set textContent(value) { this.children = value ? [{ textContent: value }] : []; }
   get textContent() { return this.children.map(node => node.textContent).join(''); }
   appendChild(node) { this.children.push(node); return node; }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
   contains(node) { return this === node || this.children.some(child => child === node || child.contains?.(node)); }
   setAttribute(name, value) { this.attributes.set(name, value); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
@@ -81,20 +82,28 @@ function* textNodes(node) {
   else for (const child of node.children) yield* textNodes(child);
 }
 
-function mountRenderer({ ipc, crypto, onFocus, onRange, onStatus, requestFrame, cancelFrame }) {
+function mountRenderer({ ipc, crypto, onFocus, onRange, onStatus, requestFrame, cancelFrame, mountMainContent = false }) {
   const document = new Element();
   const editor = new Element();
+  const mainContent = mountMainContent ? new Element() : null;
   const status = new Element();
   const input = new Element();
   input.value = 'alpha';
   document.head = new Element();
   document.body = new Element();
   document.documentElement = new Element();
-  document.body.appendChild(editor);
+  if (mainContent) document.body.appendChild(mainContent);
+  (mainContent || document.body).appendChild(editor);
+  document.activeElement = document.body;
+  Object.defineProperty(editor, 'isConnected', { get: () => document.body.contains(editor) });
   document.createElement = () => new Element();
   document.createElementNS = document.createElement;
   document.getElementById = id => ({ editor, status })[id] ?? null;
-  document.querySelector = selector => selector === '[data-left-search-input]' ? input : null;
+  document.querySelector = selector => {
+    if (selector === '[data-left-search-input]') return input;
+    if (selector === '.main-content') return mainContent;
+    return null;
+  };
   document.hasFocus = () => true;
   document.createTreeWalker = node => {
     const iterator = textNodes(node);
@@ -123,7 +132,10 @@ function mountRenderer({ ipc, crypto, onFocus, onRange, onStatus, requestFrame, 
       onRange(position(value.startContainer, value.startOffset), position(value.endContainer, value.endOffset), value.toString());
     },
   };
-  editor.focus = onFocus;
+  editor.focus = () => {
+    document.activeElement = editor;
+    onFocus();
+  };
   let message = '';
   Object.defineProperty(status, 'textContent', {
     get() { return message; }, set(value) { message = value; onStatus(value); },
@@ -144,7 +156,20 @@ function mountRenderer({ ipc, crypto, onFocus, onRange, onStatus, requestFrame, 
     ipcRenderer: ipc, contextBridge: { exposeInMainWorld(key, api) { window[key] = api; } },
   } : preloadRequire(id));
   editorProgram.runInNewContext(window);
-  return { renderer: window.searchRenderer, status };
+  return {
+    renderer: window.searchRenderer,
+    status,
+    ...(mainContent ? {
+      setScrollOffsets(main, manuscript) {
+        mainContent.scrollTop = main;
+        editor.scrollTop = manuscript;
+      },
+      readPresentation() {
+        return { mainScrollTop: mainContent.scrollTop, editorScrollTop: editor.scrollTop,
+          editorFocused: document.activeElement === editor };
+      },
+    } : {}),
+  };
 }
 
 module.exports = { mountRenderer };
