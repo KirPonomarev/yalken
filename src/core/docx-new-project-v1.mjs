@@ -14,7 +14,8 @@ const bytes = text => new TextEncoder().encode(text).length;
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
 function textProfile(node) {
-  need(node && ['doc', 'paragraph', 'heading', 'text', 'hardBreak'].includes(node.type), 'DOCX_NEW_PROJECT_CONTENT_UNSUPPORTED');
+  need(node && ['doc', 'paragraph', 'heading', 'text', 'hardBreak'].includes(node.type),
+    node?.type === 'orderedList' ? 'DOCX_NEW_PROJECT_ORDERED_LIST_UNSUPPORTED' : 'DOCX_NEW_PROJECT_CONTENT_UNSUPPORTED');
   for (const child of node.content || []) textProfile(child);
 }
 function profile(doc) {
