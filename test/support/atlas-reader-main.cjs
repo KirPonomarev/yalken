@@ -15,16 +15,41 @@ async function selectedKnowledgeActualMain(t) {
   const documents = path.join(root, 'Documents'), userData = path.join(root, 'userData');
   fs.mkdirSync(path.join(documents, 'craftsman'), { recursive: true }); fs.mkdirSync(userData);
   const h = { root, documents, handlers: new Map(), listeners: new Map(), url: '', editor: { content: '', generation: 0 } };
+  const options = arguments[1];
+  const startup = options && Object.hasOwn(options, 'completeStartup') && options.completeStartup === true
+    ? { events: [], receiveCount: 0 } : null;
+  let finishStartup;
+  if (startup) {
+    startup.ready = new Promise(resolve => { finishStartup = resolve; });
+    h.startup = startup;
+  }
   function Window() {
     h.window = this; this.isDestroyed = () => false; this.on = () => {};
     this.webContents = { id: 713, session: {}, isDestroyed: () => false, on() {}, setWindowOpenHandler() {},
       getURL: () => h.url, setZoomFactor() {}, send(channel, payload) {
+        if (startup && channel === 'editor:set-text' && startup.receiveCount === 0) {
+          startup.events.push({ channel, payload: structuredClone(payload) });
+        }
         if (channel === 'editor:set-text') h.editor = { ...payload, generation: h.editor.generation };
+        if (startup && channel === 'editor:set-text') startup.receiveCount++;
+        if (finishStartup && channel === 'set-dirty') {
+          startup.events.push({ channel, payload: structuredClone(payload) });
+          if (startup.receiveCount > 0) {
+            finishStartup();
+            finishStartup = null;
+          }
+        }
         if (channel === 'editor:snapshot-request') queueMicrotask(() => h.listeners.get('editor:snapshot-response')(
           h.event(), { requestId: payload.requestId, snapshot: h.editor }));
       } };
     this.loadFile = (file, { query }) => { const url = pathToFileURL(file);
       for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+      if (startup) {
+        h.url = url.toString();
+        const loaded = Promise.resolve();
+        loaded.then(() => startup.events.push({ channel: 'load-file-fulfilled' }));
+        return loaded;
+      }
       h.url = url.href; return new Promise(() => {}); };
   }
   Window.getAllWindows = () => [h.window]; Window.getFocusedWindow = () => h.window;
