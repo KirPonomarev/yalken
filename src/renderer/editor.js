@@ -13110,7 +13110,11 @@ function renderManuscriptNoteBody(note) {
         baselineHash: previous?.baselineHash || getSelectedNotesWorkspaceNote()?.contentHash });
       setNotesWorkspaceStatus('Сноска изменена — сохраните её');
     };
-    manuscriptBodyEditor = createManuscriptBodyEditor(manuscriptBodyHost, { onChange: changed, onSave: () => { void saveSelectedNote(); } });
+    manuscriptBodyEditor = createManuscriptBodyEditor(manuscriptBodyHost, {
+      onChange: changed,
+      onSave: () => { void saveSelectedNote(); },
+      saveOnMacEnter: true,
+    });
     manuscriptKindSelect.addEventListener('change', () => changed(manuscriptBodyEditor.getJSON()));
     const discard = document.createElement('button'); discard.type = 'button'; discard.className = 'notes-button'; discard.textContent = 'Отменить изменения сноски';
     discard.addEventListener('click', () => {
