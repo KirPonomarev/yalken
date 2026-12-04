@@ -22,12 +22,19 @@ harnessPath);
 const {
   composeObservablePayload, createDefaultDocumentMeta, parseObservablePayload,
 } = require('../../src/core/document-content-envelope-v1.cjs');
+const { SCHEMA: bookmarkSchema } = require('../../src/core/word-user-bookmarks-v1.cjs');
 
 const mapId = 'own-map';
 const nodeId = 'own-free-text';
 const label = '🧪 Авторский текст [cards]';
 const promotionId = 'manualMap.node.promote';
 const legacyDefaultSnapshot = composeObservablePayload({ metaEnabled: true });
+const richEmptyDoc = {
+  type: 'doc',
+  attrs: { wordPendingRevisions: null, wordUserBookmarks: null },
+  content: [{ type: 'paragraph', attrs: { textAlign: null } }],
+};
+const richEmptySnapshot = composeObservablePayload({ doc: richEmptyDoc, metaEnabled: true });
 
 function physical(root) {
   return fs.readdirSync(root, { recursive: true }).sort().map(relative => {
@@ -160,6 +167,69 @@ test('registered Preview, Cancel and Confirm own one recoverable scene and Undo 
   assert.equal(fs.existsSync(startPath + '.wp201-commit.json'), false);
 });
 
+test('registered promotion and Undo preserve an untouched zero-byte scene with the default rich snapshot', async t => {
+  const f = await setup(t);
+  const scene = path.join(f.book, 'roman/Imported/01 Начало.txt');
+  const before = f.manifest();
+  const previous = physical(f.host.root);
+  assert.equal(fs.readFileSync(scene).length, 0);
+  f.host.editor.content = richEmptySnapshot;
+
+  const preview = await f.prepare();
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.deepEqual(physical(f.host.root), previous);
+  const applied = await f.confirm(preview.promotionPreview.previewRef, { editorMode: 'tiptap' });
+  assert.equal(applied.ok, true, JSON.stringify(applied));
+  const { sceneId, transactionId } = applied.value;
+  const manifest = f.manifest();
+  const promotedPath = path.join(f.book, manifest.treeIdentity.nodes[sceneId].bindingKey.slice('file:'.length));
+  const promotedReceipt = promotedPath + '.wp201-commit.json';
+  assert.deepEqual(manifest.manualMaps.maps[mapId].nodes[nodeId].target, { kind: 'scene', id: sceneId });
+  assert.equal(parseObservablePayload(fs.readFileSync(promotedPath, 'utf8')).text, label);
+  assert.equal(JSON.parse(fs.readFileSync(promotedReceipt, 'utf8')).transactionId, transactionId);
+  assert.equal(fs.readFileSync(scene).length, 0);
+  assert.equal(fs.existsSync(scene + '.wp201-commit.json'), false);
+  assert.equal(f.host.editor.documentId, f.documentId);
+  assert.equal(f.host.editor.content, richEmptySnapshot);
+
+  const projection = await f.tree();
+  assert.equal(projection.lastMutation.canUndo, true, JSON.stringify(projection.lastMutation));
+  const undone = await f.undo(projection);
+  assert.equal(undone.ok, true, JSON.stringify(undone));
+  assert.deepEqual(f.manifest().manualMaps, before.manualMaps);
+  assert.equal(fs.existsSync(promotedPath), false);
+  assert.equal(fs.existsSync(promotedReceipt), false);
+  assert.equal(fs.readFileSync(scene).length, 0);
+  assert.equal(fs.existsSync(scene + '.wp201-commit.json'), false);
+  assert.equal(f.host.editor.documentId, f.documentId);
+  assert.equal(f.host.editor.content, richEmptySnapshot);
+});
+
+test('registered promotion preserves a saved rich source and its existing WP201', async t => {
+  const f = await setup(t);
+  const scene = path.join(f.book, 'roman/Imported/01 Начало.txt');
+  const marker = scene + '.wp201-commit.json';
+  f.host.editor.content = composeObservablePayload({ doc: {
+    ...richEmptyDoc,
+    content: [{ type: 'heading', attrs: { level: 2, textAlign: 'center' },
+      content: [{ type: 'text', text: 'Сохранённая сцена' }] }],
+  }, metaEnabled: true });
+  f.host.editor.generation = 1;
+  const dirty = await f.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation: 1 });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  await f.ok('cmd.project.save', {});
+  const source = fs.readFileSync(scene);
+  const receipt = fs.readFileSync(marker);
+  assert.equal(parseObservablePayload(source.toString('utf8')).doc.content[0].type, 'heading');
+
+  const preview = await f.prepare();
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const applied = await f.confirm(preview.promotionPreview.previewRef, { editorMode: 'tiptap' });
+  assert.equal(applied.ok, true, JSON.stringify(applied));
+  assert.deepEqual(fs.readFileSync(scene), source);
+  assert.deepEqual(fs.readFileSync(marker), receipt);
+});
+
 test('promotion refuses authored fields or dirty working state without a Save', async t => {
   const f = await setup(t);
   const scene = path.join(f.book, 'roman/Imported/01 Начало.txt');
@@ -168,6 +238,17 @@ test('promotion refuses authored fields or dirty working state without a Save', 
     composeObservablePayload({ metaEnabled: true, meta: { ...createDefaultDocumentMeta(), synopsis: 'Авторская правка' } }),
     composeObservablePayload({ metaEnabled: true, cards: [{ title: 'Сцена', text: 'Авторская карточка' }] }),
     composeObservablePayload({ metaEnabled: true, text: 'Несохранённый текст' }),
+    composeObservablePayload({ doc: richEmptyDoc, metaEnabled: true, meta: { ...createDefaultDocumentMeta(), synopsis: 'Авторская правка' } }),
+    composeObservablePayload({ doc: richEmptyDoc, cards: [{ title: 'Сцена', text: 'Авторская карточка' }] }),
+    composeObservablePayload({ doc: { ...richEmptyDoc, content: [{ type: 'heading', attrs: { level: 2 } }] } }),
+    composeObservablePayload({ doc: { ...richEmptyDoc, content: [{ type: 'paragraph', attrs: { textAlign: 'center' } }] } }),
+    composeObservablePayload({ doc: { ...richEmptyDoc, content: [{ type: 'paragraph' }, { type: 'paragraph' }] } }),
+    composeObservablePayload({ doc: { ...richEmptyDoc, content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Несохранённый текст' }] },
+    ] } }),
+    composeObservablePayload({ doc: { ...richEmptyDoc, attrs: { ...richEmptyDoc.attrs, wordUserBookmarks: {
+      schemaVersion: bookmarkSchema, revision: 1, bookmarks: [],
+    } } } }),
   ];
   for (const content of nonDefaultSnapshots) {
     f.host.editor.content = content;
@@ -177,15 +258,26 @@ test('promotion refuses authored fields or dirty working state without a Save', 
     assert.equal(refusal(await f.confirm(candidate.promotionPreview.previewRef)), 'E_MAP_PROMOTION_WORKING_TEXT');
     assert.deepEqual(physical(f.host.root), held);
   }
-  f.host.editor.content = legacyDefaultSnapshot;
+  fs.writeFileSync(scene, ' ');
+  f.host.editor.content = richEmptySnapshot;
+  const nonzeroPreview = await f.prepare();
+  assert.equal(nonzeroPreview.ok, true, JSON.stringify(nonzeroPreview));
+  const nonzero = physical(f.host.root);
+  assert.equal(refusal(await f.confirm(nonzeroPreview.promotionPreview.previewRef, { editorMode: 'tiptap' })), 'E_MAP_PROMOTION_WORKING_TEXT');
+  assert.deepEqual(physical(f.host.root), nonzero);
+  fs.writeFileSync(scene, '');
+
   f.host.editor.generation = 1;
   const signal = await f.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation: 1 });
   assert.equal(signal.ok, true, JSON.stringify(signal));
-  const candidate = await f.prepare();
-  assert.equal(candidate.ok, true, JSON.stringify(candidate));
-  const held = physical(f.host.root);
-  assert.equal(refusal(await f.confirm(candidate.promotionPreview.previewRef)), 'E_MAP_PROMOTION_WORKING_TEXT');
-  assert.deepEqual(physical(f.host.root), held);
+  for (const [editorMode, content] of [['legacy', legacyDefaultSnapshot], ['tiptap', richEmptySnapshot]]) {
+    f.host.editor.content = content;
+    const candidate = await f.prepare();
+    assert.equal(candidate.ok, true, JSON.stringify(candidate));
+    const held = physical(f.host.root);
+    assert.equal(refusal(await f.confirm(candidate.promotionPreview.previewRef, { editorMode })), 'E_MAP_PROMOTION_WORKING_TEXT');
+    assert.deepEqual(physical(f.host.root), held);
+  }
   assert.equal(fs.existsSync(scene + '.wp201-commit.json'), false);
   assert.equal(fs.existsSync(f.manifestPath + '.wp201-tree-commit.json'), false);
 });
