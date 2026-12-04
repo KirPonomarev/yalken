@@ -20600,6 +20600,10 @@ const MANUAL_MAP_SCENE_PROMOTE_COMMAND = 'manualMap.node.promote';
 // Retain the cohort reader, recovery and Undo when new promotion is retired.
 const MANUAL_MAP_SCENE_PROMOTION_ENABLED = true;
 let manualMapScenePromotionPreview = null;
+const MANUAL_MAP_GROUP_COPY_COMMAND = 'manualMap.group.copy';
+const MANUAL_MAP_GROUP_COPY_UNDO_COMMAND = 'manualMap.group.copyUndo';
+const MANUAL_MAP_GROUP_COPY_COMMANDS = [MANUAL_MAP_GROUP_COPY_COMMAND, MANUAL_MAP_GROUP_COPY_UNDO_COMMAND];
+let manualMapGroupCopyPreview = null;
 
 const MANUAL_MAP_WORKBENCH_COMMAND_IDS = Object.freeze([
   'manualMap.create',
@@ -20610,6 +20614,7 @@ const MANUAL_MAP_WORKBENCH_COMMAND_IDS = Object.freeze([
   'manualMap.edge.add',
   'manualMap.edge.update',
   'manualMap.edge.delete',
+  ...MANUAL_MAP_GROUP_COPY_COMMANDS,
   'manualMap.group.create',
   'manualMap.group.update',
   'manualMap.group.delete',
@@ -20751,6 +20756,86 @@ function makeProjectionInspectorFallback(projectId, reason, extra = {}) {
   };
 }
 
+function manualMapGroupCopyError(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+function checkManualMapGroupCopyClean() {
+  if (isDirty || lastSignaledEditGeneration !== lastAcknowledgedEditGeneration) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_DIRTY');
+  }
+}
+
+function validateManualMapGroupCopyInput(payload, required, allowEditorMode = false) {
+  if (!isPlainObjectValue(payload) || required.some(key => !Object.hasOwn(payload, key) || !isMapPromotionId(payload[key]))
+    || Object.keys(payload).some(key => !required.includes(key) && !(allowEditorMode && key === 'editorMode'))
+    || Object.hasOwn(payload, 'editorMode') && !['tiptap', 'legacy'].includes(payload.editorMode)) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_INPUT');
+  }
+}
+
+async function previewManualMapGroupCopy(payload) {
+  let request;
+  try {
+    if (!isPlainObjectValue(payload) || Object.keys(payload).length !== 1) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_INPUT');
+    const intent = payload.groupCopyPreview;
+    validateManualMapGroupCopyInput(intent, ['projectId', 'mapId', 'groupId']);
+    const { projectId, mapId, groupId } = intent;
+    checkManualMapGroupCopyClean();
+    const guard = captureManualMapPreparationGuard(MANUAL_MAP_GROUP_COPY_COMMAND, getProductCommandRecord(MANUAL_MAP_GROUP_COPY_COMMAND), 'MAP_GROUP_COPY');
+    guard();
+    request = { projectId, mapId, groupId, previewRef: crypto.randomUUID(), guard };
+    manualMapGroupCopyPreview = request;
+    const binding = await buildProductCoreStateForCurrentProject();
+    const project = binding.coreState.data.projects[binding.projectId];
+    if (binding.projectId !== projectId || !project) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_PROJECT');
+    const manifestHash = project.manifestRevision?.replace(/^sha256:/u, '');
+    if (!/^[a-f0-9]{64}$/u.test(manifestHash || '')) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+    const { readManualMapGroupCopySource } = await loadCoreRuntimeModule();
+    const source = readManualMapGroupCopySource(project, mapId, groupId);
+    await guard(binding, manifestHash);
+    checkManualMapGroupCopyClean();
+    if (manualMapGroupCopyPreview !== request) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+    Object.assign(request, { manifestHash, sourceDigest: source.sourceDigest });
+    return { ok: true, groupCopyPreview: { projectId, mapId, groupId, title: source.title, previewRef: request.previewRef,
+      nodes: source.nodes.map(({ id, label }) => ({ id, label })),
+      edges: source.edges.map(({ fromNodeId, toNodeId, label }) => ({ fromNodeId, toNodeId, label })),
+      outsideEdges: source.outside.map(({ fromNodeId, toNodeId, label }) => ({ fromNodeId, toNodeId, label })),
+    } };
+  } catch (error) {
+    if (request && manualMapGroupCopyPreview === request) manualMapGroupCopyPreview = null;
+    return { ok: false, error: error.code || 'E_MAP_GROUP_COPY_STALE' };
+  }
+}
+
+async function prepareManualMapGroupCopyCommand(commandId, payload, binding, manifestHash) {
+  checkManualMapGroupCopyClean();
+  if (commandId === MANUAL_MAP_GROUP_COPY_UNDO_COMMAND) {
+    validateManualMapGroupCopyInput(payload, ['projectId', 'mapId'], true);
+    return { projectId: payload.projectId, mapId: payload.mapId };
+  }
+  validateManualMapGroupCopyInput(payload, ['projectId', 'mapId', 'groupId', 'previewRef'], true);
+  const request = manualMapGroupCopyPreview;
+  if (!request?.sourceDigest || request.previewRef !== payload.previewRef || request.projectId !== payload.projectId
+    || request.mapId !== payload.mapId || request.groupId !== payload.groupId) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_PREVIEW_REQUIRED');
+  }
+  manualMapGroupCopyPreview = null;
+  if (request.manifestHash !== manifestHash) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+  const { readManualMapGroupCopySource, buildManualMapGroupCopy } = await loadCoreRuntimeModule();
+  const project = binding.coreState.data.projects[binding.projectId];
+  const source = readManualMapGroupCopySource(project, request.mapId, request.groupId);
+  if (request.sourceDigest !== source.sourceDigest) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+  await request.guard(binding, manifestHash);
+  checkManualMapGroupCopyClean();
+  const newId = () => `group-copy-${crypto.randomUUID()}`;
+  const ids = { mapId: newId(), nodes: source.nodes.map(newId), edges: source.edges.map(newId) };
+  const created = buildManualMapGroupCopy(source, ids, binding.coreState.data.lastCommandId + 1);
+  const { hashCanonicalValue } = require('./core/browser-safe-hash.cjs');
+  return { projectId: request.projectId, mapId: request.mapId, groupId: request.groupId, ids,
+    sourceDigest: source.sourceDigest, createdMapHash: hashCanonicalValue(created), opId: `map-group-copy:${request.previewRef}` };
+}
+
 async function handleWorkspaceManualMapWorkbenchQuery(payload = {}) {
   const safePayload = normalizeManualMapWorkbenchPayload(payload);
   try {
@@ -20864,6 +20949,8 @@ async function handleWorkspaceManualMapWorkbenchQuery(payload = {}) {
         mapRows,
         nodeEditRevisions,
         edgeEditRevisions,
+        groupCopyUndoAvailable: activeStage10ApplicationBootstrap?.getProjectId() === projectId
+          && activeStage10ApplicationBootstrap?.getRuntime()?.canUndoManualMapGroupCopy?.(selectedMapId, project) === true,
         graph,
         listParity,
         layoutScheduler: layoutAccepted.ok ? {
@@ -40583,6 +40670,9 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
     });
   }
 
+  if (MANUAL_MAP_GROUP_COPY_COMMANDS.includes(commandId) && _?.sender !== mainWindow?.webContents) {
+    return makeCommandBridgeFailure('E_MAP_GROUP_COPY_OWNER');
+  }
   if (commandId === MANUAL_MAP_SCENE_PROMOTE_COMMAND && _?.sender !== mainWindow?.webContents) {
     return makeCommandBridgeFailure('E_MAP_PROMOTION_OWNER');
   }
@@ -40684,6 +40774,10 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
     };
   }
 
+  if (queryId === MANUAL_MAP_WORKBENCH_QUERY_ID && Object.hasOwn(payload, 'groupCopyPreview')) {
+    if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_MAP_GROUP_COPY_OWNER' };
+    return previewManualMapGroupCopy(payload);
+  }
   if (queryId === MANUAL_MAP_WORKBENCH_QUERY_ID && Object.hasOwn(payload, 'promotion')) {
     if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_MAP_PROMOTION_OWNER' };
     return handleManualMapScenePromotionQuery(payload);
@@ -46561,7 +46655,12 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
   if (guard && binding.coreState?.data?.projects?.[binding.projectId]?.manifestRevision !== `sha256:${previousHash}`) {
     throw Object.assign(new Error('PRODUCT_COMMAND_REVISION_CONFLICT'), { code: 'E_PRODUCT_COMMAND_REVISION_CONFLICT' });
   }
-  const assertCurrent = () => guard ? guard(binding, previousHash) : Promise.resolve();
+  const groupCopy = MANUAL_MAP_GROUP_COPY_COMMANDS.includes(commandId);
+  const assertCurrent = async () => {
+    if (groupCopy) checkManualMapGroupCopyClean();
+    if (guard) await guard(binding, previousHash);
+    if (groupCopy) checkManualMapGroupCopyClean();
+  };
   const assertSourceCurrent = bookAuthorCommand ? async () => {
     await assertCurrent();
     const fresh = await buildProductCoreStateForCurrentProject();
@@ -46599,7 +46698,8 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     ? await prepareManualMapEditIntent(payload, binding, editKind) : null;
   const temporalAnchorPayload = commandId === 'atlas.sceneTemporalAnchor.set' && Object.hasOwn(payload, 'preserveUntouchedTemporalFields')
     ? prepareAtlasTemporalAnchorPayload(payload, binding) : null;
-  const publicResult = portability?.publicResult || (commandId === 'manualMap.create' ? {} : null);
+  const groupCopyPayload = groupCopy ? await prepareManualMapGroupCopyCommand(commandId, payload, binding, previousHash) : null;
+  const publicResult = portability?.publicResult || (commandId === 'manualMap.create' || commandId === MANUAL_MAP_GROUP_COPY_COMMAND ? {} : null);
   return {
     schemaVersion: 'yalken.stage10.canonicalProjectTruthCommand.v1',
     projectId: binding.projectId,
@@ -46607,7 +46707,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     sourceRevision: Number(binding.manifest?.lastCommandId || 0),
     coreState: cloneJsonSafe(binding.coreState),
     ...(assertSourceCurrent ? { assertSourceCurrent } : {}),
-    payload: sceneLanguage?.payload || portability?.payload || temporalAnchorPayload || mapEditPayload || cloneJsonSafe(payload),
+    payload: groupCopyPayload || sceneLanguage?.payload || portability?.payload || temporalAnchorPayload || mapEditPayload || cloneJsonSafe(payload),
     publicResult,
     async prepareMutation(result = {}) {
       await assertCurrent();
@@ -46619,8 +46719,9 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
       }
       if (sceneLanguage) sceneLanguage.assertNoLoss(nextProject);
       if (association) association.assertNoLoss(nextProject);
-      if (commandId === 'manualMap.create' || commandId === 'manualMap.import.jsonRepeat') {
-        const appliedMap = nextProject.manualMaps?.maps?.[portability?.payload?.mapId || payload.mapId];
+      if (commandId === 'manualMap.create' || commandId === 'manualMap.import.jsonRepeat' || commandId === MANUAL_MAP_GROUP_COPY_COMMAND) {
+        const resultMapId = groupCopyPayload?.ids.mapId || portability?.payload?.mapId || payload.mapId;
+        const appliedMap = nextProject.manualMaps?.maps?.[resultMapId];
         if (!appliedMap?.id) throw new Error('MANUAL_MAP_RESULT_IDENTITY_MISSING');
         publicResult.mapId = appliedMap.id;
       }
@@ -47064,7 +47165,9 @@ async function dispatchProductCommandBridge(commandId, payload = {}, hostEffectP
         },
       );
     }
-    const queueGuard = associationGuard || (ATLAS_TEMPORAL_AUTHORING_COMMAND_IDS.includes(commandId)
+    const mapGroupGuard = MANUAL_MAP_GROUP_COPY_COMMANDS.includes(commandId)
+      ? captureManualMapPreparationGuard(commandId, record, 'MAP_GROUP_COPY') : null;
+    const queueGuard = mapGroupGuard || associationGuard || (ATLAS_TEMPORAL_AUTHORING_COMMAND_IDS.includes(commandId)
       ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_TEMPORAL_AUTHORING')
       : ATLAS_ENTITY_CORRECTION_COMMAND_IDS.includes(commandId)
         ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_ENTITY_CORRECTION')

@@ -120,6 +120,8 @@ const CORE_REDUCER_COMMANDS = Object.freeze({
   MANUAL_MAP_EDGE_ADD: 'manualMap.edge.add',
   MANUAL_MAP_EDGE_UPDATE: 'manualMap.edge.update',
   MANUAL_MAP_EDGE_DELETE: 'manualMap.edge.delete',
+  MANUAL_MAP_GROUP_COPY: 'manualMap.group.copy',
+  MANUAL_MAP_GROUP_COPY_UNDO: 'manualMap.group.copyUndo',
   MANUAL_MAP_GROUP_CREATE: 'manualMap.group.create',
   MANUAL_MAP_GROUP_UPDATE: 'manualMap.group.update',
   MANUAL_MAP_GROUP_DELETE: 'manualMap.group.delete',
@@ -174,6 +176,8 @@ export const CORE_EVENT_SOURCE_RULES = Object.freeze({
     CORE_REDUCER_COMMANDS.MANUAL_MAP_EDGE_ADD,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_EDGE_UPDATE,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_EDGE_DELETE,
+    CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_COPY,
+    CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_COPY_UNDO,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_CREATE,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_UPDATE,
     CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_DELETE,
@@ -991,6 +995,16 @@ function commandFacts(commandType, payload, result) {
     case CORE_REDUCER_COMMANDS.MANUAL_MAP_EDGE_DELETE:
       return [
         ...mapChanged(payload, 'edgeDeleted'),
+        ...projectionInvalidated(payload, 'manualMapChanged', ['manualMap']),
+      ];
+    case CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_COPY:
+      return [
+        ...mapChanged({ ...payload, mapId: payload.ids?.mapId }, 'groupCopied'),
+        ...projectionInvalidated(payload, 'manualMapChanged', ['manualMap']),
+      ];
+    case CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_COPY_UNDO:
+      return [
+        ...mapChanged(payload, 'groupCopyUndone'),
         ...projectionInvalidated(payload, 'manualMapChanged', ['manualMap']),
       ];
     case CORE_REDUCER_COMMANDS.MANUAL_MAP_GROUP_CREATE:

@@ -26,6 +26,7 @@ import {
   CORE_COMMAND_IDS,
   createInitialCoreState,
   hashCoreState,
+  manualMapGroupCopyCanUndo,
   reduceCoreState,
 } from '../core/runtime.mjs';
 import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
@@ -758,6 +759,34 @@ function appendRecoveryCompensation({
   return { ok: true, applied, recoveryProvenance, payload };
 }
 
+function isManualMapGroupCopyCommand(commandId) {
+  return commandId === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY || commandId === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO;
+}
+
+function readManualMapGroupCopyOrigin(session, authorityStore, mapId) {
+  if (typeof mapId !== 'string' || !/^group-copy-[a-f0-9-]{36}$/u.test(mapId)) return null;
+  const events = session.eventLog.events;
+  const origins = events.filter(event => event.commandId === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY
+    && event.operationEnvelope?.payload?.ids?.mapId === mapId);
+  if (origins.length !== 1) return null;
+  const [event] = origins;
+  const envelope = event.operationEnvelope;
+  const { createdMapHash } = envelope.payload;
+  if (envelope.commandId !== event.commandId || envelope.projectId !== session.projectId
+    || envelope.lifecycleId !== session.lifecycleId || envelope.eventId !== event.eventId
+    || envelope.payload.opId !== event.opId || !/^[a-f0-9]{64}$/u.test(createdMapHash || '')
+    || hashCanonicalValue(envelope) !== event.operationEnvelopeDigest
+    || hashCanonicalValue(envelope.payload) !== event.payloadHash
+    || events.some(item => item.commandId === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO
+      && item.operationEnvelope?.payload?.createOperationId === event.opId)) return null;
+  const port = createCommandKernelReceiptAuthorityPort(authorityStore, session);
+  const receipt = port.getCommandKernelReceipt({ operationId: event.opId });
+  if (receipt?.status !== 'APPLIED' || receipt.storageWritten !== true || receipt.capabilityRevalidated !== true
+    || receipt.operationId !== event.opId || receipt.commandId !== event.commandId
+    || receipt.preStateHash !== event.preStateHash || receipt.postStateHash !== event.postStateHash) return null;
+  return { createdMapHash, createOperationId: event.opId };
+}
+
 function refuseLiveObjectCustodyWrite(commandId, payload) {
   if (commandId !== CORE_COMMAND_IDS.ATLAS_CONTINUITY_FACT_RECORD || !payload || !Object.hasOwn(payload, 'objectCustody')) {
     return null;
@@ -780,6 +809,14 @@ async function dispatchCoreCommand({
   if (refusal) return refusal;
   const canonicalCoreState = readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'coreState');
   const canonicalPrepareMutation = readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'prepareMutation');
+  if (isManualMapGroupCopyCommand(commandId) && (!isPlainObject(canonicalCoreState) || typeof canonicalPrepareMutation !== 'function')) {
+    return { ok: false, error: typedError('E_MAP_GROUP_COPY_AUTHORITY', commandId, 'E_MAP_GROUP_COPY_AUTHORITY') };
+  }
+  if (commandId === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO) {
+    const origin = readManualMapGroupCopyOrigin(session, authorityState.store, payload.mapId);
+    if (!origin) return { ok: false, error: typedError('E_MAP_GROUP_COPY_UNDO_STALE', commandId, 'E_MAP_GROUP_COPY_UNDO_STALE') };
+    payload = { projectId: session.projectId, mapId: payload.mapId, ...origin };
+  }
   const assertSourceCurrent = atlasBookCommandPolicy(commandId)
     ? readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'assertSourceCurrent') : null;
   assertAtlasAuthoredTimeKnowledgeCoreState(canonicalCoreState);
@@ -1395,8 +1432,9 @@ async function dispatchCollabApplyEventLog({ session, persistencePort, authority
     initialStateHash: preStateHash,
     domainEventPort,
     hashState: (state) => hashCoreState(state),
-    applyCommand: (state, command) => refuseLiveObjectCustodyWrite(command.type, command.payload)
-      ?? reduceCoreState(state, command),
+    applyCommand: (state, command) => isManualMapGroupCopyCommand(command.type)
+      ? { ok: false, error: typedError('E_MAP_GROUP_COPY_AUTHORITY', command.type, 'E_MAP_GROUP_COPY_AUTHORITY') }
+      : refuseLiveObjectCustodyWrite(command.type, command.payload) ?? reduceCoreState(state, command),
     knownEventIds: priorEventIds,
     knownOpIds: priorOpIds,
     requireStrictEnvelope: true,
@@ -1850,6 +1888,10 @@ export async function createStage10ProductRuntime(input = {}) {
       integrityAnchor: authorityState.integrityAnchor,
       previousIntegrityAnchor: authorityState.previousIntegrityAnchor,
     }),
+    canUndoManualMapGroupCopy(mapId, project) {
+      const origin = readManualMapGroupCopyOrigin(session, authorityState.store, mapId);
+      return Boolean(project?.id === session.projectId && origin && manualMapGroupCopyCanUndo(project, mapId, origin.createdMapHash));
+    },
     getCommandReceiptAuthorityHead: () => cloneJson(authorityState.store.currentHead),
     getIntegrityAnchor: () => cloneJson(authorityState.integrityAnchor),
     getVisibleSurface: () => buildSurface(session),

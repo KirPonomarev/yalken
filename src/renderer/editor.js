@@ -15590,6 +15590,7 @@ function normalizeManualMapWorkbench(result = {}) {
     projectId: typeof source.projectId === 'string' ? source.projectId : '',
     mapId: typeof source.mapId === 'string' ? source.mapId : '',
     mapRows: Array.isArray(source.mapRows) ? source.mapRows.filter(reviewSurfaceIsPlainObject) : [],
+    groupCopyUndoAvailable: source.groupCopyUndoAvailable === true,
     promotionAvailable: Array.isArray(source.authority?.commandIds)
       ? source.authority.commandIds.includes('manualMap.node.promote') : source.promotionAvailable === true,
     nodeEditRevisions: reviewSurfaceIsPlainObject(source.nodeEditRevisions) ? source.nodeEditRevisions : {},
@@ -16323,7 +16324,7 @@ async function applyManualMapCommandDraft() {
     if (manualMapDraftEffect === effect) { manualMapDraftEffect = null; syncManualMapCommandDraftControls(); }
   }
   if (!current()) return result;
-  if (result?.ok === true && ['manualMap.create', 'manualMap.import.jsonRepeat'].includes(commandId)) {
+  if (result?.ok === true && ['manualMap.create', 'manualMap.import.jsonRepeat', 'manualMap.group.copy'].includes(commandId)) {
     const receipt = unwrapManualMapProductCommandReceipt(result);
     if (typeof receipt.mapId === 'string' && receipt.mapId) {
       manualMapWorkbenchState = { ...manualMapWorkbenchState, mapId: receipt.mapId };
@@ -16341,7 +16342,11 @@ async function applyManualMapCommandDraft() {
   }
   const commandReason = commandApplied
     ? ''
-    : manualMapText(result?.reason || result?.error?.reason || result?.error || 'NO_COMMAND_RESULT');
+    : commandId === 'manualMap.group.copy'
+      ? 'Карта не создана. Проверьте сохранённую группу и откройте предпросмотр заново.'
+      : commandId === 'manualMap.group.copyUndo'
+        ? 'Карта не удалена. Возможно, она изменилась или на неё появилась ссылка.'
+        : manualMapText(result?.reason || result?.error?.reason || result?.error || 'NO_COMMAND_RESULT');
   if (commandApplied && commandId === 'manualMap.import.jsonRepeat') {
     const receipt = unwrapManualMapProductCommandReceipt(result);
     manualMapPortabilityCommandState = {
@@ -17379,6 +17384,67 @@ function renderManualMapInspector(parent, state, runtime, options = {}) {
   parent.appendChild(panel);
 }
 
+function renderManualMapGroupCopyActions(parent, host, state, runtime) {
+  if (state.state !== 'ready' || state.projectId !== currentProjectId) return;
+  const row = runtime.listParity.rows.find(item => item.rowId === manualMapListState.activeRowId);
+  const current = captureManualMapControlContext(host);
+  const available = () => current() && !manualMapHasRetainedDraft() && !manualMapDraftEffect;
+  const map = { projectId: state.projectId, mapId: state.mapId };
+  const showDraft = draft => {
+    openManualMapCommandDraft({ ...draft, risk: 'structural' });
+    host.querySelector('[data-manual-map-confirm-risk]')?.focus();
+  };
+  const addAction = (id, label, action) => {
+    if (!isNavigatorContextCommandAvailable(id)) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'manual-map-workspace__action';
+    button.textContent = label;
+    button.disabled = manualMapHasRetainedDraft() || !!manualMapDraftEffect;
+    button.addEventListener('click', () => { if (available() && button.isConnected) void action(button); });
+    parent.appendChild(button);
+  };
+  if (row?.rowKind === 'group') {
+    addAction('manualMap.group.copy', 'Предпросмотр новой карты из группы', async button => {
+      const intent = { ...map, groupId: row.itemId };
+      const currentRow = () => available() && button.isConnected && manualMapListState.activeRowId === row.rowId;
+      button.disabled = true;
+      let reply;
+      try { reply = await invokeWorkspaceQueryBridge(MANUAL_MAP_WORKBENCH_QUERY_ID, { groupCopyPreview: intent }); }
+      catch { reply = null; }
+      if (!currentRow()) return;
+      button.disabled = false;
+      const preview = reply?.groupCopyPreview;
+      if (reply?.ok !== true || !preview || preview.projectId !== intent.projectId || preview.mapId !== intent.mapId
+        || preview.groupId !== intent.groupId || typeof preview.previewRef !== 'string' || typeof preview.title !== 'string'
+        || ![preview.nodes, preview.edges, preview.outsideEdges].every(Array.isArray)) {
+        const reason = {
+          E_MAP_GROUP_COPY_UNSUPPORTED: 'В этой группе есть участники или ссылки, которые нельзя перенести в новую карту.',
+          E_MAP_GROUP_COPY_DIRTY: 'Сохраните сцену перед предпросмотром карты.',
+          E_MAP_GROUP_COPY_SOURCE_MISSING: 'Исходная карта или группа больше не доступна.',
+        }[reply?.error];
+        updateStatusText(reason || 'Не удалось подготовить карту. Выберите группу и откройте предпросмотр заново.', { visible: true });
+        return;
+      }
+      const members = new Map(preview.nodes.map(node => [node.id, node.label]));
+      const sourceLabels = new Map(runtime.sourceGraph.nodes.map(node => [node.id, node.label]));
+      const nodeLabel = id => members.get(id) || sourceLabels.get(id) || id;
+      const connections = rows => rows.map(edge => `${nodeLabel(edge.fromNodeId)} → ${nodeLabel(edge.toNodeId)}${edge.label ? ` (${edge.label})` : ''}`).join(', ');
+      const details = [`Участники новой карты (${members.size}): ${[...members.values()].join(', ')}.`,
+        `Внутренние связи (${preview.edges.length}): ${connections(preview.edges) || 'нет'}.`,
+        `Внешние связи, остающиеся в источнике (${preview.outsideEdges.length}): ${connections(preview.outsideEdges) || 'нет'}.`];
+      showDraft({ commandId: 'manualMap.group.copy', title: `Новая карта из группы «${preview.title}»`, targetKind: 'group',
+        payload: { ...intent, previewRef: preview.previewRef }, impactPreview: details.join(' ') });
+    });
+  }
+  if (state.groupCopyUndoAvailable) {
+    addAction('manualMap.group.copyUndo', 'Отменить создание карты из группы', () => {
+      showDraft({ commandId: 'manualMap.group.copyUndo', title: 'Отменить создание карты из группы',
+        payload: map, impactPreview: 'Созданная карта будет удалена. Исходная карта и группа сохранятся.' });
+    });
+  }
+}
+
 function renderManualMapWorkbenchInto(host, options = {}) {
   if (!(host instanceof HTMLElement)) return;
   const state = normalizeManualMapWorkbench(manualMapWorkbenchState);
@@ -17462,6 +17528,7 @@ function renderManualMapWorkbenchInto(host, options = {}) {
     host.appendChild(openButton);
     const listSection = appendAtlasOverviewSection(host, 'Keyboard list fallback', { open: true });
     renderManualMapList(listSection, runtime, { compact: true });
+    renderManualMapGroupCopyActions(listSection, host, state, runtime);
     renderManualMapInspector(host, state, runtime, { host });
     const portabilitySection = appendAtlasOverviewSection(host, 'Portability records', { open: true });
     renderManualMapPortabilityReadback(portabilitySection, runtime, { compact: true, host });
@@ -17526,6 +17593,7 @@ function renderManualMapWorkbenchInto(host, options = {}) {
   const listColumn = document.createElement('div');
   listColumn.className = 'manual-map-workspace__list-column';
   renderManualMapList(listColumn, runtime);
+  renderManualMapGroupCopyActions(listColumn, host, state, runtime);
   renderManualMapPortabilityReadback(listColumn, runtime, { host });
   renderManualMapPortabilityCommandReadback(listColumn);
   renderManualMapInspector(listColumn, state, runtime, { host });
@@ -19929,7 +19997,11 @@ function handleManualMapWorkbenchKeydown(event) {
       event.preventDefault();
       manualMapTransientViewState = result.viewState || manualMapTransientViewState;
       manualMapListState = result.listState || manualMapListState;
+      const host = rowScope.closest('[data-manual-map-plan-host], [data-manual-map-workbench-host]');
+      const listbox = rowScope.closest('[role="listbox"]');
+      const restoreListFocus = listbox && document.activeElement?.closest('[role="listbox"]') === listbox;
       renderManualMapWorkbenchState();
+      if (restoreListFocus && !listbox.isConnected) host?.querySelector('[role="listbox"]')?.focus();
     }
     return;
   }

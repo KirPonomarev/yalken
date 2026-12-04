@@ -61,6 +61,8 @@ export const CORE_COMMAND_IDS = Object.freeze({
   MANUAL_MAP_EDGE_ADD: 'manualMap.edge.add',
   MANUAL_MAP_EDGE_UPDATE: 'manualMap.edge.update',
   MANUAL_MAP_EDGE_DELETE: 'manualMap.edge.delete',
+  MANUAL_MAP_GROUP_COPY: 'manualMap.group.copy',
+  MANUAL_MAP_GROUP_COPY_UNDO: 'manualMap.group.copyUndo',
   MANUAL_MAP_GROUP_CREATE: 'manualMap.group.create',
   MANUAL_MAP_GROUP_UPDATE: 'manualMap.group.update',
   MANUAL_MAP_GROUP_DELETE: 'manualMap.group.delete',
@@ -984,6 +986,129 @@ function applyManualMapEdgeDelete(state, payload) {
   }
   nextMap.updatedByCommandSeq = commandSeq;
   next.data.lastCommandId = commandSeq;
+  return ok(next);
+}
+
+function manualMapGroupCopyError(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+const GROUP_COPY_MAX_NODES = 80;
+const GROUP_COPY_MAX_EDGES = 160;
+const GROUP_COPY_NOTE_FIELDS = new Set(['id', 'label', 'nodeKind', 'position', 'target', 'createdByCommandSeq', 'updatedByCommandSeq']);
+const GROUP_COPY_EDGE_FIELDS = new Set(['id', 'fromNodeId', 'toNodeId', 'edgeKind', 'label', 'createdByCommandSeq', 'updatedByCommandSeq']);
+
+export function readManualMapGroupCopySource(project, mapId, groupId) {
+  const maps = project?.manualMaps?.maps;
+  const map = isPlainObject(maps) && Object.hasOwn(maps, mapId) ? maps[mapId] : null;
+  const group = isPlainObject(map?.groups) && Object.hasOwn(map.groups, groupId) ? map.groups[groupId] : null;
+  if (!isPlainObject(group) || group.id !== groupId || !trimString(group.label) || group.label.length > 1000
+    || !isPlainObject(map.nodes) || !isPlainObject(map.edges)) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_SOURCE_MISSING');
+  }
+  if (!Array.isArray(group.nodeIds) || group.nodeIds.length < 2 || group.nodeIds.length > GROUP_COPY_MAX_NODES
+    || !group.nodeIds.every(id => typeof id === 'string' && Object.hasOwn(map.nodes, id))
+    || new Set(group.nodeIds).size !== group.nodeIds.length) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  }
+  const memberIds = new Set(group.nodeIds);
+  const nodes = [...memberIds].sort().map(id => map.nodes[id]);
+  if (nodes.some(node => !isPlainObject(node) || map.nodes[node.id] !== node || !memberIds.has(node.id)
+    || node.nodeKind !== 'note' || !trimString(node.label) || node.label.length > 1000
+    || !isPlainObject(node.position) || Object.keys(node.position).length !== 2
+    || !Number.isFinite(node.position.x) || !Number.isFinite(node.position.y)
+    || !isPlainObject(node.target) || Object.keys(node.target).length !== 2 || node.target.kind !== '' || node.target.id !== ''
+    || Object.keys(node).some(key => !GROUP_COPY_NOTE_FIELDS.has(key)))) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  }
+  if (map.attachments !== undefined && (!isPlainObject(map.attachments)
+    || Object.values(map.attachments).some(row => !isPlainObject(row) || memberIds.has(row.nodeId)))) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  }
+  if (Object.entries(maps).some(([id, other]) => !isPlainObject(other) || other.portals !== undefined
+    && (!isPlainObject(other.portals) || Object.values(other.portals).some(portal => !isPlainObject(portal)
+      || !isPlainObject(portal.target) || typeof portal.target.mapId !== 'string'
+      || (id === mapId && memberIds.has(portal.fromNodeId))
+      || (portal.target.mapId === mapId && memberIds.has(portal.target.nodeId)))))) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  }
+  const allEdges = Object.entries(map.edges);
+  if (allEdges.length > 750) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  const related = allEdges.filter(([, edge]) => memberIds.has(edge?.fromNodeId) || memberIds.has(edge?.toNodeId));
+  if (related.length > GROUP_COPY_MAX_EDGES || related.some(([id, edge]) => !isPlainObject(edge) || edge.id !== id
+    || !Object.hasOwn(map.nodes, edge.fromNodeId) || !Object.hasOwn(map.nodes, edge.toNodeId)
+    || edge.fromNodeId === edge.toNodeId || !trimString(edge.edgeKind) || typeof edge.label !== 'string'
+    || edge.label.length > 1000 || Object.keys(edge).some(key => !GROUP_COPY_EDGE_FIELDS.has(key)))) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNSUPPORTED');
+  }
+  const edges = [], outside = [];
+  for (const [, edge] of related.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    (memberIds.has(edge.fromNodeId) && memberIds.has(edge.toNodeId) ? edges : outside).push(edge);
+  }
+  return { title: group.label, nodes, edges, outside,
+    sourceDigest: hashCanonicalValue({ projectId: project.id, mapId, group, nodes, edges, outside }) };
+}
+
+export function buildManualMapGroupCopy(source, ids, commandSeq) {
+  const { mapId, nodes: nodeIds, edges: edgeIds } = ids;
+  const allIds = [mapId, ...nodeIds, ...edgeIds];
+  if (source.nodes.length !== nodeIds.length || source.edges.length !== edgeIds.length
+    || allIds.some(id => typeof id !== 'string' || !/^group-copy-[a-f0-9-]{36}$/u.test(id))
+    || new Set(allIds).size !== allIds.length || !Number.isSafeInteger(commandSeq) || commandSeq < 1) {
+    throw manualMapGroupCopyError('E_MAP_GROUP_COPY_PLAN_INVALID');
+  }
+  const nodeMap = new Map(source.nodes.map((node, index) => [node.id, nodeIds[index]]));
+  const authored = data => ({ ...data, createdByCommandSeq: commandSeq, updatedByCommandSeq: commandSeq });
+  return authored({ id: mapId, title: source.title,
+    nodes: Object.fromEntries(source.nodes.map((node, index) => [nodeIds[index], authored({ ...node, id: nodeIds[index] })])),
+    edges: Object.fromEntries(source.edges.map((edge, index) => [edgeIds[index], authored({
+      ...edge, id: edgeIds[index], fromNodeId: nodeMap.get(edge.fromNodeId), toNodeId: nodeMap.get(edge.toNodeId),
+    })])),
+  });
+}
+
+export function manualMapGroupCopyCanUndo(project, mapId, expectedHash) {
+  const maps = project?.manualMaps?.maps;
+  if (!isPlainObject(maps) || !Object.hasOwn(maps, mapId) || hashCanonicalValue(maps[mapId]) !== expectedHash) return false;
+  return Object.values(maps).every(map => isPlainObject(map) && (map.portals === undefined
+    || isPlainObject(map.portals) && Object.values(map.portals).every(portal => isPlainObject(portal)
+      && isPlainObject(portal.target) && typeof portal.target.mapId === 'string' && portal.target.mapId !== mapId)));
+}
+
+function applyManualMapGroupCopy(state, payload, undo) {
+  const op = undo ? CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO : CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY;
+  const projectId = trimString(payload?.projectId);
+  const project = state.data.projects[projectId];
+  if (!isPlainObject(project) || project.manualMaps?.schemaVersion !== MANUAL_MAP_AUTHOR_SCHEMA_VERSION) {
+    return fail(state, 'E_MAP_GROUP_COPY_PROJECT', op, 'E_MAP_GROUP_COPY_PROJECT');
+  }
+  const next = cloneJson(state);
+  const targetMaps = next.data.projects[projectId].manualMaps.maps;
+  try {
+    if (undo) {
+      const { mapId, createdMapHash } = payload;
+      if (!manualMapGroupCopyCanUndo(project, mapId, createdMapHash)) {
+        throw manualMapGroupCopyError('E_MAP_GROUP_COPY_UNDO_STALE');
+      }
+      delete targetMaps[mapId];
+    } else {
+      const { mapId, groupId, sourceDigest, ids, createdMapHash } = payload;
+      if (!isPlainObject(ids) || !Array.isArray(ids.nodes) || !Array.isArray(ids.edges)
+        || ids.nodes.length > GROUP_COPY_MAX_NODES || ids.edges.length > GROUP_COPY_MAX_EDGES) {
+        throw manualMapGroupCopyError('E_MAP_GROUP_COPY_PLAN_INVALID');
+      }
+      const source = readManualMapGroupCopySource(project, mapId, groupId);
+      if (source.sourceDigest !== sourceDigest) throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+      const created = buildManualMapGroupCopy(source, ids, state.data.lastCommandId + 1);
+      if (Object.hasOwn(targetMaps, created.id) || hashCanonicalValue(created) !== createdMapHash) {
+        throw manualMapGroupCopyError('E_MAP_GROUP_COPY_STALE');
+      }
+      targetMaps[created.id] = created;
+    }
+  } catch (error) {
+    return fail(state, error.code || 'E_MAP_GROUP_COPY_PLAN_INVALID', op, error.code || 'E_MAP_GROUP_COPY_PLAN_INVALID');
+  }
+  next.data.lastCommandId += 1;
   return ok(next);
 }
 
@@ -4439,6 +4564,9 @@ function reduceCoreStateWithoutDomainEvents(state, command, type) {
   }
   if (type === CORE_COMMAND_IDS.MANUAL_MAP_EDGE_DELETE) {
     return applyManualMapEdgeDelete(state, command.payload || {});
+  }
+  if (type === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY || type === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO) {
+    return applyManualMapGroupCopy(state, command.payload || {}, type === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_COPY_UNDO);
   }
   if (type === CORE_COMMAND_IDS.MANUAL_MAP_GROUP_CREATE) {
     return applyManualMapGroupCreate(state, command.payload || {});
