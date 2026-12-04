@@ -68,3 +68,6 @@ jobs:
       - name: Exercise packaged scene Review DOCX export
         timeout-minutes: 2
         run: node test/support/packaged-scene-review-docx.mjs dist/mac*/Yalken.app
+      - name: Exercise packaged MAC-14 Workbench promotion and cold reopen
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac14 dist/mac*/Yalken.app
