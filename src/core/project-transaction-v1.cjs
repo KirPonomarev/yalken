@@ -929,9 +929,10 @@ async function publishSceneExact({ scenePath, expectedText, nextText, revision, 
   }
 }
 
-async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, expectedSceneRecovery, fsAdapter = fsp }) {
+async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, expectedSceneRecovery, notesGuard, fsAdapter = fsp }) {
   if(wordHistory!==undefined)admitWordHistory(wordHistory,treeCohort);
   const treeSource = await readTreeEnvelopeSource(journalPathFor(manifestPath), manifestPath, fsAdapter);
+  if (treeSource !== null && notesGuard) (await notesGuard())();
   if (expectedSceneRecovery && (!treeSource || sha256hex(treeSource) !== expectedSceneRecovery.journalDigest)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
   }
@@ -1989,7 +1990,7 @@ async function readVerifiedNovelAnnotationLineage({scenePath,manifestPath,verify
 async function readVerifiedProjectTransaction(options) {
   return readVerifiedProjectTransactionInInvocation(options);
 }
-async function readVerifiedProjectTransactionInInvocation({ scenePath, manifestPath, verifyManifestContinuation, fsAdapter = fsp }, invocation = null) {
+async function readVerifiedProjectTransactionInInvocation({ scenePath, manifestPath, verifyManifestContinuation, fsAdapter = fsp }, invocation = null, notesPublication = null) {
   assertPathPair(scenePath, manifestPath);
   if (await readOptionalText(journalPathFor(manifestPath), fsAdapter) !== null) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED', TRANSACTION_PHASES.READBACK);
@@ -2025,11 +2026,78 @@ async function readVerifiedProjectTransactionInInvocation({ scenePath, manifestP
   }
   if (state.record.noteState) {
     const value = await readResource({ path: noteStatePath(manifestPath) }, manifestPath, fsAdapter);
-    if ((value === null || sha256hex(value) !== state.record.noteState.afterDigest) && !novel) {
+    const digest = value === null ? null : sha256hex(value);
+    const verifiedPublication = notesPublication && state.record.schemaVersion === TREE_COMMIT_SCHEMA_VERSION
+      && state.record.transactionId === notesPublication.transactionId
+      && state.record.noteState.afterDigest === notesPublication.beforeNotesDigest
+      && digest === notesPublication.afterNotesDigest;
+    if (digest !== state.record.noteState.afterDigest && !novel && !verifiedPublication) {
       throw new ProjectTransactionError('E_PROJECT_TRANSACTION_NOTE_READBACK', TRANSACTION_PHASES.READBACK);
     }
   }
   return Object.freeze({ ...state.record });
+}
+
+// This narrow proof is for the Copy-attached-Note writer and the cold chooser.
+// The general WP201 reader never accepts an alternate Notes image.
+async function readVerifiedCopiedNotesLineage({ manifestPath, projectId, noteId, chosenRelativePath, authority, verifyManifestContinuation, fsAdapter = fsp }) {
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter });
+  const packet = tree.retainedPacket;
+  if (tree.receipt?.kind !== 'copy' || packet.plan.input.recoveredCopy) return null;
+  const bindings = packet.plan.pathBindings.filter(binding => binding.copy);
+  if (bindings.length !== 1) return null;
+  const donor = bindings[0];
+  if (chosenRelativePath && chosenRelativePath !== donor.fromRelativePath) return null;
+  const originalNoteId = Object.keys(packet.plan.identityMap.notes).find(id => packet.plan.identityMap.notes[id] === noteId);
+  if (!originalNoteId || originalNoteId === noteId) return null;
+  const preimage = packet.entries.find(entry => entry.role === 'notes')?.afterBase64;
+  if (!preimage) return null;
+  const before = Buffer.from(preimage, 'base64');
+  const baseline = JSON.parse(before);
+  const copied = baseline.notes.find(note => note.id === noteId);
+  const source = baseline.notes.find(note => note.id === originalNoteId);
+  if (!copied || !source || copied.manuscript || source.manuscript
+    || copied.attachment?.nodeId !== donor.newNodeId || source.attachment?.nodeId !== donor.nodeId
+    || copied.attachment?.sceneId !== donor.toRelativePath || source.attachment?.sceneId !== donor.fromRelativePath) return null;
+  const current = await readResource({ path: noteStatePath(manifestPath) }, manifestPath, fsAdapter);
+  const beforeNotesDigest = sha256hex(before);
+  if (current === null) return null;
+  const currentDigest = sha256hex(current);
+  if (!authority && currentDigest !== beforeNotesDigest) return null;
+  if (authority && ![beforeNotesDigest, authority.afterNotesDigest].includes(currentDigest)) return null;
+  const tuple = { projectId, noteId, donorId: donor.nodeId, copyId: donor.newNodeId,
+    packetDigest: tree.receipt.packetDigest, transactionId: tree.receipt.transactionId, beforeNotesDigest };
+  if (authority && Object.entries(tuple).some(([key, value]) => value !== authority[key])) return null;
+  if (currentDigest !== beforeNotesDigest) {
+    const { notes: updated, ...updatedMetadata } = JSON.parse(current);
+    const { notes: _, ...baselineMetadata } = baseline;
+    if (canonicalize(updatedMetadata) !== canonicalize(baselineMetadata)) return null;
+    const nextNote = updated.find(note => note.id === noteId);
+    if (!nextNote || nextNote.updatedAtUtc !== authority.updatedAtUtc || updated.length !== baseline.notes.length
+      || baseline.notes.some(note => {
+        const next = updated.find(candidate => candidate.id === note.id);
+        const expected = note.id === noteId ? { ...note, body: nextNote.body, updatedAtUtc: nextNote.updatedAtUtc } : note;
+        return canonicalize(next) !== canonicalize(expected);
+      })) return null;
+  }
+  for (const [role, relative] of [['donor', donor.fromRelativePath], ['copy', donor.toRelativePath]]) {
+    const scenePath = treeAbsolute(manifestPath, relative);
+    const markerPath = commitPathFor(scenePath);
+    const marker = await readResource({ path: markerPath }, manifestPath, fsAdapter);
+    if (!marker) return null;
+    const recorded = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === relative + '.wp201-commit.json');
+    if (recorded?.afterBase64 !== marker.toString('base64')) return null;
+    const digest = sha256hex(marker);
+    const key = `${role}MarkerDigest`;
+    if (authority && authority[key] !== digest) return null;
+    tuple[key] = digest;
+    const readback = await readVerifiedProjectTransactionInInvocation({
+      scenePath, manifestPath, verifyManifestContinuation, fsAdapter,
+    }, null, authority);
+    if (readback.schemaVersion !== TREE_COMMIT_SCHEMA_VERSION || readback.transactionId !== tuple.transactionId
+      || readback.noteState?.afterDigest !== beforeNotesDigest) return null;
+  }
+  return { tuple, before: before.toString('utf8'), currentDigest };
 }
 
 // Owned by one query only. A caller cannot supply this observation context.
@@ -2865,6 +2933,7 @@ module.exports = Object.freeze({
   journalPathFor,
   readPendingProjectTransactionBinding: bindTransaction(readPendingProjectTransactionBinding, 'pending'),
   readVerifiedProjectTransaction: bindTransaction(readVerifiedProjectTransaction, 'record'),
+  readVerifiedCopiedNotesLineage: bindTransaction(readVerifiedCopiedNotesLineage),
   readVerifiedProjectDocxNovelCohort: bindTransaction(readVerifiedProjectDocxNovelCohort, 'cohort'),
   readVerifiedProjectRecoverySnapshot: bindTransaction(readVerifiedProjectRecoverySnapshot, 'recoverySnapshot'),
   readVerifiedNovelAnnotationLineage: bindTransaction(readVerifiedNovelAnnotationLineage, 'lineage'),

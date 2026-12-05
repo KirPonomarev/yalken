@@ -1479,6 +1479,7 @@ export async function applyExactTextBatchMinSafeWrite(input = {}, options = {}) 
   let transactionId = '';
 
   try {
+    if (options.beforeJournal) await options.beforeJournal();
     journalRef = await prepareExactTextApplyJournal({
       projectRoot,
       scenePath,
@@ -1884,6 +1885,7 @@ export async function applyExactTextMinSafeWrite(input = {}, options = {}) {
   let transactionId = '';
 
   try {
+    if (options.beforeJournal) await options.beforeJournal();
     journalRef = await prepareExactTextApplyJournal({
       projectRoot,
       scenePath,
