@@ -824,7 +824,6 @@ let atlasGlobalCompositePublication = null;
 let pendingDocxImportPreviewValue = null;
 let pendingDocxImportPreviewPlan = null;
 let pendingDocxImportAttempt = null;
-let docxImportChooserInvoker = null;
 let pendingMarkdownImportAttempt = null;
 let toolbarColorPickerState = {
   open: false,
@@ -25906,7 +25905,7 @@ function performSafeResetShell() {
   closeSimpleModal(exportPreviewModal);
   closeSimpleModal(exportSurfaceModal);
   closeSimpleModal(selectedScenesTxtExportModal);
-  closeSimpleModal(importSurfaceModal);
+  closeImportSurfaceModal();
   closeDocxImportPreviewModal();
   closeSimpleModal(diagnosticsModal);
 
@@ -25977,7 +25976,7 @@ function performRestoreLastStableShell() {
   closeSimpleModal(exportPreviewModal);
   closeSimpleModal(exportSurfaceModal);
   closeSimpleModal(selectedScenesTxtExportModal);
-  closeSimpleModal(importSurfaceModal);
+  closeImportSurfaceModal();
   closeDocxImportPreviewModal();
   closeSimpleModal(diagnosticsModal);
 
@@ -26093,34 +26092,108 @@ function normalizeSurfaceCommandId(input = '') {
   return '';
 }
 
+function getImportSurfaceFocusStops() {
+  return Array.from(importSurfaceModal?.querySelectorAll('button') ?? [])
+    .filter(button => button.tagName === 'BUTTON' && button.tabIndex >= 0 && !button.disabled
+      && button.getClientRects().length > 0 && !button.closest('[inert]'));
+}
+
 function openImportSurfaceModal(commandId = '') {
-  if (importSurfaceModal?.hidden) docxImportChooserInvoker = captureDocxImportInvoker();
+  const modal = importSurfaceModal;
+  if (!modal || modal.closest('[inert]')) return;
   const normalizedCommandId = normalizeSurfaceCommandId(commandId);
-  const currentFormat = normalizedCommandId === COMMAND_IDS.PROJECT_IMPORT_DOCX_V1
-    ? 'DOCX'
-    : (normalizedCommandId === COMMAND_IDS.PROJECT_IMPORT_TXT_V1
-      ? 'TXT'
-      : (normalizedCommandId === COMMAND_IDS.PROJECT_IMPORT_MARKDOWN_V1
-        ? 'Markdown'
-        : (normalizedCommandId === COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1 ? 'Project Archive' : '')));
-  const prefix = currentFormat ? `${currentFormat} selected. ` : '';
+  const requestedFormat = {
+    [COMMAND_IDS.PROJECT_IMPORT_DOCX_V1]: ['docx', 'DOCX'],
+    [COMMAND_IDS.PROJECT_IMPORT_TXT_V1]: ['txt', 'TXT'],
+    [COMMAND_IDS.PROJECT_IMPORT_MARKDOWN_V1]: ['markdown', 'Markdown'],
+    [COMMAND_IDS.PROJECT_IMPORT_FULL_ARCHIVE_V1]: ['archive', 'Project Archive'],
+  };
+  const [format, label] = Object.hasOwn(requestedFormat, normalizedCommandId)
+    ? requestedFormat[normalizedCommandId] : [];
+  const prefix = label ? `${label} selected. ` : '';
   setImportSurfaceStatus(
     `${prefix}Choose the existing safe import lane to preview before writing.`,
     'Preview remains zero-write; accept delegates to the format safe-create command.',
   );
-  openSimpleModal(importSurfaceModal);
+  if (!modal.hidden) return;
+  const invoker = captureDocxImportInvoker();
+  const element = invoker?.element;
+  const editorInvoker = element?.isContentEditable && element === (isTiptapMode ? primaryTiptapEditor?.view?.dom : editor)
+    ? { isCurrent: captureDocxCancelEditor() } : null;
+  const owner = { invoker, editorInvoker, inertSiblings: [] };
+  importSurfaceFocusOwner = owner;
+  try {
+    openSimpleModal(modal);
+    for (const sibling of modal.parentElement?.children ?? []) {
+      if (sibling === modal || sibling.inert) continue;
+      owner.inertSiblings.push(sibling);
+      sibling.inert = true;
+    }
+    if (document.hasFocus() && !fullEnvironmentComposing && !legacyCompositionActive) {
+      const stops = getImportSurfaceFocusStops();
+      const first = stops.find(button => format && button.dataset?.importSurfaceFormat === format) ?? stops[0];
+      first?.focus({ preventScroll: true });
+    }
+  } catch (error) {
+    closeImportSurfaceModal();
+    throw error;
+  }
 }
 
-function closeImportSurfaceModal() {
+function closeImportSurfaceModal({ restoreFocus = false } = {}) {
+  const owner = importSurfaceFocusOwner;
+  const active = document.activeElement;
+  importSurfaceFocusOwner = null;
   closeSimpleModal(importSurfaceModal);
+  for (const sibling of owner?.inertSiblings ?? []) sibling.inert = false;
+  const invoker = owner?.invoker;
+  if (!restoreFocus || !invoker || !document.hasFocus() || fullEnvironmentComposing || legacyCompositionActive
+    || document.querySelector('dialog[open], .modal:not([hidden])') || !invoker.isCurrent()) return;
+
+  const latestFocus = document.activeElement;
+  if (latestFocus !== active && latestFocus !== document.body) return;
+  if (owner.editorInvoker) {
+    if (owner.editorInvoker.isCurrent?.()) focusEditorSurface('current', { immediate: true });
+    return;
+  }
+  invoker.element.focus({ preventScroll: true });
+}
+
+let importSurfaceFocusOwner = null;
+
+function handleImportSurfaceKeydown(event) {
+  const modal = importSurfaceModal;
+  if (modal?.hidden !== false) return;
+  event.importSurfaceOwnsKeydown = true;
+  if (!document.hasFocus()) return;
+  if (!modal.contains(event.target)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  if (event.isComposing || fullEnvironmentComposing || legacyCompositionActive
+    || event.ctrlKey || event.altKey || event.metaKey) return;
+
+  const active = document.activeElement;
+  if (event.key === 'Escape' && !event.shiftKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeImportSurfaceModal({ restoreFocus: modal.contains(active) });
+  } else if (event.key === 'Tab') {
+    const stops = getImportSurfaceFocusStops();
+    const first = stops[0], last = stops.at(-1);
+    const boundary = event.shiftKey ? first : last;
+    if (!stops.includes(active) || active === boundary) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus({ preventScroll: true });
+    }
+  }
 }
 
 function runImportSurfaceFormat(format) {
   const normalizedFormat = typeof format === 'string' ? format.trim().toLowerCase() : '';
   const focusTarget = ['archive', 'txt-new-project'].includes(normalizedFormat) ? document.activeElement : null;
   if (normalizedFormat === 'docx') {
-    const invoker = importSurfaceModal?.hidden === false ? docxImportChooserInvoker : null;
-    docxImportChooserInvoker = null;
+    const invoker = importSurfaceModal?.hidden === false ? importSurfaceFocusOwner?.invoker ?? null : null;
     closeImportSurfaceModal();
     return openDocxImportPreviewFlow(invoker);
   }
@@ -30953,9 +31026,11 @@ selectedScenesTxtExportConfirmButtons.forEach((button) => {
   });
 });
 importSurfaceCloseButtons.forEach((button) => {
-  button.addEventListener('click', () => {
-    docxImportChooserInvoker = null;
-    closeImportSurfaceModal();
+  button.addEventListener('click', (event) => {
+    const active = document.activeElement;
+    const restoreFocus = importSurfaceModal?.contains(active)
+      || (active === document.body && event.detail > 0 && importSurfaceModal?.contains(event.currentTarget));
+    closeImportSurfaceModal({ restoreFocus });
   });
 });
 importSurfaceFormatButtons.forEach((button) => {
@@ -30971,6 +31046,7 @@ importSurfaceFormatButtons.forEach((button) => {
     runImportSurfaceButtonFormat();
   });
 });
+document.addEventListener('keydown', handleImportSurfaceKeydown, true);
 document.addEventListener('keydown', handleDocxImportPreviewInput, true);
 document.addEventListener('click', handleDocxImportPreviewInput, true);
 docxImportPreviewModal?.addEventListener('keydown', event => event.stopPropagation());
@@ -30988,7 +31064,7 @@ diagnosticsCloseButtons.forEach((button) => {
 
 document.addEventListener('keydown', (event) => {
   if (isLinkDialogOpen()) return;
-  if (event.docxImportPreviewOwnsKeydown === true) return;
+  if (event.docxImportPreviewOwnsKeydown === true || event.importSurfaceOwnsKeydown === true) return;
   if (event.key === 'Escape' && configuratorPanel && !configuratorPanel.hidden) {
     event.preventDefault();
     setConfiguratorOpen(false);
