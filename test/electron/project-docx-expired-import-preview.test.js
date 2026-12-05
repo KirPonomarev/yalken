@@ -713,6 +713,116 @@ test('DOCX ready Cancel returns the next key to the same dirty draft', async t =
   fixture.assertNoWrites();
 });
 
+test('Content Import focuses DOCX before a file is chosen', async t => {
+  let focusedElement;
+  class Element {
+    constructor(tagName, parentElement = null, attributes = {}) {
+      this.tagName = tagName;
+      this.parentElement = parentElement;
+      this.attributes = attributes;
+      this.dataset = attributes['data-import-surface-format']
+        ? { importSurfaceFormat: attributes['data-import-surface-format'] } : {};
+      this.children = [];
+      this.isConnected = true;
+      this.hidden = this.disabled = this.inert = false;
+      this.isContentEditable = attributes.role === 'textbox';
+      this.tabIndex = tagName === 'BUTTON' ? 0 : -1;
+      parentElement?.children.push(this);
+    }
+
+    contains(node) { return node === this || !!node?.parentElement && this.contains(node.parentElement); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    matches(selector) {
+      if (selector === '[inert]') return this.inert;
+      if (selector === '[hidden]') return this.hidden;
+      if (selector === 'button') return this.tagName === 'BUTTON';
+      if (selector === '[data-import-surface-format]' || selector === 'button[data-import-surface-format]') {
+        return this.tagName === 'BUTTON' && Boolean(this.dataset.importSurfaceFormat);
+      }
+      const format = /^button\[data-import-surface-format="([^"]+)"\]$/u.exec(selector);
+      return Boolean(format && this.tagName === 'BUTTON' && this.dataset.importSurfaceFormat === format[1]);
+    }
+
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) ?? null; }
+    querySelectorAll(selector) {
+      return this.children.flatMap(child => [
+        ...(selector.split(',').some(part => child.matches(part.trim())) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
+
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    getClientRects() { return this.closest('[hidden]') ? [] : [{}]; }
+    focus() {
+      if (!this.disabled && !this.closest('[inert]') && this.getClientRects().length) focusedElement = this;
+    }
+  }
+
+  const body = new Element('BODY');
+  const workspace = new Element('DIV', body);
+  const sceneEditor = new Element('DIV', workspace, { role: 'textbox', 'aria-label': 'Текст сцены' });
+  const modal = new Element('DIV', body);
+  const dialog = new Element('DIV', modal, { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Content Import' });
+  const docx = new Element('BUTTON', dialog, { 'data-import-surface-format': 'docx' });
+  const txt = new Element('BUTTON', dialog, { 'data-import-surface-format': 'txt' });
+  const cancel = new Element('BUTTON', dialog);
+  const preview = new Element('DIV', body);
+  modal.hidden = preview.hidden = true;
+  const document = { body, hasFocus: () => true,
+    querySelector: selector => body.querySelector(selector), querySelectorAll: selector => body.querySelectorAll(selector),
+    get activeElement() { return focusedElement; } };
+  const editorView = { dom: sceneEditor, state: { doc: { textContent: 'R' }, selection: { from: 2, to: 2 } } };
+  const status = { textContent: '' };
+  const downstream = [];
+  const commandId = 'cmd.project.importDocxV1';
+  const context = vm.createContext({
+    document, HTMLElement: Element, editor: sceneEditor, primaryTiptapEditor: { view: editorView, isEditable: true },
+    isTiptapMode: true, currentMode: 'write', currentProjectId: 'book', currentDocumentId: 'scene',
+    currentDocumentKind: 'scene', atlasPublicationEpoch: 0, currentTreeContentPublicationId: 'publication',
+    currentLeftTab: 'roman', currentRightTab: '', fullEnvironmentComposing: false, legacyCompositionActive: false,
+    flowModeState: { active: false }, isLinkDialogOpen: () => false, activeNumberingDialog: null,
+    editorPanel: { classList: { contains: name => name === 'active' } },
+    importSurfaceModal: modal, importSurfaceStatus: status, importSurfaceDetail: { textContent: '' },
+    importSurfaceFormatButtons: [docx, txt], importSurfaceCloseButtons: [cancel],
+    docxImportPreviewModal: preview, docxImportChooserInvoker: null,
+    COMMAND_IDS: { PROJECT_IMPORT_DOCX_V1: commandId },
+    dispatchUiCommand(id) { downstream.push(id); },
+    openDocxImportPreviewFlow() { downstream.push('open-docx-preview'); },
+  });
+  vm.runInContext([
+    sourceBetween('function openSimpleModal(', 'function filterCommandPaletteEntries('),
+    sourceBetween('function setImportSurfaceStatus(', 'function setExportSurfaceStatus('),
+    sourceBetween('function captureDocxImportInvoker(', 'function cancelDocxImportPreviewFromControl('),
+  ].join('\n'), context);
+  const handlers = vm.runInContext(
+    '({'+sourceBetween("      openImportSurface: (commandId = '')", '      openExportSurface: ')+'})', context);
+  const bridgeSource = fs.readFileSync(path.resolve('src/renderer/tiptap/runtimeBridge.js'));
+  const { createTiptapRuntimeBridge } = await import('data:text/javascript;base64,'+bridgeSource.toString('base64'));
+  const bridge = createTiptapRuntimeBridge({ runtimeHandlers: handlers });
+
+  sceneEditor.focus();
+  assert.equal(document.activeElement, sceneEditor);
+  assert.equal(modal.hidden, true);
+  const originalSelection = { ...editorView.state.selection };
+  const received = bridge.handleRuntimeCommand({ commandId, payload: { source: 'menu' }, command: 'open-import-docx-preview' });
+  assert.deepEqual([received.handled, received.commandId], [true, commandId]);
+  assert.deepEqual([modal.hidden, dialog.getAttribute('aria-label'), dialog.getAttribute('role'),
+    dialog.getAttribute('aria-modal')], [false, 'Content Import', 'dialog', 'true']);
+  assert.match(status.textContent, /^DOCX selected\. /u);
+  assert.equal(dialog.querySelector('button[data-import-surface-format="docx"]'), docx);
+  assert.ok(dialog.contains(docx) && docx.isConnected && !docx.disabled && docx.getClientRects().length > 0);
+  assert.equal(editorView.dom, sceneEditor);
+  assert.deepEqual(editorView.state.selection, originalSelection);
+  assert.equal(editorView.state.doc.textContent, 'R');
+  assert.equal(preview.hidden, true);
+  assert.deepEqual(downstream, []);
+  const focusInDialog = dialog.contains(document.activeElement);
+  const activeIsDocx = document.activeElement === docx;
+  t.diagnostic('qualified Content Import + enabled DOCX; original editor focus='+String(document.activeElement === sceneEditor)
+    +'; focus inside='+String(focusInDialog)+'; selection unchanged; downstream calls=0');
+  assert.ok(focusInDialog && activeIsDocx, 'visible Content Import must focus its enabled DOCX button before format selection');
+});
+
 test('DOCX preview confines keyboard input and restores the original chooser invoker', async () => {
   let active;
   class Element {
