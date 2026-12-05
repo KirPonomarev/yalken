@@ -3,8 +3,11 @@
 const assert = require('node:assert/strict');
 const { webcrypto } = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const test = require('node:test');
+const vm = require('node:vm');
 const { mountRenderer } = require('../support/search-publication-renderer.cjs');
 
 const scene = {
@@ -26,7 +29,10 @@ function createReader() {
     projectTree = null;
     return result;
   };
-  ipc.send = () => {};
+  const signals = [];
+  ipc.send = (channel, payload) => {
+    if (channel === 'editor:paste-focus-state') signals.push(payload);
+  };
   const frames = new Map();
   const paintedRanges = [];
   let nextFrame = 0;
@@ -47,9 +53,11 @@ function createReader() {
     cancelFrame(id) { frames.delete(id); },
   });
   assert.equal(ipc.listenerCount('editor:set-text'), 1);
-  function publish(selectionRange) {
-    const payload = selectionRange ? { ...scene, selectionRange } : scene;
+  function publishDocument(payload) {
     assert.equal(ipc.emit('editor:set-text', {}, payload), true);
+  }
+  function publish(selectionRange) {
+    publishDocument(selectionRange ? { ...scene, selectionRange } : scene);
   }
   async function paint() {
     for (let turn = 0; turn < 10; turn += 1) {
@@ -76,8 +84,100 @@ function createReader() {
     await ui.renderer.loadTree();
     assert.equal(projectTree, null);
   }
-  return { ...ui, publish, paint, read, currentRange, paintedRanges, loadProjectTree };
+  return { ...ui, publish, publishDocument, paint, read, currentRange, paintedRanges, loadProjectTree, signals };
 }
+
+test('ordinary blank publication enables the first paste-focus report', async () => {
+  const reader = createReader();
+  await reader.paint();
+  assert.deepEqual(reader.signals, []);
+  reader.publishDocument({ kind: 'empty', projectId: '', documentId: '', title: '', content: '', metaEnabled: false });
+  await reader.paint();
+  assert.deepEqual(reader.signals, [{ focused: false }]);
+  reader.publish();
+  await reader.paint();
+  assert.equal(reader.read().documentId, scene.documentId);
+  assert.deepEqual(reader.signals, [{ focused: false }]);
+});
+
+test('cold Tiptap publication keeps early paste focus and blur off the bridge', () => {
+  const source = readFileSync(path.resolve(__dirname, '../../src/renderer/editor.js'), 'utf8');
+  const receiver = source.indexOf('window.electronAPI.onEditorSetText((payload) => {');
+  function slice(from, to, startAt = 0) {
+    const start = source.indexOf(from, startAt);
+    const end = source.indexOf(to, start + from.length);
+    assert.ok(start >= 0 && end > start, from);
+    return source.slice(start, end);
+  }
+  const focus = slice('function isEditorPasteTargetFocused()', 'const statusElement');
+  const rejectShape = slice('    if (isTiptapMode && !initialDocumentAdopted', '    treeDetachedOrigin = null;', receiver);
+  const parseAndApply = slice('    const parsed = treeContentParsed || parseDocumentContent(content);',
+    '    const replaceSearch', receiver);
+  const accept = slice('    if (!initialDocumentAdopted) {', '    void hydrateFullEnvironmentForProject', receiver);
+  class Control {
+    constructor(tagName, type) {
+      Object.assign(this, { tagName, type, isConnected: true, readOnly: false });
+    }
+    closest() { return null; }
+    matches() { return false; }
+  }
+  const signals = [];
+  const frames = [];
+  const refusals = [];
+  const window = new EventTarget();
+  const document = new EventTarget();
+  document.activeElement = new Control('BUTTON');
+  document.hasFocus = () => true;
+  Object.assign(window, {
+    requestAnimationFrame: callback => frames.push(callback),
+    electronAPI: { notifyEditorPasteFocusState: value => signals.push(value) },
+  });
+  const context = vm.createContext({
+    window, document, HTMLElement: Control, isTiptapMode: true, initialDocumentFailureStatus: null,
+    currentDocumentId: null, currentProjectId: null,
+    editor: { dataset: {}, removeAttribute() {} },
+    primaryTiptapEditor: {
+      setEditable(value) { assert.equal(value, true); assert.deepEqual(signals, []); },
+    },
+    parseDocumentContent: content => content === 'invalid' ? { issue: 'invalid' } : { doc: {}, text: content },
+    handleDocumentContentParseIssue() {},
+    holdInitialDocumentFailure: detail => refusals.push(detail),
+    shouldUseCentralSheetLargePayloadFastPath: () => false,
+    setTiptapDocumentSnapshot: value => value.text !== 'unavailable',
+  });
+  vm.runInContext(`${focus}
+    function publish(payload) {
+      ${rejectShape}
+      const { content, documentId, projectId } = payload;
+      const treeContentParsed = null;
+      const hasDocumentId = true, hasKind = true, hasProjectId = true;
+      const normalizeProjectId = value => value;
+      ${parseAndApply}
+      ${accept}
+    }`, context);
+  const healthy = { kind: 'scene', projectId: 'project-ba08b2a0-5df4-4a07-b588-2a554f6190ef',
+    documentId: 'tree-node-e0aa5baab728a9c61b4357cfa0d8da70', content: 'Другая сохранённая здоровая книга 🌳' };
+  context.publish({ ...healthy, kind: '' });
+  context.publish({ ...healthy, content: 'invalid' });
+  context.publish({ ...healthy, content: 'unavailable' });
+  assert.equal(refusals.length, 2);
+  document.dispatchEvent(new Event('focusin'));
+  window.dispatchEvent(new Event('blur'));
+  document.dispatchEvent(new Event('focusout'));
+  assert.deepEqual(signals, []);
+
+  document.activeElement = new Control('INPUT', 'text');
+  context.publish(healthy);
+  assert.deepEqual(signals, [true], 'adoption reads the current focus after making the editor editable');
+  while (frames.length) frames.shift()();
+  assert.deepEqual(signals, [true], 'old focusout must not survive adoption');
+  window.dispatchEvent(new Event('blur'));
+  window.dispatchEvent(new Event('focus'));
+  document.activeElement = new Control('BUTTON');
+  document.dispatchEvent(new Event('focusout'));
+  while (frames.length) frames.shift()();
+  assert.deepEqual(signals, [true, false, true, false]);
+});
 
 test('published scene selection survives the Legacy editor panel frames', async () => {
   const explicit = createReader();
