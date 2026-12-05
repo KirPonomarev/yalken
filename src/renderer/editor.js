@@ -274,13 +274,14 @@ function isEditorPasteTargetFocused() {
     && proseMirror.isContentEditable && activeElement.isContentEditable && proseMirror.contains(activeElement));
 }
 
+let initialDocumentAdopted = false;
 let editorPasteFocusGeneration = 0;
 
-function notifyEditorPasteFocusState() {
-  if (!window.electronAPI || typeof window.electronAPI.notifyEditorPasteFocusState !== 'function') {
+function notifyEditorPasteFocusState(focused) {
+  if (!initialDocumentAdopted || typeof window.electronAPI?.notifyEditorPasteFocusState !== 'function') {
     return;
   }
-  window.electronAPI.notifyEditorPasteFocusState(isEditorPasteTargetFocused());
+  window.electronAPI.notifyEditorPasteFocusState(focused ?? isEditorPasteTargetFocused());
 }
 
 function refreshEditorPasteFocusState() {
@@ -299,13 +300,11 @@ if (window.electronAPI && typeof window.electronAPI.notifyEditorPasteFocusState 
   });
   window.addEventListener('blur', () => {
     editorPasteFocusGeneration += 1;
-    window.electronAPI.notifyEditorPasteFocusState(false);
+    notifyEditorPasteFocusState(false);
   });
-  notifyEditorPasteFocusState();
 }
 const statusElement = document.getElementById('status');
 let heldCommandStatusMessage = false;
-let initialDocumentAdopted = false;
 let initialDocumentFailureStatus = null;
 const saveStateElement = document.querySelector('[data-save-state]');
 const warningStateElement = document.querySelector('[data-warning-state]');
@@ -31577,6 +31576,7 @@ if (window.electronAPI) {
         else editor.setAttribute('contenteditable', 'true');
         editor.removeAttribute('aria-readonly');
       }
+      refreshEditorPasteFocusState();
     }
     void hydrateFullEnvironmentForProject(currentProjectId);
   });
