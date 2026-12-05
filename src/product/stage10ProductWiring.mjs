@@ -35,6 +35,7 @@ import {
   STAGE10_COMMAND_RECEIPT_AUTHORITY_HEAD_SCHEMA,
   STAGE10_COMMAND_RECEIPT_AUTHORITY_STORE_SCHEMA,
   STAGE10_COMMAND_RECEIPT_AUTHORITY_REF_SCHEMA,
+  STAGE10_NOTES_PUBLICATION_COMMAND,
   appendCommandReceiptAuthorityHeadBatch,
   appendCommandReceiptAuthorityHead,
   createCommandKernelReceiptAuthorityPortFromStore,
@@ -42,6 +43,7 @@ import {
   createInitialCommandReceiptAuthorityStore,
   preflightCommandReceiptIdentity,
   validateCommandReceiptAuthorityStore,
+  verifyNotesPublicationAuthority,
 } from './stage10CommandReceiptAuthorityHead.mjs';
 import {
   STAGE10_INTEGRITY_ANCHOR_SCHEMA,
@@ -350,6 +352,7 @@ function validatePersistedBundle(bundleInput, projectId) {
     previousAnchor: bundleInput.previousIntegrityAnchor,
   });
   if (!anchor.ok) throw anchor.error;
+  verifyNotesPublicationAuthority(verified.store, session.eventLog);
   const replay = replayPersistedSession(session, verified.store);
   return {
     session,
@@ -1710,6 +1713,40 @@ export async function createStage10ProductRuntime(input = {}) {
 
   await publishSurface();
 
+  async function commitNotesPublication(intent, phase, lease, commit) {
+    if (transactionFailed || intent.projectId !== projectId || !['PREPARED', 'COMMITTED'].includes(phase)) {
+      throw typedError('E_NOTES_PUBLICATION_AUTHORITY_INVALID', STAGE10_NOTES_PUBLICATION_COMMAND, 'NOTES_PUBLICATION_AUTHORITY_INVALID');
+    }
+    const candidate = cloneJson(session);
+    const { currentHead } = authorityState.store;
+    const stateHash = hashCoreState(candidate.coreState);
+    const receipt = createReceipt({
+      session: candidate,
+      commandId: STAGE10_NOTES_PUBLICATION_COMMAND,
+      opId: nextOpId(authorityState.store, STAGE10_NOTES_PUBLICATION_COMMAND),
+      ts: now(),
+      status: phase,
+      activation: { mode: 'main-owned', controlId: 'notes-publication', visibleControl: false },
+      preStateHash: stateHash,
+      postStateHash: stateHash,
+      storageWritten: true,
+      details: {
+        phase, intent, intentDigest: hashCanonicalValue(intent),
+        predecessorHeadDigest: currentHead.authorityHeadDigest,
+        eventLogDigest: currentHead.eventLogDigest,
+        authorityGeneration: currentHead.authorityGeneration + 1,
+        fencingGeneration: lease.fencingGeneration,
+        ownerTokenDigest: lease.ownerTokenDigest,
+      },
+    });
+    const scopedPort = { commitStage10State: (_id, bundle, options) => commit(bundle, options) };
+    const verified = await commitCommandState({
+      session: candidate, authorityState, persistencePort: scopedPort, receipt,
+      reason: STAGE10_NOTES_PUBLICATION_COMMAND,
+    });
+    session = verified.session;
+  }
+
   async function dispatchVisibleCommand(commandIdInput, payloadInput = {}, activationInput = {}, commandContext = {}) {
     if (transactionFailed) {
       throw typedError('E_STAGE10_RUNTIME_REOPEN_REQUIRED', 'stage10.productWiring.dispatch', 'FAILED_TRANSACTION_REQUIRES_FRESH_REOPEN');
@@ -1881,6 +1918,7 @@ export async function createStage10ProductRuntime(input = {}) {
 
   return {
     dispatchVisibleCommand,
+    commitNotesPublication,
     getPreviousCoreRevision,
     getSession: () => cloneJson(session),
     getReadModels: () => buildStage10ProductReadModels(session, capabilitySnapshot, {

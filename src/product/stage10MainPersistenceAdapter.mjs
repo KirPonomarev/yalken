@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
 import { createStage10IntegrityAnchor, validateStage10IntegrityAnchor, stage10SessionDigest, stage10AuthorityStoreDigest } from './stage10IntegrityAnchor.mjs';
 import { validateStage10MissingAnchorRecoveryPair } from './stage10ProductWiring.mjs';
+import { STAGE10_NOTES_PUBLICATION_COMMAND, verifyNotesPublicationAuthority } from './stage10CommandReceiptAuthorityHead.mjs';
 import projectTransactions from '../core/project-transaction-v1.cjs';
 import { createMainProjectManifestAuthority } from './mainProjectManifestAuthority.mjs';
 import { stage10ProjectPathIdentity } from './stage10ProjectIdentityKey.mjs';
@@ -342,6 +343,7 @@ function validateBundleIntegrity(projectId, bundle, previousAnchor) {
       { anchorReason: verified.error?.reason || '' },
     );
   }
+  return verifyNotesPublicationAuthority(bundle.authorityStore, bundle.session.eventLog);
 }
 
 // These snapshots contain only trusted profile files. Archive history is a
@@ -466,6 +468,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       useLeaseHeartbeatWorker: input.useLeaseHeartbeatWorker,
     });
   const leaseManager = transactionAuthority.leaseManager;
+  const notesCommits = new WeakMap();
 
   async function readMigrationRecord(targetPath, label) {
     let raw;
@@ -1146,6 +1149,9 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     }
     const session=await rawFile(paths.session),authority=await rawFile(paths.authority);
     validateStage10MissingAnchorRecoveryPair(session.value,authority.value,projectId);
+    if (authority.value.receipts.some(receipt => receipt.commandId === STAGE10_NOTES_PUBLICATION_COMMAND)) {
+      throw typedError('E_NOTES_PUBLICATION_ANCHOR_REQUIRED', 'NOTES_PUBLICATION_ANCHOR_REQUIRED');
+    }
     return {session:session.value,authorityStore:authority.value,rawSessionDigest:session.digest,rawAuthorityStoreDigest:authority.digest,
       assertFresh:async()=>{
         if((await rawFile(paths.session)).digest!==session.digest || (await rawFile(paths.authority)).digest!==authority.digest
@@ -1311,7 +1317,19 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       || (diskPredecessor === null && await physicallyPresent(paths.anchorRecovery))) {
       throw typedError('E_STAGE10_PERSISTENCE_RECOVERY_FORKED', 'PERSISTENCE_RECOVERY_ANCHOR_FORKED');
     }
-    validateBundleIntegrity(projectId, target, targetPreviousAnchor);
+    const notes = validateBundleIntegrity(projectId, target, targetPreviousAnchor);
+    if (notes.pending) {
+      const { intent } = notes.pending.receipt.details;
+      const raw = await copyRaw(projectRoot, path.join(projectRoot, 'notes.craftsman.json'));
+      const digest = createHash('sha256').update(raw).digest('hex');
+      if (await notesPublicationRootDigest() !== intent.rootDigest
+        || ![intent.beforeNotesDigest, intent.afterNotesDigest].includes(digest)) {
+        throw typedError('E_NOTES_PUBLICATION_STALE', 'NOTES_PUBLICATION_STALE');
+      }
+    } else if (!rollingBack && target.authorityStore.receipts.at(-1)?.commandId === STAGE10_NOTES_PUBLICATION_COMMAND) {
+      const { intent } = notes.committed.receipt.details;
+      await assertNotesIntentImage(intent, intent.afterNotesDigest);
+    }
     if (interruptedPair) {
       if (targetPreviousAnchor !== null) {
         // The stock digest projects version-specific fields. Authenticate every
@@ -1771,7 +1789,48 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     await killpoint('import-copy-complete');
   }
 
-  return {
+  async function notesPublicationRootDigest() {
+    const root = await fs.lstat(projectRoot, { bigint: true });
+    if (!root.isDirectory() || root.isSymbolicLink() || await fs.realpath(projectRoot) !== projectRoot) {
+      throw typedError('E_NOTES_PUBLICATION_ROOT', 'NOTES_PUBLICATION_ROOT');
+    }
+    return hashCanonicalValue([projectRoot, String(root.dev), String(root.ino)]);
+  }
+
+  async function assertNotesIntentImage(intent, digest) {
+    if (await notesPublicationRootDigest() !== intent.rootDigest) {
+      throw typedError('E_NOTES_PUBLICATION_ROOT', 'NOTES_PUBLICATION_ROOT');
+    }
+    const raw = await copyRaw(projectRoot, path.join(projectRoot, 'notes.craftsman.json'));
+    if (createHash('sha256').update(raw).digest('hex') !== digest) {
+      throw typedError('E_NOTES_PUBLICATION_STALE', 'NOTES_PUBLICATION_STALE');
+    }
+  }
+
+  async function assertNotesAuthorityAdvance(previous, previousNotes, next, nextNotes, lease) {
+    const { receipts, currentHead } = next.authorityStore;
+    const last = receipts.at(-1);
+    if (!previous || receipts.length !== previous.authorityStore.receipts.length + 1
+      || last?.commandId !== STAGE10_NOTES_PUBLICATION_COMMAND
+      || currentHead.previousAuthorityHeadDigest !== previous.authorityStore.currentHead.authorityHeadDigest
+      || currentHead.authorityGeneration !== previous.authorityStore.currentHead.authorityGeneration + 1
+      || hashCanonicalValue(receipts.slice(0, -1)) !== hashCanonicalValue(previous.authorityStore.receipts)
+      || hashCanonicalValue(next.session) !== hashCanonicalValue({
+        ...previous.session, commandReceiptAuthorityHeadRef: next.session.commandReceiptAuthorityHeadRef,
+      })
+      || (last.status === 'PREPARED' && (previousNotes.pending || !nextNotes.pending))
+      || (last.status === 'COMMITTED' && (!previousNotes.pending || nextNotes.pending
+        || last.details.intentDigest !== previousNotes.pending.receipt.details.intentDigest))
+      || last.details.fencingGeneration !== lease.fencingGeneration
+      || last.details.ownerTokenDigest !== lease.ownerTokenDigest) {
+      throw typedError('E_NOTES_PUBLICATION_AUTHORITY_INVALID', 'NOTES_PUBLICATION_AUTHORITY_INVALID');
+    }
+    const { intent } = last.details;
+    await assertNotesIntentImage(intent, last.status === 'PREPARED' ? intent.beforeNotesDigest : intent.afterNotesDigest);
+    await lease.assertOwned();
+  }
+
+  const port = {
     schemaVersion: STAGE10_MAIN_PERSISTENCE_PORT_SCHEMA,
     async prepareMissingIntegrityAnchorRecovery(projectId) {
       // A pending Main-owned transaction belongs to ordinary validated recovery,
@@ -1827,6 +1886,31 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         return {ok:true,storageWritten:true,readbackVerified:true,integrityAnchorDigest:anchor.integrityAnchorDigest,recoveryRoot:cloneJson(recoveryRoot)};
       }));
     },
+    notesPublicationRootDigest,
+    async inspectNotesPublication(projectId, assertCurrent, options = {}) {
+      const owner = await port.prepareLibrarySceneRecoveryOwner(projectId, assertCurrent, {
+        includeBundle: true, allowAbsent: options.allowAbsent === true,
+      });
+      const state = owner.bundle
+        ? verifyNotesPublicationAuthority(owner.bundle.authorityStore, owner.bundle.session.eventLog)
+        : { pending: null, committed: null };
+      return { ...owner, ...state };
+    },
+    async runNotesPublication(projectId, operation) {
+      return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, async lease => {
+        const commit = async (nextBundle, expected) => {
+          await lease.assertOwned();
+          const options = { ...expected, reason: STAGE10_NOTES_PUBLICATION_COMMAND };
+          notesCommits.set(options, lease);
+          try {
+            return await port.commitStage10State(projectId, nextBundle, options);
+          } finally {
+            notesCommits.delete(options);
+          }
+        };
+        return operation(lease, commit);
+      }));
+    },
     async prepareLibrarySceneRecoveryOwner(projectId, assertCurrent, options = {}) {
       if (typeof assertCurrent !== 'function') {
         throw typedError('E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_REQUIRED');
@@ -1871,6 +1955,29 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         }
         return JSON.parse(text);
       };
+      const assertOwner = () => {
+        checkClosedOwner();
+        for (const assertPinned of pinnedFiles) assertPinned();
+      };
+      if (options.allowAbsent === true && !await physicallyPresent(paths.anchor) && !await physicallyPresent(paths.anchorRecovery)) {
+        // A restored archive can contain a historical owner pair without any
+        // profile anchor. It never authenticates a Notes intent.
+        const [session, store] = await Promise.all([
+          readMember(projectRoot, paths.session, true), readMember(projectRoot, paths.authority, true),
+        ]);
+        if (Boolean(session) !== Boolean(store) || (store && (!Array.isArray(store.receipts)
+          || store.receipts.some(receipt => receipt.commandId === STAGE10_NOTES_PUBLICATION_COMMAND)))) {
+          throw typedError('E_NOTES_PUBLICATION_ANCHOR_REQUIRED', 'NOTES_PUBLICATION_ANCHOR_REQUIRED');
+        }
+        const assertAbsent = () => {
+          assertOwner();
+          for (const target of [paths.anchor, paths.anchorRecovery]) {
+            requireAbsent(target, 'E_STAGE10_LIBRARY_RECOVERY_OWNER', 'LIBRARY_RECOVERY_OWNER_CHANGED');
+          }
+        };
+        assertAbsent();
+        return { assertCurrent: assertAbsent, bundle: null };
+      }
       const [session, authorityStore, integrityAnchor, previousIntegrityAnchor] = await Promise.all([
         readMember(projectRoot, paths.session),
         readMember(projectRoot, paths.authority),
@@ -1888,10 +1995,6 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       validateBundleIntegrity(projectId, bundle, previousIntegrityAnchor);
       validateStage10MissingAnchorRecoveryPair(session, authorityStore, projectId);
 
-      const assertOwner = () => {
-        checkClosedOwner();
-        for (const assertPinned of pinnedFiles) assertPinned();
-      };
       assertOwner();
       return options.includeBundle === true ? { assertCurrent: assertOwner, bundle: cloneJson(bundle) } : assertOwner;
     },
@@ -1916,8 +2019,8 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       const sourcePolicy = atlasBookCommandPolicy(readAtlasAuthoredTimeKnowledgeOwnData(options, 'reason'));
       const assertSourceCurrent = sourcePolicy ? readAtlasAuthoredTimeKnowledgeOwnData(options, 'assertSourceCurrent') : null;
       if (sourcePolicy && typeof assertSourceCurrent !== 'function') throw typedError(sourcePolicy.errorCode, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
-      await ensureProjectAnchorRootBinding(projectId);
-      return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, async (lease) => {
+      const notesLease = notesCommits.get(options);
+      const commit = async lease => {
         assertRawAuthoredTimeBundle(nextBundleInput);
         const nextBundle = cloneJson(nextBundleInput);
         if (!isPlainObject(nextBundle.session) || !isPlainObject(nextBundle.authorityStore) || !isPlainObject(nextBundle.integrityAnchor)) {
@@ -1948,7 +2051,15 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           expectedRevision: expectedPreviousRevision,
           expectedAuthorityHeadDigest: expectedPreviousAuthorityHeadDigest,
         });
-        validateBundleIntegrity(projectId, nextBundle, previousBundle?.integrityAnchor || null);
+        const nextNotes = validateBundleIntegrity(projectId, nextBundle, previousBundle?.integrityAnchor || null);
+        const previousNotes = previousBundle ? verifyNotesPublicationAuthority(previousBundle.authorityStore, previousBundle.session.eventLog) : {};
+        if (notesLease) {
+          if (previousBundle) validateBundleIntegrity(projectId, previousBundle, previousBundle.previousIntegrityAnchor);
+          await assertNotesAuthorityAdvance(previousBundle, previousNotes, nextBundle, nextNotes, lease);
+        } else if (previousNotes.pending || nextNotes.pending
+          || nextNotes.committed?.receipt.receiptId !== previousNotes.committed?.receipt.receiptId) {
+          throw typedError('E_NOTES_PUBLICATION_PENDING', 'NOTES_PUBLICATION_PENDING');
+        }
         const projectTruthMutation = normalizeProjectTruthMutation(projectId, options.projectTruthMutation);
         if (sourcePolicy && !projectTruthMutation) throw typedError(sourcePolicy.errorCode, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
         let externalArtifactReservation = null;
@@ -2036,6 +2147,11 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         await writeAnchor(projectId, nextBundle.integrityAnchor, previousBundle?.integrityAnchor || null, lease);
         await lease.renew();
         const verified = await verifyBundleReadback(projectId, nextBundle, lease);
+        if (notesLease && nextNotes.committed && !nextNotes.pending) {
+          const { intent } = nextNotes.committed.receipt.details;
+          await assertNotesIntentImage(intent, intent.afterNotesDigest);
+          await lease.assertOwned();
+        }
         if (projectTruthMutation) {
           await lease.assertOwned();
           await assertProjectTruthText(
@@ -2079,7 +2195,10 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           recoveredExpiredLease: lease.recoveredExpiredLease === true,
           bundle: cloneJson(verified),
         };
-      }));
+      };
+      if (notesLease) return commit(notesLease);
+      await ensureProjectAnchorRootBinding(projectId);
+      return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, commit));
     },
     async writeRecoverySnapshot(projectId, snapshotId, snapshotRecord) {
       await ensureProjectAnchorRootBinding(projectId);
@@ -2140,4 +2259,5 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       return { ...pathsFor(projectId) };
     },
   };
+  return port;
 }

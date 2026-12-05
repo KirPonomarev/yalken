@@ -95,6 +95,7 @@ const {
   recoveryPacketPathFor,
   readPendingProjectTransactionBinding,
   readVerifiedProjectTransaction,
+  readVerifiedCopiedNotesLineage,
   readVerifiedProjectTreeMutation,
   verifyArchivedProjectRenamePacket,
   verifyArchivedPlainProjectSave,
@@ -6704,7 +6705,10 @@ async function prepareAuthenticatedBookPendingReturn({context,requestId,isCurren
         const authority=await getMainProjectManifestAuthority();
         return authority.withProjectLease(context.projectId,lease=>lease.publish(async()=>{
           await lease.assertOwned();await verifySources();
+          const notesGuard = await bindNotesWriterGuard(context.projectRoot, context.projectId, lease, check);
+          (await notesGuard())();
           const request={manifestPath,revision:snapshot.generation,treeCohort:plan,revalidate:async()=>{await lease.assertOwned();check();},
+            notesGuard, fsAdapter: guardPhysicalNotesPublication(context.projectRoot, notesGuard),
             verifyManifestContinuation:request=>authority.verifyManifestContinuation({...request,projectId:context.projectId}),
             publishManifest:({manifestPath:target,expectedText,nextText,reason})=>{
               if(target!==manifestPath)throw Error('WORD_BOOK_RETURN_MANIFEST_PATH');
@@ -6831,7 +6835,9 @@ async function prepareAuthenticatedNoteDelta({ context, requestId, isCurrent, do
           await revalidate();
           if (plan.replay || plan.unchanged) return { ok: true, replay: plan.replay === true, unchanged: plan.unchanged === true, writerCalled: false, operationId: plan.operationId };
           const written = await writeProjectNotesDocument(notesContext, before.current, plan.document, NOTES_UPDATE_COMMAND_ID,
-            { beforeWrite: revalidate, inDiskOperation: true, mediaCohort: { lease, scenePath: file, revision: generation } });
+            { beforeWrite: revalidate, inDiskOperation: true,
+              notesGuard: await bindNotesWriterGuard(notesContext.projectRoot, notesContext.projectId, lease),
+              mediaCohort: { lease, scenePath: file, revision: generation } });
           if (!written.ok) return written;
           const after = await readProjectNotesDocument(notesContext);
           if (!after.ok || notesStateDigest(after.current.document) !== notesStateDigest(plan.document)) throw rejected('NOTE_RETURN_READBACK_FAILED');
@@ -14344,7 +14350,16 @@ async function handleDocxImportSafeCreateCommandSurface(payload = {}) {
     const requestId = normalizeDocxImportSafeCreateRequestId(payload?.requestId);
     await recoverPendingWriterProjectTransaction();
     assertImportCurrent();
-    await ensureProjectStructure(currentProjectName || DEFAULT_PROJECT_NAME);
+    const name = currentProjectName || DEFAULT_PROJECT_NAME;
+    const importRoot = getProjectRootPath(name);
+    const existing = await readProjectManifest(name);
+    if (existing?.manifest.projectId) {
+      const projectId = existing.manifest.projectId;
+      await withNotesWriter(importRoot, projectId, assertImportCurrent, (lease, assertNotes) =>
+        ensureProjectStructure(name, { projectId, lease, assertNotes }));
+    } else {
+      await ensureProjectStructure(name);
+    }
     assertImportCurrent();
     const importProjectRoot = getProjectRootPath();
     const romanRoot = getProjectSectionPath('roman');
@@ -14375,7 +14390,11 @@ async function handleDocxImportSafeCreateCommandSurface(payload = {}) {
           return operation();
         }, label),
         operationLabel: 'safe create DOCX import transaction',
-        assertPublication: assertImportCurrent,
+        assertPublication: async lease => {
+          assertImportCurrent();
+          const assertNotes = await bindNotesWriterGuard(importProjectRoot, acceptedBinding.projectId, lease, assertImportCurrent);
+          (await assertNotes())();
+        },
         bindSceneReservation: bindProjectScenePathReservation,
         captureTreeCohortInventory: typeof captureTreeCohortInventory === 'function' ? captureTreeCohortInventory : undefined,
         transactionAuthority: docxImportTransactionAuthority,
@@ -16833,22 +16852,43 @@ async function selectBookAfterColdNotesConflict(conflict) {
   await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter: proofFs });
   const marker = await readRecoverySnapshot(commitPathFor(filePath), assertChoice);
   verifiedSources.set(marker.filePath, marker);
+  const authority = await getMainProjectManifestAuthority();
+  const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId });
+  let notesMismatch = null;
   if (marker.raw !== null) {
-    const authority = await getMainProjectManifestAuthority();
-    await readVerifiedProjectTransaction({ manifestPath, scenePath: filePath, fsAdapter: proofFs,
-      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
-    });
+    try {
+      await readVerifiedProjectTransaction({ manifestPath, scenePath: filePath, fsAdapter: proofFs, verifyManifestContinuation });
+    } catch (error) {
+      if (error?.code !== 'E_PROJECT_TRANSACTION_NOTE_READBACK' || error.phase !== 'READBACK') throw error;
+      notesMismatch = error;
+    }
   }
   const [documentId] = currentNode;
   const editorPayload = { ...getDocumentContextFromPath(filePath, projectRoot), projectId, documentId, content, bookProfile: manifest.bookProfile };
   const { createStage10MainPersistenceAdapter } = await loadStage10MainPersistenceAdapterModule();
-  const persistence = createStage10MainPersistenceAdapter({ projectRoot, anchorRoot: path.join(conflict.userData, 'stage10-integrity-anchors') });
+  const persistence = createStage10MainPersistenceAdapter({
+    projectRoot, anchorRoot: path.join(conflict.userData, 'stage10-integrity-anchors'), transactionAuthority: authority,
+  });
   const assertTarget = () => {
     assertBookRoster();
     for (const source of [manifestSource, locationSource, scene, ...blocked, ...verifiedSources.values()]) assertRecoverySnapshot(source);
     reservation.assertAvailable();
   };
-  const { assertCurrent: assertOwner, bundle } = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertTarget, { includeBundle: true });
+  const { assertCurrent: assertOwner, bundle, pending, committed } = await persistence.inspectNotesPublication(projectId, assertTarget);
+  if (pending) throw recoveryFailure('E_NOTES_PUBLICATION_PENDING');
+  if (notesMismatch) {
+    const intent = committed?.receipt.details.intent;
+    if (!intent || intent.donorId !== documentId || await persistence.notesPublicationRootDigest() !== intent.rootDigest) {
+      throw notesMismatch;
+    }
+    const publication = await readVerifiedCopiedNotesLineage({
+      manifestPath, projectId, noteId: intent.noteId,
+      chosenRelativePath: path.relative(projectRoot, filePath).split(path.sep).join('/'), authority: intent,
+      verifyManifestContinuation, fsAdapter: proofFs,
+    });
+    if (!publication || publication.currentDigest !== intent.afterNotesDigest) throw notesMismatch;
+    assertOwner();
+  }
   const assertBeforePublish = () => {
     assertChoice();
     assertOwner();
@@ -18111,6 +18151,118 @@ async function getMainProjectManifestAuthority() {
   return mainProjectManifestAuthority;
 }
 
+async function getNotesPublicationPort(projectRoot) {
+  const { createStage10MainPersistenceAdapter } = await loadStage10MainPersistenceAdapterModule();
+  return createStage10MainPersistenceAdapter({
+    projectRoot, anchorRoot: path.join(app.getPath('userData'), 'stage10-integrity-anchors'),
+    transactionAuthority: await getMainProjectManifestAuthority(),
+  });
+}
+
+function notesPublicationFailure(code = 'E_NOTES_PUBLICATION_PENDING') {
+  return Object.assign(new Error(code), { code });
+}
+
+async function assertNotesPublicationAllowed(port, projectId, lease, assertCurrent, allowedReceipt = null) {
+  await lease.assertOwned();
+  const state = await port.inspectNotesPublication(projectId, assertCurrent, { allowAbsent: true });
+  const pending = state.pending?.receipt ?? null;
+  if (!isDeepStrictEqual(pending, allowedReceipt)) throw notesPublicationFailure();
+  await lease.assertOwned();
+  state.assertCurrent();
+  return state.assertCurrent;
+}
+
+async function bindNotesWriterGuard(projectRoot, projectId, lease, assertCurrent = () => {}) {
+  const port = await getNotesPublicationPort(projectRoot);
+  return () => assertNotesPublicationAllowed(port, projectId, lease, assertCurrent);
+}
+
+async function withNotesWriter(projectRoot, projectId, assertCurrent, operation) {
+  const port = await getNotesPublicationPort(projectRoot);
+  return port.runNotesPublication(projectId, async lease => {
+    const notesGuard = () => assertNotesPublicationAllowed(port, projectId, lease, assertCurrent);
+    (await notesGuard())();
+    return operation(lease, notesGuard);
+  });
+}
+
+function guardPhysicalNotesPublication(projectRoot, guard, adapter = fs) {
+  const notesPath = path.join(projectRoot, 'notes.craftsman.json');
+  return {
+    ...adapter,
+    async rename(from, to, ...args) {
+      if (from === notesPath || to === notesPath) (await guard())();
+      return adapter.rename(from, to, ...args);
+    },
+    async link(from, to, ...args) {
+      if (to === notesPath) (await guard())();
+      return adapter.link(from, to, ...args);
+    },
+    async unlink(target, ...args) {
+      if (target === notesPath) (await guard())();
+      return adapter.unlink(target, ...args);
+    },
+  };
+}
+
+async function saveCopiedNoteWithAuthority(context, current, mutation, note, guard, publication, write) {
+  const { port, lease, commit } = publication;
+  const state = await port.inspectNotesPublication(context.projectId, guard, { allowAbsent: true });
+  const pending = state.pending?.receipt;
+  const requestDigest = computeHash(JSON.stringify([mutation.noteId, mutation.title ?? null, mutation.body ?? null]));
+  const authority = pending?.details.intent;
+  const eligible = mutation.op === 'update' && typeof mutation.body === 'string' && !mutation.manuscriptRequest
+    && note && !note.deleted && !note.manuscript;
+  if (pending && (!eligible || requestDigest !== authority.requestDigest)) throw notesPublicationFailure();
+  if (!eligible || !state.bundle || (!pending && (note.body === mutation.body || mutation.title !== note.title))) {
+    return write(current, null, null);
+  }
+  const manifestAuthority = await getMainProjectManifestAuthority();
+  const proof = await readVerifiedCopiedNotesLineage({
+    projectId: context.projectId, manifestPath: context.manifestPath, noteId: mutation.noteId, authority,
+    verifyManifestContinuation: proof => manifestAuthority.verifyManifestContinuation({ ...proof, projectId: context.projectId }),
+  });
+  if (!proof) {
+    if (pending) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
+    return write(current, null, null);
+  }
+  const runtime = activeStage10ApplicationBootstrap?.getRuntime();
+  if (!runtime?.commitNotesPublication) throw notesPublicationFailure('E_NOTES_PUBLICATION_RUNTIME');
+  const result = context.notesStorage.applyNotesMutation(JSON.parse(proof.before), mutation, {
+    projectId: context.projectId,
+    now: authority ? () => authority.updatedAtUtc : publication.now,
+  });
+  if (!result.ok || result.note.title !== note.title || result.note.body === note.body && !pending) {
+    if (pending) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
+    return write(current, null, null);
+  }
+  const rootDigest = await port.notesPublicationRootDigest();
+  const afterNotesDigest = computeHash(`${JSON.stringify(result.document, null, 2)}\n`);
+  const intent = { ...proof.tuple, rootDigest, afterNotesDigest, requestDigest, updatedAtUtc: result.note.updatedAtUtc };
+  if (pending && !isDeepStrictEqual(intent, authority)) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
+  if (computeHash(current.sourceText) !== proof.currentDigest) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
+  state.assertCurrent();
+  if (!pending) await runtime.commitNotesPublication(intent, 'PREPARED', lease, commit);
+  const prepared = (await port.inspectNotesPublication(context.projectId, guard)).pending?.receipt;
+  if (!prepared || !isDeepStrictEqual(prepared.details.intent, intent)) throw notesPublicationFailure();
+  const reply = proof.currentDigest === afterNotesDigest
+    ? { ok: true, note: result.note, receipt: buildNotesMutationReceipt({
+      commandId: NOTES_UPDATE_COMMAND_ID, mutation, result, recovery: null,
+    }) }
+    : await write(current, result, prepared);
+  if (!reply.ok) return reply;
+  guard();
+  const published = await readVerifiedCopiedNotesLineage({
+    projectId: context.projectId, manifestPath: context.manifestPath, noteId: mutation.noteId, authority: intent,
+    verifyManifestContinuation: proof => manifestAuthority.verifyManifestContinuation({ ...proof, projectId: context.projectId }),
+  });
+  if (!published || published.currentDigest !== afterNotesDigest) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
+  await runtime.commitNotesPublication(intent, 'COMMITTED', lease, commit);
+  guard();
+  return reply;
+}
+
 let manualMapGraphModulePromise = null;
 function loadManualMapGraphModule() {
   if (!manualMapGraphModulePromise) {
@@ -18267,7 +18419,7 @@ async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME) {
   }
 }
 
-async function ensureProjectManifest(projectName = DEFAULT_PROJECT_NAME) {
+async function ensureProjectManifest(projectName = DEFAULT_PROJECT_NAME, notesWriter = null) {
   const manifestPath = getProjectManifestPath(projectName);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const existingManifestRecord = await readProjectManifest(projectName);
@@ -18286,11 +18438,14 @@ async function ensureProjectManifest(projectName = DEFAULT_PROJECT_NAME) {
     if (shouldWrite) {
       const authority = await getMainProjectManifestAuthority();
       try {
+        if (notesWriter && nextManifest.projectId !== notesWriter.projectId) throw notesPublicationFailure('E_NOTES_PUBLICATION_ROOT');
+        if (notesWriter) (await notesWriter.assertNotes())();
         await authority.commitManifestText({
           projectId: nextManifest.projectId,
           targetPath: manifestPath,
           expectedText: existingManifestRecord?.raw ?? null,
           nextText,
+          ...(notesWriter ? { lease: notesWriter.lease } : {}),
           label: 'ensureProjectManifest',
         });
       } catch (error) {
@@ -18316,6 +18471,7 @@ async function writeNotesOrSettingsThroughAtomicGateway({
   operationLabel,
   beforeWrite,
   beforeNotesPublish,
+  notesGuard,
   onAtomicRename,
   inDiskOperation = false,
 }) {
@@ -18344,6 +18500,10 @@ async function writeNotesOrSettingsThroughAtomicGateway({
         observeLegacy,
         observeGateway,
         executeGateway: async ({ authorityIdentity }) => {
+          if (targetRole === ATOMIC_SINGLE_FILE_TARGET_ROLES.NOTES_PRIMARY && !notesGuard) {
+            throw notesPublicationFailure('E_NOTES_PUBLICATION_LEASE_REQUIRED');
+          }
+          if (notesGuard) (await notesGuard())();
           if (beforeWrite) await beforeWrite();
           let result;
           if (beforeNotesPublish) {
@@ -18351,6 +18511,7 @@ async function writeNotesOrSettingsThroughAtomicGateway({
             const fsAdapter = { ...fs, rename: async (from, to) => {
               try {
                 const assertPublish = await beforeNotesPublish();
+                if (notesGuard) (await notesGuard())();
                 assertPublish();
               } catch (error) {
                 refusal = error;
@@ -18365,7 +18526,7 @@ async function writeNotesOrSettingsThroughAtomicGateway({
               throw refusal || error;
             }
           } else {
-            result = await fileManager.writeFileAtomic(filePath, content);
+            result = await fileManager.writeFileAtomic(filePath, content, notesGuard);
           }
           return {
             ...result,
@@ -18436,39 +18597,43 @@ async function executeImportOrLibraryThroughAtomicGateway({
 }
 
 async function migrateProjectNotesStorage(options = {}) {
-  const { manifestPath, manifest } = await ensureProjectManifest(DEFAULT_PROJECT_NAME);
+  const name = DEFAULT_PROJECT_NAME;
+  const pathToManifest = getProjectManifestPath(name);
   const expectedProjectId = normalizeStableProjectId(options.projectId);
-  if (expectedProjectId && expectedProjectId !== manifest.projectId) {
-    return {
-      ok: false,
-      code: 'E_NOTES_PROJECT_MISMATCH',
-      reason: 'NOTES_PROJECT_MISMATCH',
-    };
-  }
-  const notesStorage = await loadNotesStorageModule();
-  const projectRoot = path.dirname(manifestPath);
-  return notesStorage.migrateNotesStorage({
-    projectRoot,
-    projectId: manifest.projectId,
-    readFile: fs.readFile,
-    writeFileAtomic: (filePath, content) => writeNotesOrSettingsThroughAtomicGateway({
-      filePath,
-      content,
-      targetRole: ATOMIC_SINGLE_FILE_TARGET_ROLES.NOTES_PRIMARY,
-      projectId: manifest.projectId,
-      operationLabel: 'save project notes storage',
-    }),
-    writeRecoveryFileAtomic: (targetPath, content) => queueDiskOperation(
-      () => backupManager.writeReceiptOrBackupThroughAtomicGateway({
-        targetPath,
-        content,
-        targetRole: backupManager.ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.NOTES_RECOVERY_SNAPSHOT,
-        subjectDigest: computeHash(`notes-recovery:${manifest.projectId}`),
-      }),
-      'save project notes recovery snapshot',
-    ),
-    ...(typeof options.now === 'function' ? { now: options.now } : {}),
-  });
+  return queueDiskOperation(async () => {
+    const current = await readProjectManifest(name);
+    if (!current && await fileExists(pathToManifest)) throw notesPublicationFailure('E_NOTES_PUBLICATION_ROOT');
+    const initial = current ? null : await ensureProjectManifest(name);
+    const projectId = current?.manifest.projectId ?? initial.manifest.projectId;
+    if (expectedProjectId && expectedProjectId !== projectId) {
+      return { ok: false, code: 'E_NOTES_PROJECT_MISMATCH', reason: 'NOTES_PROJECT_MISMATCH' };
+    }
+    const projectRoot = path.dirname(pathToManifest);
+    const authority = await getMainProjectManifestAuthority();
+    return authority.withProjectLease(projectId, async lease => {
+      const notesGuard = await bindNotesWriterGuard(projectRoot, projectId, lease);
+      (await notesGuard())();
+      await ensureProjectManifest(name, { projectId, lease, assertNotes: notesGuard });
+      const notesStorage = await loadNotesStorageModule();
+      return notesStorage.migrateNotesStorage({
+        projectRoot, projectId, readFile: fs.readFile,
+        writeFileAtomic: (filePath, content) => writeNotesOrSettingsThroughAtomicGateway({
+          filePath, content, projectId, inDiskOperation: true, notesGuard,
+          targetRole: ATOMIC_SINGLE_FILE_TARGET_ROLES.NOTES_PRIMARY,
+          operationLabel: 'save project notes storage',
+        }),
+        writeRecoveryFileAtomic: async (targetPath, content) => {
+          (await notesGuard())();
+          return backupManager.writeReceiptOrBackupThroughAtomicGateway({
+            targetPath, content,
+            targetRole: backupManager.ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.NOTES_RECOVERY_SNAPSHOT,
+            subjectDigest: computeHash(`notes-recovery:${projectId}`),
+          });
+        },
+        ...(typeof options.now === 'function' ? { now: options.now } : {}),
+      });
+    });
+  }, 'migrate project notes storage');
 }
 
 async function getProjectNotesContext(payload = {}, options = {}) {
@@ -18548,6 +18713,8 @@ async function readProjectNotesDocument(context, options = {}) {
 }
 
 async function writeProjectNotesDocument(context, current, document, commandId, options = {}) {
+  if (!options.notesGuard) throw notesPublicationFailure('E_NOTES_PUBLICATION_LEASE_REQUIRED');
+  (await options.notesGuard())();
   const now = typeof options.now === 'function' ? options.now : () => new Date().toISOString();
   const beforeText = current && typeof current.sourceText === 'string' && current.sourceText.length > 0
     ? current.sourceText
@@ -18591,6 +18758,7 @@ async function writeProjectNotesDocument(context, current, document, commandId, 
       await options.beforeWrite();
       const result = await commitProjectTransaction({ scenePath, sceneContent, expectedSceneContent: sceneContent,
         manifestPath, manifestContent, expectedManifestContent: manifestContent, revision,
+        fsAdapter: guardPhysicalNotesPublication(context.projectRoot, options.notesGuard),
         ...(resources.length?{mediaUpdateResources:resources}:{}),
         ...(novel?{revalidate:options.revalidate}:{}),
         noteState: { mode: 'MANUSCRIPT_BODY_UPDATE_V1', beforeText: current.sourceText,
@@ -18615,6 +18783,7 @@ async function writeProjectNotesDocument(context, current, document, commandId, 
     operationLabel: 'save project notes command',
     beforeWrite: options.beforeWrite,
     beforeNotesPublish: options.beforeNotesPublish,
+    notesGuard: options.notesGuard,
     inDiskOperation: options.inDiskOperation === true,
   });
   if (!writeResult || writeResult.success !== true) {
@@ -18668,73 +18837,93 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
     userBookmarkCapability(commandId);
   };
   const staleRevision = () => Object.assign(Error('NOTES_REVISION_STALE'), { code: 'E_NOTES_REVISION_STALE' });
+  const initialNote = read.current.document.notes.find(note => note.id === mutation.noteId);
+  const needsProductQueue = mutation.op === 'update' && initialNote?.attachment?.nodeId
+    && typeof mutation.body === 'string' && mutation.title === initialNote.title;
   try {
-    return await queueDiskOperation(async () => {
+    const queuedWrite = () => queueDiskOperation(async () => {
       guard();
-      const current = await readProjectNotesDocument(context, options);
-      guard();
-      if (!current.ok) return makeNotesCommandError(commandId, current.code, current.reason);
-      if (current.current.document.notes.some(note => note.id === mutation.noteId && note.manuscript)) {
-        return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
-      }
-      const result = context.notesStorage.applyNotesMutation(current.current.document, mutation, {
-        projectId: context.projectId,
-        ...(typeof options.now === 'function' ? { now: options.now } : {}),
-      });
-      if (!result.ok) return makeNotesCommandError(commandId, result.code, result.reason);
-      const beforeEffects = async () => {
+      const port = await getNotesPublicationPort(context.projectRoot);
+      return port.runNotesPublication(context.projectId, async (lease, commit) => {
         guard();
-        const [manifestRaw, latest] = await Promise.all([
-          fs.readFile(context.manifestPath, 'utf8'), readProjectNotesDocument(context, options),
-        ]);
+        const current = await readProjectNotesDocument(context, options);
         guard();
-        if (manifestRaw !== context.manifestRaw || !latest.ok || latest.current.sourceText !== current.current.sourceText) {
-          throw staleRevision();
+        if (!current.ok) return makeNotesCommandError(commandId, current.code, current.reason);
+        if (current.current.document.notes.some(note => note.id === mutation.noteId && note.manuscript)) {
+          return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
         }
-      };
-      const beforePublish = async () => {
-        let manifestSource, notesSource;
-        try {
-          [manifestSource, notesSource] = await Promise.all([
-            readRecoverySnapshot(context.manifestPath, guard),
-            readRecoverySnapshot(current.current.notesPath, guard),
-          ]);
-        } catch {
-          guard();
-          throw staleRevision();
-        }
-        const expectedNotes = current.current.sourceExists ? Buffer.from(current.current.sourceText, 'utf8') : null;
-        if (!manifestSource.raw?.equals(Buffer.from(context.manifestRaw, 'utf8'))
-          || (expectedNotes === null ? notesSource.raw !== null : !notesSource.raw?.equals(expectedNotes))) {
-          throw staleRevision();
-        }
-        return () => {
-          guard();
-          try {
-            assertRecoverySnapshot(manifestSource);
-            assertRecoverySnapshot(notesSource);
-          } catch {
-            throw staleRevision();
-          }
-          guard();
-        };
-      };
-      await beforeEffects();
-      const written = await writeProjectNotesDocument(context, current.current, result.document, commandId, {
-        ...options,
-        inDiskOperation: true,
-        beforeNotesRecoveryWrite: beforeEffects,
-        beforeNotesPublish: beforePublish,
-        beforeWrite: async () => {
-          if (typeof options.beforeWrite === 'function') await options.beforeWrite();
+        const write = async (before, preparedResult, pendingReceipt) => {
+          const notesGuard = () => assertNotesPublicationAllowed(port, context.projectId, lease, guard, pendingReceipt);
+          await notesGuard();
+          const result = preparedResult || context.notesStorage.applyNotesMutation(before.document, mutation, {
+            projectId: context.projectId,
+            ...(typeof options.now === 'function' ? { now: options.now } : {}),
+          });
+          if (!result.ok) return makeNotesCommandError(commandId, result.code, result.reason);
+          const beforeEffects = async () => {
+            guard();
+            const [manifestRaw, latest] = await Promise.all([
+              fs.readFile(context.manifestPath, 'utf8'), readProjectNotesDocument(context, options),
+            ]);
+            await notesGuard();
+            guard();
+            if (manifestRaw !== context.manifestRaw || !latest.ok || latest.current.sourceText !== before.sourceText) {
+              throw staleRevision();
+            }
+          };
+          const beforePublish = async () => {
+            let manifestSource, notesSource;
+            try {
+              [manifestSource, notesSource] = await Promise.all([
+                readRecoverySnapshot(context.manifestPath, guard),
+                readRecoverySnapshot(before.notesPath, guard),
+              ]);
+            } catch {
+              guard();
+              throw staleRevision();
+            }
+            const expectedNotes = before.sourceExists ? Buffer.from(before.sourceText, 'utf8') : null;
+            if (!manifestSource.raw?.equals(Buffer.from(context.manifestRaw, 'utf8'))
+              || (expectedNotes === null ? notesSource.raw !== null : !notesSource.raw?.equals(expectedNotes))) {
+              throw staleRevision();
+            }
+            const assertNotesCurrent = await notesGuard();
+            return () => {
+              assertNotesCurrent();
+              guard();
+              try {
+                assertRecoverySnapshot(manifestSource);
+                assertRecoverySnapshot(notesSource);
+              } catch {
+                throw staleRevision();
+              }
+              guard();
+            };
+          };
           await beforeEffects();
-        },
+          const written = await writeProjectNotesDocument(context, before, result.document, commandId, {
+            ...options,
+            inDiskOperation: true,
+            notesGuard,
+            beforeNotesRecoveryWrite: beforeEffects,
+            beforeNotesPublish: beforePublish,
+            beforeWrite: async () => {
+              if (typeof options.beforeWrite === 'function') await options.beforeWrite();
+              await beforeEffects();
+            },
+          });
+          if (!written.ok) return written;
+          return { ok: true, note: result.note, receipt: buildNotesMutationReceipt({ commandId, mutation, result, recovery: written.recovery }) };
+        };
+        return saveCopiedNoteWithAuthority(context, current.current, mutation,
+          current.current.document.notes.find(note => note.id === mutation.noteId), guard,
+          { port, lease, commit, now: options.now }, write);
       });
-      if (!written.ok) return written;
-      return { ok: true, note: result.note, receipt: buildNotesMutationReceipt({ commandId, mutation, result, recovery: written.recovery }) };
     }, 'ordinary notes mutation');
+    return await (needsProductQueue ? enqueueProductCommandTransaction(currentProjectName, queuedWrite) : queuedWrite());
   } catch (error) {
-    if (['E_NOTES_PROJECT_STALE', 'E_NOTES_REVISION_STALE'].includes(error?.code)) {
+    if (['E_NOTES_PROJECT_STALE', 'E_NOTES_REVISION_STALE'].includes(error?.code)
+      || error?.code?.startsWith('E_NOTES_PUBLICATION_')) {
       return makeNotesCommandError(commandId, error.code, error.code.slice(2));
     }
     if (error?.message === 'USER_BOOKMARK_CAPABILITY_DENIED') {
@@ -18801,7 +18990,9 @@ async function runManuscriptNotesMutation(commandId, payload, mutationInput, con
         };
         await beforeWrite();
         const written = await writeProjectNotesDocument(context, fresh.current, result.document, commandId,
-          { ...options, beforeWrite, revalidate, inDiskOperation: true, mediaCohort: { lease, scenePath: source.filePath, revision: snapshot.generation } });
+          { ...options, beforeWrite, revalidate, inDiskOperation: true,
+            notesGuard: await bindNotesWriterGuard(context.projectRoot, context.projectId, lease),
+            mediaCohort: { lease, scenePath: source.filePath, revision: snapshot.generation } });
         if (!written.ok) return written;
         return { ok: true, note: result.note,
           receipt: buildNotesMutationReceipt({ commandId, mutation, result, recovery: written.recovery }) };
@@ -22771,7 +22962,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     try { assertRecoverySnapshot(intent); } catch { throw pendingError(); }
   }
 
-  async function commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal }) {
+  async function commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal, notesGuard }) {
     const markdownIntent = captureAbsentIntent(markdownIo.buildTransactionIntentPath(nodePath));
     const marker = await readRecoverySnapshot(commitPathFor(nodePath), assertCurrent);
     const comments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState({ projectRoot, projectId });
@@ -22933,7 +23124,8 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       const result = await commitProjectTransaction({
         scenePath: nodePath, sceneContent: nextText, expectedSceneContent: sourceText,
         manifestPath, manifestContent: manifestRaw, expectedManifestContent: manifestRaw,
-        revision: generation, noteState, freshNoteRebase: true, fsAdapter, verifyManifestContinuation,
+        revision: generation, noteState, freshNoteRebase: true, notesGuard,
+        fsAdapter: guardPhysicalNotesPublication(path.dirname(manifestPath), notesGuard, fsAdapter), verifyManifestContinuation,
         async assertRetryCurrent() {
           await lease.assertOwned();
           return publishedJournal ? assertForward : assertBeforeJournal;
@@ -23000,7 +23192,9 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           sceneId: getProjectRelativeFilePath(nodePath, manifestPath), beforeContent: sourceText, afterContent: nextText,
         });
         if (noteState) {
-          return commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal });
+          const notesGuard = await bindNotesWriterGuard(path.dirname(manifestPath), projectId, lease, assertCurrent);
+          (await notesGuard())();
+          return commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal, notesGuard });
         }
         assertCurrent();
         assertNotes();
@@ -24114,7 +24308,14 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
 
       const body = typeof note.body === 'string' ? note.body : '';
       guard();
-      const sceneWrite = await publishAvailableSceneFile(scenePath, body, reservation, guard);
+      const sceneWrite = await withNotesWriter(context.projectRoot, context.projectId, guard, async (_lease, notesGuard) => {
+        const fresh = await readTarget();
+        if (!fresh.ok || fresh.current.sourceText !== latest.current.sourceText) {
+          throw notesPublicationFailure('E_NOTES_CONVERT_PREVIEW_STALE');
+        }
+        const assertNotesCurrent = await notesGuard();
+        return publishAvailableSceneFile(scenePath, body, reservation, () => { guard(); assertNotesCurrent(); });
+      });
       if (sceneWrite?.success !== true) return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
       publishedScene = { sceneId, title: binding.title, contentHash: computeHash(body) };
       return { ok: true, scenePath, reservation, mutation, source };
@@ -24131,27 +24332,25 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
       // The registry lease must neither wait on diskQueue nor be acquired inside it.
       locator = await enqueueProductCommandTransaction(projectName, async () => {
         assertSceneTarget();
-        const authority = await getMainProjectManifestAuthority();
+        const manifest = await readProjectManifestRawAtPath(manifestPath);
         assertSceneTarget();
-        return authority.withProjectLease(context.projectId, async lease => {
-          assertSceneTarget();
-          const manifest = await readProjectManifestRawAtPath(manifestPath);
-          assertSceneTarget();
-          if (manifest.manifest.projectId !== context.projectId || !Number.isInteger(manifest.sourceSchemaVersion)
-            || manifest.sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION) {
-            throw Error('NOTES_CONVERT_PROJECT_BINDING_CHANGED');
-          }
+        if (manifest.manifest.projectId !== context.projectId || !Number.isInteger(manifest.sourceSchemaVersion)
+          || manifest.sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION) {
+          throw Error('NOTES_CONVERT_PROJECT_BINDING_CHANGED');
+        }
+        return withNotesWriter(context.projectRoot, context.projectId, assertSceneTarget, async (lease, notesGuard) => {
+          const assertNotesCurrent = await notesGuard();
           return publishImportedSceneIdentity({
             projectRoot: context.projectRoot, projectId: context.projectId, manifestPath, manifestRaw: manifest.raw,
           }, scenePath, { projectId: context.projectId, contentHash: publishedScene.contentHash },
-          lease, assertSceneTarget, { errorPrefix: 'NOTES_CONVERT', revalidateAtPublish: true });
+          lease, () => { assertSceneTarget(); assertNotesCurrent(); }, { errorPrefix: 'NOTES_CONVERT', revalidateAtPublish: true });
         });
       });
     } catch {
       return fail('NOTES_CONVERT_IDENTITY_PUBLICATION_FAILED', { sceneCreated: true, scene: publishedScene });
     }
 
-    return await queueDiskOperation(async () => {
+    return await queueDiskOperation(() => withNotesWriter(context.projectRoot, context.projectId, assertSceneTarget, async (_lease, notesGuard) => {
       const sceneSnapshot = await readRecoverySnapshot(scenePath, assertSceneTarget);
       if (sceneSnapshot.raw === null || computeHash(sceneSnapshot.raw) !== publishedScene.contentHash) {
         throw Error('NOTES_CONVERT_CREATED_SOURCE_CHANGED');
@@ -24186,6 +24385,7 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
       const written = await writeProjectNotesDocument(context, latest.current, recorded.document, NOTES_CONVERT_SCENE_COMMAND_ID, {
         ...options,
         inDiskOperation: true,
+        notesGuard,
         beforeNotesRecoveryWrite: async () => {
           if (typeof options.beforeNotesRecoveryWrite === 'function') await options.beforeNotesRecoveryWrite();
           await assertProvenanceCurrent();
@@ -24203,9 +24403,10 @@ async function handleNotesConvertToSceneCommand(payload = {}, options = {}) {
         scene: publishedScene,
         receipt: buildNotesMutationReceipt({ commandId: NOTES_CONVERT_SCENE_COMMAND_ID, mutation, result: recorded, recovery: written.recovery }),
       };
-    }, 'record converted note scene provenance');
+    }), 'record converted note scene provenance');
   } catch (error) {
     if (publishedScene) return fail('NOTES_CONVERT_PROVENANCE_WRITE_FAILED', { sceneCreated: true, scene: publishedScene });
+    if (error?.code === 'E_NOTES_CONVERT_PREVIEW_STALE') return fail('NOTES_CONVERT_PREVIEW_STALE');
     if (error?.code === 'E_NOTES_PROJECT_STALE') return fail('NOTES_PROJECT_STALE');
     if (error?.code === 'E_TREE_SCENE_PATH_RESERVED') return fail('TREE_SCENE_PATH_RESERVED');
     return fail('NOTES_CONVERT_SCENE_WRITE_FAILED');
@@ -24950,6 +25151,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   const assertOwner = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertTarget);
   assertOwner();
   return authority.withProjectLease(projectId, lease => lease.publish(async proof => {
+    const notesGuard = await bindNotesWriterGuard(projectRoot, projectId, lease, assertTarget);
+    (await notesGuard())();
     await assertUniqueTarget();
     assertOwner();
     const manifest = await readRecoverySnapshot(manifestPath, assertTarget);
@@ -25027,7 +25230,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const result = await recoverProjectTransaction({
       scenePath: journal.scenePath,
       manifestPath,
-      fsAdapter: guardedFs,
+      notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs),
       revalidate: assertEffect,
       expectedSceneRecovery: {
         transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
@@ -29159,6 +29362,10 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
         const executeUnderLease = async (lease) => {
           reservation.assertAvailable();
           let prepared = initialBinding;
+          const projectRoot = path.dirname(prepared.manifestPath);
+          const notesLease = lease || options.exactReviewNotesLease;
+          const notesGuard = notesLease && await bindNotesWriterGuard(projectRoot, prepared.projectId, notesLease);
+          if (notesGuard) (await notesGuard())();
           let assertRetryCurrent;
           const verifyManifestContinuation = (request) =>
             authority.verifyManifestContinuation({ ...request, projectId: initialBinding.projectId });
@@ -29172,7 +29379,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             reservation.assertAvailable();
             return authority.commitManifestText({
               projectId: initialBinding.projectId,
-              ...(lease ? { lease } : {}),
+              ...(notesLease ? { lease: notesLease } : {}),
               targetPath: manifestPath,
               expectedText,
               nextText,
@@ -29207,6 +29414,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
                 manifestPath,
                 verifyManifestContinuation,
                 publishManifest,
+                ...(notesGuard ? { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard) } : {}),
                 revalidate: assertRetryCurrent,
                 expectedSceneRecovery: {
                   transactionId: pending.transactionId,
@@ -29443,11 +29651,12 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             if (mediaReturnPublication) mediaReturnPublication.savedContent = content;
           }
           reservation.assertAvailable();
+          const projectFs = notesGuard ? guardPhysicalNotesPublication(projectRoot, notesGuard) : fs;
           const receipt = await commitProjectTransaction({
-            ...(reservation.scoped ? { fsAdapter: { ...fs,
+            ...(reservation.scoped || notesGuard ? { fsAdapter: { ...projectFs,
               rename(from, to) {
                 if (to === filePath) reservation.assertAvailable();
-                return fs.rename(from, to);
+                return projectFs.rename(from, to);
               },
             } } : {}),
             ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
@@ -29534,8 +29743,9 @@ async function recoverWriterProjectTransactionForFile(filePath, coldConflict = n
   const boundProjectId = normalizeStableProjectId(boundManifest.projectId);
   if (!boundProjectId) throw Object.assign(new Error('PROJECT_TRANSACTION_PROJECT_ID_REQUIRED'), { code: 'E_PROJECT_TRANSACTION_PROJECT_ID_REQUIRED' });
   let recoveryWriteStarted = false;
-  return authority.withProjectLease(boundProjectId, lease => lease.publish(proof => recoverProjectTransaction({
-    fsAdapter: new Proxy(fs, { get(target, key) {
+  return authority.withProjectLease(boundProjectId, lease => lease.publish(async proof => {
+    const notesGuard = await bindNotesWriterGuard(projectRoot, boundProjectId, lease, guard);
+    const guardedFs = new Proxy(fs, { get(target, key) {
       if (typeof target[key] !== 'function') return target[key];
       return async (...args) => {
         if (['open', 'writeFile', 'rename', 'link', 'unlink', 'mkdir', 'rm', 'rmdir', 'copyFile', 'truncate'].includes(key)) {
@@ -29547,7 +29757,10 @@ async function recoverWriterProjectTransactionForFile(filePath, coldConflict = n
         }
         return target[key](...args);
       };
-    } }),
+    } });
+    return recoverProjectTransaction({
+    fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs),
+    notesGuard,
     scenePath: filePath,
     revalidate: guard,
     manifestPath,
@@ -29588,7 +29801,8 @@ async function recoverWriterProjectTransactionForFile(filePath, coldConflict = n
         label: `project transaction ${reason}`,
       });
     },
-  }))).catch(error => {
+    });
+  })).catch(error => {
     if (coldConflict && !recoveryWriteStarted && error.code === 'E_PROJECT_TRANSACTION_NOTE_CAS') {
       coldConflict.initialFailure = error;
     }
@@ -29609,8 +29823,9 @@ async function recoverPendingWriterProjectTransaction(coldConflict = null) {
       if (projectRoot !== getProjectRootPath() || projectName !== (currentProjectName || DEFAULT_PROJECT_NAME)) throw treeCohortError('E_TREE_RECOVERY_PROJECT_STALE');
     };
     guard();
-    return authority.withProjectLease(manifest.projectId, lease => lease.publish(() => recoverProjectTransaction({
+    return withNotesWriter(projectRoot, manifest.projectId, guard, (lease, notesGuard) => recoverProjectTransaction({
       manifestPath, revalidate: guard,
+      notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard),
       verifyManifestContinuation: r => authority.verifyManifestContinuation({ ...r, projectId: manifest.projectId }),
       publishManifest: ({ manifestPath: target, expectedText, nextText, reason }) => {
         guard();
@@ -29618,7 +29833,7 @@ async function recoverPendingWriterProjectTransaction(coldConflict = null) {
         return authority.commitManifestText({ projectId: manifest.projectId, lease, targetPath: target,
           expectedText, nextText, label: `tree recovery:${reason}` });
       },
-    })));
+    }));
   }
   const scenePathGuard = sanitizePayloadWithinProjectRoot({ path: binding.scenePath }, ['path']);
   if (!scenePathGuard.ok || !scenePathGuard.payload) {
@@ -31873,11 +32088,14 @@ async function handlePendingRevisionCommand(payload = {}) {
               ||isDirty||autoSaveInProgress||activePendingRecording||lastSignaledEditGeneration>snapshot.generation)
               throw Error('WORD_BOOK_HISTORY_CONTEXT_STALE');};
           const outcome=await authority.withProjectLease(context.projectId,lease=>lease.publish(async()=>{
+            const notesGuard = await bindNotesWriterGuard(context.projectRoot, context.projectId, lease, check);
+            (await notesGuard())();
             const revalidate=async()=>{await lease.assertOwned();check();const live=await requestEditorSnapshot();
               if(live.content!==snapshot.content||live.generation!==snapshot.generation||live.commentAuthoringPending||live.manuscriptNoteAuthoringPending)
                 throw Error('WORD_BOOK_HISTORY_EDITOR_STALE');check();};
             await revalidate();
             const request={manifestPath,revision:snapshot.generation,
+              notesGuard, fsAdapter: guardPhysicalNotesPublication(context.projectRoot, notesGuard),
               wordHistory:{action:payload.action,projectId:context.projectId,sceneId:context.sceneId},revalidate,
               verifyManifestContinuation:request=>authority.verifyManifestContinuation({...request,projectId:context.projectId}),
               publishManifest:({manifestPath:target,expectedText,nextText,reason})=>{
@@ -32542,6 +32760,7 @@ async function publishReviewSceneWithProjectTransaction(filePath, content, optio
   const receipt = await commitWriterProjectSnapshot(
     filePath, content, lastSignaledEditGeneration, binding.manifest.bookProfile,
     'review scene and manifest transaction', { expectedSceneContent: options.expectedText, beforeScenePublish: options.beforeRename, commentRebaseOwner: 'EXACT_REVIEW_JOURNAL',
+      ...(options.exactReviewNotesLease ? { exactReviewNotesLease: options.exactReviewNotesLease } : {}),
       ...(options.userBookmarkPlan ? {userBookmarkPlan:options.userBookmarkPlan,userBookmarkCapturedContent:options.userBookmarkCapturedContent}: {}),
       ...(options.authenticatedCleanBlockText === true ? {authenticatedCleanBlockText:true}: {}),
       ...(options.commentTextReturnPlan ? {commentTextReturnPlan:options.commentTextReturnPlan}: {}),
@@ -32677,6 +32896,8 @@ async function applyPrivateDocumentStoriesBatch(input,store) {
     const authority = await getMainProjectManifestAuthority(); guard();
     return await authority.withProjectLease(input.projectSnapshot.projectId, lease => lease.publish(async () => {
       guard();
+      const notesGuard = await bindNotesWriterGuard(input.projectRoot, input.projectSnapshot.projectId, lease, guard);
+      (await notesGuard())();
       const manifestPath = path.join(input.projectRoot,'project.craftsman.json');
       const beforeManifestText = await fs.readFile(manifestPath,'utf8');
       const state = await readVerifiedProjectTreeMutation({manifestPath,projectId:input.projectSnapshot.projectId});
@@ -32703,6 +32924,7 @@ async function applyPrivateDocumentStoriesBatch(input,store) {
         notesText:await optional('notes.craftsman.json'),commentsText:await optional('.yalken/word-review/non-text-return-state.v1.json')});
       guard();
       const request={manifestPath,revision:snapshot.generation,treeCohort:plan,revalidate:guard,
+        notesGuard, fsAdapter: guardPhysicalNotesPublication(input.projectRoot, notesGuard),
         publishManifest: ({manifestPath:target,expectedText,nextText,reason})=>{
           if(target!==manifestPath)throw Error('WORD_STORIES_BATCH_MANIFEST_PATH');
           return authority.commitManifestText({projectId:input.projectSnapshot.projectId,lease,targetPath:target,expectedText,nextText,label:reason});
@@ -32980,7 +33202,7 @@ async function applyPrivateCleanBlockTextReturn(writer,input,options) {
     if(!fresh.ok)throw Error(fresh.reason);
     guard();
   };
-  const publishScene=async(filePath,content,publishOptions)=>{
+  const publishScene=async(lease,filePath,content,publishOptions)=>{
     if(filePath!==scenePath || publishOptions.expectedText!==before)throw Error('RTK_CLEAN_BLOCK_TEXT_SOURCE_STALE');
     const after=envelope.parseObservablePayload(content);
     if(after.issue || !userBookmarkEnvelopeMetadataEqual(after,parsed)
@@ -32993,6 +33215,7 @@ async function applyPrivateCleanBlockTextReturn(writer,input,options) {
     if(JSON.stringify(envelope.canonicalizeDocumentJson(plan.doc))!==JSON.stringify(envelope.canonicalizeDocumentJson(after.doc)))throw Error('RTK_CLEAN_BLOCK_TEXT_CANDIDATE_MISMATCH');
     await beforeRename();
     const result=await publishReviewSceneWithProjectTransaction(filePath,content,{...publishOptions,beforeRename,
+      exactReviewNotesLease:lease,
       userBookmarkPlan:plan,userBookmarkCapturedContent:snapshot.content,authenticatedCleanBlockText:true,
       ...(store.cleanTextCommentPlan?{commentTextReturnPlan:store.cleanTextCommentPlan}:{}),
       ...(store.cleanTextGridPlan?{inactiveGridPlan:store.cleanTextGridPlan}:{})});
@@ -33078,9 +33301,11 @@ async function applyPrivateCleanBlockTextReturn(writer,input,options) {
       if(JSON.stringify(envelope.canonicalizeDocumentJson(doc))!==JSON.stringify(envelope.canonicalizeDocumentJson(store.cleanTextCandidateDoc)))throw Error('RTK_CLEAN_BLOCK_TEXT_CANDIDATE_MISMATCH');
       return envelope.composeObservablePayload({doc,metaEnabled:after.hasMetaBlock,meta:after.meta,cards:after.cards});
     } : undefined;
-    const result=await writer(input,{...options,publishScene,prepareCanonicalContent,
+    const result=await withNotesWriter(input.projectRoot,input.projectSnapshot.projectId,guard,(lease, notesGuard)=>writer(input,{
+      ...options,publishScene: (...args) => publishScene(lease, ...args),prepareCanonicalContent,
+      beforeJournal: async () => { (await notesGuard())(); },
       ...(store.cleanTextCommentPlan?{commentTextReturnPlan:store.cleanTextCommentPlan}:{}),
-      trustedAuthenticatedBlockDigests:input.reviewItems.map(item=>computeHash(JSON.stringify(item)))});
+      trustedAuthenticatedBlockDigests:input.reviewItems.map(item=>computeHash(JSON.stringify(item)))}));
     if(result.ok && publication)result.receipt={...result.receipt,bookmarkPublication:publication};
     return result;
   }catch(error){return blocked(error.code||error.message||'RTK_CLEAN_BLOCK_TEXT_APPLY_FAILED');}
@@ -38721,7 +38946,7 @@ async function fileExists(filePath) {
   }
 }
 
-async function ensureProjectStructure(projectName = DEFAULT_PROJECT_NAME) {
+async function ensureProjectStructure(projectName = DEFAULT_PROJECT_NAME, notesWriter = null) {
   const projectRoot = getProjectRootPath(projectName);
   const romanPath = getProjectSectionPath('roman', projectName);
   const mindmapPath = getProjectSectionPath('mindmap', projectName);
@@ -38752,7 +38977,7 @@ async function ensureProjectStructure(projectName = DEFAULT_PROJECT_NAME) {
     });
   }
 
-  await ensureProjectManifest(projectName);
+  await ensureProjectManifest(projectName, notesWriter);
 
   return projectRoot;
 }
@@ -42235,6 +42460,12 @@ async function captureTreeMutationContext(commandId, payload, { requireClean = f
   const splitGeneration = lastSignaledEditGeneration;
   const admission = await readProjectManifestRawAtPath(manifestPath);
   if (admission.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION || admission.manifest.projectId !== payload.projectId) throw treeCohortError('E_TREE_COHORT_PROJECT_READ_ONLY');
+  const notesPort = await getNotesPublicationPort(projectRoot);
+  const notesAdmission = await notesPort.inspectNotesPublication(payload.projectId, () => {
+    if (owner !== activeStage10ApplicationBootstrap || projectRoot !== getProjectRootPath()
+      || subject !== currentLifecycleSubjectId()) throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+  }, { allowAbsent: true });
+  if (notesAdmission.pending) throw notesPublicationFailure();
   if (activePendingRecording) throw treeCohortError('RECORDING_STOP_BEFORE_TREE_MUTATION');
   if (requireClean && (isDirty || autoSaveInProgress || activeAutoSavePromise)) throw treeCohortError('E_MAP_PROMOTION_WORKING_TEXT');
   if (activeAutoSavePromise) await activeAutoSavePromise;
@@ -42720,7 +42951,7 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
     // the exact cohort; identical later timers then dedupe against this hash.
     if (mainWindow && context.filePath && commandId !== 'cmd.project.tree.undoLastMutation'
       && commandId !== MANUAL_MAP_SCENE_PROMOTE_COMMAND) {
-      const checkpoint = await runCreateBackup();
+      const checkpoint = await runCreateBackup(payload.projectId);
       if (checkpoint?.success !== true) throw treeCohortError(checkpoint?.code || 'E_TREE_BACKUP_REQUIRED');
     }
     context.guard();
@@ -42738,6 +42969,8 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
       const authority = await getMainProjectManifestAuthority();
       context.guard();
       return authority.withProjectLease(payload.projectId, lease => lease.publish(async () => {
+        const notesGuard = await bindNotesWriterGuard(context.projectRoot, payload.projectId, lease);
+        (await notesGuard())();
         context.guard();
         const beforeManifestText = await fs.readFile(context.manifestPath, 'utf8');
         context.guard();
@@ -42792,6 +43025,7 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
         context.guard();
         const transactionRequest = { manifestPath: context.manifestPath, revision: context.generation,
           treeCohort: plan, revalidate: context.guard,
+          notesGuard, fsAdapter: guardPhysicalNotesPublication(context.projectRoot, notesGuard),
           ...(typeof options.afterFsMoveBeforeIdentity === 'function' ? { afterTreeFilesPublish: options.afterFsMoveBeforeIdentity } : {}),
           verifyManifestContinuation: r => authority.verifyManifestContinuation({ ...r, projectId: payload.projectId }),
           publishManifest: ({ manifestPath, expectedText, nextText, reason }) => {
@@ -43904,7 +44138,7 @@ function createBackup() {
 }
 
 // Создание бэкапа раз в минуту
-async function runCreateBackup() {
+async function runCreateBackup(treeProjectId = null) {
   if (!mainWindow) {
     return;
   }
@@ -43963,7 +44197,11 @@ async function runCreateBackup() {
       const result = await queueDiskOperation(
         async () => { await backup.guard(); await guard();
           if (lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
-          return backupManager.createBackup(filePath, content, { basePath: getBackupBasePathForFile(filePath) }); },
+          const write = () => backupManager.createBackup(filePath, content, { basePath: getBackupBasePathForFile(filePath) });
+          return treeProjectId ? withNotesWriter(capturedRoot, treeProjectId, () => {
+            if (capturedRoot !== getProjectRootPath() || capturedOwner !== activeStage10ApplicationBootstrap
+              || lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
+          }, write) : write(); },
         'backup current file'
       );
       if (result.success) backupHashes.set(filePath, hash);
@@ -44352,6 +44590,8 @@ async function handleTreeRecoveredCopySaveAs() {
       const authority = await getMainProjectManifestAuthority();
       guard();
       return authority.withProjectLease(fence.projectId, lease => lease.publish(async () => {
+        const notesGuard = await bindNotesWriterGuard(fence.projectRoot, fence.projectId, lease);
+        (await notesGuard())();
         const raw = await readProjectManifestRawAtPath(manifestPath);
         guard();
         if (raw.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION || raw.manifest.projectId !== fence.projectId) throw treeCohortError('E_TREE_RECOVERY_PROJECT_READ_ONLY');
@@ -44378,6 +44618,7 @@ async function handleTreeRecoveredCopySaveAs() {
         await expireProjectWordRoundsBeforeTree(fence.projectRoot, guard);
         guard();
         const request = { manifestPath, revision: admission.generation, treeCohort: plan, revalidate: guard,
+          notesGuard, fsAdapter: guardPhysicalNotesPublication(fence.projectRoot, notesGuard),
           verifyManifestContinuation: r => authority.verifyManifestContinuation({ ...r, projectId: fence.projectId }),
           publishManifest: ({ manifestPath: target, expectedText, nextText, reason }) => {
             if (target !== manifestPath) throw treeCohortError('E_TREE_COHORT_MANIFEST_PATH');

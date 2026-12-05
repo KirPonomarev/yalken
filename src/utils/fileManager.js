@@ -143,7 +143,7 @@ async function readFile(filePath) {
   }
 }
 
-async function writeFileAtomic(filePath, content) {
+async function writeFileAtomic(filePath, content, beforePublish) {
   const directory = path.dirname(filePath);
   const baseName = path.basename(filePath);
   const randomSuffix = crypto.randomBytes(5).toString('hex');
@@ -189,13 +189,16 @@ async function writeFileAtomic(filePath, content) {
         await handle.close();
       }
     }
+    const assertPublication = beforePublish && await beforePublish();
     await assertCurrentReplacement();
+    assertPublication?.();
   } catch (error) {
     if (tempOwned) {
       try {
         await fs.unlink(tempPath);
       } catch {}
     }
+    if (error?.code?.startsWith('E_NOTES_PUBLICATION_')) throw error;
     return { success: false, error: error.message };
   }
 
@@ -205,11 +208,14 @@ async function writeFileAtomic(filePath, content) {
   } catch (renameError) {
     // Иногда rename падает (особенно на Windows) — пробуем безопасно заменить через перенос старого файла.
     try {
+      const assertPublication = beforePublish && await beforePublish();
       await assertCurrentReplacement();
+      assertPublication?.();
     } catch (error) {
       try {
         await fs.unlink(tempPath);
       } catch {}
+      if (error?.code?.startsWith('E_NOTES_PUBLICATION_')) throw error;
       return { success: false, error: error.message };
     }
     let oldMoved = false;
@@ -226,6 +232,7 @@ async function writeFileAtomic(filePath, content) {
     }
 
     try {
+      if (beforePublish) (await beforePublish())();
       await fs.rename(tempPath, filePath);
       if (oldMoved) {
         try {
@@ -247,6 +254,7 @@ async function writeFileAtomic(filePath, content) {
         } catch {}
       }
       // Если восстановить не удалось — лучше оставить temp/old на диске, чем потерять данные.
+      if (secondError?.code?.startsWith('E_NOTES_PUBLICATION_')) throw secondError;
       return { success: false, error: secondError.message || renameError.message };
     }
   }

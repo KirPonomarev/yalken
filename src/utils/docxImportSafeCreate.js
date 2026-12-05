@@ -1868,7 +1868,7 @@ async function applyDocxImportSafeCreate(input = {}, options = {}) {
   try {
     return await queue(() => authority.withProjectLease(options.projectId, lease => lease.publish(async proof => {
       const assertPublication = async () => {
-        if (typeof options.assertPublication === 'function') await options.assertPublication();
+        if (typeof options.assertPublication === 'function') await options.assertPublication(lease);
         await proof.assertOwned();
       };
       await assertPublication();

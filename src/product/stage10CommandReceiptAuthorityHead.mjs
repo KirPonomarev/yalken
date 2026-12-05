@@ -9,6 +9,7 @@ import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
 export const STAGE10_COMMAND_RECEIPT_AUTHORITY_HEAD_SCHEMA = 'yalken.stage10.commandReceiptAuthorityHead.v2';
 export const STAGE10_COMMAND_RECEIPT_AUTHORITY_STORE_SCHEMA = 'yalken.stage10.commandReceiptAuthorityStore.v2';
 export const STAGE10_COMMAND_RECEIPT_AUTHORITY_REF_SCHEMA = 'yalken.stage10.commandReceiptAuthorityRef.v2';
+export const STAGE10_NOTES_PUBLICATION_COMMAND = 'stage10.internal.notes-publication';
 const VERIFIED_AUTHORITY_STORES = new WeakSet();
 
 function cloneJson(value) {
@@ -68,6 +69,97 @@ function appendReceiptRootDigest(previousRootDigest, receipt, receiptIndex) {
     receiptIndex,
     receiptDigest: hashCanonicalValue(receipt),
   });
+}
+
+const NOTES_INTENT_DIGESTS = [
+  'rootDigest', 'packetDigest', 'transactionId', 'donorMarkerDigest', 'copyMarkerDigest',
+  'beforeNotesDigest', 'afterNotesDigest', 'requestDigest',
+];
+const NOTES_INTENT_IDS = ['projectId', 'donorId', 'copyId', 'noteId'];
+const exactDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+
+function notesPublicationInvalid() {
+  const reason = 'NOTES_PUBLICATION_AUTHORITY_INVALID';
+  return Object.assign(new Error(reason), { code: `E_${reason}` });
+}
+
+function validateNotesIntent(intent, projectId) {
+  if (!isPlainObject(intent)
+    || Object.keys(intent).length !== NOTES_INTENT_DIGESTS.length + NOTES_INTENT_IDS.length + 1
+    || NOTES_INTENT_DIGESTS.some(key => !exactDigest(intent[key]))
+    || NOTES_INTENT_IDS.some(key => stableIdentity(intent[key]) !== intent[key] || !intent[key])
+    || typeof intent.updatedAtUtc !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(intent.updatedAtUtc)
+    || intent.projectId !== projectId || intent.donorId === intent.copyId
+    || intent.donorMarkerDigest === intent.copyMarkerDigest || intent.beforeNotesDigest === intent.afterNotesDigest) {
+    throw notesPublicationInvalid();
+  }
+}
+
+// Only inspect receipts from the canonical, already verified authority bundle.
+// The receipt prefix reconstructs the precise PREPARED head without storing
+// another history or adding a service event to the authoring log.
+export function verifyNotesPublicationAuthority(store, eventLog) {
+  if (!store.receipts.some(receipt => receipt.commandId === STAGE10_NOTES_PUBLICATION_COMMAND)) {
+    return { pending: null, committed: null };
+  }
+  const authorOps = new Set(eventLog.events.map(event => event.opId));
+  const intents = new Set();
+  let pending = null;
+  let committed = null;
+  let root = receiptRootDigest();
+  for (const [index, receipt] of store.receipts.entries()) {
+    root = appendReceiptRootDigest(root, receipt, index);
+    if (receipt.commandId !== STAGE10_NOTES_PUBLICATION_COMMAND) {
+      if (pending) throw notesPublicationInvalid();
+      continue;
+    }
+    const phase = receipt.details;
+    validateNotesIntent(phase?.intent, store.projectId);
+    if (Object.keys(phase).length !== 8 || !exactDigest(phase.intentDigest)
+      || phase.intentDigest !== hashCanonicalValue(phase.intent) || !exactDigest(phase.predecessorHeadDigest)
+      || !exactDigest(phase.eventLogDigest) || !exactDigest(phase.ownerTokenDigest)
+      || !Number.isSafeInteger(phase.fencingGeneration) || phase.fencingGeneration < 1
+      || !Number.isSafeInteger(phase.authorityGeneration) || phase.authorityGeneration < 1
+      || phase.authorityGeneration > index + 1
+      || authorOps.has(receipt.operationId) || receipt.receiptId !== receipt.operationId
+      || receipt.capabilityRevalidated !== true || receipt.visibleUiCommand !== false || receipt.directBridge !== false
+      || receipt.domainEventCount !== 0 || receipt.preStateHash !== receipt.postStateHash || receipt.storageWritten !== true
+      || receipt.status !== phase.phase) {
+      throw notesPublicationInvalid();
+    }
+    const head = createHead({
+      projectId: store.projectId,
+      generation: phase.authorityGeneration,
+      receiptCount: index + 1,
+      receiptRoot: root,
+      eventLogDigest: phase.eventLogDigest,
+      previousAuthorityHeadDigest: phase.predecessorHeadDigest,
+    });
+    if (index + 1 === store.receipts.length && head.authorityHeadDigest !== store.currentHead.authorityHeadDigest) {
+      throw notesPublicationInvalid();
+    }
+    if (phase.phase === 'PREPARED') {
+      if (pending || intents.has(phase.intentDigest)) throw notesPublicationInvalid();
+      intents.add(phase.intentDigest);
+      pending = { receipt, head };
+    } else if (phase.phase === 'COMMITTED') {
+      if (!pending || phase.intentDigest !== pending.receipt.details.intentDigest
+        || phase.predecessorHeadDigest !== pending.head.authorityHeadDigest
+        || phase.authorityGeneration !== pending.head.authorityGeneration + 1
+        || phase.eventLogDigest !== pending.head.eventLogDigest
+        || receipt.preStateHash !== pending.receipt.preStateHash
+        || phase.fencingGeneration < pending.receipt.details.fencingGeneration
+        || (phase.fencingGeneration === pending.receipt.details.fencingGeneration
+          && phase.ownerTokenDigest !== pending.receipt.details.ownerTokenDigest)) {
+        throw notesPublicationInvalid();
+      }
+      committed = { prepared: pending.receipt, receipt };
+      pending = null;
+    } else {
+      throw notesPublicationInvalid();
+    }
+  }
+  return { pending, committed };
 }
 
 export function authorityHeadDigest(headCore) {

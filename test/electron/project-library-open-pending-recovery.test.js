@@ -10,8 +10,9 @@ const Module = require('node:module');
 const sha = data => createHash('sha256').update(data).digest('hex');
 const hostPath = require.resolve('../support/atlas-reader-main.cjs');
 const { readSessionContinuityV1 } = require('../../src/core/session-continuity-v1.cjs');
-const { commitPathFor, journalPathFor, readVerifiedProjectTransaction, treeCommitPathFor } =
+const { commitPathFor, journalPathFor, readVerifiedCopiedNotesLineage, readVerifiedProjectTransaction, treeCommitPathFor } =
   require('../../src/core/project-transaction-v1.cjs');
+const updatedCopyText = 'Saved text of the copied note only.';
 const oldText = 'Cafe\u0301 🧭 anchor\nThe manuscript carries a canonical footnote.';
 const prefix = 'Начало 🦉 — ';
 const nextText = prefix + oldText;
@@ -167,7 +168,167 @@ async function setup(root, control) {
     conflict:{projectId:conflict.projectId,documentId:conflict.documentId,
       noteId:authored.note.id,alternateId,files:bookFiles(host,targetName,conflict.documentId)}};
   assert.equal(get(snapshot.healthy.files.scenePath).toString('utf8'),healthyText);
+  if (control === 'notes-publication') {
+    const projectId = healthy.projectId;
+    const { note } = await ok(host, 'cmd.project.notes.create', { projectId, title: 'Copy note', body: 'Original attached body' });
+    await ok(host, 'cmd.project.notes.attachToScene', { projectId, noteId: note.id, nodeId: healthy.documentId });
+    const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { projectId, tab: 'roman' });
+    const copy = await ok(host, 'cmd.project.tree.copyNode', {
+      projectId, nodeId: healthy.documentId, name: 'Copied scene', expectedTreeRevision: tree.treeRevision,
+    });
+    const copied = (await queryNotes(host, projectId)).notes.find(item => item.attachment.nodeId === copy.nodeId);
+    assert.ok(copied && copied.id !== note.id);
+    snapshot.copy = { nodeId: copy.nodeId, noteId: copied.id, donorNoteId: note.id, title: copied.title,
+      revision: copy.treeRevision, files: bookFiles(host, healthyName, copy.nodeId) };
+    const reader = { manifestPath: snapshot.healthy.files.manifestPath };
+    const initialMarkers = [];
+    for (const files of [snapshot.healthy.files, snapshot.copy.files]) {
+      initialMarkers.push(await readVerifiedProjectTransaction({ ...reader, scenePath: files.scenePath }));
+    }
+    assert.equal(initialMarkers[0].transactionId, initialMarkers[1].transactionId);
+    await ok(host, 'cmd.project.document.open', { projectId, nodeId: copy.nodeId });
+  }
   write(path.join(root,'SETUP.json'),snapshot);
+}
+
+async function notesPublication(root, control) {
+  const { healthy, copy, conflict } = json(path.join(root, 'SETUP.json'));
+  const host = await loadHost(root, true);
+  const projectId = healthy.projectId;
+  await ok(host, 'cmd.project.document.open', { projectId, nodeId: copy.nodeId });
+  assert.equal(host.editor.projectId, projectId);
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const anchorDir = path.join(root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(projectId).canonicalKey);
+  const authorityPath = path.join(path.dirname(healthy.files.manifestPath), '.stage10-local', 'command-receipt-authority-store.v2.json');
+  const sessionPath = path.join(path.dirname(authorityPath), 'product-session.v2.json');
+  const anchorPath = path.join(anchorDir, 'integrity-anchor.v1.json');
+  const previousAnchorPath = path.join(anchorDir, 'integrity-anchor.recovery.v1.json');
+  const transactionPath = path.join(anchorDir, 'pending-transaction.v1.json');
+  const notesPath = healthy.files.notesPath;
+  const protectedFacts = () => ({
+    a: material(conflict.files), donor: material(healthy.files), copy: material(copy.files),
+    tree: sha(get(treeCommitPathFor(healthy.files.manifestPath))),
+    head: sha(get(anchorPath)), authority: sha(get(authorityPath)),
+    preimages: fs.readdirSync(path.join(path.dirname(notesPath), 'backups', 'notes-recovery')).sort(),
+  });
+  const before = protectedFacts();
+  const authors = json(sessionPath);
+  const authorityFiles = [authorityPath, sessionPath, anchorPath, previousAnchorPath];
+  const saveAuthority = name => write(path.join(root, `AUTHORITY-${name}.json`),
+    Object.fromEntries(authorityFiles.map(file => [file, get(file).toString('base64')])));
+  if (control === 'before-notes') saveAuthority('legacy');
+  const request = { projectId, noteId: copy.noteId, title: copy.title, body: updatedCopyText };
+  if (control === 'after-notes') {
+    assert.equal(json(authorityPath).receipts.at(-1).status, 'PREPARED');
+    const blockedUpdate = await send(host, 'cmd.project.notes.update', { ...request, body: 'Different pending writer' });
+    const blockedCopy = await send(host, 'cmd.project.tree.copyNode', {
+      projectId, nodeId: copy.nodeId, name: 'Forbidden second copy', expectedTreeRevision: copy.revision,
+    });
+    for (const blocked of [blockedUpdate, blockedCopy]) {
+      assert.equal(blocked.ok, false, JSON.stringify(blocked));
+      assert.equal(blocked.value?.code, 'E_NOTES_PUBLICATION_PENDING', JSON.stringify(blocked));
+    }
+    assert.deepEqual(protectedFacts(), before);
+  }
+  const rename = fsp.rename;
+  const withholdAck = control === 'finish-without-ack';
+  const transport = { handlerCalls: 0, deliveredReplies: 0 };
+  let intercepted = 0;
+  fsp.rename = async (from, to) => {
+    if ((control === 'before-notes' && to === notesPath)
+      || (control === 'after-notes' && to === transactionPath
+        && json(from).nextBundle.authorityStore.receipts.at(-1).status === 'COMMITTED')) {
+      intercepted++;
+      throw Object.assign(new Error('Fixture interruption before owned publication'), { code: 'EIO' });
+    }
+    return rename(from, to);
+  };
+  let reply;
+  try {
+    if (withholdAck) {
+      const channel = 'ui:command-bridge';
+      const registeredHandler = host.handlers.get(channel);
+      const mainReply = Promise.withResolvers();
+      const countDelivery = () => { transport.deliveredReplies++; };
+      host.handlers.set(channel, (...args) => {
+        assert.equal(++transport.handlerCalls, 1);
+        registeredHandler(...args).then(mainReply.resolve, mainReply.reject);
+        // The real handler completes, but the client never receives its reply.
+        return new Promise(() => {});
+      });
+      try {
+        void send(host, 'cmd.project.notes.update', request).then(countDelivery, countDelivery);
+        reply = await mainReply.promise;
+      } finally {
+        host.handlers.set(channel, registeredHandler);
+      }
+    } else {
+      reply = await send(host, 'cmd.project.notes.update', request);
+    }
+  } finally { fsp.rename = rename; }
+  const authorityStore = json(authorityPath);
+  const phase = authorityStore.receipts.at(-1);
+  const after = protectedFacts();
+  const note = json(notesPath).notes.find(item => item.id === copy.noteId);
+  assert.deepEqual(json(sessionPath).eventLog, authors.eventLog);
+  assert.deepEqual(json(sessionPath).coreState, authors.coreState);
+  assert.deepEqual(after.a, before.a);
+  assert.equal(after.donor.markerPath, before.donor.markerPath);
+  assert.equal(after.copy.markerPath, before.copy.markerPath);
+  assert.equal(after.donor.scenePath, before.donor.scenePath);
+  assert.equal(after.copy.scenePath, before.copy.scenePath);
+  assert.equal(after.tree, before.tree);
+  if (withholdAck) {
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(intercepted, 0);
+    assert.equal(phase.status, 'COMMITTED');
+    assert.equal(after.donor.notesPath, before.donor.notesPath);
+    assert.equal(reply.value.note.id, copy.noteId);
+  } else {
+    assert.equal(intercepted, 1, JSON.stringify(reply));
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.equal(phase.status, 'PREPARED');
+  }
+  assert.equal(note.body, control === 'before-notes' ? 'Original attached body' : updatedCopyText);
+  assert.equal(json(notesPath).notes.find(item => item.id === copy.donorNoteId).body, 'Original attached body');
+  assert.equal(fs.existsSync(transactionPath), false);
+  if (control === 'after-notes') saveAuthority(control);
+  if (withholdAck) {
+    for (const files of [healthy.files, copy.files]) {
+      await assert.rejects(readVerifiedProjectTransaction(files),
+        { code: 'E_PROJECT_TRANSACTION_NOTE_READBACK', phase: 'READBACK' });
+    }
+    const intent = phase.details.intent;
+    for (const control of [
+      { noteId: copy.donorNoteId }, { copyId: intent.donorId },
+      { beforeNotesDigest: 'a'.repeat(64) }, { afterNotesDigest: 'b'.repeat(64) },
+    ]) {
+      assert.equal(await readVerifiedCopiedNotesLineage({
+        manifestPath: healthy.files.manifestPath, projectId, noteId: control.noteId ?? copy.noteId,
+        authority: { ...intent, ...control },
+      }), null);
+    }
+    const { validateStage10IntegrityAnchor } = await import('../../src/product/stage10IntegrityAnchor.mjs');
+    const { verifyNotesPublicationAuthority } = await import('../../src/product/stage10CommandReceiptAuthorityHead.mjs');
+    const session = json(sessionPath);
+    const anchor = json(anchorPath);
+    const verifiedAnchor = validateStage10IntegrityAnchor(anchor, {
+      projectId, session, authorityStore, previousAnchor: json(previousAnchorPath),
+    });
+    assert.equal(verifiedAnchor.ok, true, JSON.stringify(verifiedAnchor.error));
+    const authority = verifyNotesPublicationAuthority(authorityStore, session.eventLog);
+    assert.equal(authority.pending, null);
+    assert.deepEqual(authority.committed?.receipt, phase);
+    assert.equal(sha(get(notesPath)), intent.afterNotesDigest);
+    assert.equal(fs.existsSync(path.join(anchorDir, 'project-transaction.lease')), false);
+    assert.deepEqual(transport, { handlerCalls: 1, deliveredReplies: 0 });
+    write(path.join(root, 'COMMITTED-WITHOUT-ACK.json'), {
+      pid: process.pid, projectId, phase: phase.status, receiptId: phase.receiptId,
+      anchorDigest: anchor.integrityAnchorDigest, notesDigest: intent.afterNotesDigest,
+      stage10JournalAbsent: !fs.existsSync(transactionPath), ...transport,
+    });
+    process.exit(78);
+  }
 }
 
 async function writer(root, control){
@@ -360,7 +521,7 @@ async function observer(root, control) {
 }
 
 async function coldAlternative(root, control) {
-  const { healthy, conflict } = json(path.join(root, 'SETUP.json'));
+  const { healthy, copy, conflict } = json(path.join(root, 'SETUP.json'));
   const host = await loadHost(root, false, true);
   const { electron } = host;
   const userData = process.argv[4] || path.join(root, 'userData');
@@ -370,6 +531,7 @@ async function coldAlternative(root, control) {
   const indexBefore = sha(get(indexPath));
   const rawA = material(conflict.files);
   const rawB = material(healthy.files);
+  const rawCopy = copy ? material(copy.files) : null;
   const exactOptionalBytes = file => fs.existsSync(file) ? sha(get(file)) : null;
   const treeReceipts = () => [conflict, healthy].map(book => exactOptionalBytes(treeCommitPathFor(book.files.manifestPath)));
   const treeBefore = treeReceipts();
@@ -405,7 +567,7 @@ async function coldAlternative(root, control) {
     injectedSettingsSha = sha(get(temp));
     fs.renameSync(temp, settingsPath);
   };
-  if (['late-settings', 'late-stage10', 'late-copy', 'late-duplicate', 'parent-sync'].includes(control)) {
+  if (['late-settings', 'late-stage10', 'late-copy', 'late-duplicate', 'late-notes-proof', 'parent-sync'].includes(control)) {
     fsp.open = async (target, ...args) => {
       const handle = await actualOpen(target, ...args);
       if (!held && typeof target === 'string' && target.startsWith(settingsPath + '.p2-') && args[0] === 'wx'
@@ -420,6 +582,10 @@ async function coldAlternative(root, control) {
             const bytes = get(healthy.files.manifestPath);
             fs.writeFileSync(foreignManifest, bytes, { flag: 'wx' });
             injectedSettingsSha = sha(bytes);
+          } else if (control === 'late-notes-proof') {
+            const notes = json(healthy.files.notesPath);
+            notes.notes[0].body = 'A different postimage arrived during Settings staging.';
+            write(healthy.files.notesPath, notes);
           } else write(lateJournal, { fixture: control });
         };
       }
@@ -460,6 +626,26 @@ async function coldAlternative(root, control) {
       assert.equal(get(healthy.files.scenePath).toString('utf8'), edited);
       result.saved = { content: edited, documentId: host.editor.documentId };
     }
+    if (control === 'choose-notes-publication') {
+      assert.equal(result.selected, healthy.projectId, JSON.stringify(result.events));
+      assert.equal(result.editor.documentId, healthy.documentId);
+      const projection = await queryNotes(host, healthy.projectId);
+      assert.equal(projection.ok, true, JSON.stringify(projection));
+      assert.equal(projection.state, 'ready');
+      assert.equal(projection.projectId, healthy.projectId);
+      const matches = projection.notes.filter(note => note.id === copy.noteId);
+      assert.equal(matches.length, 1);
+      const [copied] = matches;
+      assert.equal(copied.attachment.nodeId, copy.nodeId);
+      assert.equal(copied.body, updatedCopyText);
+      assert.equal(host.editor.documentId, healthy.documentId);
+      assert.deepEqual(material(conflict.files), rawA);
+      assert.deepEqual(material(healthy.files), rawB);
+      assert.deepEqual(material(copy.files), rawCopy);
+      assert.equal(sha(get(settingsPath)), result.settingsAfter);
+      result.notesWitness = { projectId: projection.projectId, noteId: copied.id,
+        attachmentNodeId: copied.attachment.nodeId, body: copied.body };
+    }
     write(path.join(root, 'COLD-ALTERNATIVE.json'), result);
   } finally {
     Module._load = previous;
@@ -471,11 +657,90 @@ async function coldAlternative(root, control) {
 
 if(process.argv[2]){
   const [,,role,root]=process.argv;
-  const run = role === 'cold-alternative' ? coldAlternative(root, process.argv[5])
+  const run = role === 'notes-publication' ? notesPublication(root, process.argv[5])
+    : role === 'cold-alternative' ? coldAlternative(root, process.argv[5])
     : role === 'setup' ? setup(root, process.argv[5]) : role === 'writer' ? writer(root, process.argv[5]) : observer(root, process.argv[5]);
   run.then(()=>process.exit(0),error=>{process.stderr.write(String(error?.stack||error?.message||JSON.stringify(error)));process.exit(1);});
 }else{
   const test=require('node:test');
+  test('An anchored copied Notes update excludes other writers and qualifies the cold chooser', async t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'yalken-cold-notes-publication-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const run = (role, control = '', status = 0, profile = '') => {
+      const actual = spawnSync(process.execPath, [__filename, role, root, profile, control], { encoding: 'utf8', timeout: 20000 });
+      assert.equal(actual.status, status, JSON.stringify({ role, control, stdout: actual.stdout, stderr: actual.stderr }));
+    };
+    run('setup', 'notes-publication');
+    for (const phase of ['before-notes', 'after-notes']) run('notes-publication', phase);
+    run('notes-publication', 'finish-without-ack', 78);
+    const committed = json(path.join(root, 'COMMITTED-WITHOUT-ACK.json'));
+    assert.equal(committed.phase, 'COMMITTED');
+    assert.equal(committed.stage10JournalAbsent, true);
+    assert.equal(committed.handlerCalls, 1);
+    assert.equal(committed.deliveredReplies, 0);
+    t.diagnostic(JSON.stringify({ committedWithoutAck: committed }));
+    run('writer', '', 77);
+    const { healthy, copy, conflict } = json(path.join(root, 'SETUP.json'));
+    assert.equal(committed.projectId, healthy.projectId);
+    fs.writeFileSync(conflict.files.notesPath, divergentNotes(conflict));
+    const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+    const owner = json(path.join(root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(conflict.projectId).canonicalKey, 'project-transaction.lease', 'owner.v3.json'));
+    const remaining = owner.monotonicExpiresAtMs - Number(process.hrtime.bigint() / 1000000n);
+    assert.ok(remaining <= 15000);
+    if (remaining > 0) await require('node:timers/promises').setTimeout(remaining + 150);
+    const prepared = json(path.join(root, 'AUTHORITY-after-notes.json'));
+    const original = Object.fromEntries(Object.keys(prepared).map(file => [file, get(file)]));
+    const finalNotes = get(healthy.files.notesPath);
+    const originalScene = get(healthy.files.scenePath);
+    for (const control of ['legacy', 'pending', 'unanchored', 'scene-damaged', 'late-notes-proof']) {
+      const profile = path.join(root, `proof-${control}`);
+      const activeProfile = path.join(root, 'userData');
+      fs.cpSync(activeProfile, profile, { recursive: true, dereference: false });
+      try {
+        if (['legacy', 'pending', 'unanchored'].includes(control)) {
+          const input = control === 'legacy' ? json(path.join(root, 'AUTHORITY-legacy.json')) : prepared;
+          for (const [file, value] of Object.entries(input)) {
+            if (file.startsWith(activeProfile + path.sep)) {
+              fs.writeFileSync(path.join(profile, path.relative(activeProfile, file)), Buffer.from(value, 'base64'));
+            } else if (control !== 'unanchored') {
+              fs.writeFileSync(file, Buffer.from(value, 'base64'));
+            }
+          }
+        } else if (control === 'scene-damaged') {
+          fs.writeFileSync(healthy.files.scenePath, 'A different damaged donor scene.');
+        }
+        run('cold-alternative', control, 0, profile);
+        const check = json(path.join(root, 'COLD-ALTERNATIVE.json'));
+        assert.equal(check.selected, conflict.projectId, JSON.stringify({ control, events: check.events }));
+        assert.equal(check.renameCalls, 0);
+        assert.equal(check.settingsAfter, check.settingsBefore);
+        assert.deepEqual(check.afterA, check.rawA);
+        assert.equal(check.events.some(event => event.kind === 'window' || event.kind === 'editor'), false);
+        assert.equal(check.events.at(-1).kind, 'quit');
+        if (control === 'late-notes-proof') assert.equal(check.held, true);
+        else assert.deepEqual(check.afterB, check.rawB);
+        if (control === 'pending') assert.match(check.events.find(event => event.kind === 'errorBox').message, /E_NOTES_PUBLICATION_PENDING/u);
+        if (control === 'legacy') assert.match(check.events.find(event => event.kind === 'errorBox').message, /E_PROJECT_TRANSACTION_NOTE_READBACK/u);
+      } finally {
+        for (const [file, value] of Object.entries(original)) {
+          if (!file.startsWith(activeProfile + path.sep)) fs.writeFileSync(file, value);
+        }
+        fs.writeFileSync(healthy.files.notesPath, finalNotes);
+        fs.writeFileSync(healthy.files.scenePath, originalScene);
+      }
+    }
+    run('cold-alternative', 'choose-notes-publication');
+    const result = json(path.join(root, 'COLD-ALTERNATIVE.json'));
+    assert.equal(result.selected, healthy.projectId, JSON.stringify(result.events));
+    assert.equal(result.editor.documentId, healthy.documentId);
+    assert.equal(result.editor.content, healthyText);
+    assert.equal(result.renameCalls, 1);
+    assert.deepEqual(result.afterA, result.rawA);
+    assert.deepEqual(result.afterB, result.rawB);
+    assert.deepEqual(result.notesWitness, { projectId: healthy.projectId, noteId: copy.noteId,
+      attachmentNodeId: copy.nodeId, body: updatedCopyText });
+    t.diagnostic(JSON.stringify({ firstDonor: result.editor.documentId, registeredNotes: result.notesWitness }));
+  });
   const scenarios = [
     { label:'restores an interrupted Save before publishing the target book', control:'recoverable' },
     { label:'restores the exact Notes bytes when an interrupted Save already published them', control:'notes-published' },
