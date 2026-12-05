@@ -42225,7 +42225,7 @@ async function refuseCleanLedgerSplit(context, payload, disk) {
   throw treeCohortError('E_TREE_TOPOLOGY_PENDING_UNSUPPORTED');
 }
 
-async function captureTreeMutationContext(commandId, payload, { requireClean = false } = {}) {
+async function captureTreeMutationContext(commandId, payload, { requireClean = false, compareEmptyRenameUndoScene = false } = {}) {
   userBookmarkCapability(commandId);
   const projectRoot = getProjectRootPath(), projectName = currentProjectName || DEFAULT_PROJECT_NAME;
   const owner = activeStage10ApplicationBootstrap, subject = currentLifecycleSubjectId();
@@ -42269,12 +42269,13 @@ async function captureTreeMutationContext(commandId, payload, { requireClean = f
       const materialize = value => value && typeof value === 'object'
         ? userBookmarkModel.materializeInternalLinkSchemaDefaults(value) : value;
       // Promotion and its Undo preserve the original serialization of a clean scene.
-      const metadataMatches = requireClean
+      const compareEmptyDefaults = disk === '' && (requireClean || compareEmptyRenameUndoScene);
+      const metadataMatches = requireClean || compareEmptyDefaults
         ? mediaReturnEnvelopeMetadataEqual(live, saved, envelope)
         : userBookmarkEnvelopeMetadataEqual(saved, live);
       // Opening a zero-byte scene in Tiptap gives it one default paragraph.
       // Compare that view without changing what the author has on disk.
-      const savedContentForComparison = requireClean && disk === '' && live.doc && live.text === '' && !live.hasCardsBlock
+      const savedContentForComparison = compareEmptyDefaults && live.doc && live.text === '' && !live.hasCardsBlock
         ? envelope.buildParagraphDocumentFromText('') : saved.doc || saved.text;
       cleanSame = !saved.issue && !live.issue && metadataMatches
         && JSON.stringify(saved.doc ? userBookmarkModel.readRegistry(saved.doc) : null) === JSON.stringify(live.doc ? userBookmarkModel.readRegistry(live.doc) : null)
@@ -43216,17 +43217,21 @@ async function handleUiTreeUndoCommand(payload) {
   catch (error) { return makeTreeMoveError(error.code, error.message); }
   if (!Number.isSafeInteger(safe.expectedTreeRevision) || typeof safe.mutationId !== 'string') return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_UNDO_TOKEN_REQUIRED');
   let requireClean = false;
+  let compareEmptyRenameUndoScene = false;
   try {
     const current = await readVerifiedProjectTreeMutation({ manifestPath: getProjectManifestPath(), projectId: safe.projectId });
     if (current.lastMutation?.kind === 'manual-map-promote-scene') {
       assertMapScenePromotionUndoTargetInactive(current, getProjectRootPath());
       requireClean = true;
     }
+    compareEmptyRenameUndoScene = current.treeRevision === safe.expectedTreeRevision
+      && current.lastMutation?.kind === 'rename' && current.lastMutation.canUndo
+      && current.lastMutation.id === safe.mutationId;
   } catch (error) { return makeTreeMoveError(error.code || 'E_TREE_UNDO_UNAVAILABLE', error.message); }
   return runTreeCohortIntent('cmd.project.tree.undoLastMutation', safe, async (_context, state) => {
     if (!state.lastMutation?.canUndo || state.lastMutation.id !== safe.mutationId) throw treeCohortError('E_TREE_UNDO_UNAVAILABLE');
     return { operation: 'undo', bindings: [] };
-  }, { requireClean });
+  }, { requireClean, compareEmptyRenameUndoScene });
 }
 
 async function handleUiReorderNodeCommand(payload) {

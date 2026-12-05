@@ -8,6 +8,8 @@ const { pathToFileURL } = require('node:url');
 const test = require('node:test');
 const vm = require('node:vm');
 const openMain = require('../support/atlas-reader-main.cjs');
+const { parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+const { readVerifiedProjectTreeMutation } = require('../../src/core/project-transaction-v1.cjs');
 
 const convertId = 'cmd.project.notes.convertToScene';
 const commandChannel = 'ui:command-bridge';
@@ -33,9 +35,23 @@ function sourceBetween(source, first, next) {
   return source.slice(from, to);
 }
 
-async function fixture(t) {
-  const host = await openMain(t);
+async function fixture(t, { completeStartup = false, noteBody = originalBody } = {}) {
+  const host = await openMain(t, { completeStartup });
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  if (completeStartup) {
+    await host.startup.ready;
+    const blank = {
+      content: '', title: '', documentId: '', kind: 'empty', metaEnabled: false, projectId: '', bookProfile: null,
+    };
+    assert.equal(host.startup.receiveCount, 1);
+    assert.deepEqual(host.startup.events, [
+      { channel: 'load-file-fulfilled' },
+      { channel: 'editor:set-text', payload: blank },
+      { channel: 'set-dirty', payload: { state: false, ack: null } },
+    ]);
+    assert.deepEqual(host.editor, { ...blank, generation: 0 });
+    t.diagnostic('MAIN_EMPTY_STARTUP');
+  }
   const invoke = (commandId, payload) => host.invoke(commandChannel, commandId, payload);
   const success = async (commandId, payload) => {
     const result = await invoke(commandId, payload);
@@ -46,7 +62,7 @@ async function fixture(t) {
   const { projectId } = created;
   assert.equal(host.editor.documentId, created.documentId);
   const add = (title, body) => success('cmd.project.notes.create', { projectId, scope: 'inbox', title, body });
-  const { note } = await add('Synthetic Unicode note', originalBody);
+  const { note } = await add('Synthetic Unicode note', noteBody);
   const { note: unrelated } = await add('Unrelated note', 'Unrelated text.');
   const root = path.join(host.documents, 'craftsman', 'Роман');
   const { computeNotesHash, getNotesStoragePath } = await load('src/product/notesStoragePersistence.mjs');
@@ -163,6 +179,156 @@ function assertConversion(f, value, expectedBody, originalScenes) {
 
 function readManifest(f) {
   return fs.readFileSync(path.join(f.root, 'project.craftsman.json'));
+}
+
+const mountedEmptyNeighbor = `[meta]
+status: черновик
+tags: POV=; линия=; место=
+synopsis:${' '}
+[/meta]
+
+[doc-v2 length=211]
+{
+  "attrs": {
+    "wordPendingRevisions": null,
+    "wordUserBookmarks": null
+  },
+  "content": [
+    {
+      "attrs": {
+        "textAlign": null
+      },
+      "type": "paragraph"
+    }
+  ],
+  "type": "doc"
+}`;
+
+async function renamedNoteScene(t) {
+  const f = await fixture(t, { completeStartup: true, noteBody: freshBody });
+  const neighborId = f.host.editor.documentId;
+  const neighbor = path.join(f.root, 'roman', 'Imported', '01 Начало.txt');
+  const previousScenes = f.scenes();
+  const notesBeforeConversion = f.rawNotes();
+  const view = await renderer(f);
+  await view.run();
+  assert.equal(view.confirms(), 1);
+  const conversion = view.calls[1].response.value;
+  assertConversion(f, conversion, freshBody, previousScenes);
+  const manifestPath = path.join(f.root, 'project.craftsman.json');
+  const beforeManifest = readManifest(f);
+  const notesAfterConversion = f.rawNotes();
+  const originalRelativePath = conversion.scene.sceneId;
+  const nodes = JSON.parse(beforeManifest).treeIdentity.nodes;
+  const target = Object.entries(nodes).filter(([, node]) => node.bindingKey === 'file:' + originalRelativePath);
+  assert.equal(target.length, 1);
+  const [[targetId]] = target;
+  assert.equal(nodes[neighborId].bindingKey, 'file:roman/Imported/01 Начало.txt');
+  const tree = () => f.host.invoke(queryChannel, 'query.projectTree', { projectId: f.projectId, tab: 'roman' });
+  const initial = await tree();
+  assert.equal(initial.treeRevision, 0);
+  assert.equal(fs.readFileSync(neighbor).length, 0);
+  assert.equal(fs.existsSync(neighbor + '.wp201-commit.json'), false);
+
+  const renamedTitle = 'Переименованная заметка';
+  await f.success('cmd.project.tree.renameNode', {
+    projectId: f.projectId, nodeId: targetId, name: renamedTitle, expectedTreeRevision: initial.treeRevision,
+  });
+  const afterRename = await tree();
+  assert.equal(afterRename.treeRevision, 1);
+  assert.equal(afterRename.lastMutation?.kind, 'rename');
+  assert.equal(afterRename.lastMutation?.canUndo, true);
+  assert.equal(f.host.editor.documentId, neighborId);
+  assert.equal(f.host.editor.content, '');
+  assert.deepEqual(f.rawNotes(), notesAfterConversion);
+  const notesRecovery = snapshot(f.recoveryDir);
+  assert.ok(Object.values(notesRecovery).some(entry => entry?.[0] === sha(notesBeforeConversion)));
+  const renamedRelativePath = JSON.parse(readManifest(f)).treeIdentity.nodes[targetId].bindingKey.slice('file:'.length);
+  assert.equal(fs.existsSync(path.join(f.root, originalRelativePath)), false);
+  assert.deepEqual(fs.readFileSync(path.join(f.root, renamedRelativePath)), Buffer.from(freshBody));
+
+  const acknowledgements = [];
+  const sender = f.host.window.webContents;
+  const send = sender.send;
+  t.mock.method(sender, 'send', function (channel, payload) {
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') acknowledgements.push(payload.ack);
+    return send.call(this, channel, payload);
+  });
+  const undo = async () => {
+    const payload = { projectId: f.projectId, expectedTreeRevision: afterRename.treeRevision, mutationId: afterRename.lastMutation.id };
+    t.diagnostic(JSON.stringify({ kind: 'target-ingress', command: 'cmd.project.tree.undoLastMutation', ...payload }));
+    const result = await f.invoke('cmd.project.tree.undoLastMutation', payload);
+    t.diagnostic(JSON.stringify({ kind: 'target-reply', ok: result?.ok, code: result?.value?.code, treeRevision: result?.value?.treeRevision }));
+    return result;
+  };
+  return { f, tree, undo, acknowledgements, neighbor, neighborId, targetId, manifestPath, beforeManifest,
+    originalRelativePath, renamedRelativePath, notesAfterConversion, notesRecovery };
+}
+
+test('Rename Undo keeps a zero-byte clean neighbor when Notes scene is restored', { timeout: 15000 }, async t => {
+  const target = await renamedNoteScene(t);
+  const { f, neighbor, neighborId, targetId, manifestPath, originalRelativePath, renamedRelativePath } = target;
+  assert.equal(Buffer.byteLength(mountedEmptyNeighbor), 320);
+  assert.equal(sha(mountedEmptyNeighbor), 'cf2c6c109f238afbec088351c160b80ce9367e79a27b32e94d5abfb507856e52');
+  const before = fs.statSync(neighbor, { bigint: true });
+  f.host.editor.content = mountedEmptyNeighbor;
+
+  const undone = await target.undo();
+  assert.equal(undone.ok, true, JSON.stringify(undone));
+  assert.equal(undone.value.treeRevision, 2);
+  assert.deepEqual(target.acknowledgements, []);
+  const core = await readVerifiedProjectTreeMutation({ manifestPath, projectId: f.projectId });
+  assert.equal(core.lastMutation?.kind, 'undo');
+  assert.equal(core.lastMutation?.unavailableReason, 'TREE_UNDO_CONSUMED');
+  assert.deepEqual(readManifest(f), target.beforeManifest);
+  const after = fs.statSync(neighbor, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+  assert.equal(fs.readFileSync(neighbor).length, 0);
+  assert.equal(fs.existsSync(neighbor + '.wp201-commit.json'), false);
+  assert.equal(fs.existsSync(path.join(f.root, renamedRelativePath)), false);
+  assert.equal(fs.existsSync(path.join(f.root, renamedRelativePath + '.wp201-commit.json')), false);
+  assert.equal(fs.existsSync(path.join(f.root, originalRelativePath + '.wp201-commit.json')), false);
+  assert.deepEqual(fs.readFileSync(path.join(f.root, originalRelativePath)), Buffer.from(freshBody));
+  assert.deepEqual(f.rawNotes(), target.notesAfterConversion);
+  assert.deepEqual(snapshot(f.recoveryDir), target.notesRecovery);
+  const afterTree = await target.tree();
+  function find(node) {
+    if (node.nodeId === targetId) return node;
+    return node.children.map(find).find(Boolean);
+  }
+  assert.equal(find(afterTree.root)?.label, sceneTitle);
+  assert.equal(f.host.editor.documentId, neighborId);
+  const opened = await f.success('cmd.project.document.open', { projectId: f.projectId, nodeId: targetId });
+  assert.equal(opened.documentId, targetId);
+  assert.equal(f.host.editor.documentId, targetId);
+  assert.equal(f.host.editor.content, freshBody);
+});
+
+for (const dirty of [true, false]) {
+  test('Rename Undo keeps existing Save behavior for ' + (dirty ? 'a dirty neighbor' : 'authored neighbor metadata'),
+    { timeout: 15000 }, async t => {
+      const target = await renamedNoteScene(t);
+      const { f } = target;
+      if (dirty) {
+        f.host.editor.content = 'Текст предназначен для сохранения.';
+        f.host.editor.generation = 1;
+        const signal = await f.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation: 1 });
+        assert.equal(signal.ok, true);
+      } else {
+        f.host.editor.content = mountedEmptyNeighbor.replace('synopsis: \n', 'synopsis: Авторский синопсис\n');
+      }
+
+      assertRefusal(await target.undo(), 'E_TREE_UNDO_UNAVAILABLE');
+      assert.equal(target.acknowledgements.length, 1);
+      const saved = parseObservablePayload(fs.readFileSync(target.neighbor, 'utf8'));
+      if (dirty) assert.equal(saved.text, 'Текст предназначен для сохранения.');
+      else assert.equal(saved.meta.synopsis, 'Авторский синопсис');
+      assert.equal(fs.existsSync(target.neighbor + '.wp201-commit.json'), true);
+      assert.equal(fs.existsSync(path.join(f.root, target.originalRelativePath)), false);
+      assert.deepEqual(fs.readFileSync(path.join(f.root, target.renamedRelativePath)), Buffer.from(freshBody));
+      assert.deepEqual(f.rawNotes(), target.notesAfterConversion);
+    });
 }
 
 async function assertPersistedSceneBinding(f, scene, beforeManifest) {
