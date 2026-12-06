@@ -25903,7 +25903,7 @@ function performSafeResetShell() {
   closeSimpleModal(settingsModal);
   closeSimpleModal(recoveryModal);
   closeSimpleModal(exportPreviewModal);
-  closeSimpleModal(exportSurfaceModal);
+  closeExportSurfaceModal();
   closeSimpleModal(selectedScenesTxtExportModal);
   closeImportSurfaceModal();
   closeDocxImportPreviewModal();
@@ -25974,7 +25974,7 @@ function performRestoreLastStableShell() {
   closeSimpleModal(settingsModal);
   closeSimpleModal(recoveryModal);
   closeSimpleModal(exportPreviewModal);
-  closeSimpleModal(exportSurfaceModal);
+  closeExportSurfaceModal();
   closeSimpleModal(selectedScenesTxtExportModal);
   closeImportSurfaceModal();
   closeDocxImportPreviewModal();
@@ -26223,23 +26223,31 @@ function setExportSurfaceStatus(message = '', detail = '') {
   }
 }
 
+let exportSurfaceFocusOwner = null;
+
+function getExportSurfaceFocusStops() {
+  return Array.from(exportSurfaceModal?.querySelectorAll('button') ?? [])
+    .filter(button => button.tabIndex >= 0 && !button.disabled && !button.closest('[inert]')
+      && button.getClientRects().length > 0 && button.checkVisibility?.({ visibilityProperty: true }) !== false);
+}
+
 function openExportSurfaceModal(commandId = '') {
+  const modal = exportSurfaceModal;
+  if (!modal?.hidden || modal.closest('[inert]') || fullEnvironmentComposing || legacyCompositionActive
+    || document.querySelector('dialog[open], .modal:not([hidden])')) return;
+
   const normalizedCommandId = normalizeSurfaceCommandId(commandId);
-  const currentFormat = normalizedCommandId === COMMAND_IDS.PROJECT_EXPORT_DOCX_MIN
-    ? 'DOCX Minimal'
-    : (normalizedCommandId === COMMAND_IDS.PROJECT_EXPORT_PDF_V1
-      ? 'PDF'
-      : (normalizedCommandId === COMMAND_IDS.PROJECT_EXPORT_FULL_ARCHIVE_V1
-        ? 'Project Archive'
-        : (normalizedCommandId === COMMAND_IDS.PROJECT_EXPORT_MARKDOWN_V1
-          ? 'Markdown'
-          : (normalizedCommandId === BLACK_BOX_EXPORT_MANUAL_CORE_COMMAND_ID
-            ? 'Black Box CORE Capsule'
-            : (normalizedCommandId === EXTRA_COMMAND_IDS.PROJECT_EXPORT_SELECTED_SCENES_TXT
-              ? 'TXT Selected Scenes'
-              : (normalizedCommandId === EXTRA_COMMAND_IDS.PROJECT_EXPORT_CURRENT_SCENE_TXT
-                ? 'TXT Current Scene'
-                : (normalizedCommandId === EXTRA_COMMAND_IDS.PROJECT_EXPORT_ALL_SCENES_TXT ? 'TXT All Scenes' : '')))))));
+  const formats = {
+    [COMMAND_IDS.PROJECT_EXPORT_DOCX_MIN]: ['docx', 'DOCX Minimal'],
+    [COMMAND_IDS.PROJECT_EXPORT_PDF_V1]: ['pdf', 'PDF'],
+    [COMMAND_IDS.PROJECT_EXPORT_FULL_ARCHIVE_V1]: ['archive', 'Project Archive'],
+    [COMMAND_IDS.PROJECT_EXPORT_MARKDOWN_V1]: ['markdown', 'Markdown'],
+    [BLACK_BOX_EXPORT_MANUAL_CORE_COMMAND_ID]: ['black-box-manual-core', 'Black Box CORE Capsule'],
+    [EXTRA_COMMAND_IDS.PROJECT_EXPORT_SELECTED_SCENES_TXT]: ['txt-selected', 'TXT Selected Scenes'],
+    [EXTRA_COMMAND_IDS.PROJECT_EXPORT_CURRENT_SCENE_TXT]: ['txt-current', 'TXT Current Scene'],
+    [EXTRA_COMMAND_IDS.PROJECT_EXPORT_ALL_SCENES_TXT]: ['txt-all', 'TXT All Scenes'],
+  };
+  const [format, currentFormat] = Object.hasOwn(formats, normalizedCommandId) ? formats[normalizedCommandId] : [];
   const prefix = currentFormat ? `${currentFormat} selected. ` : '';
   const detail = normalizedCommandId === BLACK_BOX_EXPORT_MANUAL_CORE_COMMAND_ID
     ? 'Black Box CORE capsule export remains default-off; Command Kernel revalidates saved CORE truth, provider, source fence, and safe target before writing.'
@@ -26248,11 +26256,77 @@ function openExportSurfaceModal(commandId = '') {
     `${prefix}Choose an existing export lane; project text is read from saved truth.`,
     detail,
   );
-  openSimpleModal(exportSurfaceModal);
+  const invoker = captureDocxImportInvoker();
+  const view = isTiptapMode && !primaryTiptapEditor?.isDestroyed ? primaryTiptapEditor?.view : null;
+  const isEditorInvoker = !!invoker && invoker.element === (isTiptapMode ? view?.dom : editor);
+  const editorIsCurrent = isEditorInvoker ? captureDocxCancelEditor() : null;
+  const selection = isEditorInvoker ? view?.state.selection : null;
+  const owner = { invoker, isEditorInvoker, editorIsCurrent, view, selection, inertSiblings: [] };
+  exportSurfaceFocusOwner = owner;
+  try {
+    openSimpleModal(modal);
+    for (const sibling of modal.parentElement?.children ?? []) {
+      if (sibling === modal || sibling.inert) continue;
+      owner.inertSiblings.push(sibling);
+      sibling.inert = true;
+    }
+    if (document.hasFocus()) {
+      const stops = getExportSurfaceFocusStops();
+      const target = stops.find(button => format && button.dataset.exportSurfaceFormat === format) ?? stops[0];
+      target?.focus({ preventScroll: true });
+    }
+  } catch (error) {
+    closeExportSurfaceModal();
+    throw error;
+  }
 }
 
-function closeExportSurfaceModal() {
+function closeExportSurfaceModal({ restoreFocus = false } = {}) {
+  const owner = exportSurfaceFocusOwner;
+  const active = document.activeElement;
+  exportSurfaceFocusOwner = null;
   closeSimpleModal(exportSurfaceModal);
+  for (const sibling of owner?.inertSiblings ?? []) sibling.inert = false;
+  const invoker = owner?.invoker;
+  if (!restoreFocus || !invoker || !document.hasFocus() || fullEnvironmentComposing || legacyCompositionActive
+    || document.querySelector('dialog[open], .modal:not([hidden])') || !invoker.isCurrent()) return;
+  if (document.activeElement !== active && document.activeElement !== document.body) return;
+
+  if (owner.isEditorInvoker) {
+    if (!owner.editorIsCurrent?.()) return;
+    const currentSelection = owner.view?.state.selection;
+    if (owner.selection !== currentSelection && !owner.selection?.eq?.(currentSelection)) return;
+    focusEditorSurface('current', { immediate: true });
+    return;
+  }
+  invoker.element.focus({ preventScroll: true });
+}
+
+function handleExportSurfaceKeydown(event) {
+  const modal = exportSurfaceModal;
+  if (!exportSurfaceFocusOwner || modal?.hidden !== false) return;
+  event.exportSurfaceOwnsKeydown = true;
+  if (!document.hasFocus()) return;
+  if (!modal.contains(event.target)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  if (event.isComposing || fullEnvironmentComposing || legacyCompositionActive
+    || event.ctrlKey || event.altKey || event.metaKey) return;
+
+  const active = document.activeElement;
+  if (event.key === 'Escape' && !event.shiftKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeExportSurfaceModal({ restoreFocus: modal.contains(active) });
+  } else if (event.key === 'Tab') {
+    const stops = getExportSurfaceFocusStops();
+    const first = stops[0], last = stops.at(-1);
+    if (!stops.includes(active) || active === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus({ preventScroll: true });
+    }
+  }
 }
 
 function getExportBridgeValue(result) {
@@ -31002,7 +31076,12 @@ exportPreviewConfirmButtons.forEach((button) => {
   });
 });
 exportSurfaceCloseButtons.forEach((button) => {
-  button.addEventListener('click', () => closeExportSurfaceModal());
+  button.addEventListener('click', (event) => {
+    const active = document.activeElement;
+    const restoreFocus = exportSurfaceModal?.contains(active)
+      || (active === document.body && event.detail > 0 && exportSurfaceModal?.contains(event.currentTarget));
+    closeExportSurfaceModal({ restoreFocus });
+  });
 });
 exportSurfaceFormatButtons.forEach((button) => {
   const runExportSurfaceButtonFormat = () => {
@@ -31046,6 +31125,7 @@ importSurfaceFormatButtons.forEach((button) => {
     runImportSurfaceButtonFormat();
   });
 });
+document.addEventListener('keydown', handleExportSurfaceKeydown, true);
 document.addEventListener('keydown', handleImportSurfaceKeydown, true);
 document.addEventListener('keydown', handleDocxImportPreviewInput, true);
 document.addEventListener('click', handleDocxImportPreviewInput, true);
@@ -31064,7 +31144,8 @@ diagnosticsCloseButtons.forEach((button) => {
 
 document.addEventListener('keydown', (event) => {
   if (isLinkDialogOpen()) return;
-  if (event.docxImportPreviewOwnsKeydown === true || event.importSurfaceOwnsKeydown === true) return;
+  if (event.docxImportPreviewOwnsKeydown === true || event.importSurfaceOwnsKeydown === true
+    || event.exportSurfaceOwnsKeydown === true) return;
   if (event.key === 'Escape' && configuratorPanel && !configuratorPanel.hidden) {
     event.preventDefault();
     setConfiguratorOpen(false);
