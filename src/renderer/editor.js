@@ -1008,6 +1008,7 @@ let atlasHeatmapState = {
 let atlasTemporalLayoutExplicitOpen = false;
 let atlasTemporalLayoutKeyboardBound = false;
 let atlasTemporalLayoutPublication = null;
+let atlasTemporalSceneTimeBasis = null;
 let atlasTemporalLayoutOpening = false;
 let atlasTemporalLayoutState = {
   state: 'empty',
@@ -8568,6 +8569,7 @@ async function handleFlowModeOpenUiPath() {
       dirty: false,
     };
     expectedFlow = flowModeState;
+    if (typeof atlasTemporalSceneTimeBasis !== 'undefined') invalidateAtlasTemporalSceneTime();
     syncFlowViewModeButtons();
 
     setPlainText(projection.text || composeFlowDocument(scenes));
@@ -15647,6 +15649,7 @@ function manualMapText(value, fallback = '') {
 function invalidateAtlasPublications() {
   atlasPublicationEpoch += 1;
   if (typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
+  if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
 }
 
 function captureAtlasPublication(parent = null, watchDraftRevision = true, watchAuthoringGeneration = true) {
@@ -18732,6 +18735,7 @@ async function openAtlasDossierEvidenceInScene(button) {
 
 async function runAtlasSurfaceProductCommand(commandId, payload = {}, options = {}) {
   const sequence = ++atlasCommandPublicationSequence;
+  if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
   const context = captureAtlasPublication();
   const current = () => context() && sequence === atlasCommandPublicationSequence;
   const result = await dispatchUiCommand(commandId, {
@@ -22270,6 +22274,7 @@ function normalizeAtlasTemporalLayout(result = {}) {
     state: typeof source.state === 'string' ? source.state : 'empty',
     unavailableReason: typeof source.unavailableReason === 'string' ? source.unavailableReason : '',
     projectId: typeof source.projectId === 'string' ? source.projectId : '',
+    selectedSceneTime: reviewSurfaceIsPlainObject(source.selectedSceneTime) ? source.selectedSceneTime : null,
     summary: {
       sceneCount: Number.isInteger(summary.sceneCount) ? Math.max(0, summary.sceneCount) : 0,
       anchoredSceneCount: Number.isInteger(summary.anchoredSceneCount) ? Math.max(0, summary.anchoredSceneCount) : 0,
@@ -22308,6 +22313,66 @@ function normalizeAtlasTemporalLayout(result = {}) {
       ? source.largeProjectBudgetProof
       : {},
   };
+}
+
+function invalidateAtlasTemporalSceneTime() {
+  atlasTemporalSceneTimeBasis = null;
+  const section = atlasTemporalLayoutHost?.querySelector('[data-atlas-temporal-scene-time]');
+  if (section) section.hidden = true;
+}
+
+function getAtlasTemporalSceneTimeBasis() {
+  return !flowModeState.active && atlasTemporalSceneTimeBasis?.current() ? atlasTemporalSceneTimeBasis : null;
+}
+
+async function readAtlasTemporalSceneTimeBasis(projectId, sceneId, current) {
+  const result = await invokeWorkspaceQueryBridge(ATLAS_RELATION_DOSSIER_QUERY_ID, { projectId, limit: 1 }).catch(() => null);
+  if (!current()) return null;
+  const dossier = readAtlasQueryProjection(result, 'atlasRelationDossier', projectId);
+  if (!['ready', 'empty'].includes(dossier?.state)) return null;
+  const source = normalizeAtlasAuthoredAssociations(dossier?.authoredAssociations);
+  const revision = /^sha256:[a-f0-9]{64}$/u;
+  if (!source || !['ready', 'empty'].includes(source.state) || source.projectId !== projectId
+    || !revision.test(source.projectRevisionId || '')) return null;
+  const scenes = source.sourceScenes.filter(scene => scene?.sceneId === sceneId);
+  if (scenes.length !== 1 || !revision.test(scenes[0].sceneRevision || '')) return null;
+
+  const scene = scenes[0];
+  const visible = getPlainText(), canonical = parseDocumentContent(composeDocumentContent());
+  if (canonical.issue || typeof canonical.text !== 'string' || !visible.startsWith(canonical.text)
+    || !/^\n*$/u.test(visible.slice(canonical.text.length)) || hashCanonicalValue(canonical.text) !== scene.sceneTextHash) return null;
+  return {
+    projectRevisionId: source.projectRevisionId,
+    selection: { sceneId, manifestRevision: source.manifestRevision, sceneRevision: scene.sceneRevision },
+  };
+}
+
+function appendAtlasTemporalSceneTime(parent, state) {
+  if (flowModeState.active || !/^tree-node-[a-f0-9]{32}$/u.test(currentDocumentId || '') || !['scene', 'chapter-file'].includes(currentDocumentKind)
+    || !isAtlasSurfaceActive('temporal') || currentRightTab !== 'atlas' || state.state === 'loading') return;
+  const section = appendAtlasOverviewSection(parent, 'Selected scene date', { open: true });
+  section.dataset.atlasTemporalSceneTime = 'true';
+  const basis = getAtlasTemporalSceneTimeBasis();
+  const time = state.selectedSceneTime, evidence = time?.evidence;
+  if (basis?.selection && atlasTemporalLayoutPublication?.() && state.projectId === currentProjectId
+    && ['ready', 'degraded', 'empty'].includes(state.state) && time?.state === 'ready'
+    && time.projectId === state.projectId && time.sceneId === currentDocumentId
+    && time.projectRevisionId === basis.projectRevisionId
+    && time.manifestRevision === basis.selection.manifestRevision && time.sceneRevision === basis.selection.sceneRevision
+    && typeof time.date === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(time.date) && Number.isSafeInteger(time.dayIndex)
+    && [evidence?.anchorId, evidence?.calendarId, evidence?.ruleId].every(value => typeof value === 'string' && value.length)
+    && [evidence.anchorHash, evidence.definitionHash, evidence.ruleHash].every(value => /^[a-f0-9]{64}$/u.test(value))) {
+    const date = document.createElement('time');
+    date.dateTime = time.date;
+    date.textContent = time.date;
+    section.appendChild(date);
+    return;
+  }
+  const status = document.createElement('div');
+  status.className = 'right-rail-atlas-state';
+  status.textContent = localDirty || localEditGeneration !== lastAckedGeneration
+    ? 'Save the current scene to show its date.' : 'Selected scene date unavailable.';
+  section.appendChild(status);
 }
 
 function focusAtlasTemporalEvent(offset) {
@@ -22506,6 +22571,7 @@ function renderAtlasTemporalLayoutState() {
   if (typeof rangeDetailsOpen === 'boolean') {
     atlasTemporalLayoutHost.querySelector('[data-atlas-temporal-range-details]').open = rangeDetailsOpen;
   }
+  appendAtlasTemporalSceneTime(atlasTemporalLayoutHost, state);
 
   if (state.state === 'unavailable') {
     const unavailable = document.createElement('div');
@@ -22579,12 +22645,14 @@ function renderAtlasTemporalLayoutState() {
 function closeAtlasTemporalLayoutSurface() {
   atlasTemporalLayoutExplicitOpen = false;
   atlasTemporalLayoutPublication = null;
+  invalidateAtlasTemporalSceneTime();
   setCurrentAtlasSurface('matrices', { refresh: true });
   renderAtlasTemporalLayoutState();
 }
 
 function openAtlasTemporalLayoutSurface() {
   atlasTemporalLayoutExplicitOpen = true;
+  invalidateAtlasTemporalSceneTime();
   setCurrentAtlasSurface('temporal', { refresh: false });
   renderAtlasTemporalLayoutState();
   refreshAtlasTemporalLayout();
@@ -22604,20 +22672,45 @@ async function refreshAtlasTemporalLayout(sliderValue = null, options = {}) {
     ...atlasTemporalLayoutState,
     state: currentProjectId ? 'loading' : 'empty',
     projectId: currentProjectId || '',
+    selectedSceneTime: null,
   };
-  if (!focusedSlider) renderAtlasTemporalLayoutState();
+  if (focusedSlider) {
+    const section = atlasTemporalLayoutHost.querySelector('[data-atlas-temporal-scene-time]');
+    if (section) section.hidden = true;
+  } else {
+    renderAtlasTemporalLayoutState();
+  }
+  let basis = getAtlasTemporalSceneTimeBasis();
+  const requestScene = currentDocumentId, requestKind = currentDocumentKind;
+  if (!basis && sliderValue === null && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'
+    && requestProject && /^tree-node-[a-f0-9]{32}$/u.test(requestScene || '')
+    && ['scene', 'chapter-file'].includes(requestKind) && !flowModeState.active && !localDirty && localEditGeneration === lastAckedGeneration) {
+    const commandSequence = atlasCommandPublicationSequence;
+    const scope = captureAtlasPublication(() => currentRightTab === 'atlas' && isAtlasSurfaceActive('temporal')
+      && atlasTemporalLayoutExplicitOpen && requestKind === currentDocumentKind && commandSequence === atlasCommandPublicationSequence
+      && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'
+      && !flowModeState.active && !localDirty && localEditGeneration === lastAckedGeneration);
+    const selected = await readAtlasTemporalSceneTimeBasis(requestProject, requestScene, () => current() && scope());
+    if (!current() || !atlasTemporalLayoutExplicitOpen) return;
+    if (scope()) basis = atlasTemporalSceneTimeBasis = { current: scope, ...selected };
+  }
   const result = await invokeWorkspaceQueryBridge(ATLAS_TEMPORAL_LAYOUT_QUERY_ID, {
     projectId: currentProjectId,
     explicitOpen: atlasTemporalLayoutExplicitOpen === true,
     sceneLimit: 48,
     segmentLimit: 32,
     sliderValue,
+    ...(basis?.selection && basis.current() ? { sceneTimeSelection: basis.selection } : {}),
   });
   if (!current() || atlasTemporalLayoutExplicitOpen !== true) return;
-  const nextState = readAtlasQueryProjection(result, 'atlasTemporalLayout', requestProject)
-    || { state: 'unavailable', unavailableReason: 'ATLAS_TEMPORAL_LAYOUT_QUERY_FAILED', projectId: requestProject };
+  const projection = readAtlasQueryProjection(result, 'atlasTemporalLayout', requestProject);
+  if (atlasTemporalSceneTimeBasis === basis && (!projection || projection.selectedSceneTime?.reason === 'STALE_SCENE_TIME_SOURCE')) {
+    invalidateAtlasTemporalSceneTime();
+  }
+  const nextState = projection || { state: 'unavailable', unavailableReason: 'ATLAS_TEMPORAL_LAYOUT_QUERY_FAILED', projectId: requestProject };
   const restoreSliderFocus = focusedSlider && document.activeElement === focusedSlider;
   atlasTemporalLayoutState = normalizeAtlasTemporalLayout(nextState);
+  if (!basis?.selection || !basis.current()) atlasTemporalLayoutState.selectedSceneTime = null;
   atlasTemporalLayoutPublication = current;
   renderAtlasTemporalLayoutState();
   if (restoreSliderFocus && current() && atlasTemporalLayoutExplicitOpen === true) {
@@ -28574,6 +28667,7 @@ function markAsModified() {
   localEditGeneration += 1;
   clearPeriodicBackupStatus();
   localDirty = true;
+  if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
   const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
   if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
   // R2.4 P0: every edit's generation is signaled so the main-side autosave
@@ -32327,6 +32421,7 @@ if (window.electronAPI) {
           if (refreshAtlasSource && currentRightTab === 'atlas') {
             if (currentAtlasSurface === 'journey' || currentAtlasSurface === 'currentScene') refreshActiveAtlasSurface();
             else if (currentAtlasSurface === 'continuity') void refreshAtlasContinuityLedgerSurface();
+            else if (currentAtlasSurface === 'temporal' && atlasTemporalLayoutExplicitOpen) void refreshAtlasTemporalLayout();
           }
         }
       } else {
@@ -32336,6 +32431,7 @@ if (window.electronAPI) {
       localDirty = Boolean(message);
     }
     if (localDirty && typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
+    if (localDirty && typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
     const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
     if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
     updateSaveStateText(localDirty ? 'unsaved' : 'saved');

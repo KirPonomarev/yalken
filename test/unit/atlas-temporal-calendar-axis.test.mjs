@@ -3,11 +3,13 @@ import test from 'node:test';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { compileFunction } from 'node:vm';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compileFunction, constants, createContext, runInContext } from 'node:vm';
 import envelope from '../../src/core/ipc-envelope-v1.cjs';
 import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
 import { deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
+import { deriveAtlasRelationDossier } from '../../src/derived/atlas/deriveAtlasRelationDossier.mjs';
 import { buildAtlasProductRevisionBridge } from '../../src/product/atlasProductRevisionBridge.mjs';
 import projectIdDomain from '../../src/product/projectIdDomain.cjs';
 import queryRegistry from '../../src/shared/workspaceQueryRegistry.cjs';
@@ -15,6 +17,7 @@ import queryRegistry from '../../src/shared/workspaceQueryRegistry.cjs';
 import { applyCoreSequence, CORE_COMMAND_IDS, createInitialCoreState, hashCoreState } from '../../src/core/runtime.mjs';
 import { deriveAtlasTemporalLayout } from '../../src/derived/atlas/deriveAtlasTemporalLayout.mjs';
 import { hashCanonicalValue } from '../../src/derived/deriveView.mjs';
+import { composeFlowDocument, composeFlowReadProjection } from '../../src/renderer/commands/flowMode.mjs';
 
 const projectId = 'temporal-axis-project';
 const sceneIds = ['scene-a', 'scene-b', 'scene-c', 'scene-d'];
@@ -156,7 +159,8 @@ test('Gregorian coordinates reject a non-leap February 29 without rewriting the 
 });
 
 function timelineWireFixture(core, wireIds) {
-  const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
+  const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
+  const main = readFileSync(mainFile, 'utf8');
   function between(start, end) {
     const from = main.indexOf(start);
     const to = main.indexOf(end, from + start.length);
@@ -204,9 +208,10 @@ function timelineWireFixture(core, wireIds) {
   }
 
   const { WORKSPACE_QUERY_IDS, WORKSPACE_QUERY_ID_LIST } = queryRegistry;
-  const ids = ['ATLAS_TEMPORAL_LAYOUT', 'ATLAS_OVERVIEW', 'ATLAS_CURRENT_SCENE', 'ATLAS_MATRICES',
+  const ids = ['ATLAS_TEMPORAL_LAYOUT', 'ATLAS_OVERVIEW', 'ATLAS_RELATION_DOSSIER', 'ATLAS_CURRENT_SCENE', 'ATLAS_MATRICES',
     'ATLAS_CONTINUITY_LEDGER_SURFACE', 'ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE', 'MANUAL_MAP_WORKBENCH'];
-  const registrations = ids.slice(0, 2).map(key => {
+  const analyticsIds = ids.slice(0, 3);
+  const registrations = analyticsIds.map(key => {
     const match = main.match(new RegExp('^  (\\[' + key + '_QUERY_ID, handleWorkspace\\w+Query\\]),$', 'm'));
     assert.ok(match, key);
     return match[1];
@@ -215,6 +220,7 @@ function timelineWireFixture(core, wireIds) {
   let dispatch;
   const ports = {
     WORKSPACE_QUERY_IDS, WORKSPACE_QUERY_BRIDGE_ALLOWED_QUERY_IDS: new Set(WORKSPACE_QUERY_ID_LIST),
+    __dirname: path.dirname(mainFile), pathToFileURL,
     atlasAnalyticsScheduler: scheduler, crypto, path, normalizeProjectId: projectIdDomain.normalizeProjectId,
     validateIpcEnvelope: envelope.validateIpcEnvelope, evaluateWriterLocalQueryAccess: profiles.evaluateWriterLocalQueryAccess,
     getWriterLocalRuntimeProfile: () => profiles.createWriterAuthoredAlternativeProfileProjection({ isPackaged: true, platform: 'darwin' }),
@@ -267,25 +273,30 @@ function timelineWireFixture(core, wireIds) {
       return deriveAtlasTemporalLayout(input);
     } }),
     loadAtlasOverviewModule: async () => ({ deriveAtlasOverview }),
+    loadAtlasRelationDossierModule: async () => ({ deriveAtlasRelationDossier }),
     logDevError: (name, error) => assert.fail(name + ': ' + error.stack),
   };
   const slices = [
     ...ids.map(id => 'const ' + id + '_QUERY_ID = WORKSPACE_QUERY_IDS.' + id + ';'),
-    'const ATLAS_ANALYTICS_QUERY_IDS = new Set([' + ids.slice(0, 2).map(id => id + '_QUERY_ID').join(',') + ']);',
+    'const ATLAS_ANALYTICS_QUERY_IDS = new Set([' + analyticsIds.map(id => id + '_QUERY_ID').join(',') + ']);',
     'const WORKSPACE_QUERY_BRIDGE_HANDLERS = new Map([' + registrations.join(',') + ']);',
     ...['isPlainObjectValue', 'normalizeStableProjectId', 'canonicalizeComparableValue', 'computeHash',
       'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
       'makeAtlasTemporalLayoutFallback', 'handleWorkspaceAtlasTemporalLayoutQuery', 'normalizeAtlasOverviewPayload',
-      'makeAtlasOverviewFallback', 'handleWorkspaceAtlasOverviewQuery'].map(stockFunction),
+      'makeAtlasOverviewFallback', 'handleWorkspaceAtlasOverviewQuery', 'normalizeAtlasRelationDossierPayload',
+      'makeAtlasRelationDossierFallback', 'handleWorkspaceAtlasRelationDossierQuery'].map(stockFunction),
     between('function normalizeAtlasTemporalLayoutPayload(', 'function normalizeAtlasContinuityLedgerSurfacePayload('),
     between("guardedProtocolHandle('ui:workspace-query-bridge'", "guardedProtocolHandle('ui:save-lifecycle-signal-bridge'"),
   ];
-  compileFunction(slices.join('\n'), Object.keys(ports))(...Object.values(ports));
+  compileFunction(slices.join('\n'), Object.keys(ports), {
+    filename: mainFile, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  })(...Object.values(ports));
   assert.equal(typeof dispatch, 'function');
   const bookRequest = { projectId, explicitOpen: true, sceneLimit: 1, segmentLimit: 32, sliderValue: 1_000_000 };
   const invoke = (queryId, payload) => dispatch(null, envelope.createEnvelope(channel, queryId, payload));
   return {
     bytes, scheduler, rawReads, manifestReads, forwarded, projectedBasis, snapshot,
+    invoke,
     captureNextSnapshot(id, source, manifestSuffix = '') {
       const snapshotFiles = new Map(bytes).set(id, source);
       const capturedManifestRevision = 'sha256:' + sha(manifestText + manifestSuffix);
@@ -439,4 +450,397 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   altered.bytes.delete(c);
   checkUnknown(await altered.read({ sceneTimeSelection: missing }));
   assert.equal(hashCoreState(state), before);
+});
+
+function timelineRenderer(fixture, sceneId) {
+  const editor = readFileSync(new URL('../../src/renderer/editor.js', import.meta.url), 'utf8');
+  const document = { activeElement: null };
+  const walk = node => [node, ...node.children.flatMap(walk)];
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.dataset = {};
+      this.attributes = {};
+      this.style = { setProperty() {} };
+      this.listeners = {};
+    }
+    append(...children) { this.children.push(...children); }
+    appendChild(child) { this.append(child); }
+    replaceChildren(...children) { this.children = children; }
+    set innerHTML(value) { assert.equal(value, ''); this.replaceChildren(); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    getAttribute(name) { return name === 'tabindex' ? String(this.tabIndex) : this.attributes[name]; }
+    addEventListener(name, listener) { this.listeners[name] = listener; }
+    contains(node) { return walk(this).includes(node); }
+    matches(selector) {
+      const attribute = /^\[data-([a-z-]+)\]$/.exec(selector);
+      return attribute && Object.hasOwn(this.dataset, attribute[1].replace(/-([a-z])/g, (_, char) => char.toUpperCase()));
+    }
+    closest(selector) { return this.matches(selector) ? this : null; }
+    querySelectorAll(selector) { return this.children.flatMap(walk).filter(node => node.matches(selector)); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    focus() { document.activeElement = this; }
+  }
+  class Input extends Element {}
+  document.createElement = tag => tag === 'input' ? new Input(tag) : new Element(tag);
+  const host = new Element('div');
+  const draft = { storyDate: 'draft retained', rangeExpanded: true };
+  const caret = [1, 1];
+  const calls = [];
+  const { ATLAS_TEMPORAL_LAYOUT: timelineId, ATLAS_RELATION_DOSSIER: dossierId } = queryRegistry.WORKSPACE_QUERY_IDS;
+  let text = fixture.bytes.get(sceneId).toString('utf8');
+  let pendingRefresh;
+  let held;
+  let alter;
+  let dateBeforeFlowText;
+  const dateNode = () => {
+    const panel = host.querySelector('[data-atlas-temporal-scene-time]');
+    return panel && !panel.hidden ? walk(panel).find(node => node.tag === 'time') : undefined;
+  };
+  const noop = () => {};
+  const env = createContext({
+    document, Element, HTMLElement: Element, HTMLInputElement: Input,
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20' },
+    currentProjectId: projectId, currentDocumentId: sceneId, currentDocumentKind: 'scene', currentRightTab: 'atlas',
+    currentAtlasSurface: 'temporal', currentTreeContentPublicationId: 1,
+    atlasPublicationEpoch: 0, atlasQueryPublicationSequences: new Map(), atlasCommandPublicationSequence: 0,
+    atlasContinuitySelectedPromisesPublication: null,
+    manualMapDraftOwnership: null, manualMapDraftRevision: 0, atlasJourneyDraftRevision: 0,
+    localEditGeneration: 1, lastAckedGeneration: 1, localDirty: false, isTiptapMode: false, flowModeState: { active: false },
+    flowModeOpenRequest: null,
+    async runFlowOpenCommand() {
+      const scenes = [...fixture.bytes].slice(0, 2).map(([id, bytes]) => ({
+        nodeId: id, sceneId: id, title: id, kind: 'scene', content: bytes.toString('utf8'),
+      }));
+      return { ok: true, value: { scenes } };
+    },
+    dispatchUiCommand: () => assert.fail('clean Flow open must not save'),
+    composeFlowDocument, composeFlowReadProjection,
+    syncFlowViewModeButtons: noop, updateWordCount: noop, buildFlowModeM9KickoffStatus: noop,
+    showEditorPanelFor: title => assert.equal(title, 'Непрерывно'),
+    setPlainText(value) { dateBeforeFlowText = dateNode()?.textContent; text = value; },
+    atlasTemporalLayoutHost: host, atlasTemporalLayoutShell: new Element('div'), atlasTemporalLayoutExplicitOpen: true,
+    atlasTemporalLayoutKeyboardBound: false, atlasTemporalLayoutPublication: null,
+    atlasTemporalLayoutState: { state: 'empty', projectId }, atlasTemporalSceneTimeBasis: null,
+    ATLAS_TEMPORAL_LAYOUT_QUERY_ID: timelineId, ATLAS_RELATION_DOSSIER_QUERY_ID: dossierId,
+    reviewSurfaceIsPlainObject: value => Boolean(value && typeof value === 'object' && !Array.isArray(value)),
+    isAtlasSurfaceActive: surface => surface === env.currentAtlasSurface,
+    hashCanonicalValue, getPlainText: () => text, composeDocumentContent: () => text,
+    parseDocumentContent: value => ({ text: value }),
+    applyAtlasResolvedSurfaceBinding: noop, appendAtlasOverviewMetric: noop,
+    clearProjectSearchSaveFailureStatus: noop, resetOrdinarySavePresentation: noop, updateStatusText: noop,
+    clearPeriodicBackupStatus: noop, invokeSaveLifecycleSignalBridge: noop, updateSaveStateText: noop,
+    updatePerfHintText: noop, updateInspectorSnapshot: noop, syncVisibleAuthoringSurfacesSurface: noop,
+    scheduleAutoSave: noop, clearAcknowledgedSaveStatuses: noop, loadTree: noop,
+    refreshManuscriptNoteReferences: noop, refreshVisibleCommentProjection: noop,
+    appendAtlasTemporalAuthorControls(parent) {
+      const controls = new Element('details');
+      controls.dataset.atlasTemporalAuthorControls = 'true';
+      controls.open = true;
+      const range = new Element('details');
+      range.dataset.atlasTemporalRangeDetails = 'true';
+      range.open = draft.rangeExpanded;
+      controls.append(range);
+      parent.append(controls);
+      return controls;
+    },
+    async invokeWorkspaceQueryBridge(id, payload) {
+      const request = structuredClone(payload);
+      calls.push({ id, request });
+      const gate = held?.id === id ? held : null;
+      if (gate) held = undefined;
+      const change = alter?.id === id ? alter : null;
+      if (change) alter = undefined;
+      const response = await fixture.invoke(id, request);
+      if (gate) {
+        gate.entered.resolve(response);
+        await gate.release.promise;
+      }
+      return change ? change.apply(structuredClone(response)) : response;
+    },
+  });
+  const names = ['invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication', 'readAtlasQueryProjection',
+    'normalizeAtlasAuthoredAssociations',
+    'normalizeFlowSceneRefs', 'handleFlowModeOpenUiPath', 'clearFlowModeState',
+    'normalizeAtlasTemporalLayout', 'renderAtlasTemporalLayoutState', 'refreshAtlasTemporalLayout', 'appendAtlasOverviewSection',
+    'appendAtlasTemporalLayoutList', 'bindAtlasTemporalLayoutKeyboardNavigation', 'handleAtlasTemporalLayoutKeydown',
+    'handleAtlasTemporalLayoutClick', 'handleAtlasTemporalLayoutInput', 'focusAtlasTemporalEvent', 'markAsModified'];
+  const scoped = ['invalidateAtlasTemporalSceneTime', 'readAtlasTemporalSceneTimeBasis', 'getAtlasTemporalSceneTimeBasis',
+    'appendAtlasTemporalSceneTime'];
+  const sourceOf = name => {
+    const start = editor.search(new RegExp('^(?:async )?function ' + name + '\\(', 'm'));
+    if (start < 0 && scoped.includes(name)) return '';
+    const end = editor.indexOf('\n}\n', start);
+    assert.ok(start >= 0 && end > start, name);
+    return editor.slice(start, end + 2);
+  };
+  const run = script => runInContext(script, env);
+  run([...names, ...scoped].map(sourceOf).join('\n'));
+  const refresh = env.refreshAtlasTemporalLayout;
+  env.refreshAtlasTemporalLayout = (...args) => { pendingRefresh = refresh(...args); return pendingRefresh; };
+  const ackStart = editor.indexOf('window.electronAPI.onSetDirty(');
+  const ackEnd = editor.indexOf('\n  });', ackStart);
+  assert.ok(ackStart >= 0 && ackEnd > ackStart);
+  const acknowledge = run(editor.slice(ackStart + 'window.electronAPI.onSetDirty('.length, ackEnd + '\n  }'.length));
+  return {
+    calls,
+    refresh: () => env.refreshAtlasTemporalLayout(),
+    hold(id) {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      held = { id, entered, release };
+      return { entered: entered.promise, release: release.resolve };
+    },
+    alter(id, apply) { alter = { id, apply }; },
+    select(nextId, kind = 'scene') {
+      run('invalidateAtlasPublications(); clearFlowModeState()');
+      env.currentDocumentId = nextId;
+      env.currentDocumentKind = kind;
+      env.currentTreeContentPublicationId += 1;
+      text = fixture.bytes.get(nextId)?.toString('utf8') ?? 'Manuscript';
+    },
+    async enterFlow() {
+      const selectionIdentity = () => [env.currentDocumentId, env.currentDocumentKind,
+        env.currentTreeContentPublicationId, env.localEditGeneration, env.currentAtlasSurface];
+      const before = selectionIdentity();
+      await run('handleFlowModeOpenUiPath()');
+      assert.equal(env.flowModeState.active, true);
+      assert.equal(env.flowModeState.scenes.length, 2);
+      assert.equal(text, env.flowModeState.projection.text);
+      assert.deepEqual(selectionIdentity(), before, 'stock Flow adoption retains the scene identity and generation counters');
+      return dateBeforeFlowText;
+    },
+    edit(value) { text = value; run('markAsModified()'); },
+    acknowledge(generation) {
+      pendingRefresh = undefined;
+      acknowledge({ ack: { kind: 'SAVED', savedGeneration: generation } });
+      return pendingRefresh;
+    },
+    authoring: () => ({ text, caret: [...caret], draft: { ...draft }, dirty: env.localDirty }),
+    date: dateNode,
+    status() {
+      const panel = host.querySelector('[data-atlas-temporal-scene-time]');
+      return panel && !panel.hidden ? walk(panel).map(node => node.textContent || '').join(' ') : '';
+    },
+    slider: () => host.querySelector('[data-atlas-temporal-slider]'),
+    focused: () => document.activeElement,
+    moveMarker() {
+      const [first, second] = host.querySelectorAll('[data-atlas-temporal-event]');
+      first.focus();
+      host.listeners.keydown({ key: 'ArrowRight', target: first, preventDefault() {} });
+      assert.equal(document.activeElement, second);
+      assert.equal(second.tabIndex, 0);
+    },
+    slide(value) {
+      const slider = host.querySelector('[data-atlas-temporal-slider]');
+      slider.value = String(value);
+      slider.focus();
+      host.listeners.input({ target: slider });
+      return pendingRefresh;
+    },
+    book() {
+      return walk(host).filter(node => node.dataset.atlasTemporalSceneId && !node.dataset.atlasTemporalEvent)
+        .map(row => row.dataset.atlasTemporalSceneId);
+    },
+  };
+}
+
+test('Atlas Timeline renders only the current saved scene date', async t => {
+  const ids = Array.from({ length: 50 }, (_, index) => 'tree-node-' + (index + 1).toString(16).padStart(32, '0'));
+  const [a, b, ...bookOnly] = ids;
+  const state = authoredState([calendarDate(dates[0]), calendarDate(dates[1]), ...bookOnly.map(() => calendarDate(dates[3]))], undefined, ids);
+  const before = hashCoreState(state);
+  const fixture = timelineWireFixture(state, ids);
+  const { ATLAS_TEMPORAL_LAYOUT: timelineId, ATLAS_RELATION_DOSSIER: dossierId } = queryRegistry.WORKSPACE_QUERY_IDS;
+  const dossier = await fixture.invoke(dossierId, { projectId, limit: 1 });
+  assert.equal(dossier.ok, true, JSON.stringify(dossier.error));
+  const source = dossier.atlasRelationDossier.authoredAssociations;
+  assert.deepEqual([source.projectId, source.state, source.total, source.rows.length], [projectId, 'empty', 0, 0]);
+  assert.equal(source.sourceScenes.length, ids.length);
+  function selector(id) {
+    const row = source.sourceScenes.find(scene => scene.sceneId === id);
+    assert.equal(row.sceneTextHash, hashCanonicalValue(fixture.bytes.get(id).toString('utf8')));
+    const fromSource = { sceneId: id, manifestRevision: source.manifestRevision, sceneRevision: row.sceneRevision };
+    assert.deepEqual(fromSource, fixture.selector(id));
+    return fromSource;
+  }
+  const selectedRequest = { explicitOpen: true, sceneLimit: 48, segmentLimit: 32, sliderValue: null };
+  const [basisA, basisB] = [selector(a), selector(b)];
+  const direct = [];
+  for (const sceneTimeSelection of [basisA, basisB]) {
+    direct.push(await fixture.invoke(timelineId, { projectId, ...selectedRequest, sceneTimeSelection }));
+  }
+  for (const [index, response] of direct.entries()) {
+    assert.equal(response.ok, true, JSON.stringify(response.error));
+    const { selectedSceneTime, layoutPacket } = response.atlasTemporalLayout;
+    assert.deepEqual([selectedSceneTime.state, selectedSceneTime.date, selectedSceneTime.projectRevisionId],
+      ['ready', dates[index], source.projectRevisionId]);
+    assert.deepEqual(layoutPacket.events.map(event => event.sceneId), bookOnly);
+  }
+
+  const ui = timelineRenderer(fixture, a);
+  const recorded = () => ui.calls.filter(call => call.id === timelineId).at(-1).request;
+  const title = () => ui.date()?.textContent;
+  const hasScope = request => Object.hasOwn(request, 'sceneTimeSelection');
+  const dossierCalls = () => ui.calls.filter(call => call.id === dossierId).length;
+  await ui.refresh();
+  assert.deepEqual(ui.book(), bookOnly, 'real BOOK DOM clips both A and B');
+  assert.equal(ui.slider().min, String(direct[0].atlasTemporalLayout.timeSliderState.min));
+  t.diagnostic(JSON.stringify({ knownDates: direct.map(reply => reply.atlasTemporalLayout.selectedSceneTime.date),
+    actualSelector: recorded().sceneTimeSelection ?? null, bookRows: ui.book().length }));
+  assert.equal(title(), dates[0], 'valid registered scene A date must reach the mounted Timeline DOM');
+  assert.deepEqual(recorded().sceneTimeSelection, basisA);
+  assert.equal(dossierCalls(), 1);
+  assert.deepEqual(ui.authoring(), { text: fixture.bytes.get(a).toString('utf8'), caret: [1, 1],
+    draft: { storyDate: 'draft retained', rangeExpanded: true }, dirty: false });
+
+  ui.moveMarker();
+  const originalSlider = ui.slider();
+  const slideGate = ui.hold(timelineId);
+  const slide = ui.slide(1_000_000);
+  await slideGate.entered;
+  assert.equal(ui.slider(), originalSlider, 'pending slider refresh keeps the focused DOM');
+  assert.equal(ui.focused(), originalSlider);
+  assert.equal(title(), undefined, 'the scoped date waits for raw admission while the slider retains focus');
+  slideGate.release();
+  await slide;
+  assert.equal(ui.focused(), ui.slider(), 'focus returns only to the replacement slider');
+  assert.equal(dossierCalls(), 1, 'same-current slider reuses the admitted basis');
+  assert.equal(title(), dates[0]);
+
+  ui.select(a);
+  const delayedDossier = ui.hold(dossierId);
+  const pendingDossier = ui.refresh();
+  await delayedDossier.entered;
+  assert.equal(title(), undefined);
+  ui.select(b);
+  await ui.refresh();
+  assert.equal(title(), dates[1]);
+  assert.deepEqual(recorded().sceneTimeSelection, basisB);
+  const beforeLateDossier = ui.calls.length;
+  delayedDossier.release();
+  await pendingDossier;
+  assert.equal(ui.calls.length, beforeLateDossier, 'late A basis cannot dispatch under B');
+  assert.equal(title(), dates[1]);
+
+  ui.select(a);
+  const a1Gate = ui.hold(timelineId);
+  const a1 = ui.refresh();
+  await a1Gate.entered;
+  ui.select(b);
+  await ui.refresh();
+  fixture.bytes.set(a, Buffer.from('A revision two with the same authored date'));
+  ui.select(a);
+  await ui.refresh();
+  assert.notEqual(recorded().sceneTimeSelection.sceneRevision, basisA.sceneRevision);
+  assert.deepEqual(recorded().sceneTimeSelection, fixture.selector(a));
+  const a2Date = ui.date();
+  a1Gate.release();
+  await a1;
+  assert.equal(ui.date(), a2Date, 'old A1 reply cannot replace current A2 even for the same date');
+  assert.equal(title(), dates[0]);
+
+  for (const patch of [{ projectId: 'foreign-project' }, { sceneId: b }, { projectRevisionId: 'sha256:' + 'b'.repeat(64) },
+    { manifestRevision: 'sha256:' + 'c'.repeat(64) }, { sceneRevision: 'sha256:' + 'd'.repeat(64) }]) {
+    ui.alter(timelineId, response => {
+      Object.assign(response.atlasTemporalLayout.selectedSceneTime, patch);
+      return response;
+    });
+    await ui.refresh();
+    assert.equal(title(), undefined);
+    assert.match(ui.status(), /unavailable/i);
+    assert.deepEqual(ui.book(), bookOnly);
+  }
+
+  ui.select(a);
+  const rawBefore = fixture.bytes.get(a);
+  const basis = ui.hold(dossierId);
+  const unknown = ui.refresh();
+  await basis.entered;
+  fixture.bytes.set(a, Buffer.from('Scene A changes during raw admission'));
+  basis.release();
+  await unknown;
+  assert.equal(title(), undefined);
+  assert.match(ui.status(), /unavailable/i);
+  assert.deepEqual(ui.book(), bookOnly, 'typed UNKNOWN retains the real BOOK rows');
+  fixture.bytes.set(a, rawBefore);
+
+  const beforeStale = ui.calls.filter(call => call.id === timelineId).length;
+  ui.alter(timelineId, () => ({ ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } }));
+  await ui.refresh();
+  assert.equal(title(), undefined);
+  assert.equal(ui.calls.filter(call => call.id === timelineId).length, beforeStale + 1, 'generic stale error has no speculative BOOK retry');
+
+  ui.select(a);
+  await ui.refresh();
+  const afterSave = 'A newly authored unsaved text';
+  const beforeEdit = dossierCalls();
+  ui.edit(afterSave);
+  assert.equal(title(), undefined, 'dirty event clears the old scoped date synchronously');
+  await ui.refresh();
+  assert.equal(dossierCalls(), beforeEdit);
+  assert.equal(hasScope(recorded()), false);
+  assert.deepEqual(ui.book(), bookOnly);
+  assert.equal(ui.acknowledge(1), undefined);
+  assert.equal(ui.authoring().dirty, true);
+  assert.equal(title(), undefined);
+  fixture.bytes.set(a, Buffer.from(afterSave));
+  await ui.acknowledge(2);
+  assert.equal(title(), dates[0]);
+  assert.equal(dossierCalls(), beforeEdit + 1);
+  assert.deepEqual(recorded().sceneTimeSelection, fixture.selector(a));
+  assert.deepEqual(ui.authoring(), { text: afterSave, caret: [1, 1],
+    draft: { storyDate: 'draft retained', rangeExpanded: true }, dirty: false });
+
+  const readyAtFlowMount = await ui.enterFlow();
+  assert.equal(readyAtFlowMount, undefined, 'ordinary Flow adoption must clear the READY scene date before installing multi-scene text');
+  assert.equal(title(), undefined);
+  assert.deepEqual(ui.book(), bookOnly);
+
+  ui.select(a);
+  await ui.refresh();
+  assert.equal(title(), dates[0], 'adopting an ordinary saved scene restores its own date');
+  const heldSceneDate = ui.hold(timelineId);
+  const pendingSceneDate = ui.refresh();
+  const oldSceneReply = await heldSceneDate.entered;
+  assert.equal(oldSceneReply.atlasTemporalLayout.selectedSceneTime.date, dates[0]);
+  await ui.enterFlow();
+  heldSceneDate.release();
+  await pendingSceneDate;
+  assert.equal(title(), undefined, 'in-flight single-scene READY cannot appear in Flow');
+  assert.equal(ui.status(), '');
+  const inFlow = dossierCalls();
+  await ui.refresh();
+  assert.equal(dossierCalls(), inFlow, 'Flow refresh makes no current-scene Dossier request');
+  assert.equal(hasScope(recorded()), false);
+  assert.deepEqual(ui.book(), bookOnly);
+  ui.select(a);
+
+  for (const failDossier of [() => { throw new Error('Dossier connection lost'); }, response => {
+    response.atlasRelationDossier.authoredAssociations.sourceScenes = [];
+    return response;
+  }]) {
+    ui.select(a);
+    ui.alter(dossierId, failDossier);
+    const beforeUnavailable = dossierCalls();
+    await ui.refresh();
+    assert.equal(title(), undefined);
+    assert.match(ui.status(), /unavailable/i);
+    assert.equal(hasScope(recorded()), false, 'unavailable source still sends the original BOOK request');
+    assert.deepEqual(ui.book(), bookOnly);
+    await ui.slide(1_000_000);
+    assert.equal(dossierCalls(), beforeUnavailable + 1, 'a slider does not retry an unavailable source');
+    assert.equal(hasScope(recorded()), false);
+  }
+
+  const beforeNoBasis = dossierCalls();
+  ui.select('manuscript-view', 'manuscript');
+  await ui.refresh();
+  assert.equal(title(), undefined);
+  assert.equal(ui.status(), '');
+  assert.equal(dossierCalls(), beforeNoBasis);
+  assert.equal(hasScope(recorded()), false);
+  assert.deepEqual(ui.book(), bookOnly);
+  assert.equal(hashCoreState(state), before, 'all query and UI observations leave authored state unchanged');
 });
