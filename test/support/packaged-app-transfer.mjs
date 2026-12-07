@@ -972,8 +972,18 @@ async function outerComposition(app, root, source, appRows, project, lock, deadl
         } else {
           checkPlist(info.CFBundleIdentifier === baseId, appPlistRole, 'APP_ROOT_IDENTITY');
         }
-        checkPlist(typeof old.CFBundleExecutable === 'string', supplierPlistRole, 'SUPPLIER_EXECUTABLE_TYPE');
-        checkPlist(old.CFBundleExecutable.startsWith('Electron'), supplierPlistRole, 'SUPPLIER_EXECUTABLE_PREFIX');
+        // This stock GPU plist omits the key that Builder writes in the packaged copy.
+        const verifiedGpuOmission = supplierPlistRole === 'SUPPLIER_HELPER_GPU' &&
+          originalRole === 'Contents/Frameworks/Electron Helper (GPU).app/Contents/Info.plist' &&
+          expected === '5d5f4b055c19317ade0399989ce99a210a7b471a9cb6aa72a19c7a84f0aac27d' &&
+          electronVersion === '43.8.4' &&
+          lock.packages?.['node_modules/app-builder-lib']?.version === '26.15.7' &&
+          lock.packages?.['node_modules/electron-builder']?.version === '26.15.7' &&
+          old !== null && typeof old === 'object' && !Array.isArray(old) && !Object.hasOwn(old, 'CFBundleExecutable');
+        if (!verifiedGpuOmission) {
+          checkPlist(typeof old.CFBundleExecutable === 'string', supplierPlistRole, 'SUPPLIER_EXECUTABLE_TYPE');
+          checkPlist(old.CFBundleExecutable.startsWith('Electron'), supplierPlistRole, 'SUPPLIER_EXECUTABLE_PREFIX');
+        }
         if (role === rootPlist) {
           checkPlist(info.CFBundleShortVersionString === project.version, appPlistRole, 'APP_SHORT_VERSION');
           checkPlist(info.NSAppTransportSecurity?.NSAllowsArbitraryLoads === false, appPlistRole, 'APP_ATS_ARBITRARY_LOADS');
