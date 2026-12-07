@@ -33,6 +33,21 @@ const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const sha = data => createHash('sha256').update(data).digest('hex');
 const bytes = value => Buffer.from(JSON.stringify(value) + '\n');
 
+const PLIST_OUTER_ROLES = new Map([
+  ['Contents/Info.plist', ['APP_ROOT', 'SUPPLIER_ROOT']],
+  ['Contents/Frameworks/Yalken Helper.app/Contents/Info.plist', ['APP_HELPER_DEFAULT', 'SUPPLIER_HELPER_DEFAULT']],
+  ['Contents/Frameworks/Yalken Helper (Renderer).app/Contents/Info.plist', ['APP_HELPER_RENDERER', 'SUPPLIER_HELPER_RENDERER']],
+  ['Contents/Frameworks/Yalken Helper (Plugin).app/Contents/Info.plist', ['APP_HELPER_PLUGIN', 'SUPPLIER_HELPER_PLUGIN']],
+  ['Contents/Frameworks/Yalken Helper (GPU).app/Contents/Info.plist', ['APP_HELPER_GPU', 'SUPPLIER_HELPER_GPU']],
+]);
+const PLIST_ROLES = new Set(['PACKED_ASAR_APP_ROOT', ...[...PLIST_OUTER_ROLES.values()].flat()]);
+const PLIST_STAGES = new Set(['COMMAND_REJECTED', 'COMMAND_STDERR', 'UTF8_DECODE', 'JSON_PARSE', 'SEMANTIC']);
+const PLIST_CHECKS = new Set([
+  'APP_EXECUTABLE', 'APP_ROOT_IDENTITY', 'APP_HELPER_IDENTITY_PREFIX',
+  'SUPPLIER_EXECUTABLE_TYPE', 'SUPPLIER_EXECUTABLE_PREFIX', 'APP_SHORT_VERSION',
+  'APP_ATS_ARBITRARY_LOADS', 'APP_ATS_LOCAL_NETWORKING',
+]);
+
 class TransferError extends Error {
   constructor(code) {
     super(code);
@@ -52,24 +67,40 @@ function decode(data, code) {
   }
 }
 
-function parseJson(data, code) {
+function parseJson(data, code, failure) {
+  let stage = 'UTF8_DECODE';
   try {
-    return JSON.parse(decode(data, code));
+    const text = decode(data, code);
+    stage = 'JSON_PARSE';
+    return JSON.parse(text);
   } catch {
-    throw new TransferError(code);
+    throw failure ? failure(stage) : new TransferError(code);
   }
 }
 
-async function command(program, args, code, limit = LIMIT.metadata) {
+async function command(program, args, code, limit = LIMIT.metadata, failure) {
+  let stage = 'COMMAND_REJECTED';
   try {
     const { stdout, stderr } = await exec(program, args, {
       env: CHILD_ENV, encoding: 'buffer', timeout: 10_000, maxBuffer: limit,
     });
-    requireThat(!stderr.length, code);
+    const quiet = !stderr.length;
+    stage = 'COMMAND_STDERR';
+    requireThat(quiet, code);
     return stdout;
   } catch {
-    throw new TransferError(code);
+    throw failure ? failure(stage) : new TransferError(code);
   }
+}
+
+function plistFailure(role, stage, check) {
+  const error = new TransferError('COMPOSITION_PLIST');
+  error.plistWitness = { role, stage, check };
+  return error;
+}
+
+function checkPlist(condition, role, check) {
+  if (!condition) throw plistFailure(role, 'SEMANTIC', check);
 }
 
 function identity(s) {
@@ -849,8 +880,11 @@ function rowFor(rows, role, kind) {
   return row;
 }
 
-async function plist(filename) {
-  return parseJson(await command(COMMAND.plutil, ['-convert', 'json', '-o', '-', filename], 'COMPOSITION_PLIST'), 'COMPOSITION_PLIST');
+async function plist(filename, role) {
+  const code = 'COMPOSITION_PLIST';
+  const failure = stage => plistFailure(role, stage);
+  const data = await command(COMMAND.plutil, ['-convert', 'json', '-o', '-', filename], code, undefined, failure);
+  return parseJson(data, code, failure);
 }
 
 async function requireArm64(file) {
@@ -927,18 +961,23 @@ async function outerComposition(app, root, source, appRows, project, lock, deadl
       requireThat(expected === prior.sha256, 'COMPOSITION_SOURCE_DRIFT');
       const helperPlist = /^Contents\/Frameworks\/Yalken Helper(?: \([A-Za-z]+\))?\.app\/Contents\/Info\.plist$/.test(role);
       if (role === rootPlist || helperPlist) {
-        const info = await plist(path.join(app, role));
-        const old = await plist(path.join(supplier, originalRole));
+        const [appPlistRole, supplierPlistRole] = PLIST_OUTER_ROLES.get(role) ?? [];
+        const info = await plist(path.join(app, role), appPlistRole);
+        const old = await plist(path.join(supplier, originalRole), supplierPlistRole);
         const helperName = path.basename(path.dirname(path.dirname(role)), '.app');
         const exe = helperPlist ? helperName : 'Yalken';
-        requireThat(info.CFBundleExecutable === exe &&
-          (helperPlist ? info.CFBundleIdentifier?.startsWith(baseId + '.') : info.CFBundleIdentifier === baseId),
-        'COMPOSITION_PLIST');
-        requireThat(typeof old.CFBundleExecutable === 'string' && old.CFBundleExecutable.startsWith('Electron'), 'COMPOSITION_PLIST');
+        checkPlist(info.CFBundleExecutable === exe, appPlistRole, 'APP_EXECUTABLE');
+        if (helperPlist) {
+          checkPlist(info.CFBundleIdentifier?.startsWith(baseId + '.'), appPlistRole, 'APP_HELPER_IDENTITY_PREFIX');
+        } else {
+          checkPlist(info.CFBundleIdentifier === baseId, appPlistRole, 'APP_ROOT_IDENTITY');
+        }
+        checkPlist(typeof old.CFBundleExecutable === 'string', supplierPlistRole, 'SUPPLIER_EXECUTABLE_TYPE');
+        checkPlist(old.CFBundleExecutable.startsWith('Electron'), supplierPlistRole, 'SUPPLIER_EXECUTABLE_PREFIX');
         if (role === rootPlist) {
-          requireThat(info.CFBundleShortVersionString === project.version &&
-            info.NSAppTransportSecurity?.NSAllowsArbitraryLoads === false &&
-            info.NSAppTransportSecurity?.NSAllowsLocalNetworking === false, 'COMPOSITION_PLIST');
+          checkPlist(info.CFBundleShortVersionString === project.version, appPlistRole, 'APP_SHORT_VERSION');
+          checkPlist(info.NSAppTransportSecurity?.NSAllowsArbitraryLoads === false, appPlistRole, 'APP_ATS_ARBITRARY_LOADS');
+          checkPlist(info.NSAppTransportSecurity?.NSAllowsLocalNetworking === false, appPlistRole, 'APP_ATS_LOCAL_NETWORKING');
         }
         // The builder may rewrite product identity, document declarations and generated integrity metadata.
         const generated = /^(CFBundle(?:DisplayName|Name|Executable|Identifier|ShortVersionString|Version|IconFile|IconName|DocumentTypes|URLTypes)|NS(?:HumanReadableCopyright|AppTransportSecurity|RequiresAquaSystemAppearance|HighResolutionCapable|LocalNetworkUsageDescription)|LS(?:ApplicationCategoryType|MinimumSystemVersion)|ElectronAsarIntegrity|UTExportedTypeDeclarations|UTImportedTypeDeclarations)$/;
@@ -1011,7 +1050,7 @@ async function packedComposition(app, root, source, rows, project, lock) {
       8 + extent < bound.size, 'COMPOSITION_ASAR_HEADER');
     const raw = getRawHeader(archive);
     requireThat(raw.headerSize === extent && typeof raw.headerString === 'string', 'COMPOSITION_ASAR_HEADER');
-    const info = await plist(path.join(app, 'Contents/Info.plist'));
+    const info = await plist(path.join(app, 'Contents/Info.plist'), 'PACKED_ASAR_APP_ROOT');
     requireThat(info.ElectronAsarIntegrity?.['Resources/app.asar']?.algorithm === 'SHA256' &&
       info.ElectronAsarIntegrity['Resources/app.asar'].hash === sha(Buffer.from(raw.headerString)), 'COMPOSITION_ASAR_INTEGRITY');
 
@@ -1336,7 +1375,14 @@ try {
   process.stdout.write(JSON.stringify(result) + '\n');
 } catch (error) {
   const code = error instanceof TransferError ? error.code : 'INTERNAL_FAILURE';
-  // Paths, child diagnostics, role names and metadata never enter a public job log.
-  process.stdout.write(JSON.stringify({ status: 'APP_TRANSFER_STOP', code }) + '\n');
+  const receipt = { status: 'APP_TRANSFER_STOP', code };
+  if (code === 'COMPOSITION_PLIST') {
+    // Only closed enum values from the first observed plist failure enter the public log.
+    const { role, stage, check } = error.plistWitness ?? {};
+    receipt.role = PLIST_ROLES.has(role) ? role : 'UNKNOWN';
+    receipt.stage = PLIST_STAGES.has(stage) ? stage : 'UNKNOWN';
+    receipt.check = PLIST_CHECKS.has(check) ? check : 'UNKNOWN';
+  }
+  process.stdout.write(JSON.stringify(receipt) + '\n');
   process.exitCode = 1;
 }
