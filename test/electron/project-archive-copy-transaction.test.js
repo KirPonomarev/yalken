@@ -1388,6 +1388,275 @@ function removeArchiveCopyFixture(root) {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+function archiveTestFileIdentity(stat) {
+  return {
+    dev: stat.dev, ino: stat.ino, mode: stat.mode, nlink: stat.nlink, size: stat.size,
+    mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs,
+  };
+}
+
+function readArchiveTestFile(filename) {
+  const before = fs.lstatSync(filename, { bigint: true });
+  assert.ok(before.isFile() && before.nlink === 1n, filename);
+  const identity = archiveTestFileIdentity(before);
+  const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    assert.deepEqual(archiveTestFileIdentity(fs.fstatSync(fd, { bigint: true })), identity);
+    const bytes = fs.readFileSync(fd);
+    assert.equal(BigInt(bytes.length), before.size);
+    assert.deepEqual(archiveTestFileIdentity(fs.fstatSync(fd, { bigint: true })), identity);
+    assert.deepEqual(archiveTestFileIdentity(fs.lstatSync(filename, { bigint: true })), identity);
+    return { identity, bytes };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readArchiveTestTree(root) {
+  assert.equal(fs.realpathSync(root), root);
+  const entries = new Map();
+  function visit(directory, relative) {
+    const before = fs.lstatSync(directory, { bigint: true });
+    assert.ok(before.isDirectory(), directory);
+    const identity = archiveTestFileIdentity(before);
+    entries.set(relative, { identity });
+    for (const name of fs.readdirSync(directory).sort()) {
+      const child = path.join(directory, name);
+      const entry = relative ? `${relative}/${name}` : name;
+      if (fs.lstatSync(child).isDirectory()) visit(child, entry);
+      else entries.set(entry, readArchiveTestFile(child));
+    }
+    assert.deepEqual(archiveTestFileIdentity(fs.lstatSync(directory, { bigint: true })), identity);
+  }
+  visit(root, '');
+  return entries;
+}
+
+// Read the stored ZIP records independently of the exporter's codec and receipt.
+function readArchiveTestZip(buffer) {
+  const end = buffer.length - 22;
+  assert.ok(end >= 0);
+  assert.equal(buffer.readUInt32LE(end), 0x06054b50);
+  assert.equal(buffer.readUInt32LE(end + 4), 0);
+  assert.equal(buffer.readUInt16LE(end + 20), 0);
+  const count = buffer.readUInt16LE(end + 10);
+  const central = buffer.readUInt32LE(end + 16);
+  assert.equal(buffer.readUInt16LE(end + 8), count);
+  assert.equal(central + buffer.readUInt32LE(end + 12), end);
+  const entries = new Map();
+  let local = 0;
+  let cursor = central;
+  for (let index = 0; index < count; index++) {
+    assert.ok(cursor + 46 <= end && local + 30 <= central);
+    assert.equal(buffer.readUInt32LE(cursor), 0x02014b50);
+    assert.equal(buffer.readUInt32LE(cursor + 42), local);
+    assert.equal(buffer.readUInt32LE(local), 0x04034b50);
+    assert.equal(buffer.readUInt16LE(cursor + 10), 0);
+    assert.equal(buffer.readUInt16LE(local + 8), 0);
+    const size = buffer.readUInt32LE(cursor + 24);
+    assert.equal(buffer.readUInt32LE(cursor + 20), size);
+    assert.equal(buffer.readUInt32LE(local + 18), size);
+    assert.equal(buffer.readUInt32LE(local + 22), size);
+    const length = buffer.readUInt16LE(cursor + 28);
+    assert.equal(buffer.readUInt16LE(local + 26), length);
+    const body = local + 30 + length + buffer.readUInt16LE(local + 28);
+    const next = cursor + 46 + length + buffer.readUInt16LE(cursor + 30) + buffer.readUInt16LE(cursor + 32);
+    assert.ok(body + size <= central && next <= end);
+    const nameBytes = buffer.subarray(cursor + 46, cursor + 46 + length);
+    assert.deepEqual(buffer.subarray(local + 30, local + 30 + length), nameBytes);
+    const name = new TextDecoder('utf-8', { fatal: true }).decode(nameBytes);
+    assert.ok(!entries.has(name), name);
+    const directory = name.endsWith('/');
+    assert.equal(buffer.readUInt32LE(cursor + 38), directory ? 0x10 : 0);
+    if (directory) assert.equal(size, 0, name);
+    entries.set(name, { directory, bytes: buffer.subarray(body, body + size) });
+    local = body + size;
+    cursor = next;
+  }
+  assert.equal(local, central);
+  assert.equal(cursor, end);
+  return entries;
+}
+
+async function checkFullArchivePublicationAndStalePicker(t) {
+  const h = await openHost();
+  t.after(() => removeArchiveCopyFixture(h.root));
+  const window = h.host.window;
+  const send = t.mock.method(window.webContents, 'send');
+  const publication = require('../../src/main/projectArchiveOutputPublication.cjs');
+  const publish = t.mock.method(publication, 'publishProjectArchiveOutput');
+  const projectName = 'Synthetic Full Archive Source';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const book = path.join(h.library, projectName);
+  const manifestPath = manifestAt(book);
+  const scenePaths = fs.readdirSync(book, { recursive: true })
+    .filter(name => name.startsWith(`roman${path.sep}`) && name.endsWith('.txt'));
+  assert.equal(scenePaths.length, 1);
+  const [relativeScenePath] = scenePaths;
+  const scenePath = path.join(book, relativeScenePath);
+  const sceneEntry = relativeScenePath.split(path.sep).join('/');
+  assert.equal(h.host.editor.documentId, documentId);
+  const savedText = 'Лена сохранила рукопись 🧭.';
+  await h.save(savedText);
+  assert.ok(send.mock.calls.some(({ arguments: [channel, payload] }) =>
+    channel === 'set-dirty' && payload?.state === false && payload.ack?.kind === 'SAVED'
+    && payload.ack.savedGeneration === h.host.editor.generation));
+  const { parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const projectKey = stage10ProjectPathIdentity(projectId).canonicalKey;
+  const authorityRoot = path.join(h.root, 'userData', 'stage10-integrity-anchors');
+  const fencePath = `${projectKey}/fencing-generation.v1.json`;
+  function readAuthority() {
+    const roles = readArchiveTestTree(authorityRoot);
+    const fence = roles.get(fencePath);
+    const record = JSON.parse(fence.bytes);
+    assert.equal(record.projectId, projectId);
+    assert.ok(Number.isSafeInteger(record.fencingGeneration) && record.fencingGeneration > 0);
+    roles.delete(fencePath);
+    // The own lease creates and removes names in this one directory.
+    const { mtimeNs, ctimeNs, ...identity } = roles.get(projectKey).identity;
+    roles.set(projectKey, { identity });
+    return { roles, record, fence };
+  }
+  function assertAuthority(before, after) {
+    assert.deepEqual(after.roles, before.roles);
+    const advance = after.record.fencingGeneration - before.record.fencingGeneration;
+    if (advance === 0) assert.deepEqual(after.fence, before.fence);
+    else {
+      assert.equal(advance, 1);
+      assert.equal(after.record.ownerPid, process.pid);
+      assert.equal(after.record.processInstanceId, before.record.processInstanceId);
+    }
+  }
+
+  const resourcePath = 'assets/full-export.bin';
+  const directoryPath = 'assets/empty-export-directory';
+  fs.mkdirSync(path.join(book, directoryPath), { recursive: true });
+  fs.writeFileSync(path.join(book, resourcePath), Buffer.from([0, 0xff, 0xa5, 0x42]), { flag: 'wx' });
+  const authorBefore = readArchiveTestTree(book);
+  const sceneBytes = authorBefore.get(sceneEntry).bytes;
+  assert.equal(parseObservablePayload(sceneBytes.toString('utf8')).text, savedText);
+  const commit = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.equal(commit.sceneDigest, sha(sceneBytes));
+  assert.equal(commit.manifestDigest, sha(authorBefore.get(manifestName).bytes));
+  assert.ok(authorBefore.has(sceneEntry + suffix));
+  assert.equal(authorBefore.has(pendingName), false);
+
+  const output = path.join(h.root, 'external-full-archive');
+  fs.mkdirSync(output);
+  const archive = path.join(output, 'manuscript.yalken.zip');
+  assert.deepEqual(fs.readdirSync(output), []);
+  const cleanEditor = structuredClone(h.host.editor);
+  const commandId = 'cmd.project.exportFullArchiveV1';
+  const pick = handler => t.mock.method(h.dialog, 'showSaveDialog', async (owner, options) => {
+    assert.equal(owner, window);
+    assert.equal(options.title, 'Экспорт полного архива проекта');
+    assert.deepEqual(options.filters[0].extensions, ['zip']);
+    await handler();
+    return { canceled: false, filePath: archive };
+  });
+  const authorUnchanged = async () => {
+    assert.deepEqual(readArchiveTestTree(book), authorBefore);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), commit);
+  };
+  const assertNoEditorPublication = () => {
+    assert.deepEqual(send.mock.calls.filter(({ arguments: [channel] }) =>
+      channel === 'set-dirty' || channel === 'editor:set-text'), []);
+  };
+  const authorityBefore = readAuthority();
+  send.mock.resetCalls();
+  const firstPicker = pick(async () => assert.deepEqual(h.host.editor, cleanEditor));
+  const exported = await h.command(commandId, { requestId: 'int05-full-archive-ordinary', confirmed: true });
+  assert.equal(firstPicker.mock.callCount(), 1);
+  firstPicker.mock.restore();
+  assert.equal(publish.mock.callCount(), 1);
+  assert.equal(publish.mock.calls[0].arguments[0].outPath, archive);
+  assert.equal(exported.exported, true);
+  assert.equal(exported.outPath, archive);
+  assert.equal(exported.publication.readbackVerified, true);
+  assert.equal(exported.publication.writeHandleClosed, true);
+  assert.deepEqual(fs.readdirSync(output), [path.basename(archive)]);
+  const incumbent = readArchiveTestFile(archive);
+  assert.equal(exported.bytesWritten, incumbent.bytes.length);
+  assert.equal(exported.archiveSha256, sha(incumbent.bytes));
+
+  const zip = readArchiveTestZip(incumbent.bytes);
+  const header = 'yalken-archive-manifest.v2.json';
+  assert.equal(zip.get(header)?.directory, false);
+  const index = JSON.parse(zip.get(header).bytes);
+  assert.equal(index.schemaVersion, ARCHIVE_SCHEMA_VERSION_V2);
+  assert.equal(index.archiveKind, 'full-project');
+  assert.deepEqual(index.project, { projectId, projectName, manifestSha256: commit.manifestDigest });
+  zip.delete(header);
+  const fileRows = [];
+  const directoryRows = [];
+  for (const [relativePath, { bytes }] of authorBefore) {
+    if (!relativePath) continue;
+    const directory = bytes === undefined;
+    const archivePath = `project/${relativePath}${directory ? '/' : ''}`;
+    const entry = zip.get(archivePath);
+    assert.equal(entry?.directory, directory, archivePath);
+    if (directory) directoryRows.push({ type: 'directory', relativePath, archivePath });
+    else {
+      assert.equal(entry.bytes.length, bytes.length, archivePath);
+      assert.equal(sha(entry.bytes), sha(bytes), archivePath);
+      fileRows.push({ type: 'file', relativePath, archivePath, size: bytes.length, sha256: sha(bytes) });
+    }
+    zip.delete(archivePath);
+  }
+  assert.equal(zip.size, 0);
+  const ordered = rows => rows.sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'en'));
+  assert.deepEqual(ordered(index.entries), ordered(fileRows));
+  assert.deepEqual(ordered(index.directories), ordered(directoryRows));
+  assert.ok(index.directories.some(row => row.relativePath === directoryPath));
+  assert.deepEqual(exported.archiveManifest, {
+    schemaVersion: ARCHIVE_SCHEMA_VERSION_V2, archiveKind: 'full-project', projectId,
+    fileCount: fileRows.length, directoryCount: directoryRows.length,
+    byteCount: fileRows.reduce((total, row) => total + row.size, 0),
+    entryCount: fileRows.length + directoryRows.length,
+  });
+  await authorUnchanged();
+  assert.deepEqual(h.host.editor, cleanEditor);
+  assertNoEditorPublication();
+  const authorityAfterExport = readAuthority();
+  assertAuthority(authorityBefore, authorityAfterExport);
+
+  const outputBefore = readArchiveTestTree(output);
+  const draftText = 'Черновик Лены остался в редакторе ✍.';
+  const draft = { ...cleanEditor, content: draftText, plainText: draftText, generation: cleanEditor.generation + 1 };
+  send.mock.resetCalls();
+  const secondPicker = pick(async () => {
+    assert.deepEqual(h.host.editor, cleanEditor);
+    h.host.editor = structuredClone(draft);
+    const dirty = await h.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set',
+      { state: true, generation: draft.generation });
+    assert.deepEqual(dirty, { ok: true });
+  });
+  const refused = await h.call(commandId, { requestId: 'int05-full-archive-stale', confirmed: true });
+  assert.equal(secondPicker.mock.callCount(), 1);
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.deepEqual(refused.value?.error, {
+    code: 'E_PROJECT_ARCHIVE_SNAPSHOT_STALE', op: commandId, reason: 'project_archive_export_failed',
+    details: { message: 'project_archive_snapshot_stale' },
+  });
+  assert.equal(refused.value?.exported, undefined);
+  assert.equal(publish.mock.callCount(), 1, 'a stale capture must not enter staging');
+  assert.deepEqual(readArchiveTestTree(output), outputBefore);
+  assert.deepEqual(readArchiveTestFile(archive), incumbent);
+  await authorUnchanged();
+  assert.equal(h.host.window, window);
+  assert.deepEqual(h.host.editor, draft);
+  assertNoEditorPublication();
+  assert.equal(send.mock.calls.some(({ arguments: [channel, status] }) =>
+    channel === 'status-update' && status === 'Архив проекта экспортирован'), false);
+  const authorityAfterRefusal = readAuthority();
+  assertAuthority(authorityAfterExport, authorityAfterRefusal);
+  t.diagnostic(JSON.stringify({ archiveSha256: exported.archiveSha256, archiveBytes: incumbent.bytes.length,
+    files: fileRows.length, directories: directoryRows.length, sceneSha256: commit.sceneDigest,
+    manifestSha256: commit.manifestDigest, savedRevision: commit.revision, stale: refused.value.error.code,
+    fenceGenerations: [authorityBefore, authorityAfterExport, authorityAfterRefusal].map(item => item.record.fencingGeneration) }));
+}
+
 async function checkGraphArchiveFullArchivePreview(t) {
   const h = await openHost();
   t.after(() => removeArchiveCopyFixture(h.root));
@@ -2716,6 +2985,8 @@ if (process.argv[2] === '--archive-copy-phase') {
   test('Full Archive Graph codec keeps V1 and V2 and verifies the physical V3 roster', checkGraphArchiveCodec);
   test('Native V3 Archive Copy plans usable local annotations and preserves donor history', checkNativeArchiveCopyPlanner);
   test('Full Archive delivers three snapshot-bound Atlas entries to ordinary Preview', checkGraphArchiveFullArchivePreview);
+  test('Full Archive publishes the complete saved book and preserves it when the picker snapshot goes stale',
+    checkFullArchivePublicationAndStalePicker);
 
   const archiveTest = (title, phases) => test(title, {
     skip: process.platform !== 'darwin' && 'Archive Copy uses the macOS directory publisher',
