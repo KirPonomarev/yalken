@@ -67,6 +67,23 @@ const SUPPLIER_HELPER_OMISSIONS = new Map([
   }],
 ]);
 
+const STOCK_UNPACKED_PRODUCER = new Map([
+  ['.github/workflows/product.yml', '44da901fe6b6285948e9bcd3850bc34e6a34d1f52c614e222dc832ad9632c236'],
+  ['package.json', '602981807a1a8d8bebbcbe28ae600007a9969be74dcb8a8c300820ec715f0e63'],
+  ['package-lock.json', '92b72220ac047d89def4ea8356edfc9462bf58bcae967bd7a82d763100396428'],
+  ['scripts/electron-download-config.cjs', '75347c0f003529acef299f07eee7ac03007666576d4e3b0133e719379ecbdc7a'],
+]);
+
+const STOCK_EMPTY_LOCALE_ROLES = new Set([
+  'af', 'am', 'ar', 'bg', 'bn', 'ca', 'cs', 'da', 'de',
+  'el', 'en', 'en_GB', 'es', 'es_419', 'et', 'fa', 'fi', 'fil',
+  'fr', 'gu', 'he', 'hi', 'hr', 'hu', 'id', 'it', 'ja',
+  'kn', 'ko', 'lt', 'lv', 'ml', 'mr', 'ms', 'nb', 'nl',
+  'pl', 'pt_BR', 'pt_PT', 'ro', 'ru', 'sk', 'sl', 'sr', 'sv',
+  'sw', 'ta', 'te', 'th', 'tr', 'uk', 'ur', 'vi', 'zh_CN',
+  'zh_TW',
+].map(locale => APP + '/Contents/Resources/' + locale + '.lproj'));
+
 class TransferError extends Error {
   constructor(code) {
     super(code);
@@ -938,7 +955,7 @@ function packageResource(role) {
     role === 'Contents/Resources/yalken-native' || role === 'Contents/Resources/yalken-native/project-archive-fs';
 }
 
-async function outerComposition(app, root, source, appRows, project, lock, deadline) {
+async function outerComposition(app, root, source, appRows, project, lock, deadline, verifiedUnpackedProducer) {
   const supplierPath = 'node_modules/electron/dist/Electron.app';
   const supplier = path.join(root, supplierPath);
   const stock = await inventory(supplier, APP, BigInt(process.getuid()), deadline);
@@ -1017,9 +1034,17 @@ async function outerComposition(app, root, source, appRows, project, lock, deadl
       }
     }
   }
-  for (const role of stock.keys()) {
+  const allowStockEmptyLocales = verifiedUnpackedProducer === true && electronVersion === '43.8.4' &&
+    lock.packages?.['node_modules/app-builder-lib']?.version === '26.15.7' &&
+    lock.packages?.['node_modules/electron-builder']?.version === '26.15.7' &&
+    lock.packages?.['node_modules/builder-util']?.version === '26.15.3';
+  // The held inventory includes every parent, so an absent child proves this directory is a leaf.
+  const supplierParents = allowStockEmptyLocales ? new Set(Array.from(stock.keys(), role => path.posix.dirname(role))) : null;
+  for (const [role, row] of stock) {
     requireThat(matched.has(role) || role === APP + '/Contents/Resources/electron.icns' ||
-      role === APP + '/Contents/Resources/icon.icns', 'COMPOSITION_SUPPLIER_MEMBER');
+      role === APP + '/Contents/Resources/icon.icns' ||
+      (supplierParents && STOCK_EMPTY_LOCALE_ROLES.has(role) && row.kind === 'directory' && !supplierParents.has(role)),
+    'COMPOSITION_SUPPLIER_MEMBER');
   }
   return stock.size;
 }
@@ -1209,17 +1234,21 @@ async function packedComposition(app, root, source, rows, project, lock) {
 async function ciComposition(app, root, source, rows, deadline) {
   const pkg = parseJson(await source.file('package.json', LIMIT.metadata), 'COMPOSITION_PROJECT');
   const lock = parseJson(await source.file('package-lock.json', LIMIT.metadata), 'COMPOSITION_LOCK');
+  const verifiedUnpackedInputs = new Set();
   for (const role of ['package.json', 'package-lock.json', 'scripts/after-pack.cjs',
     'scripts/electron-download-config.cjs', 'scripts/build-project-archive-native.cjs',
     'scripts/build-renderer.mjs', '.github/workflows/product.yml']) {
-    requireThat(await source.file(role) === sha(await git(root, ['show', 'HEAD:' + role])), 'COMPOSITION_PRODUCER_GIT');
+    const sourceSha = await source.file(role);
+    requireThat(sourceSha === sha(await git(root, ['show', 'HEAD:' + role])), 'COMPOSITION_PRODUCER_GIT');
+    if (sourceSha === STOCK_UNPACKED_PRODUCER.get(role)) verifiedUnpackedInputs.add(role);
   }
   const afterPack = await source.file('scripts/after-pack.cjs', LIMIT.metadata);
   requireThat(['buildProjectArchiveNative({ arch, outputPath:', 'project-archive-fs',
     'THIRD_PARTY_NOTICES.txt', 'Yalken-LICENSE.txt'].every(text => afterPack.includes(text)),
   'COMPOSITION_NATIVE_PRODUCER');
   requireThat(typeof pkg.version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(pkg.version), 'COMPOSITION_VERSION');
-  const supplierMembers = await outerComposition(app, root, source, rows, pkg, lock, deadline);
+  const verifiedUnpackedProducer = verifiedUnpackedInputs.size === STOCK_UNPACKED_PRODUCER.size;
+  const supplierMembers = await outerComposition(app, root, source, rows, pkg, lock, deadline, verifiedUnpackedProducer);
   const packed = await packedComposition(app, root, source, rows, pkg, lock);
   // This is a package observation. A supplier copy and a matching Electron resource are not distribution authority.
   const supplierCreditsSha256 = await source.file('node_modules/electron/dist/LICENSES.chromium.html');
