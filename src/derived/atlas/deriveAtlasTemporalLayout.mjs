@@ -196,7 +196,7 @@ function hasAuthoredSourceHash(record) {
   return sourceHash === hashCanonicalValue(authored);
 }
 
-function buildSelectedSceneTime(project, projectId, selection) {
+function buildSelectedSceneTime(project, projectId, selection, admission) {
   const unknown = (reason, sceneId = '') => ({
     state: 'unknown', reason, projectId, sceneId, date: null, dayIndex: null, storyRange: null, evidence: null,
   });
@@ -209,7 +209,8 @@ function buildSelectedSceneTime(project, projectId, selection) {
   const { projectRevisionId, manifestRevision } = project;
   const { sceneRevision } = scene;
   if (![projectRevisionId, manifestRevision, sceneRevision].every(revision => typeof revision === 'string' && /^sha256:[a-f0-9]{64}$/u.test(revision))
-    || manifestRevision !== selection.manifestRevision || sceneRevision !== selection.sceneRevision) {
+    || manifestRevision !== selection.manifestRevision || sceneRevision !== selection.sceneRevision
+    || admission?.sceneId !== sceneId || admission.manifestRevision !== manifestRevision || admission.sceneRevision !== sceneRevision) {
     return unknown('STALE_SCENE_TIME_SOURCE', sceneId);
   }
   const atlas = project.atlas;
@@ -556,7 +557,7 @@ export function deriveAtlasTemporalLayout(input = {}) {
       }
       const project = ownRecord(coreState.data?.projects, params.projectId);
       const selectedSceneTime = Object.hasOwn(params, 'sceneTimeSelection')
-        ? buildSelectedSceneTime(project, params.projectId, params.sceneTimeSelection)
+        ? buildSelectedSceneTime(project, params.projectId, params.sceneTimeSelection, params.sceneTimeAdmission)
         : null;
       const layout = buildLayout({
         anchors: anchors.value,

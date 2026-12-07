@@ -20568,8 +20568,9 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     }
   }
   sceneDigests.sort(([left], [right]) => left.localeCompare(right));
+  const manifestDigest = computeHash(manifestText);
   const dependencyRevisions = {
-    [`project:${projectId}:manifest`]: computeHash(manifestText),
+    [`project:${projectId}:manifest`]: manifestDigest,
     [`project:${projectId}:scenes`]: computeHash(JSON.stringify(sceneDigests)),
   };
   const sourceRevision = computeHash(JSON.stringify(dependencyRevisions));
@@ -20578,9 +20579,16 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     dependencyRevisions,
     sourceRevision,
     // Preserve the shared stock revision. Only a selected Timeline job binds the raw scene bytes.
-    ...(timelineSceneId ? { timelineSourceRevision: computeHash(JSON.stringify([
-      'atlas.timeline.selectedSceneSource.v1', sourceRevision, timelineSceneId, timelineSceneDigest,
-    ])) } : {}),
+    ...(timelineSceneId ? { timelineSource: {
+      revision: computeHash(JSON.stringify([
+        'atlas.timeline.selectedSceneSource.v1', sourceRevision, timelineSceneId, timelineSceneDigest,
+      ])),
+      admission: {
+        sceneId: timelineSceneId,
+        manifestRevision: `sha256:${manifestDigest}`,
+        sceneRevision: timelineSceneDigest === null ? null : `sha256:${timelineSceneDigest}`,
+      },
+    } } : {}),
   };
 }
 
@@ -20632,7 +20640,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       },
     };
   }
-  const { timelineSourceRevision, ...sharedSource } = source;
+  const { timelineSource, ...sharedSource } = source;
   const synchronized = atlasAnalyticsScheduler.synchronizeSource(sharedSource);
   if (!synchronized.ok) return synchronized;
   const pulseContext = queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && payload?.explicitOpen === true
@@ -20656,14 +20664,16 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     projectId: source.projectId,
     queryId,
     requestKey,
-    sourceRevision: timelineSourceRevision ?? source.sourceRevision,
+    sourceRevision: timelineSource?.revision ?? source.sourceRevision,
     dependencyKeys,
     ...(graphRequest ? { retain: false } : {}),
     run: async ({ signal, jobId, sourceRevision }) => {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
       const result = await (languageAnalysisRequested ? handler(payload, { signal, jobId, sourceRevision })
-        : diagnosticsPolicy ? handler(payload, diagnosticsPolicy) : pulseSnapshot ? handler(payload, pulseSnapshot) : handler(payload));
+        : diagnosticsPolicy ? handler(payload, diagnosticsPolicy)
+          : pulseSnapshot ? handler(payload, pulseSnapshot)
+            : timelineSource ? handler(payload, timelineSource.admission) : handler(payload));
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       return result;
@@ -20671,7 +20681,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     getCurrentRevision: async () => {
       const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId);
       graphRequest?.assertCurrent();
-      return latest.timelineSourceRevision ?? latest.sourceRevision;
+      return latest.timelineSource?.revision ?? latest.sourceRevision;
     },
   });
   if (!languageContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' } };
@@ -21736,7 +21746,7 @@ async function handleWorkspaceAtlasGlobalCompositeGraphQuery(payload = {}) {
   }
 }
 
-async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}) {
+async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}, sceneTimeAdmission = null) {
   const safePayload = normalizeAtlasTemporalLayoutPayload(payload);
   if (safePayload.explicitOpen !== true) {
     return {
@@ -21760,7 +21770,10 @@ async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}) {
         sceneLimit: safePayload.sceneLimit,
         segmentLimit: safePayload.segmentLimit,
         sliderValue: safePayload.sliderValue,
-        ...(Object.hasOwn(safePayload, 'sceneTimeSelection') ? { sceneTimeSelection: safePayload.sceneTimeSelection } : {}),
+        ...(Object.hasOwn(safePayload, 'sceneTimeSelection') ? {
+          sceneTimeSelection: safePayload.sceneTimeSelection,
+          sceneTimeAdmission,
+        } : {}),
       },
       capabilitySnapshot: {
         platformId: 'node',

@@ -180,21 +180,25 @@ function timelineWireFixture(core, wireIds) {
   const sceneRevision = id => 'sha256:' + sha(bytes.get(id));
   const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
   const rawReads = [];
+  const manifestReads = [];
   const forwarded = [];
+  const projectedBasis = [];
   let pause;
+  let nextSnapshot;
 
-  function snapshot() {
+  function snapshot(sceneFiles = bytes, capturedManifestRevision = manifestRevision) {
     const coreState = structuredClone(core);
     const current = coreState.data.projects[projectId];
-    const sceneOrder = wireIds.filter(id => bytes.has(id));
-    const scenesById = Object.fromEntries(sceneOrder.map(id => [id, {
-      sceneId: id, title: id, text: bytes.get(id).toString('utf8'), sceneRevision: sceneRevision(id),
-    }]));
+    const sceneOrder = wireIds.filter(id => sceneFiles.has(id));
+    const scenesById = Object.fromEntries(sceneOrder.map(id => {
+      const source = sceneFiles.get(id);
+      return [id, { sceneId: id, title: id, text: source.toString('utf8'), sceneRevision: 'sha256:' + sha(source) }];
+    }));
     const bridge = buildAtlasProductRevisionBridge({ projectId, revisionScope: 'WHOLE_PROJECT',
-      manifestRevision, sceneOrder, scenesById });
+      manifestRevision: capturedManifestRevision, sceneOrder, scenesById });
     assert.equal(bridge.ok, true, JSON.stringify(bridge.error));
     Object.assign(current, { revisionBridgeSchemaVersion: bridge.value.schemaVersion, revisionScope: bridge.value.revisionScope,
-      projectRevisionId: bridge.value.projectRevisionId, manifestRevision, sceneOrder,
+      projectRevisionId: bridge.value.projectRevisionId, manifestRevision: capturedManifestRevision, sceneOrder,
       scenes: Object.fromEntries(sceneOrder.map(id => [id, { ...scenesById[id], id }])) });
     return { projectId, coreState };
   }
@@ -231,19 +235,21 @@ function timelineWireFixture(core, wireIds) {
     fs: { async readFile(filePath, encoding) {
       if (filePath === manifestPath) {
         assert.equal(encoding, 'utf8');
+        manifestReads.push(manifestRevision);
         return manifestText;
       }
       const id = path.basename(filePath);
       assert.equal(filePath, path.join(root, id));
       assert.ok(wireIds.includes(id));
       assert.ok(encoding === 'utf8' || encoding === undefined);
-      if (encoding === undefined) rawReads.push(id);
       const data = bytes.get(id);
       if (!data) throw Object.assign(new Error('Missing fixture scene'), { code: 'ENOENT' });
+      if (encoding === undefined) rawReads.push([id, 'sha256:' + sha(data)]);
       return encoding === undefined ? Buffer.from(data) : data.toString('utf8');
     } },
     async buildProductCoreStateForCurrentProject() {
-      const current = snapshot();
+      const current = nextSnapshot ?? snapshot();
+      nextSnapshot = undefined;
       if (pause) {
         const { entered, release } = pause;
         pause = undefined;
@@ -254,6 +260,10 @@ function timelineWireFixture(core, wireIds) {
     },
     loadAtlasTemporalLayoutModule: async () => ({ deriveAtlasTemporalLayout(input) {
       forwarded.push(input.params);
+      const sceneId = input.params.sceneTimeSelection?.sceneId;
+      const project = input.coreState.data.projects[projectId];
+      if (sceneId) projectedBasis.push({ sceneId, manifestRevision: project.manifestRevision,
+        sceneRevision: project.scenes[sceneId]?.sceneRevision });
       return deriveAtlasTemporalLayout(input);
     } }),
     loadAtlasOverviewModule: async () => ({ deriveAtlasOverview }),
@@ -275,7 +285,13 @@ function timelineWireFixture(core, wireIds) {
   const bookRequest = { projectId, explicitOpen: true, sceneLimit: 1, segmentLimit: 32, sliderValue: 1_000_000 };
   const invoke = (queryId, payload) => dispatch(null, envelope.createEnvelope(channel, queryId, payload));
   return {
-    bytes, scheduler, rawReads, forwarded, snapshot,
+    bytes, scheduler, rawReads, manifestReads, forwarded, projectedBasis, snapshot,
+    captureNextSnapshot(id, source, manifestSuffix = '') {
+      const snapshotFiles = new Map(bytes).set(id, source);
+      const capturedManifestRevision = 'sha256:' + sha(manifestText + manifestSuffix);
+      nextSnapshot = snapshot(snapshotFiles, capturedManifestRevision);
+      return { sceneId: id, manifestRevision: capturedManifestRevision, sceneRevision: 'sha256:' + sha(source) };
+    },
     read: payload => invoke(WORKSPACE_QUERY_IDS.ATLAS_TEMPORAL_LAYOUT, { ...bookRequest, ...payload }),
     overview: () => invoke(WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId }),
     selector: id => ({ sceneId: id, manifestRevision, sceneRevision: bytes.has(id) ? sceneRevision(id) : sceneRevision(wireIds[0]) }),
@@ -311,7 +327,8 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   assert.equal(selected.ok, true, JSON.stringify(selected.error));
   assert.deepEqual(forwarded.at(-1).sceneTimeSelection, request.sceneTimeSelection,
     'registered Timeline must forward the explicit selected scene revision basis');
-  assert.deepEqual(rawReads, [a, a], 'one selected Buffer read per scheduling phase');
+  assert.deepEqual(rawReads, [[a, selector(a).sceneRevision], [a, selector(a).sceneRevision]],
+    'one selected Buffer read per scheduling phase');
   const { atlas } = state.data.projects[projectId];
   const calendar = atlas.calendarDefinitions[calendarId];
   function checkDate(reply, sceneId, date, day) {
@@ -384,6 +401,28 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   assert.equal(stale.error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
   assert.equal(stale.analyticsScheduler.staleResultDiscarded, true);
   assert.equal(Object.hasOwn(stale, 'atlasTemporalLayout'), false);
+
+  for (const [source, manifestSuffix] of [[alternate, ''], [original, '\n']]) {
+    const divergent = timelineWireFixture(state, wireIds);
+    const admitted = divergent.selector(a);
+    const requested = divergent.captureNextSnapshot(a, source, manifestSuffix);
+    assert.notDeepEqual(requested, admitted);
+    const reply = await divergent.read({ sceneTimeSelection: requested });
+    assert.equal(reply.ok, true, JSON.stringify(reply.error));
+    assert.equal(reply.analyticsScheduler.mode, 'completed');
+    assert.deepEqual(divergent.rawReads, [[a, admitted.sceneRevision], [a, admitted.sceneRevision]]);
+    assert.deepEqual(divergent.manifestReads, [admitted.manifestRevision, admitted.manifestRevision]);
+    assert.deepEqual(divergent.projectedBasis, [requested]);
+    assert.equal(reply.atlasTemporalLayout.selectedSceneTime.state, 'unknown',
+      'selected Timeline must not publish a READY observed only by the handler');
+    checkUnknown(reply);
+
+    const retained = await divergent.read({ sceneTimeSelection: requested });
+    assert.equal(retained.analyticsScheduler.mode, 'retained');
+    assert.equal(retained.analyticsScheduler.jobId, reply.analyticsScheduler.jobId);
+    checkUnknown(retained);
+    assert.deepEqual((await divergent.read()).atlasTemporalLayout, book.atlasTemporalLayout);
+  }
 
   const closed = await read({ ...request, explicitOpen: false });
   assert.equal(closed.atlasTemporalLayout.unavailableReason, 'ATLAS_TEMPORAL_LAYOUT_EXPLICIT_OPEN_REQUIRED');
