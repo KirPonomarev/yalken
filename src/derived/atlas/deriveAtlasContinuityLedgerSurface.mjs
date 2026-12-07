@@ -396,21 +396,25 @@ function emptyState(projectId, reason = '') {
   };
 }
 
-function isCurrentAuthoredKnowledgeFact(project, projectId, id, fact) {
-  const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
+function isContinuityId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
+}
+
+function isCurrentAuthoredContinuityFact(project, projectId, id, fact, ledgerKind) {
   if (!isPlainObject(fact) || project.id !== projectId) return false;
   const sceneId = fact.sceneId, subjectEntityId = fact.subjectEntityId;
   const scene = Object.hasOwn(project.scenes || {}, sceneId) ? project.scenes[sceneId] : null;
   const subject = Object.hasOwn(project.atlas?.entities || {}, subjectEntityId) ? project.atlas.entities[subjectEntityId] : null;
   if (!isPlainObject(scene) || scene.id !== sceneId || typeof scene.text !== 'string'
-    || !isPlainObject(subject) || subject.id !== subjectEntityId || subject.entityKind !== 'character') return false;
+    || !isPlainObject(subject) || subject.id !== subjectEntityId
+    || (ledgerKind === 'knowledge' && subject.entityKind !== 'character')) return false;
   const text = scene.text, textHash = hashCanonicalValue(text), { sourceHash, ...base } = fact, anchor = fact.evidenceAnchor;
-  return fact.schemaVersion === 'atlas.continuityFact.v1' && validId(id) && fact.id === id
-    && fact.projectId === projectId && fact.ledgerKind === 'knowledge' && fact.source === 'author'
+  return fact.schemaVersion === 'atlas.continuityFact.v1' && isContinuityId(id) && fact.id === id
+    && fact.projectId === projectId && fact.ledgerKind === ledgerKind && fact.source === 'author'
     && typeof fact.factLabel === 'string' && fact.factLabel.trim().length > 0
     && typeof fact.factValue === 'string' && fact.factValue.trim().length > 0
     && typeof sourceHash === 'string' && /^[a-f0-9]{64}$/u.test(sourceHash) && sourceHash === hashCanonicalValue(base)
-    && isPlainObject(anchor) && anchor.schemaVersion === 'atlas.evidenceAnchor.v1' && validId(anchor.anchorId)
+    && isPlainObject(anchor) && anchor.schemaVersion === 'atlas.evidenceAnchor.v1' && isContinuityId(anchor.anchorId)
     && anchor.projectId === projectId && anchor.sceneId === sceneId && anchor.entityId === subjectEntityId
     && Number.isSafeInteger(anchor.startOffset) && Number.isSafeInteger(anchor.endOffset)
     && anchor.startOffset >= 0 && anchor.endOffset > anchor.startOffset && anchor.endOffset <= text.length
@@ -439,7 +443,7 @@ function buildAuthoredTimeKnowledgeInput(project, projectId) {
     const eligible = [], evidenceHashes = new Map(), conflicts = new Set();
     for (const [id, record] of Object.entries(records)) {
       const fact = Object.hasOwn(ledger, id) ? ledger[id] : null;
-      if (!isCurrentAuthoredKnowledgeFact(project, projectId, id, fact) || record.factSourceHash !== fact.sourceHash
+      if (!isCurrentAuthoredContinuityFact(project, projectId, id, fact, 'knowledge') || record.factSourceHash !== fact.sourceHash
         || project.atlas.entities[fact.subjectEntityId].mergeState === 'MERGED') continue;
       const anchor = fact.evidenceAnchor, anchorHash = hashCanonicalValue(anchor);
       if (evidenceHashes.has(anchor.anchorId) && evidenceHashes.get(anchor.anchorId) !== anchorHash) conflicts.add(anchor.anchorId);
@@ -471,9 +475,8 @@ function buildAuthoredTimeKnowledgeInput(project, projectId) {
 }
 
 function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, authoredTime) {
-  const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
-  const sceneId = validId(selection.selectedSceneId) ? selection.selectedSceneId : '';
-  const subjectEntityId = validId(selection.subjectEntityId) ? selection.subjectEntityId : '';
+  const sceneId = isContinuityId(selection.selectedSceneId) ? selection.selectedSceneId : '';
+  const subjectEntityId = isContinuityId(selection.subjectEntityId) ? selection.subjectEntityId : '';
   const result = { projectId, sceneId, subjectEntityId, sourceRevision: meta.invalidationKey, generation: 0,
     state: 'unknown', reason: 'UNKNOWN_SELECTION', temporalState: 'UNKNOWN', totalCount: null, visibleCount: 0,
     omittedCount: 0, unknownCount: 0, rows: [] };
@@ -489,7 +492,7 @@ function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, a
     if (!isPlainObject(fact)) { result.unknownCount += 1; continue; }
     if (fact.sceneId !== sceneId || fact.subjectEntityId !== subjectEntityId) continue;
     const anchor = fact.evidenceAnchor;
-    const valid = isCurrentAuthoredKnowledgeFact(project, projectId, id, fact);
+    const valid = isCurrentAuthoredContinuityFact(project, projectId, id, fact, 'knowledge');
     if (!valid) { result.unknownCount += 1; continue; }
     const cell = authoredTime.cellsById.get(id);
     accepted.push({ id, subjectEntityId, claim: fact.factValue, label: fact.factLabel, evidenceState: 'current',
@@ -509,9 +512,56 @@ function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, a
   return result;
 }
 
+function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
+  const sceneId = isContinuityId(selection.selectedSceneId) ? selection.selectedSceneId : '';
+  const subjectEntityId = selection.subjectEntityId ?? '';
+  const result = {
+    projectId, sceneId, subjectEntityId: isContinuityId(subjectEntityId) ? subjectEntityId : '',
+    sourceRevision: meta.invalidationKey, generation: 0,
+    state: 'unknown', reason: 'UNKNOWN_SELECTION', totalCount: null, visibleCount: 0,
+    omittedCount: 0, unknownCount: 0, rows: [],
+  };
+  if (selection.malformedPromiseSubject === true || project.id !== projectId
+    || !sceneId || !Object.hasOwn(project.scenes || {}, sceneId)
+    || project.scenes[sceneId]?.id !== sceneId || typeof project.scenes[sceneId].text !== 'string'
+    || (subjectEntityId !== '' && (!isContinuityId(subjectEntityId)
+      || !Object.hasOwn(project.atlas?.entities || {}, subjectEntityId)
+      || project.atlas.entities[subjectEntityId]?.id !== subjectEntityId))) return result;
+
+  const ledger = project.atlas?.continuityFactLedgers?.promise;
+  result.reason = 'UNKNOWN_NOT_RECORDED';
+  if (!isPlainObject(ledger)) return result;
+
+  const rows = [];
+  for (const [factId, fact] of Object.entries(ledger)) {
+    if (fact?.sceneId !== sceneId || (subjectEntityId && fact.subjectEntityId !== subjectEntityId)) continue;
+    if (!Object.hasOwn(fact, 'source') || !isContinuityId(fact.subjectEntityId)
+      || !['open', 'fulfilled', 'broken'].includes(fact.promiseState)
+      || !isCurrentAuthoredContinuityFact(project, projectId, factId, fact, 'promise')) {
+      result.unknownCount += 1;
+      continue;
+    }
+    const { anchorId, quote, startOffset, endOffset, quoteHash, sceneTextHash } = fact.evidenceAnchor;
+    rows.push({
+      factId, sceneId, subjectEntityId: fact.subjectEntityId,
+      factLabel: fact.factLabel, factValue: fact.factValue, promiseState: fact.promiseState,
+      evidence: { anchorId, sceneId, quote, startOffset, endOffset, quoteHash, sceneTextHash, evidenceState: 'current' },
+    });
+  }
+  rows.sort((a, b) => a.factId.localeCompare(b.factId, 'en', { sensitivity: 'variant' }));
+  result.totalCount = rows.length;
+  result.rows = rows.slice(0, rowLimit);
+  result.visibleCount = result.rows.length;
+  result.omittedCount = rows.length - result.visibleCount;
+  result.state = rows.length ? result.unknownCount ? 'partial' : 'ready' : 'unknown';
+  result.reason = result.unknownCount ? 'UNKNOWN_PROMISE_STATE_OR_EVIDENCE' : rows.length ? '' : 'UNKNOWN_NOT_RECORDED';
+  return result;
+}
+
 function buildState({ coreState, project, projectId, findingsResult, factLedgersResult, seriesPackageResult, rowLimit, selection, previousSnapshot = null, meta }) {
   const authoredTime = buildAuthoredTimeKnowledgeInput(project, projectId);
   const selectedKnowledge = buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, authoredTime);
+  const selectedPromises = buildSelectedPromises(project, projectId, selection, rowLimit, meta);
   const sceneOrdinalById = buildSceneOrdinalIndex(project);
   const factsById = new Map((Array.isArray(factLedgersResult.value?.facts) ? factLedgersResult.value.facts : [])
     .map((fact) => [normalizeString(fact.id), fact]));
@@ -544,7 +594,9 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
     currentSourceRevision: meta.invalidationKey,
     generation: 0,
     currentGeneration: 0,
-    facts: allFacts,
+    // The threads contract accepts only open, fulfilled and broken promises.
+    // BOOK and selected-scene evidence still read the complete ledger.
+    facts: allFacts.filter(fact => fact.ledgerKind !== 'promise' || fact.promiseState !== 'unknown'),
     causalContext: null,
     rowLimit: Math.min(128, Math.max(rowLimit, 32)),
   });
@@ -608,6 +660,7 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
     readerDisclosureAuthoring,
     authoredTimeKnowledge,
     selectedKnowledge,
+    ...(selectedPromises.sceneId ? { selectedPromises } : {}),
     authorDecisionMemory,
     rows: visibleRows,
     sourceHash,
@@ -643,6 +696,7 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
     },
     rows: visibleRows,
     selectedKnowledge,
+    selectedPromises,
     authoredTimeKnowledge,
     readerState,
     revisionPass,
