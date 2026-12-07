@@ -2,6 +2,7 @@ import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveVie
 import { deriveAtlasRelationSegmentsPerspective } from './deriveAtlasRelationSegmentsPerspective.mjs';
 import { deriveAtlasSceneTemporalAnchors } from './deriveAtlasSceneTemporalAnchors.mjs';
 import { ATLAS_CALENDAR_CONVERSION_RULE_SCHEMA_VERSION, ATLAS_CALENDAR_DEFINITION_SCHEMA_VERSION } from './atlasCalendarTypes.mjs';
+import { ATLAS_SCENE_TEMPORAL_ANCHOR_SCHEMA_VERSION, ATLAS_TEMPORAL_POINT_SCHEMA_VERSION, ATLAS_TEMPORAL_RANGE_SCHEMA_VERSION } from './atlasTemporalRangeTypes.mjs';
 import {
   ATLAS_TEMPORAL_LAYOUT_BUDGET_PROOF_SCHEMA_VERSION,
   ATLAS_TEMPORAL_LAYOUT_KEYBOARD_CONTRACT_SCHEMA_VERSION,
@@ -186,6 +187,49 @@ function resolveGregorianStoryAxis(rows, atlas) {
   return {
     values,
     evidence: { calendarId, definitionHash: hashCanonicalValue(definition), ruleId: rule.id, ruleHash: hashCanonicalValue(rule) },
+  };
+}
+
+function hasAuthoredSourceHash(record) {
+  if (!isPlainObject(record)) return false;
+  const { sourceHash, ...authored } = record;
+  return sourceHash === hashCanonicalValue(authored);
+}
+
+function buildSelectedSceneTime(project, projectId, selection) {
+  const unknown = (reason, sceneId = '') => ({
+    state: 'unknown', reason, projectId, sceneId, date: null, dayIndex: null, storyRange: null, evidence: null,
+  });
+  const sceneId = selection?.sceneId;
+  if (typeof sceneId !== 'string' || !/^tree-node-[a-f0-9]{32}$/u.test(sceneId)) return unknown('INVALID_SCENE_TIME_SELECTION');
+  const scene = ownRecord(project?.scenes, sceneId);
+  if (project?.id !== projectId || project.revisionScope !== 'WHOLE_PROJECT' || scene?.id !== sceneId) {
+    return unknown('UNKNOWN_SCENE_TIME_SCENE');
+  }
+  const { projectRevisionId, manifestRevision } = project;
+  const { sceneRevision } = scene;
+  if (![projectRevisionId, manifestRevision, sceneRevision].every(revision => typeof revision === 'string' && /^sha256:[a-f0-9]{64}$/u.test(revision))
+    || manifestRevision !== selection.manifestRevision || sceneRevision !== selection.sceneRevision) {
+    return unknown('STALE_SCENE_TIME_SOURCE', sceneId);
+  }
+  const atlas = project.atlas;
+  const anchor = ownRecord(atlas?.sceneTemporalAnchors, sceneId);
+  const storyRange = anchor?.storyRange;
+  if (atlas?.schemaVersion !== 'atlas.author.v1' || anchor?.schemaVersion !== ATLAS_SCENE_TEMPORAL_ANCHOR_SCHEMA_VERSION
+    || anchor.projectId !== projectId || anchor.sceneId !== sceneId || anchor.source !== 'author'
+    || typeof anchor.id !== 'string' || !anchor.id || !hasAuthoredSourceHash(anchor)
+    || storyRange?.schemaVersion !== ATLAS_TEMPORAL_RANGE_SCHEMA_VERSION || storyRange.explicitUnknown !== false
+    || storyRange.start?.schemaVersion !== ATLAS_TEMPORAL_POINT_SCHEMA_VERSION
+    || storyRange.end?.schemaVersion !== ATLAS_TEMPORAL_POINT_SCHEMA_VERSION
+    || !hasAuthoredSourceHash(ownRecord(atlas.calendarDefinitions, storyRange.start.calendarId))) {
+    return unknown('UNKNOWN_AUTHORED_SCENE_TIME', sceneId);
+  }
+  const gregorian = resolveGregorianStoryAxis([{ sceneId }], atlas);
+  if (!gregorian) return unknown('UNKNOWN_AUTHORED_SCENE_TIME', sceneId);
+  return {
+    state: 'ready', reason: '', projectId, sceneId, projectRevisionId, manifestRevision, sceneRevision,
+    date: storyRange.start.value, dayIndex: gregorian.values[0], storyRange,
+    evidence: { anchorId: anchor.id, anchorHash: anchor.sourceHash, ...gregorian.evidence },
   };
 }
 
@@ -510,16 +554,21 @@ export function deriveAtlasTemporalLayout(input = {}) {
       if (!relationSegments.ok) {
         return emptyState(params.projectId, relationSegments.error?.reason || 'ATLAS_RELATION_SEGMENTS_UNAVAILABLE', meta.invalidationKey);
       }
-      return buildLayout({
+      const project = ownRecord(coreState.data?.projects, params.projectId);
+      const selectedSceneTime = Object.hasOwn(params, 'sceneTimeSelection')
+        ? buildSelectedSceneTime(project, params.projectId, params.sceneTimeSelection)
+        : null;
+      const layout = buildLayout({
         anchors: anchors.value,
         relationSegments: relationSegments.value,
         projectId: params.projectId,
-        atlas: ownRecord(coreState.data?.projects, params.projectId)?.atlas,
+        atlas: project?.atlas,
         sceneLimit: params.sceneLimit,
         segmentLimit: params.segmentLimit,
         sliderValue: params.sliderValue,
         invalidationKey: meta.invalidationKey,
       });
+      return selectedSceneTime ? { ...layout, selectedSceneTime } : layout;
     },
   });
 }

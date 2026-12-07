@@ -20529,7 +20529,7 @@ async function buildAtlasOverviewCoreState() {
   return buildProductCoreStateForCurrentProject();
 }
 
-async function readAtlasAnalyticsSourceRecord(requestedProjectId = '') {
+async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineSceneId = '') {
   const { projectId, roots, manifestPath, manifest } = await buildProjectTreeRootsWithIdentitiesReadOnly();
   if (requestedProjectId && requestedProjectId !== projectId) {
     const error = new Error('ATLAS_ANALYTICS_PROJECT_MISMATCH');
@@ -20539,6 +20539,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '') {
   const projectRoot = path.dirname(manifestPath);
   const manifestText = await fs.readFile(manifestPath, 'utf8');
   const sceneDigests = [];
+  let timelineSceneDigest = null;
   for (const node of collectAtlasOverviewSceneNodes(roots)) {
     try {
       const target = getResolvedTreeDocumentTarget({
@@ -20552,7 +20553,14 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '') {
       });
       const guard = sanitizePayloadWithinProjectRoot({ path: target.filePath }, ['path'], projectRoot);
       if (!guard.ok || !guard.payload) continue;
-      const text = await fs.readFile(guard.payload.path, 'utf8');
+      let text;
+      if (node.nodeId === timelineSceneId) {
+        const bytes = await fs.readFile(guard.payload.path);
+        timelineSceneDigest = computeHash(bytes);
+        text = bytes.toString('utf8');
+      } else {
+        text = await fs.readFile(guard.payload.path, 'utf8');
+      }
       sceneDigests.push([node.nodeId, computeHash(text)]);
     } catch (error) {
       if (error?.code === 'ENOENT') sceneDigests.push([node.nodeId, 'missing']);
@@ -20564,10 +20572,15 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '') {
     [`project:${projectId}:manifest`]: computeHash(manifestText),
     [`project:${projectId}:scenes`]: computeHash(JSON.stringify(sceneDigests)),
   };
+  const sourceRevision = computeHash(JSON.stringify(dependencyRevisions));
   return {
     projectId,
     dependencyRevisions,
-    sourceRevision: computeHash(JSON.stringify(dependencyRevisions)),
+    sourceRevision,
+    // Preserve the shared stock revision. Only a selected Timeline job binds the raw scene bytes.
+    ...(timelineSceneId ? { timelineSourceRevision: computeHash(JSON.stringify([
+      'atlas.timeline.selectedSceneSource.v1', sourceRevision, timelineSceneId, timelineSceneDigest,
+    ])) } : {}),
   };
 }
 
@@ -20602,10 +20615,12 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   };
   if (!authoredContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_AUTHORED_ASSOCIATION_CONTEXT_REVOKED' } };
   const requestedProjectId = normalizeStableProjectId(payload?.projectId);
+  const timelineSceneId = payload?.sceneTimeSelection && payload.explicitOpen === true
+    && queryId === ATLAS_TEMPORAL_LAYOUT_QUERY_ID ? payload.sceneTimeSelection.sceneId : '';
   let source;
   try {
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
-    source = await readAtlasAnalyticsSourceRecord(requestedProjectId);
+    source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId);
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     graphRequest?.assertCurrent();
   } catch (error) {
@@ -20617,7 +20632,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       },
     };
   }
-  const synchronized = atlasAnalyticsScheduler.synchronizeSource(source);
+  const { timelineSourceRevision, ...sharedSource } = source;
+  const synchronized = atlasAnalyticsScheduler.synchronizeSource(sharedSource);
   if (!synchronized.ok) return synchronized;
   const pulseContext = queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && payload?.explicitOpen === true
     ? [mainWindow, activeStage10ApplicationBootstrap, getProjectRootPath(), app.getPath('userData'),
@@ -20640,7 +20656,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     projectId: source.projectId,
     queryId,
     requestKey,
-    sourceRevision: source.sourceRevision,
+    sourceRevision: timelineSourceRevision ?? source.sourceRevision,
     dependencyKeys,
     ...(graphRequest ? { retain: false } : {}),
     run: async ({ signal, jobId, sourceRevision }) => {
@@ -20653,9 +20669,9 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       return result;
     },
     getCurrentRevision: async () => {
-      const latest = await readAtlasAnalyticsSourceRecord(source.projectId);
+      const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId);
       graphRequest?.assertCurrent();
-      return latest.sourceRevision;
+      return latest.timelineSourceRevision ?? latest.sourceRevision;
     },
   });
   if (!languageContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' } };
@@ -20751,7 +20767,20 @@ function normalizeAtlasTemporalLayoutPayload(payload = {}) {
     sceneLimit: Number.isSafeInteger(Number(source.sceneLimit)) ? Number(source.sceneLimit) : 48,
     segmentLimit: Number.isSafeInteger(Number(source.segmentLimit)) ? Number(source.segmentLimit) : 32,
     sliderValue: Number.isFinite(Number(source.sliderValue)) ? Number(source.sliderValue) : null,
+    ...(Object.hasOwn(source, 'sceneTimeSelection') ? { sceneTimeSelection: normalizeAtlasTemporalSceneTimeSelection(source) } : {}),
   };
+}
+
+function normalizeAtlasTemporalSceneTimeSelection(payload) {
+  const selection = payload.sceneTimeSelection;
+  const projectId = normalizeStableProjectId(payload.projectId);
+  if (!projectId || projectId !== payload.projectId || !isPlainObjectValue(selection)
+    || Object.keys(selection).length !== 3
+    || !['sceneId', 'manifestRevision', 'sceneRevision'].every(key => Object.hasOwn(selection, key))) return null;
+  const { sceneId, manifestRevision, sceneRevision } = selection;
+  if (typeof sceneId !== 'string' || !/^tree-node-[a-f0-9]{32}$/u.test(sceneId)
+    || ![manifestRevision, sceneRevision].every(revision => typeof revision === 'string' && /^sha256:[a-f0-9]{64}$/u.test(revision))) return null;
+  return { sceneId, manifestRevision, sceneRevision };
 }
 
 function normalizeAtlasContinuityLedgerSurfacePayload(payload = {}) {
@@ -21731,6 +21760,7 @@ async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}) {
         sceneLimit: safePayload.sceneLimit,
         segmentLimit: safePayload.segmentLimit,
         sliderValue: safePayload.sliderValue,
+        ...(Object.hasOwn(safePayload, 'sceneTimeSelection') ? { sceneTimeSelection: safePayload.sceneTimeSelection } : {}),
       },
       capabilitySnapshot: {
         platformId: 'node',
@@ -41027,8 +41057,12 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
   if (typeof handler !== 'function') {
     return { ok: false, error: 'QUERY_HANDLER_UNAVAILABLE' };
   }
+  // A malformed explicit selector must not share the BOOK cache key (JSON omits undefined).
+  const scheduledPayload = queryId === ATLAS_TEMPORAL_LAYOUT_QUERY_ID && Object.hasOwn(payload, 'sceneTimeSelection')
+    ? { ...payload, sceneTimeSelection: normalizeAtlasTemporalSceneTimeSelection(payload) }
+    : payload;
   return ATLAS_ANALYTICS_QUERY_IDS.has(queryId)
-    ? runScheduledAtlasAnalyticsQuery(queryId, payload, handler)
+    ? runScheduledAtlasAnalyticsQuery(queryId, scheduledPayload, handler)
     : handler(payload);
 });
 
