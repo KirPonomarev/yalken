@@ -79,3 +79,6 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository &&
           contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action))) }}
         run: node test/support/packaged-app-transfer.mjs --ci
+      - name: Exercise packaged MAC-05 Markdown import and cold reopen
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac05-markdown dist/mac*/Yalken.app

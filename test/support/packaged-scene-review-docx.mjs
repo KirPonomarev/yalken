@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -9,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
+import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 
 const profile = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
 const projectName = 'Synthetic packaged scene Review DOCX';
@@ -97,12 +99,13 @@ function stopFileEvidence(file) {
 
 // Chromium's inherited debugging pipe uses FD 3 for requests and FD 4 for
 // replies. The runner has no debugger listener and the app gets no Main inspector.
-function connectPipe(child) {
+function connectPipe(child, observe) {
   const [send, receive] = child.stdio.slice(3);
   const awaiting = new Map();
   let serial = 0;
   let remaining = Buffer.alloc(0);
   let failure;
+  let confirmReplyId;
 
   function close(error) {
     failure ||= error;
@@ -119,8 +122,17 @@ function connectPipe(child) {
         const reply = JSON.parse(remaining.subarray(0, end).toString('utf8'));
         remaining = remaining.subarray(end + 1);
         const waiter = awaiting.get(reply.id);
-        if (!waiter) continue;
+        if (confirmReplyId !== undefined && reply.id === confirmReplyId) {
+          assert.ok(waiter && !waiter.received, 'duplicate or stale confirm reply');
+          assert.equal(reply.sessionId, waiter.sessionId, 'confirm reply belongs to a different renderer');
+          waiter.received = true;
+        }
+        if (!waiter) {
+          if (!Object.hasOwn(reply, 'id')) observe?.(reply);
+          continue;
+        }
         if (reply.error) waiter.reject(new Error(`${waiter.method}: ${reply.error.message}`));
+        else if (reply.id === confirmReplyId) waiter.resolve({ id: reply.id, sessionId: reply.sessionId, result: reply.result });
         else waiter.resolve(reply.result);
       }
     } catch (error) {
@@ -136,9 +148,13 @@ function connectPipe(child) {
   return (method, params = {}, sessionId, timeout = 10000) => {
     if (failure) throw failure;
     const id = ++serial;
+    if (observe && method === 'Page.handleJavaScriptDialog') {
+      assert.equal(confirmReplyId, undefined, 'only one confirm acceptance may be sent');
+      confirmReplyId = id;
+    }
     let timer;
     return new Promise((resolveReply, reject) => {
-      awaiting.set(id, { method, resolve: resolveReply, reject });
+      awaiting.set(id, { method, sessionId, received: false, resolve: resolveReply, reject });
       timer = setTimeout(() => reject(new Error(`${method}: reply deadline exceeded`)), timeout);
       send.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
     }).finally(() => {
@@ -704,13 +720,13 @@ const mac14Fixture = Object.freeze({
 });
 const mac14MapHost = '[data-manual-map-workbench-host]';
 
-async function mac14Editor(cdp, rendererPath) {
+async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
   const target = await until(async timeout => {
     const { targetInfos } = await cdp('Target.getTargets', {}, undefined, timeout);
     const pages = targetInfos.filter(page => page.type === 'page' && isPackagedEditor(page.url, rendererPath));
     assert.ok(pages.length <= 1, 'packaged editor target must be unique');
     return pages[0];
-  }, 'MAC-14 packaged editor target', 14000);
+  }, `${label} packaged editor target`, 14000);
   const { sessionId } = await cdp('Target.attachToTarget', { targetId: target.targetId, flatten: true });
   assert.ok(sessionId);
   const send = (method, params, timeout) => cdp(method, params, sessionId, timeout);
@@ -719,7 +735,7 @@ async function mac14Editor(cdp, rendererPath) {
     if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description || reply.exceptionDetails.text);
     return reply.result.value;
   }
-  await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout), 'MAC-14 stock Tiptap');
+  await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout), `${label} stock Tiptap`);
   function clickPoint(selector, observeFailure) {
     const button = document.querySelector(selector);
     if (!button?.getClientRects().length) {
@@ -832,7 +848,7 @@ async function mac14Editor(cdp, rendererPath) {
   })})`);
   const saveState = timeout => evaluate("document.querySelector('[data-save-state]')?.textContent", timeout);
   const waitSave = (value, label) => until(async timeout => await saveState(timeout) === value, label);
-  return { send, evaluate, click, command, readTree, waitSave };
+  return { send, evaluate, click, command, readTree, waitSave, sessionId, targetId: target.targetId };
 }
 
 function mac14Book(book, projectId) {
@@ -1301,5 +1317,959 @@ async function mainMac14() {
   await runMac14Clean0(session, head, tree, [warm.pid, cold.pid]);
 }
 
+const markdownFixture = {
+  sourceName: 'MAC05-small-unicode.md',
+  source: '## Cafe\u0301 🧭\n\nМаршрут **שלום**.\n',
+  sha256: '0e7101c0b061f572d8891e11d97a753a1a8134d7efc52b02655389829596d102',
+  content: [
+    { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Cafe\u0301 🧭' }] },
+    { type: 'paragraph', content: [
+      { type: 'text', text: 'Маршрут ' },
+      { type: 'text', text: 'שלום', marks: [{ type: 'bold' }] },
+      { type: 'text', text: '.' },
+    ] },
+  ],
+  edit: 'Сцена сохранена 🧭',
+};
+const markdownEditedContent = [...markdownFixture.content,
+  { type: 'paragraph', content: [{ type: 'text', text: markdownFixture.edit }] }];
+const markdownImportedDocument = { type: 'doc', content: markdownFixture.content };
+const markdownSavedDocument = {
+  type: 'doc',
+  attrs: { wordPendingRevisions: null, wordUserBookmarks: null },
+  content: markdownEditedContent.map(node => ({ ...node, attrs: { ...node.attrs, textAlign: null } })),
+};
+
+// The mounted schema adds these defaults before getJSON. The Save envelope
+// keeps only the defaults present in markdownSavedDocument above.
+function expectedMarkdownVisibleDocument(content) {
+  return {
+    type: 'doc',
+    attrs: {
+      wordDefaultTabStop: null,
+      wordPendingRevisions: null,
+      wordUserBookmarks: null,
+      wordStories: null,
+      wordSections: null,
+    },
+    content: content.map(node => ({ ...node, attrs: {
+      ...node.attrs,
+      textAlign: null,
+      wordParagraphIndent: null,
+      wordParagraphTabs: null,
+      wordParagraphSpacing: null,
+      wordParagraphMarkLanguage: null,
+      wordParagraphMarkTypography: null,
+    } })),
+  };
+}
+
+const markdownImportedVisibleDocument = expectedMarkdownVisibleDocument(markdownFixture.content);
+const markdownEditedVisibleDocument = expectedMarkdownVisibleDocument(markdownEditedContent);
+const markdownStartupText = 'MAC05 owned startup text';
+const markdownConfirmMessage = 'Markdown: ' + markdownFixture.sourceName
+  + '. Bytes: 45. Scenes ready: 1. Losses: 0.\n\nCreate a new project from this Markdown file?';
+const markdownFormat = '[data-import-surface-modal]:not([hidden]) [data-import-surface-format="markdown"]';
+
+function observeMarkdownConfirm(now = () => performance.now()) {
+  let owner, deadline, opening, closed, failure;
+  let requested = false;
+  let finished = false;
+
+  function checkTime() {
+    if (failure) throw failure;
+    assert.ok(deadline > now(), 'Markdown confirm deadline exceeded');
+  }
+
+  return {
+    bind(binding) {
+      assert.equal(owner, undefined);
+      for (const key of ['targetId', 'sessionId', 'frameId', 'loaderId', 'url']) {
+        assert.ok(typeof binding[key] === 'string' && binding[key].length, 'missing confirm ' + key);
+      }
+      owner = { ...binding };
+    },
+    arm(end) {
+      assert.ok(owner && deadline === undefined && Number.isFinite(end), 'Markdown confirm is not uniquely bound');
+      deadline = end;
+      checkTime();
+    },
+    observe(event) {
+      try {
+        const { method, sessionId, params } = event;
+        if (owner && !finished) {
+          if (method === 'Target.detachedFromTarget' && params?.sessionId === owner.sessionId) {
+            assert.fail('Markdown confirm target detached');
+          }
+          if (sessionId === owner.sessionId) {
+            if (method === 'Page.frameDetached' && params?.frameId === owner.frameId) {
+              assert.fail('Markdown confirm frame detached');
+            }
+            if (method === 'Page.frameNavigated' && params?.frame?.id === owner.frameId) {
+              assert.deepEqual([params.frame.loaderId, params.frame.url], [owner.loaderId, owner.url],
+                'Markdown confirm frame navigated');
+            }
+          }
+        }
+        if (method !== 'Page.javascriptDialogOpening' && method !== 'Page.javascriptDialogClosed') return;
+        assert.ok(owner && deadline !== undefined && !finished, 'unexpected or unarmed Markdown confirm');
+        checkTime();
+        assert.equal(sessionId, owner.sessionId, 'unexpected dialog session');
+        assert.equal(params?.frameId, owner.frameId, 'missing or wrong dialog frame');
+        if (method === 'Page.javascriptDialogOpening') {
+          assert.equal(opening, undefined, 'duplicate Markdown confirm opening');
+          assert.deepEqual([params.type, params.hasBrowserHandler, params.url, params.message],
+            ['confirm', true, owner.url, markdownConfirmMessage], 'unexpected Markdown confirm');
+          opening = params;
+        } else {
+          assert.ok(opening && requested && !closed && params.result === true, 'unexpected Markdown confirm close');
+          closed = params;
+        }
+      } catch (error) {
+        failure ||= error;
+        throw error;
+      }
+    },
+    opening() { checkTime(); return opening; },
+    closed() { checkTime(); return closed; },
+    request() {
+      checkTime();
+      assert.ok(opening && !requested && !closed, 'Markdown confirm cannot be accepted again or before opening');
+      requested = true;
+      return { accept: true };
+    },
+    finish(reply) {
+      checkTime();
+      assert.ok(opening && requested && closed && !finished, 'Markdown confirm opening/acceptance/close incomplete');
+      assert.ok(Number.isSafeInteger(reply?.id) && reply.id > 0 && reply.sessionId === owner.sessionId,
+        'Markdown confirm acceptance reply missing or malformed');
+      assert.deepEqual(reply.result, {}, 'Markdown confirm acceptance result missing or malformed');
+      finished = true;
+      return { ...owner, opening, closed, acceptance: { method: 'Page.handleJavaScriptDialog', accept: true, reply } };
+    },
+  };
+}
+
+function markdownFile(file) {
+  assert.equal(realpathSync(file), file, 'Markdown evidence must use its physical path');
+  const identity = stat => Object.fromEntries(['dev', 'ino', 'uid', 'gid', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs']
+    .map(key => [key, String(stat[key])]));
+  const before = lstatSync(file, { bigint: true });
+  assert.ok(before.isFile() && before.nlink === 1n, file);
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    assert.deepEqual(identity(fstatSync(fd, { bigint: true })), identity(before));
+    const bytes = readFileSync(fd);
+    assert.equal(BigInt(bytes.length), before.size);
+    assert.deepEqual(identity(fstatSync(fd, { bigint: true })), identity(before));
+    assert.deepEqual(identity(lstatSync(file, { bigint: true })), identity(before));
+    return { bytes, proof: { ...identity(before), sha256: sha256(bytes) } };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function markdownVisibleScene() {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.getClientRects().length);
+  if (!view?.getClientRects().length || view.editor?.view.dom !== view || !rows.length) return null;
+  return { sceneIds: rows.map(row => row.dataset.documentId), doc: view.editor.getJSON(),
+    state: document.querySelector('[data-save-state]')?.textContent,
+    documentEpoch: document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0 };
+}
+
+function markdownEditFocused(document, owner, expected) {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.getClientRects().length);
+  const epoch = document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0;
+  if (!owner || !view?.isConnected || !view.getClientRects().length || view.editor?.isDestroyed !== false
+    || view.editor.view.dom !== view || rows.length !== 1 || rows[0].dataset.documentId !== expected.documentId
+    || epoch !== expected.documentEpoch || (owner.view && (owner.view !== view || owner.editor !== view.editor))) {
+    throw new Error('editable Markdown scene changed while waiting for focus');
+  }
+  if (!owner.view) {
+    owner.view = view;
+    owner.editor = view.editor;
+    // On Chromium Tiptap may defer the actual DOM focus to the next frame.
+    view.editor.commands.focus('end');
+  }
+  return document.activeElement === view;
+}
+
+function markdownObserveWarmEditor() {
+  const evidence = { publications: [], saves: [], acks: [], outcomes: [] };
+  const retain = (list, value) => { if (list.length < 2) list.push(value); };
+  window.__mac05MarkdownEvidence = evidence;
+  window.__mac05MarkdownEditOwner = {};
+  window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
+    retain(evidence.publications, { projectId, documentId, content });
+  });
+  window.electronAPI.onEditorSnapshotRequest(request => {
+    if (!Object.hasOwn(request, 'ordinarySaveAttempt')) return;
+    const pending = document.querySelector('#status')?.ordinarySavePending;
+    retain(evidence.saves, { requestId: request.requestId, attempt: request.ordinarySaveAttempt,
+      presentationId: request.ordinarySavePresentationId, pending: pending ? { ...pending } : null,
+      state: document.querySelector('[data-save-state]')?.textContent });
+  });
+  window.electronAPI.onSetDirty(message => {
+    if (message?.ack?.kind === 'SAVED') retain(evidence.acks, message);
+  });
+  window.electronAPI.onStatusUpdate(message => {
+    if (message?.type === 'ordinary-scene-save') retain(evidence.outcomes, message);
+  });
+  return true;
+}
+
+function assertMarkdownVisibleDocument(visible, expected, documentId, state, documentEpoch) {
+  assert.ok(Number.isSafeInteger(documentEpoch) && documentEpoch > 0, 'expected a positive Markdown document epoch');
+  assert.deepEqual([visible?.sceneIds, visible?.state, visible?.documentEpoch], [[documentId], state, documentEpoch]);
+  assert.deepEqual(visible.doc, expected);
+}
+
+function assertMarkdownSave(proof, expected) {
+  assert.deepEqual([proof?.saves?.length, proof?.acks?.length, proof?.outcomes?.length], [1, 1, 1],
+    'expected one ordinary snapshot, Save ACK and outcome');
+  const [save] = proof.saves;
+  const [message] = proof.acks;
+  const [outcome] = proof.outcomes;
+  const pending = save.pending;
+  assert.ok(typeof save.requestId === 'string' && save.requestId.length > 0
+    && Number.isSafeInteger(save.attempt) && save.attempt > 0
+    && typeof save.presentationId === 'string' && save.presentationId.length > 0, 'missing fresh ordinary Save owner');
+  assert.deepEqual([pending?.id, pending?.attempt, pending?.projectId, pending?.documentId, pending?.documentEpoch, save.state],
+    [save.presentationId, save.attempt, expected.projectId, expected.documentId, expected.documentEpoch, 'Save: unsaved']);
+  const generation = pending.generation;
+  assert.ok(Number.isSafeInteger(generation) && generation > 0, 'missing exact dirty generation');
+  assert.deepEqual([message.state, message.ack?.kind, message.ack?.savedGeneration, message.ack?.latestEditGeneration],
+    [false, 'SAVED', generation, generation]);
+  assert.deepEqual([outcome.attempt, outcome.projectId, outcome.documentId, outcome.generation, outcome.outcome],
+    [save.attempt, expected.projectId, expected.documentId, generation, 'saved']);
+  return { requestId: save.requestId, attempt: save.attempt, projectId: pending.projectId,
+    documentId: pending.documentId, documentEpoch: pending.documentEpoch, generation, ack: message.ack };
+}
+
+function assertMarkdownCold(visible, tree, expected, pid, warmPid) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== warmPid, 'cold Markdown must use a distinct process');
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, expected.projectId]);
+  assertMarkdownVisibleDocument(visible, markdownEditedVisibleDocument, expected.documentId, 'Save: saved',
+    visible?.documentEpoch);
+}
+
+function markdownBook(book, projectId, documentId, expectedDocument) {
+  const manifestPath = join(book, 'project.craftsman.json');
+  const manifest = markdownFile(manifestPath);
+  const source = JSON.parse(manifest.bytes);
+  assert.equal(source.projectId, projectId);
+  const node = source.treeIdentity.nodes[documentId];
+  assert.deepEqual([node?.kind, node?.present], ['scene', true]);
+  assert.match(node.bindingKey, /^file:roman\/Imported\/[^\r\n/]+\.txt$/u);
+  const wireId = node.bindingKey.slice(5);
+  const scenePath = resolve(book, wireId);
+  assert.equal(relative(book, scenePath), wireId);
+  assert.ok(isWithin(book, scenePath));
+  const scene = markdownFile(scenePath);
+  const content = new TextDecoder('utf-8', { fatal: true }).decode(scene.bytes);
+  const doc = documentCodec.parseObservablePayload(content);
+  assert.equal(doc.issue, null);
+  assert.equal(doc.version, 2);
+  assert.equal(doc.payloadVersion, 2);
+  assert.deepEqual(doc.doc, expectedDocument);
+  const frameStart = content.indexOf('[doc-v2 length=');
+  const expectedFrame = documentCodec.composeObservablePayload({ doc: expectedDocument });
+  assert.ok(frameStart >= 0 && content.startsWith(expectedFrame, frameStart), 'expected exact Markdown V2 document frame');
+  return { manifestPath, scenePath, wireId, manifest: manifest.proof, scene: scene.proof };
+}
+
+async function markdownSaved(book, projectId, documentId) {
+  const saved = markdownBook(book, projectId, documentId, markdownSavedDocument);
+  const { scenePath, manifestPath } = saved;
+  const marker = markdownFile(scenePath + '.wp201-commit.json');
+  const wp201 = await projectTransaction.readVerifiedProjectTransaction({ scenePath, manifestPath });
+  assert.deepEqual([wp201.scenePath, wp201.manifestPath, wp201.sceneDigest, wp201.manifestDigest],
+    [scenePath, manifestPath, saved.scene.sha256, saved.manifest.sha256]);
+  assert.match(wp201.transactionId, /^[a-f0-9]{64}$/u);
+  assert.equal(JSON.parse(marker.bytes).transactionId, wp201.transactionId);
+  return { ...saved, marker: marker.proof, revision: wp201.revision, transactionId: wp201.transactionId };
+}
+
+async function markdownTopFrame(driver, cdp, rendererPath) {
+  const { targetInfo } = await cdp('Target.getTargetInfo', { targetId: driver.targetId });
+  assert.equal(targetInfo?.targetId, driver.targetId);
+  assert.equal(targetInfo?.type, 'page');
+  assert.ok(isPackagedEditor(targetInfo.url, rendererPath));
+  const { frameTree } = await driver.send('Page.getFrameTree');
+  const frame = frameTree?.frame;
+  assert.ok(frame && !frame.parentId && isPackagedEditor(frame.url, rendererPath), 'expected authoritative editor frame');
+  assert.equal(frame.url, targetInfo.url);
+  assert.ok(typeof frame.id === 'string' && frame.id.length && typeof frame.loaderId === 'string' && frame.loaderId.length);
+  return { targetId: driver.targetId, sessionId: driver.sessionId, frameId: frame.id, loaderId: frame.loaderId, url: frame.url };
+}
+
+async function markdownKey(send, key, code, windowsVirtualKeyCode, modifiers = 0) {
+  const event = { key, code, windowsVirtualKeyCode, modifiers };
+  await send('Input.dispatchKeyEvent', { ...event, type: 'rawKeyDown' });
+  await send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+}
+
+async function confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadline, checkNoWrite) {
+  const frame = await markdownTopFrame(driver, cdp, rendererPath);
+  confirm.bind(frame);
+  await driver.send('Page.enable');
+  await markdownKey(driver.send, 'I', 'KeyI', 73, 12);
+  await until(async timeout => await driver.evaluate('(() => {' +
+    'const dialogs = [...document.querySelectorAll(\'[role="dialog"][aria-label="Content Import"]\')]' +
+    '.filter(node => node.getClientRects().length); return dialogs.length === 1;})()', timeout), 'stock Markdown Content Import');
+  assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  const end = performance.now() + workTimeout(deadline, 10000);
+  confirm.arm(end);
+  const opening = until(() => confirm.opening(), 'actual Markdown confirm opening', workTimeout(end, 10000));
+  // The trusted click can be awaiting its reply while the modal blocks that renderer.
+  const clicked = driver.click(markdownFormat);
+  const observed = await Promise.race([opening, clicked.then(() => opening)]);
+  const protectedAtOpening = checkNoWrite();
+  receipt('mac05-markdown-confirm-opened', {
+    ...frame, opening: observed, writeEffectsObserved: false, picker: 'assisted-owned-documents', protectedAtOpening,
+  });
+  const reply = driver.send('Page.handleJavaScriptDialog', confirm.request(), workTimeout(end, 10000));
+  const [accepted] = await Promise.all([
+    reply,
+    until(() => confirm.closed(), 'actual Markdown confirm close', workTimeout(end, 10000)),
+    clicked,
+  ]);
+  const acceptedEvidence = confirm.finish(accepted);
+  assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  receipt('mac05-markdown-confirm-accepted', acceptedEvidence);
+}
+
+function markdownDirectoryIdentity(directory, { device, owner }, role) {
+  let stat, physical;
+  try {
+    stat = lstatSync(directory, { bigint: true });
+    if (stat.isDirectory()) physical = realpathSync(directory);
+  } catch {
+    assert.fail('Markdown ' + role + ' directory is unavailable');
+  }
+  assert.ok(stat.isDirectory() && stat.dev === device && stat.uid === owner
+    && (stat.mode & 0o022n) === 0n && physical === directory,
+  'Markdown ' + role + ' must be an owned physical directory');
+  return [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode].join(':');
+}
+
+function assertMarkdownDirectoryNames(directory, names, role) {
+  let entries;
+  try {
+    entries = readdirSync(directory).sort();
+  } catch {
+    assert.fail('Markdown ' + role + ' roster is unavailable');
+  }
+  assert.ok(entries.length === names.length && names.every((name, index) => entries[index] === name),
+    'Markdown ' + role + ' roster differs (count ' + entries.length + ')');
+}
+
+function bindMarkdownWarmRoot(root, tmp) {
+  assert.ok(dirname(root) === tmp && realpathSync(tmp) === tmp, 'Markdown requires its own temporary root');
+  const binding = { root, owner: BigInt(process.getuid()), device: lstatSync(tmp, { bigint: true }).dev };
+  const documents = join(root, 'Documents');
+  const picker = join(documents, 'markdown-input');
+  binding.rootIdentity = markdownDirectoryIdentity(root, binding, 'root');
+  binding.documentsIdentity = markdownDirectoryIdentity(documents, binding, 'Documents');
+  binding.pickerIdentity = markdownDirectoryIdentity(picker, binding, 'input directory');
+  assertMarkdownDirectoryNames(root, ['Documents', 'external-control.txt'], 'fresh root');
+  assertMarkdownDirectoryNames(documents, ['markdown-input'], 'fresh Documents');
+  assertMarkdownDirectoryNames(picker, [markdownFixture.sourceName], 'input directory');
+  return binding;
+}
+
+function seedMarkdownWarmContext(root) {
+  // With blank settings, ordinary Main creates the default book on startup.
+  // A remembered external file keeps this fresh profile on the stock no-project path.
+  const appData = join(root, 'appData');
+  const profile = join(appData, 'craftsman');
+  mkdirSync(appData, { mode: 0o700 });
+  mkdirSync(profile, { mode: 0o700 });
+  const file = join(profile, 'MAC05-owned-startup-context.txt');
+  writeFileSync(file, markdownStartupText, { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify({ lastExternalFilePath: file }) + '\n',
+    { flag: 'wx', mode: 0o600 });
+  return file;
+}
+
+function readMarkdownWarmLibrary(binding, before = null, bookName = null) {
+  const documents = join(binding.root, 'Documents');
+  const picker = join(documents, 'markdown-input');
+  const library = join(documents, 'craftsman');
+  assert.ok(markdownDirectoryIdentity(binding.root, binding, 'root') === binding.rootIdentity,
+    'Markdown root identity changed');
+  assert.ok(markdownDirectoryIdentity(documents, binding, 'Documents') === binding.documentsIdentity,
+    'Markdown Documents identity changed');
+  assertMarkdownDirectoryNames(documents, ['craftsman', 'markdown-input'], 'Documents');
+  assert.ok(markdownDirectoryIdentity(picker, binding, 'input directory') === binding.pickerIdentity,
+    'Markdown input directory identity changed');
+  assertMarkdownDirectoryNames(picker, [markdownFixture.sourceName], 'input directory');
+  const libraryIdentity = markdownDirectoryIdentity(library, binding, 'library');
+  assertMarkdownDirectoryNames(library, bookName ? ['.autosave', bookName] : ['.autosave'], 'library');
+  const autosave = join(library, '.autosave');
+  const autosaveIdentity = markdownDirectoryIdentity(autosave, binding, 'autosave');
+  assertMarkdownDirectoryNames(autosave, [], 'autosave');
+  assert.ok(!before || (libraryIdentity === before.libraryIdentity && autosaveIdentity === before.autosaveIdentity),
+    'Markdown library metadata identity changed');
+  const bookIdentity = bookName ? markdownDirectoryIdentity(join(library, bookName), binding, 'new book') : null;
+  return { libraryIdentity, autosaveIdentity, bookIdentity };
+}
+
+function markdownExternalStartupReady(document, expected) {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  return Boolean(view?.isConnected && view.getClientRects().length && view.editor?.isDestroyed === false
+    && view.editor.view.dom === view && view.textContent === expected
+    && !document.querySelector('.tree__row[data-active-document="true"][aria-current="true"]')
+    && document.querySelector('[data-save-state]')?.textContent === 'Save: saved');
+}
+
+async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, session, phase }) {
+  const { root, deadline, assertProtected, warmRoot } = session;
+  const documents = join(root, 'Documents');
+  const library = join(documents, 'craftsman');
+  const before = readMarkdownWarmLibrary(warmRoot);
+  const startup = `(${markdownExternalStartupReady})(document, ${JSON.stringify(markdownStartupText)})`;
+  await until(timeout => driver.evaluate(startup, timeout), 'saved non-project Markdown startup view',
+    workTimeout(deadline, 10000));
+  readMarkdownWarmLibrary(warmRoot, before);
+  assertProtected();
+  const documentsBefore = inventory(documents);
+  readMarkdownWarmLibrary(warmRoot, before);
+  const checkNoWrite = () => {
+    readMarkdownWarmLibrary(warmRoot, before);
+    const protectedFiles = assertProtected();
+    const currentDocuments = inventory(documents);
+    assert.deepEqual(currentDocuments, documentsBefore,
+      'Preview and pending confirmation must leave the owned Documents footprint unchanged');
+    readMarkdownWarmLibrary(warmRoot, before);
+    return { ...protectedFiles, documents: currentDocuments };
+  };
+  assert.equal(await driver.evaluate('(' + markdownObserveWarmEditor + ')()'), true);
+  phase('preview-confirm');
+  await confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadline, checkNoWrite);
+  phase('first-created-visible-scene');
+  const warmEvidence = 'window.__mac05MarkdownEvidence';
+  const firstPublication = await until(async timeout => {
+    const evidence = await driver.evaluate(warmEvidence, timeout);
+    if (!evidence.publications.length) return null;
+    assert.equal(evidence.publications.length, 1, 'unexpected additional warm editor publication');
+    return evidence.publications[0];
+  }, 'first stock warm Markdown publication');
+  const { projectId, documentId, content } = firstPublication;
+  assert.match(projectId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u);
+  assert.match(documentId, /^tree-node-[a-f0-9]{32}$/u);
+  const bookName = 'Markdown-' + projectId;
+  const book = join(library, bookName);
+  const createdLibrary = readMarkdownWarmLibrary(warmRoot, before, bookName);
+  const imported = markdownBook(book, projectId, documentId, markdownImportedDocument);
+  assert.ok([imported.manifest, imported.scene].every(file =>
+    file.dev === String(warmRoot.device) && file.uid === String(warmRoot.owner)),
+  'Markdown new book readback must be on the owned filesystem');
+  assert.ok(readMarkdownWarmLibrary(warmRoot, before, bookName).bookIdentity === createdLibrary.bookIdentity,
+    'Markdown new book identity changed during readback');
+  assert.equal(sha256(content), imported.scene.sha256, 'the first warm stock publication must match the imported file');
+  const readVisible = timeout => driver.evaluate('(' + markdownVisibleScene + ')()', timeout);
+  const visible = await until(readVisible, 'first warm active Markdown scene');
+  assertMarkdownVisibleDocument(visible, markdownImportedVisibleDocument, documentId, 'Save: saved',
+    visible.documentEpoch);
+  assertProtected();
+  receipt('mac05-markdown-warm-imported', { projectId, documentId, physical: imported, visible });
+
+  phase('one-visible-edit');
+  const editOwner = { documentId, documentEpoch: visible.documentEpoch };
+  const readFocus = `(${markdownEditFocused})(document, window.__mac05MarkdownEditOwner, ${JSON.stringify(editOwner)})`;
+  const focusDeadline = performance.now() + workTimeout(deadline, 9000);
+  await until(timeout => driver.evaluate(readFocus, timeout), 'focused editable owned Markdown scene', workTimeout(focusDeadline, 9000));
+  workTimeout(focusDeadline, 9000);
+  await markdownKey(driver.send, 'Enter', 'Enter', 13);
+  await driver.send('Input.insertText', { text: markdownFixture.edit });
+  await driver.waitSave('Save: unsaved', 'MAC-05 deliberate visible draft before Save');
+  const dirty = await readVisible();
+  assertMarkdownVisibleDocument(dirty, markdownEditedVisibleDocument, documentId, 'Save: unsaved',
+    visible.documentEpoch);
+  assert.deepEqual(markdownBook(book, projectId, documentId, markdownImportedDocument), imported);
+  const beforeSave = await driver.evaluate(warmEvidence);
+  assert.deepEqual([beforeSave.saves.length, beforeSave.acks.length, beforeSave.outcomes.length], [0, 0, 0]);
+  const priorMarker = stopFileEvidence(imported.scenePath + '.wp201-commit.json');
+  assert.ok(['read', 'missing'].includes(priorMarker.state), 'unknown pre-Save WP201 marker');
+
+  phase('ordinary-save');
+  await markdownKey(driver.send, 's', 'KeyS', 83, 4);
+  const savedSignals = await until(async timeout => {
+    const evidence = await driver.evaluate(warmEvidence, timeout);
+    return evidence.saves.length && evidence.acks.length && evidence.outcomes.length ? evidence : null;
+  }, 'same ordinary Save attempt and acknowledged generation');
+  const save = assertMarkdownSave(savedSignals, { projectId, documentId, documentEpoch: dirty.documentEpoch });
+  await driver.waitSave('Save: saved', 'MAC-05 exact saved state');
+  const saved = await markdownSaved(book, projectId, documentId);
+  assert.equal(saved.revision, save.generation);
+  assert.notEqual(saved.scene.sha256, imported.scene.sha256);
+  assert.notEqual('sha256:' + saved.marker.sha256, priorMarker.sha256);
+  const after = await readVisible();
+  assertMarkdownVisibleDocument(after, markdownEditedVisibleDocument, documentId, 'Save: saved',
+    visible.documentEpoch);
+  const continuity = mac14Continuity(root, projectId, book, saved.wireId);
+  assertProtected();
+  receipt('mac05-markdown-warm-saved', { ...save, physical: saved, continuity });
+  return { book, projectId, documentId, saved, continuity };
+}
+
+async function verifyMarkdownPreserved(session, expected) {
+  session.assertProtected();
+  const { book, projectId, documentId, saved } = expected;
+  assert.deepEqual(await markdownSaved(book, projectId, documentId), saved);
+  const continuity = mac14Continuity(session.root, projectId, book, saved.wireId);
+  assert.ok(Number.isSafeInteger(continuity.revision) && continuity.revision >= expected.continuity.revision,
+    'cold continuity must retain the saved project and document on a current revision');
+  return continuity;
+}
+
+async function runMarkdownSession(session, name, exercise, previousPid) {
+  const { executable, rendererPath, asar, root, tmp, deadline, assertBuild } = session;
+  assertBuild();
+  workTimeout(deadline, 1000);
+  const confirm = name === 'warm' ? observeMarkdownConfirm() : null;
+  const picker = confirm ? {
+    YALKEN_AUTONOMOUS_FILE_DIALOG_ROOT: dirname(session.source),
+    YALKEN_AUTONOMOUS_FILE_DIALOG_OPEN_MARKDOWN: session.source,
+  } : {};
+  const child = spawn(executable, ['--remote-debugging-pipe'], {
+    cwd: root,
+    env: { HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmp, YALKEN_AUTONOMOUS_APP_PATH_ROOT: root, ...picker },
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  const exited = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
+  const transport = connectPipe(child, confirm?.observe);
+  const cdp = (method, params, sessionId, timeout = 10000) =>
+    transport(method, params, sessionId, workTimeout(deadline, timeout));
+  const pid = child.pid;
+  let step = 'startup';
+  let verified = false;
+  let diagnostics = '';
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', bytes => { diagnostics = (diagnostics + bytes.toString('utf8')).slice(-3000); });
+  }
+  try {
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== previousPid, 'expected a new own packaged process');
+    receipt('mac05-markdown-startup', { name, pid, executable, asar, head: session.head, tree: session.tree });
+    const driver = await mac14Editor(cdp, rendererPath, 'MAC-05');
+    const result = await exercise({ driver, cdp, rendererPath, confirm, session, pid, phase: value => { step = value; } });
+    verified = true;
+    return { pid, result };
+  } catch (error) {
+    receipt('mac05-markdown-first-stop', { name, pid, step, reason: error.message, diagnostics,
+      source: stopFileEvidence(session.source), external: stopFileEvidence(session.control) });
+    throw error;
+  } finally {
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+    child.stdio[3].end();
+    const inBudget = Math.max(0, Math.min(quitWindowMs, deadline - performance.now()));
+    const outcome = await Promise.race([exited, delay(inBudget, null, { ref: false })]);
+    if (!outcome) {
+      child.stdio.forEach(stream => stream?.destroy());
+      child.unref();
+    }
+    receipt('mac05-markdown-exit', { name, pid, cleanup: 'eof', outcome, alreadyExited });
+    if (verified) assert.ok(mac14EofAccepted('eof', outcome, alreadyExited, performance.now() <= deadline),
+      'packaged Markdown session did not reach ordinary EOF with code zero');
+  }
+}
+
+async function mainMarkdownPackaged() {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.arch, 'arm64');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true', 'run only in the packaged public Product step');
+  assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+  assert.equal(process.argv.length, 4, 'expected --mac05-markdown and exactly one verified app bundle');
+  const gitId = ref => execFileSync('git', ['--no-optional-locks', 'rev-parse', ref], { encoding: 'utf8' }).trim();
+  const head = gitId('HEAD');
+  const tree = gitId('HEAD^{tree}');
+  assert.equal(head, process.env.GITHUB_SHA);
+  const app = realpathSync(process.argv[3]);
+  assert.equal(basename(app), 'Yalken.app');
+  assert.ok(isWithin(realpathSync('dist'), app));
+  const executable = join(app, 'Contents', 'MacOS', 'Yalken');
+  const asar = join(app, 'Contents', 'Resources', 'app.asar');
+  const executableIdentity = lstatSync(executable, { bigint: true });
+  assert.ok(executableIdentity.isFile() && executableIdentity.nlink === 1n && (executableIdentity.mode & 0o111n)
+    && realpathSync(executable) === executable);
+  const asarSha256 = shaField(readOwnedFile(asar));
+  const executableProof = markdownFile(executable).proof;
+  const { extractFile } = createRequire(import.meta.url)('@electron/asar');
+  const modules = {};
+  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/renderer/editor.bundle.js', 'src/preload.bundle.cjs']) {
+    const packed = extractFile(asar, path);
+    const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
+      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 32 * 1024 * 1024 });
+    assert.ok(packed.length > 0 && packed.equals(expected), 'packed module drift: ' + path);
+    modules[path] = shaField(packed);
+  }
+  const assertBuild = () => {
+    assert.deepEqual([gitId('HEAD'), gitId('HEAD^{tree}'), shaField(readOwnedFile(asar))], [head, tree, asarSha256]);
+    assert.deepEqual(markdownFile(executable).proof, executableProof);
+  };
+
+  const tmp = realpathSync(tmpdir());
+  const root = mkdtempSync(join(tmp, 'yalken-mac05-markdown-'));
+  const picker = join(root, 'Documents', 'markdown-input');
+  mkdirSync(picker, { recursive: true, mode: 0o700 });
+  const source = join(picker, markdownFixture.sourceName);
+  const control = join(root, 'external-control.txt');
+  assert.equal(Buffer.byteLength(markdownFixture.source), 45);
+  assert.equal(sha256(markdownFixture.source), markdownFixture.sha256);
+  writeFileSync(source, markdownFixture.source, { flag: 'wx', mode: 0o600 });
+  writeFileSync(control, 'Independent MAC-05 control\n', { flag: 'wx', mode: 0o600 });
+  const warmRoot = bindMarkdownWarmRoot(root, tmp);
+  const startup = seedMarkdownWarmContext(root);
+  const protectedSource = markdownFile(source);
+  const protectedControl = markdownFile(control);
+  const protectedStartup = markdownFile(startup);
+  const assertProtected = () => {
+    assert.deepEqual(markdownFile(source), protectedSource);
+    assert.deepEqual(markdownFile(control), protectedControl);
+    assert.deepEqual(markdownFile(startup), protectedStartup);
+    return { source: protectedSource.proof, external: protectedControl.proof, startup: protectedStartup.proof };
+  };
+  const session = { root, tmp, source, control, executable, asar, rendererPath: join(asar, 'src', 'renderer', 'index.html'),
+    head, tree, assertBuild, assertProtected, warmRoot, deadline: performance.now() + 120000 };
+  receipt('mac05-markdown-binding', { head, tree, asarSha256, executableProof, modules, root, ...assertProtected() });
+  const warm = await runMarkdownSession(session, 'warm', exerciseMarkdownWarm);
+  const beforeCold = await verifyMarkdownPreserved(session, warm.result);
+  receipt('mac05-markdown-warm-closed', { pid: warm.pid, continuity: beforeCold, physical: warm.result.saved });
+  const cold = await runMarkdownSession(session, 'cold', async ({ driver, cdp, rendererPath, phase, pid }) => {
+    phase('first-visible-auto-open');
+    const frame = await markdownTopFrame(driver, cdp, rendererPath);
+    const visible = await until(timeout => driver.evaluate('(' + markdownVisibleScene + ')()', timeout),
+      'first cold active Navigator row and mounted Tiptap before any manual Open');
+    const current = await readFreshTree(driver.readTree, 'MAC-05 cold tree');
+    assertMarkdownCold(visible, current, warm.result, pid, warm.pid);
+    const continuity = await verifyMarkdownPreserved(session, warm.result);
+    assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+    const final = await driver.evaluate('(' + markdownVisibleScene + ')()');
+    assert.deepEqual(final, visible);
+    receipt('mac05-markdown-cold-visible', { pid, ...frame, projectId: current.projectId, visible, continuity, wireObserved: false });
+  }, warm.pid);
+  const finalContinuity = await verifyMarkdownPreserved(session, warm.result);
+  assertBuild();
+  receipt('mac05-markdown-complete', { head, tree, asarSha256, warmPid: warm.pid, coldPid: cold.pid,
+    projectId: warm.result.projectId, documentId: warm.result.documentId, physical: warm.result.saved,
+    continuation: finalContinuity, source: protectedSource.proof, external: protectedControl.proof, wireObserved: false });
+}
+
+async function testMarkdownPackagedPredicates() {
+  assert.equal(process.argv.length, 3, 'inert Markdown self-test takes no app bundle');
+  const { test } = await import('node:test');
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const binding = { targetId: 'target', sessionId: 'session', frameId: 'top', loaderId: 'loader', url: 'file:///owned-editor' };
+  const open = { method: 'Page.javascriptDialogOpening', sessionId: binding.sessionId, params: {
+    frameId: binding.frameId, url: binding.url, type: 'confirm', hasBrowserHandler: true, message: markdownConfirmMessage,
+  } };
+  const close = { method: 'Page.javascriptDialogClosed', sessionId: binding.sessionId,
+    params: { frameId: binding.frameId, result: true } };
+  const prepare = clock => {
+    const guard = observeMarkdownConfirm(clock ?? (() => 1));
+    guard.bind(binding);
+    guard.arm(10);
+    return guard;
+  };
+  function fakePipe(observe) {
+    const child = new EventEmitter();
+    const [send, receive] = [new PassThrough(), new PassThrough()];
+    child.stdio = [null, null, null, send, receive];
+    const requests = [];
+    send.on('data', data => requests.push(JSON.parse(data.toString().slice(0, -1))));
+    const call = connectPipe(child, observe);
+    const emit = frame => receive.write(JSON.stringify(frame) + '\0');
+    return { call, emit, receive, requests };
+  }
+
+  await test('the packaged Markdown library admits only its own empty startup metadata and first new book', () => {
+    const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'yalken-mac05-library-proof-'));
+    const fixture = () => {
+      const root = mkdtempSync(join(tmp, 'root-'));
+      const documents = join(root, 'Documents');
+      const picker = join(documents, 'markdown-input');
+      const source = join(picker, markdownFixture.sourceName);
+      const control = join(root, 'external-control.txt');
+      mkdirSync(picker, { recursive: true, mode: 0o700 });
+      writeFileSync(source, markdownFixture.source, { flag: 'wx', mode: 0o600 });
+      writeFileSync(control, 'Independent MAC-05 control\n', { flag: 'wx', mode: 0o600 });
+      const binding = bindMarkdownWarmRoot(root, tmp);
+      const library = join(documents, 'craftsman');
+      mkdirSync(library, { mode: 0o700 });
+      return { binding, documents, library, autosave: join(library, '.autosave'), source, control };
+    };
+    const own = fixture();
+    const startup = seedMarkdownWarmContext(own.binding.root);
+    const settings = join(dirname(startup), 'settings.json');
+    assert.equal(dirname(startup), join(own.binding.root, 'appData', 'craftsman'));
+    assert.equal(markdownFile(startup).bytes.toString(), markdownStartupText);
+    assert.deepEqual(JSON.parse(markdownFile(settings).bytes), { lastExternalFilePath: startup });
+    const protectedPaths = [own.source, own.control, startup, settings];
+    const protectedBefore = protectedPaths.map(markdownFile);
+    assert.throws(() => seedMarkdownWarmContext(own.binding.root), { code: 'EEXIST' });
+    const view = { isConnected: true, textContent: markdownStartupText, getClientRects: () => [1],
+      editor: { isDestroyed: false, view: {} } };
+    view.editor.view.dom = view;
+    let activeScene = null;
+    const doc = { querySelector: selector => selector.startsWith('#editor') ? view
+      : selector.startsWith('.tree__row') ? activeScene : { textContent: 'Save: saved' } };
+    assert.equal(markdownExternalStartupReady(doc, markdownStartupText), true);
+    assert.equal(markdownExternalStartupReady(doc, 'different text'), false);
+    activeScene = {};
+    assert.equal(markdownExternalStartupReady(doc, markdownStartupText), false);
+
+    mkdirSync(own.autosave, { mode: 0o700 });
+    const documentsBefore = inventory(own.documents);
+    const before = readMarkdownWarmLibrary(own.binding);
+    assert.deepEqual(readMarkdownWarmLibrary(own.binding, before), before);
+    assert.deepEqual(inventory(own.documents), documentsBefore);
+    assert.throws(() => bindMarkdownWarmRoot(own.binding.root, tmp), /fresh root roster/u);
+    assert.throws(() => readMarkdownWarmLibrary({ ...own.binding, owner: own.binding.owner + 1n }),
+      /root must be an owned physical directory/u);
+
+    const projectId = 'c6154dc6-7dc7-4e26-a56c-209128ea40df';
+    const bookName = 'Markdown-' + projectId;
+    const book = join(own.library, bookName);
+    const manifest = join(book, 'project.craftsman.json');
+    mkdirSync(book, { mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ projectId }), { flag: 'wx', mode: 0o600 });
+    const manifestBefore = markdownFile(manifest);
+    const withBook = readMarkdownWarmLibrary(own.binding, before, bookName);
+    assert.ok(withBook.bookIdentity && withBook.autosaveIdentity === before.autosaveIdentity);
+    assert.throws(() => readMarkdownWarmLibrary(own.binding), /library roster differs/u);
+    const extra = join(own.library, 'unknown.txt');
+    writeFileSync(extra, 'unchanged', { flag: 'wx', mode: 0o600 });
+    const extraBefore = markdownFile(extra);
+    assert.throws(() => readMarkdownWarmLibrary(own.binding, before, bookName), /library roster differs/u);
+    assert.deepEqual(markdownFile(extra), extraBefore);
+    assert.deepEqual(markdownFile(manifest), manifestBefore);
+    assert.deepEqual(protectedPaths.map(markdownFile), protectedBefore);
+
+    const foreign = fixture();
+    mkdirSync(foreign.autosave, { mode: 0o700 });
+    const draft = join(foreign.autosave, 'autosave.txt');
+    writeFileSync(draft, 'unexpected draft', { flag: 'wx', mode: 0o600 });
+    const draftBefore = markdownFile(draft);
+    assert.throws(() => readMarkdownWarmLibrary(foreign.binding), /autosave roster differs/u);
+    assert.deepEqual(markdownFile(draft), draftBefore);
+
+    const linked = fixture();
+    symlinkSync(own.autosave, linked.autosave);
+    assert.throws(() => readMarkdownWarmLibrary(linked.binding), /autosave must be an owned physical directory/u);
+    assert.ok(lstatSync(linked.autosave).isSymbolicLink());
+    const wrongKind = fixture();
+    writeFileSync(wrongKind.autosave, '', { flag: 'wx', mode: 0o600 });
+    const regularBefore = markdownFile(wrongKind.autosave);
+    assert.throws(() => readMarkdownWarmLibrary(wrongKind.binding), /autosave must be an owned physical directory/u);
+    assert.deepEqual(markdownFile(wrongKind.autosave), regularBefore);
+
+    const distinct = fixture();
+    assert.throws(() => bindMarkdownWarmRoot(distinct.binding.root, tmp), /fresh Documents roster/u);
+    assert.throws(() => readMarkdownWarmLibrary({ ...own.binding, root: distinct.binding.root }), /root identity changed/u);
+    const formerRoot = distinct.binding.root + '-held';
+    renameSync(distinct.binding.root, formerRoot);
+    mkdirSync(distinct.binding.root, { mode: 0o700 });
+    assert.throws(() => readMarkdownWarmLibrary(distinct.binding), /root identity changed/u);
+    assert.equal(markdownDirectoryIdentity(formerRoot, distinct.binding, 'root'), distinct.binding.rootIdentity);
+  });
+
+  await test('packaged pipe retains legacy framing and reply isolation', async () => {
+    const pipe = fakePipe();
+    const pending = pipe.call('Runtime.evaluate', { expression: 'example' }, 'legacy');
+    assert.deepEqual(pipe.requests, [{ id: 1, method: 'Runtime.evaluate', params: { expression: 'example' }, sessionId: 'legacy' }]);
+    pipe.emit(open);
+    pipe.emit({ id: 99, result: { wrong: true } });
+    pipe.receive.write('{"id":1,"result":');
+    pipe.receive.write('{"value":"actual"}}\0');
+    assert.deepEqual(await pending, { value: 'actual' });
+  });
+
+  await test('Markdown confirm binds the exact pending owned dialog', async () => {
+    const guard = prepare();
+    const pipe = fakePipe(guard.observe);
+    assert.equal(guard.opening(), undefined);
+    pipe.emit(open);
+    assert.deepEqual(guard.opening(), open.params);
+    const pending = pipe.call('Page.handleJavaScriptDialog', guard.request(), binding.sessionId);
+    assert.deepEqual(pipe.requests, [{ id: 1, method: 'Page.handleJavaScriptDialog', params: { accept: true }, sessionId: 'session' }]);
+    assert.throws(() => guard.request(), /cannot be accepted again/u);
+    pipe.emit(close);
+    pipe.emit({ id: 1, sessionId: binding.sessionId, result: {} });
+    const accepted = guard.finish(await pending);
+    assert.deepEqual(accepted, { ...binding, opening: open.params, closed: close.params,
+      acceptance: { method: 'Page.handleJavaScriptDialog', accept: true, reply: { id: 1, sessionId: 'session', result: {} } } });
+    pipe.emit({ id: 1, sessionId: binding.sessionId, result: {} });
+    assert.throws(() => pipe.call('Runtime.evaluate'), /duplicate or stale confirm reply/u);
+  });
+
+  await test('Markdown confirm refuses stale, foreign and malformed dialogs', () => {
+    assert.throws(() => observeMarkdownConfirm(() => 1).observe(open), /unarmed/u);
+    for (const [changed, error] of [
+      [{ ...open, sessionId: 'other' }, /session/u],
+      [{ ...open, params: { ...open.params, frameId: null } }, /frame/u],
+      [{ ...open, params: { ...open.params, frameId: undefined } }, /frame/u],
+      [{ ...open, params: { ...open.params, frameId: 'child' } }, /frame/u],
+      [{ ...open, params: { ...open.params, hasBrowserHandler: false } }, /unexpected Markdown confirm/u],
+      [{ ...open, params: { ...open.params, type: 'alert' } }, /unexpected Markdown confirm/u],
+      [{ ...open, params: { ...open.params, url: 'file:///foreign' } }, /unexpected Markdown confirm/u],
+      [{ ...open, params: { ...open.params, message: markdownConfirmMessage.replace('Losses: 0', 'Losses: 1') } }, /unexpected Markdown confirm/u],
+      [{ method: 'Page.frameNavigated', sessionId: binding.sessionId,
+        params: { frame: { id: binding.frameId, loaderId: 'other', url: binding.url } } }, /frame navigated/u],
+    ]) {
+      const guard = prepare();
+      assert.throws(() => guard.observe(changed), error);
+      assert.throws(() => guard.request(), error);
+    }
+    const duplicate = prepare();
+    duplicate.observe(open);
+    assert.throws(() => duplicate.observe(open), /duplicate/u);
+  });
+
+  await test('Markdown confirm refuses missing replies, mismatched close and timeout', async () => {
+    assert.throws(() => prepare().observe(close), /confirm close/u);
+    const wrongClose = prepare();
+    wrongClose.observe(open);
+    wrongClose.request();
+    assert.throws(() => wrongClose.observe({ ...close, params: { ...close.params, frameId: 'other' } }), /dialog frame/u);
+    const declined = prepare();
+    declined.observe(open);
+    declined.request();
+    assert.throws(() => declined.observe({ ...close, params: { ...close.params, result: false } }), /confirm close/u);
+    const pending = prepare();
+    pending.observe(open);
+    pending.request();
+    assert.throws(() => pending.finish({}), /incomplete/u);
+    pending.observe(close);
+    assert.throws(() => pending.finish(undefined), /reply missing/u);
+    const pipe = fakePipe(() => {});
+    const mismatch = pipe.call('Page.handleJavaScriptDialog', { accept: true }, binding.sessionId);
+    pipe.emit({ id: 1, sessionId: 'other', result: {} });
+    await assert.rejects(mismatch, /different renderer/u);
+    const timed = fakePipe(() => {});
+    const unanswered = timed.call('Page.handleJavaScriptDialog', { accept: true }, binding.sessionId, 5);
+    timed.emit({ id: 99, sessionId: binding.sessionId, result: {} });
+    await assert.rejects(unanswered, /reply deadline/u);
+    let time = 1;
+    const expired = prepare(() => time);
+    time = 11;
+    assert.throws(() => expired.observe(open), /deadline/u);
+  });
+
+  await test('Markdown document claims distinguish visible schema from the stored V2 body', () => {
+    const documentId = 'tree-node-9581456973974a0f820457dec4415f84';
+    const first = { sceneIds: [documentId], doc: markdownImportedVisibleDocument,
+      state: 'Save: saved', documentEpoch: 4 };
+    const edited = { ...first, doc: markdownEditedVisibleDocument, state: 'Save: unsaved' };
+    assertMarkdownVisibleDocument(first, markdownImportedVisibleDocument, documentId, 'Save: saved', 4);
+    assertMarkdownVisibleDocument(edited, markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4);
+    assert.deepEqual(documentCodec.canonicalizeDocumentJson(edited.doc), markdownSavedDocument);
+    assert.throws(() => assertMarkdownVisibleDocument({ ...first, doc: markdownImportedDocument },
+      markdownImportedVisibleDocument, documentId, 'Save: saved', 4));
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, doc: markdownSavedDocument },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+
+    for (const change of [
+      doc => { doc.attrs.unknown = null; },
+      doc => { doc.content[2].attrs.unknown = true; },
+      doc => { doc.attrs.wordUserBookmarks = {}; },
+      doc => { doc.content[0].attrs.textAlign = 'center'; },
+      doc => { delete doc.content[1].attrs.textAlign; },
+      doc => { doc.content[0].content[0].attrs = { textAlign: null }; },
+      doc => { doc.content[0].content[0].text = 'Café 🧭'; },
+      doc => { doc.content[0].type = 'paragraph'; },
+      doc => { delete doc.content[1].content[1].marks; },
+    ]) {
+      const doc = structuredClone(edited.doc);
+      change(doc);
+      assert.throws(() => assertMarkdownVisibleDocument({ ...edited, doc }, markdownEditedVisibleDocument,
+        documentId, 'Save: unsaved', 4));
+    }
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, sceneIds: ['other'] },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, documentEpoch: 5 },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+  });
+
+  await test('Markdown Save and cold claims require exact fresh ownership', async () => {
+    const own = { projectId: 'project', documentId: 'scene', documentEpoch: 4 };
+    const row = { dataset: { documentId: own.documentId }, getClientRects: () => [1] };
+    const view = { isConnected: true, getClientRects: () => [1] };
+    let activeView = view;
+    let focusNextFrame;
+    const focusCalls = [];
+    const document = { activeElement: {}, querySelector: selector => selector === '#status'
+      ? { ordinarySaveDocumentEpoch: own.documentEpoch } : activeView, querySelectorAll: () => [row] };
+    view.editor = { view: { dom: view }, isDestroyed: false, commands: { focus(position) {
+      focusCalls.push(position);
+      focusNextFrame = () => { document.activeElement = view; };
+    } } };
+    const focusOwner = {};
+    const focusSamples = [];
+    const focused = until(async () => {
+      const sample = markdownEditFocused(document, focusOwner, own);
+      focusSamples.push(sample);
+      if (focusSamples.length === 1) {
+        await new Promise(resolve => setImmediate(resolve));
+        focusNextFrame();
+      }
+      return sample;
+    }, 'inert deferred Markdown focus', 500);
+    assert.deepEqual(focusSamples, [false]);
+    assert.equal(await focused, true);
+    assert.deepEqual(focusSamples, [false, true]);
+    document.activeElement = {};
+    await assert.rejects(until(() => markdownEditFocused(document, focusOwner, own),
+      'inert focus loss without a second focus request', 10), /readiness deadline/u);
+    assert.throws(() => markdownEditFocused(document, undefined, own), /editable Markdown scene changed/u);
+    row.dataset.documentId = 'other';
+    assert.throws(() => markdownEditFocused(document, focusOwner, own), /editable Markdown scene changed/u);
+    row.dataset.documentId = own.documentId;
+    activeView = { ...view, editor: { ...view.editor } };
+    activeView.editor.view = { dom: activeView };
+    assert.throws(() => markdownEditFocused(document, focusOwner, own), /editable Markdown scene changed/u);
+    assert.deepEqual(focusCalls, ['end']);
+    const pending = { id: 'presentation', attempt: 9, ...own, generation: 7 };
+    const fresh = {
+      saves: [{ requestId: 'snapshot', attempt: 9, presentationId: 'presentation', state: 'Save: unsaved', pending }],
+      acks: [{ state: false, ack: { kind: 'SAVED', savedGeneration: 7, latestEditGeneration: 7 } }],
+      outcomes: [{ attempt: 9, projectId: own.projectId, documentId: own.documentId, generation: 7, outcome: 'saved' }],
+    };
+    assert.equal(assertMarkdownSave(fresh, own).generation, 7);
+    for (const adjust of [
+      copy => { copy.saves[0].pending = null; },
+      copy => { copy.saves[0].pending.documentEpoch = 3; },
+      copy => { copy.saves[0].state = 'Save: saved'; },
+      copy => { copy.saves[0].pending.documentId = 'other'; },
+      copy => { copy.saves[0].pending.id = 'old-presentation'; },
+      copy => { copy.acks.length = 0; },
+      copy => { copy.acks[0].ack.savedGeneration = 6; },
+      copy => { copy.acks[0].ack.latestEditGeneration = 8; },
+      copy => { copy.outcomes[0].attempt = 8; },
+    ]) {
+      const stale = structuredClone(fresh);
+      adjust(stale);
+      assert.throws(() => assertMarkdownSave(stale, own));
+    }
+    const visible = { sceneIds: [own.documentId], doc: markdownEditedVisibleDocument,
+      state: 'Save: saved', documentEpoch: 2 };
+    const tree = { ok: true, projectId: own.projectId };
+    assertMarkdownCold(visible, tree, own, 42, 41);
+    assert.throws(() => assertMarkdownCold(visible, tree, own, 41, 41), /distinct process/u);
+    assert.throws(() => assertMarkdownCold({ ...visible, sceneIds: ['other'] }, tree, own, 42, 41));
+    assert.throws(() => assertMarkdownCold({ ...visible, documentEpoch: 0 }, tree, own, 42, 41), /positive Markdown document epoch/u);
+    assert.throws(() => assertMarkdownCold(visible, { ...tree, projectId: 'other' }, own, 42, 41));
+    assert.throws(() => assertMarkdownCold({ ...visible, doc: markdownImportedVisibleDocument }, tree, own, 42, 41));
+  });
+}
+
 if (process.argv[2] === '--mac14') await mainMac14();
+else if (process.argv[2] === '--mac05-markdown') await mainMarkdownPackaged();
+else if (process.argv[2] === '--mac05-markdown-selftest') await testMarkdownPackagedPredicates();
 else await main();

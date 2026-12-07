@@ -68,7 +68,7 @@ const SUPPLIER_HELPER_OMISSIONS = new Map([
 ]);
 
 const STOCK_UNPACKED_PRODUCER = new Map([
-  ['.github/workflows/product.yml', '44da901fe6b6285948e9bcd3850bc34e6a34d1f52c614e222dc832ad9632c236'],
+  ['.github/workflows/product.yml', 'a958a5a25d1060127c87e0d7713d532e34fc7036cef435e7e46fc751e0920a64'],
   ['package.json', '602981807a1a8d8bebbcbe28ae600007a9969be74dcb8a8c300820ec715f0e63'],
   ['package-lock.json', '92b72220ac047d89def4ea8356edfc9462bf58bcae967bd7a82d763100396428'],
   ['scripts/electron-download-config.cjs', '75347c0f003529acef299f07eee7ac03007666576d4e3b0133e719379ecbdc7a'],
