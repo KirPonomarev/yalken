@@ -1,22 +1,24 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const openMain = require('../support/atlas-reader-main.cjs');
 const { composeDocumentContentFromBase } = require('../../src/core/document-content-envelope-v1.cjs');
+const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry.cjs');
 
 const editor = fs.readFileSync(require.resolve('../../src/renderer/editor.js'), 'utf8');
 const ledgerQuery = 'query.atlasContinuityLedgerSurface';
 const addedRow = 'ADDED · ∅ → the key is under the mat';
 
-function rendererFunction(name) {
-  const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(editor);
-  const end = match && editor.indexOf('\n}\n', match.index);
+function rendererFunction(name, source = editor) {
+  const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(source);
+  const end = match && source.indexOf('\n}\n', match.index);
   assert.ok(match && end > match.index, name);
-  return editor.slice(match.index, end + 2);
+  return source.slice(match.index, end + 2);
 }
 
 function adoptionBlock(marker) {
@@ -28,31 +30,65 @@ function adoptionBlock(marker) {
 }
 
 class Element {
-  constructor() {
+  constructor(tagName = '') {
+    this.tagName = tagName;
     this.attributes = {};
     this.dataset = {};
     this.children = [];
+    this.parentElement = null;
   }
   setAttribute(key, value) { this.attributes[key] = value; }
-  append(...nodes) { this.children.push(...nodes); }
+  append(...nodes) {
+    for (const node of nodes) node.parentElement = this;
+    this.children.push(...nodes);
+  }
   appendChild(node) { this.append(node); }
   set innerHTML(value) {
     assert.equal(value, '');
+    for (const child of this.children) child.parentElement = null;
     this.children = [];
   }
-  querySelector() { return null; }
+  get isConnected() { return this.tagName === 'root' || Boolean(this.parentElement?.isConnected); }
+  contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+  matches(selector) {
+    const match = /^\[data-([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    if (!match) return false;
+    const key = match[1].replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+    return Object.hasOwn(this.dataset, key) && (match[2] === undefined || this.dataset[key] === match[2]);
+  }
+  closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector); }
+  querySelector(selector) { return this.children.flatMap(walk).find(node => node.matches(selector)) || null; }
 }
 
+const walk = node => [node, ...node.children.flatMap(walk)];
+
 function ledgerRenderer(initial, source, model) {
-  const host = new Element();
-  const shell = new Element();
+  const shell = new Element('root');
+  const host = new Element('div');
+  shell.append(host);
+  const navigation = [];
+  const selection = [2, 2];
+  const editorSurface = { isConnected: true };
+  let text = source.text || '';
   const env = vm.createContext({
     ...model,
+    Element,
     HTMLElement: Element,
-    document: { createElement: () => new Element() },
+    document: { createElement: tag => new Element(tag) },
+    editor: editorSurface,
+    getPlainText: () => text,
+    focusEditorSurface(route, options) {
+      assert.equal(options?.immediate, true);
+      navigation.push(route);
+      return { performed: true };
+    },
+    setSelectionRange(start, end) { selection.splice(0, 2, start, end); },
     atlasContinuityLedgerHost: host,
     atlasContinuityLedgerShell: shell,
     atlasContinuityLedgerState: initial.atlasContinuityLedgerSurface,
+    atlasContinuitySelectedPromisesPublication: null,
+    atlasSelectedKnowledgeRows: null, atlasSelectedKnowledgeStatus: null,
+    atlasAuthoredStoryClockRows: null, atlasAuthoredStoryClockStatus: null,
     atlasContinuityRevisionView: 'semanticDiff',
     atlasContinuityLedgerExplicitOpen: true,
     atlasContinuityAuthorDraft: { entityId: 'anna' },
@@ -71,38 +107,48 @@ function ledgerRenderer(initial, source, model) {
     localEditGeneration: 1,
     lastAckedGeneration: 1,
     localDirty: false,
+    flowModeState: { active: false },
+    isTiptapMode: false,
     manualMapDraftOwnership: null,
     manualMapDraftRevision: 0,
     atlasJourneyDraftRevision: 0,
     ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID: ledgerQuery,
     reviewSurfaceIsPlainObject: value => !!value && typeof value === 'object' && !Array.isArray(value),
-    isAtlasSurfaceActive: surface => surface === 'continuity',
+    isAtlasSurfaceActive: surface => surface === env.currentAtlasSurface,
     createNavigatorSelectionState: () => ({}),
-    appendAtlasOverviewSection: () => new Element(),
   });
   for (const name of [
     'applyAtlasResolvedSurfaceBinding', 'appendAtlasOverviewMetric', 'appendAtlasWseView',
     'appendAtlasWseThreadsExplanation', 'appendAtlasWseSeriesMultiLayer', 'appendAtlasWseClaims',
-    'appendPulseHistory', 'appendAtlasContinuityAuthorControls', 'appendAtlasContinuityLedgerRows',
+    'appendPulseHistory', 'appendAtlasContinuityAuthorControls',
     'invalidateDocxImportAttempt', 'restoreSpatialLayoutState',
+    'clearProjectSearchSaveFailureStatus', 'invokeSaveLifecycleSignalBridge', 'updateSaveStateText',
+    'updatePerfHintText', 'updateInspectorSnapshot', 'syncVisibleAuthoringSurfacesSurface', 'scheduleAutoSave',
+    'clearAcknowledgedSaveStatuses', 'loadTree', 'refreshManuscriptNoteReferences', 'refreshVisibleCommentProjection',
   ]) env[name] = () => {};
 
   const functions = [
     'updateStatusText', 'clearPeriodicBackupStatus',
     'isOrdinarySaveViewCurrent', 'clearOrdinarySaveFailureStatus', 'resetOrdinarySavePresentation',
     'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication',
-    'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface',
+    'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface', 'invalidateAtlasSelectedKnowledge',
+    'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
+    'focusAtlasContinuityLedgerEvidence', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
     'renderAtlasContinuityLedgerState', 'refreshAtlasContinuityLedgerSurface',
   ];
-  if (editor.includes('function invalidateAtlasSemanticDiffForProjectChange(')) {
-    functions.push('invalidateAtlasSemanticDiffForProjectChange');
+  for (const name of ['invalidateAtlasSemanticDiffForProjectChange', 'invalidateAtlasSelectedPromises',
+    'getAtlasSelectedPromises', 'appendAtlasSelectedPromises']) {
+    if (editor.includes('function ' + name + '(')) functions.push(name);
   }
   const run = code => vm.runInContext(code, env);
-  run(functions.map(rendererFunction).join('\n'));
+  run(functions.map(name => rendererFunction(name)).join('\n'));
+  const ackStart = editor.indexOf('window.electronAPI.onSetDirty(');
+  const ackEnd = editor.indexOf('\n  });', ackStart);
+  assert.ok(ackStart >= 0 && ackEnd > ackStart);
+  const acknowledge = run(editor.slice(ackStart + 'window.electronAPI.onSetDirty('.length, ackEnd + '\n  }'.length));
   run('renderAtlasContinuityLedgerState()');
 
-  const walk = node => [node, ...node.children.flatMap(walk)];
   return {
     adopt(marker, book) {
       env.nextProjectId = book.projectId;
@@ -112,17 +158,39 @@ function ledgerRenderer(initial, source, model) {
       run(adoptionBlock(marker));
       assert.equal(env.currentProjectId, book.projectId);
     },
-    start(expectedBook) {
+    start(expectedBook, trigger) {
       let finish;
-      env.invokeWorkspaceQueryBridge = (id, payload) => {
+      let payload;
+      env.invokeWorkspaceQueryBridge = (id, args) => {
         assert.equal(id, ledgerQuery);
-        assert.equal(payload.projectId, expectedBook.projectId);
-        assert.equal(payload.selectedSceneId, expectedBook.sceneId);
+        assert.equal(args.projectId, expectedBook.projectId);
+        assert.equal(args.selectedSceneId, expectedBook.sceneId);
+        assert.equal(args.subjectEntityId, 'anna');
+        payload = structuredClone(args);
         return new Promise(resolve => { finish = resolve; });
       };
-      const pending = run('refreshAtlasContinuityLedgerSurface()');
+      const pending = trigger ? trigger(acknowledge) : run('refreshAtlasContinuityLedgerSurface()');
       assert.equal(typeof finish, 'function');
-      return reply => { finish(reply); return pending; };
+      return async reply => {
+        finish(typeof reply === 'function' ? await reply(payload) : reply);
+        await pending;
+      };
+    },
+    select(book, kind = 'scene') {
+      text = book.text || '';
+      env.currentDocumentId = book.sceneId;
+      env.currentDocumentKind = kind;
+      env.currentTreeContentPublicationId += 1;
+      run('invalidateAtlasPublications(); renderAtlasContinuityLedgerState()');
+    },
+    edit(nextText) { text = nextText; run('markAsModified()'); },
+    acknowledge(generation) { acknowledge({ ack: { kind: 'SAVED', savedGeneration: generation } }); },
+    previewText(nextText) { text = nextText; },
+    setEditorMounted(mounted) { editorSurface.isConnected = mounted; },
+    click(target) { env.target = target; run('handleAtlasContinuityLedgerClick({ target })'); },
+    authoring() { return { text, selection: [...selection], navigation: [...navigation], dirty: env.localDirty }; },
+    section(heading) {
+      return host.children.find(node => node.tagName === 'details' && node.children[0].textContent === heading);
     },
     renderForeign(book) {
       env.currentProjectId = book.projectId;
@@ -134,7 +202,8 @@ function ledgerRenderer(initial, source, model) {
       const nodes = walk(host);
       return {
         rows: nodes.filter(node => node.dataset.wseRevisionStatus).map(node => node.children[1].textContent),
-        quotes: nodes.filter(node => node.dataset.atlasContinuityEvidenceJump).map(node => node.dataset.atlasContinuityEvidenceQuote),
+        quotes: nodes.filter(node => node.dataset.atlasContinuityEvidenceJump && node.parentElement?.dataset.wseRevisionStatus)
+          .map(node => node.dataset.atlasContinuityEvidenceQuote),
         status: nodes.find(node => node.className === 'right-rail-atlas-wse-status').textContent,
       };
     },
@@ -244,4 +313,200 @@ test('Semantic Diff keeps only the active book’s confirmed comparison', async 
       assert.deepEqual(ui.visible().quotes, []);
     });
   }
+});
+
+async function selectedPromiseFixture() {
+  const { createInitialCoreState, reduceCoreState, hashCoreState } = await import('../../src/core/runtime.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasProductRevisionBridge } = await import('../../src/product/atlasProductRevisionBridge.mjs');
+  const projection = await import('../../src/derived/atlas/deriveAtlasContinuityLedgerSurface.mjs');
+  const projectId = 'renderer-scene-promises';
+  const [a, b] = [
+    { projectId, sceneId: 'tree-node-' + 'a'.repeat(32), text: '🧭 Anna brings the key.' },
+    { projectId, sceneId: 'tree-node-' + 'b'.repeat(32), text: 'Anna finds the gate locked.' },
+  ];
+  let state = createInitialCoreState();
+  const apply = (type, payload) => {
+    const result = reduceCoreState(state, { type, payload: { projectId, ...payload } });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    state = result.state;
+  };
+  apply('project.create', { sceneId: a.sceneId, title: 'The key' });
+  state.data.projects[projectId].scenes[b.sceneId] = { id: b.sceneId, text: '' };
+  for (const { sceneId, text } of [a, b]) apply('project.applyTextEdit', { sceneId, text });
+  apply('atlas.entity.create', { entityId: 'anna', name: 'Anna', entityKind: 'character' });
+  function record({ sceneId, text }, promiseState, factLabel = 'Return') {
+    const quote = 'Anna';
+    const startOffset = text.indexOf(quote);
+    apply('atlas.continuityFact.record', {
+      ledgerKind: 'promise', sceneId, subjectEntityId: 'anna', factLabel, factValue: 'Bring the key', promiseState,
+      evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: 'anchor-' + factLabel + '-' + sceneId,
+        sceneId, entityId: 'anna', projectId, quote, startOffset, endOffset: startOffset + quote.length,
+        quoteHash: hashCoreState(quote), sceneTextHash: hashCoreState(text) },
+    });
+  }
+  function snapshot() {
+    const coreState = structuredClone(state);
+    const book = coreState.data.projects[projectId];
+    const sceneOrder = [a.sceneId, b.sceneId];
+    const scenesById = Object.fromEntries(sceneOrder.map((sceneId, index) => {
+      const { text } = book.scenes[sceneId];
+      const title = index === 0 ? 'The gate' : 'The return';
+      const sceneRevision = 'sha256:' + createHash('sha256').update(text).digest('hex');
+      Object.assign(book.scenes[sceneId], { title, sceneRevision });
+      return [sceneId, { sceneId, title, sceneRevision, text }];
+    }));
+    const bridge = buildAtlasProductRevisionBridge({ projectId, revisionScope: 'WHOLE_PROJECT', sceneOrder, scenesById,
+      manifestRevision: 'sha256:' + hashCoreState([book.atlas, sceneOrder, coreState.data.lastCommandId]) });
+    assert.equal(bridge.ok, true, JSON.stringify(bridge.error));
+    const { schemaVersion, revisionScope, projectRevisionId, manifestRevision } = bridge.value;
+    Object.assign(book, { sceneOrder, revisionBridgeSchemaVersion: schemaVersion, revisionScope, projectRevisionId, manifestRevision });
+    return coreState;
+  }
+  record(a, 'fulfilled');
+  record(b, 'broken');
+  const original = snapshot();
+  const laterA = { ...a, text: a.text + ' She waits.' };
+  apply('project.applyTextEdit', { sceneId: a.sceneId, text: laterA.text });
+  const unknown = snapshot();
+  record(laterA, 'open');
+  record(laterA, 'unknown', 'Uncertain');
+  const updated = snapshot();
+  const savedA = { ...laterA, text: laterA.text + '!' };
+  apply('project.applyTextEdit', { sceneId: savedA.sceneId, text: savedA.text });
+  record(savedA, 'open');
+  const saved = snapshot();
+
+  const main = fs.readFileSync(require.resolve('../../src/main.js'), 'utf8');
+  const route = main.match(/^\s*(\[ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, handleWorkspaceAtlasContinuityLedgerSurfaceQuery\]),$/m);
+  assert.ok(route);
+  let coreState = original;
+  const query = vm.runInNewContext([
+    ...['isPlainObjectValue', 'normalizeAtlasContinuityLedgerSurfacePayload', 'makePulseClaimFallback',
+      'makeAtlasContinuityLedgerSurfaceFallback', 'handleWorkspaceAtlasContinuityLedgerSurfaceQuery']
+      .map(name => rendererFunction(name, main)),
+    'const ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID = WORKSPACE_QUERY_IDS.ATLAS_CONTINUITY_LEDGER_SURFACE;',
+    'const routes = new Map([' + route[1] + ']);',
+    'payload => routes.get(queryId)(JSON.parse(payload), { state: "empty" })',
+  ].join('\n'), {
+    WORKSPACE_QUERY_IDS, queryId: ledgerQuery, activeStage10ApplicationBootstrap: null,
+    buildProductCoreStateForCurrentProject: () => ({ projectId, coreState }),
+    loadAtlasContinuityLedgerSurfaceModule: () => projection,
+    logDevError: (_, error) => assert.fail(error),
+  });
+  const read = selected => async payload => {
+    coreState = selected;
+    const before = hashCoreState(selected);
+    const response = structuredClone(await query(JSON.stringify(payload)));
+    assert.equal(response.ok, true);
+    assert.equal(hashCoreState(selected), before, 'registered query leaves Core unchanged');
+    return response;
+  };
+  return { a, b, laterA, savedA, hashCanonicalValue, fromOriginal: read(original), fromUnknown: read(unknown),
+    fromUpdated: read(updated), fromSaved: read(saved) };
+}
+
+test('Atlas Continuity Ledger renders only current selected-scene promises', async () => {
+  const { a, b, laterA, savedA, hashCanonicalValue, fromOriginal, fromUnknown, fromUpdated, fromSaved } = await selectedPromiseFixture();
+  const model = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
+  const ui = ledgerRenderer({ atlasContinuityLedgerSurface: { state: 'empty' } }, a, { ...model, hashCanonicalValue });
+  const section = () => ui.section('Selected scene promises');
+  const textIn = node => node && !node.hidden ? walk(node).map(child => child.textContent || '').join(' ') : '';
+  const evidence = () => section() && walk(section()).find(node => node.dataset.atlasSelectedPromiseEvidence);
+  const book = () => textIn(ui.section('Finding rows'));
+  const promise = (state, scene) => async payload => {
+    const response = await fromOriginal(payload);
+    const { selectedPromises, summary } = response.atlasContinuityLedgerSurface;
+    assert.equal(selectedPromises.sourceRevision, summary.invalidationKey);
+    assert.deepEqual(selectedPromises.rows.map(row => [row.sceneId, row.factLabel, row.factValue, row.promiseState]),
+      [[scene.sceneId, 'Return', 'Bring the key', state]]);
+    return response;
+  };
+
+  const initial = ui.start(a);
+  assert.equal(evidence(), undefined, 'pending query shows no selected evidence');
+  await initial(promise('fulfilled', a));
+  assert.match(book(), /PROMISE_CONTRADICTION/, 'real Book row still joins A and B');
+  assert.match(textIn(section()), /Return.*fulfilled.*Bring the key/i,
+    'valid registered scene A promise must reach the mounted Ledger DOM');
+  assert.doesNotMatch(textIn(section()), /broken/i);
+  assert.deepEqual(ui.authoring(), { text: a.text, selection: [2, 2], navigation: [], dirty: false });
+  const jumpA = evidence();
+  assert.equal(jumpA.type, 'button');
+  assert.equal(jumpA.dataset.atlasContinuityEvidenceQuoteHash, hashCanonicalValue('Anna'));
+  assert.equal(jumpA.dataset.atlasContinuityEvidenceSceneHash, hashCanonicalValue(a.text));
+  ui.setEditorMounted(false);
+  ui.click(jumpA);
+  assert.equal(ui.authoring().navigation.length, 0, 'a detached editor cannot be focused');
+  ui.setEditorMounted(true);
+  ui.click(jumpA.children[0]);
+  assert.deepEqual(ui.authoring(), { text: a.text, selection: [3, 7], navigation: ['atlas-continuity-ledger'], dirty: false });
+  jumpA.dataset.atlasContinuityEvidenceQuoteHash = hashCanonicalValue('other quote');
+  ui.click(jumpA);
+  jumpA.dataset.atlasContinuityEvidenceQuoteHash = hashCanonicalValue('Anna');
+  ui.previewText(a.text + '!'); // Quote and offsets are still identical, only the full scene hash changes.
+  ui.click(jumpA);
+  assert.equal(ui.authoring().navigation.length, 1, 'either hash mismatch refuses navigation');
+  ui.previewText(a.text);
+
+  const heldA = ui.start(a);
+  assert.equal(evidence(), undefined, 'a pending refresh removes the previous selected prompt');
+  assert.equal(jumpA.isConnected, false);
+  ui.click(jumpA);
+  ui.select(b);
+  await ui.start(b)(promise('broken', b));
+  assert.match(textIn(section()), /Return.*broken.*Bring the key/i);
+  await heldA(promise('fulfilled', a));
+  assert.match(textIn(section()), /broken/i, 'late A cannot overwrite visible B');
+
+  ui.select(a);
+  const a1 = ui.start(a);
+  ui.select(b);
+  const heldB = ui.start(b);
+  ui.select(laterA);
+  await ui.start(laterA)(fromUpdated);
+  assert.match(textIn(section()), /Return.*open.*Bring the key/i);
+  assert.match(textIn(section()), /1.*unavailable/i, 'partial output discloses unavailable evidence');
+  assert.doesNotMatch(textIn(section()), /Uncertain|fulfilled|broken/i);
+  assert.match(book(), /PROMISE_BROKEN/, 'the separate Book finding still reflects the book’s current evidence');
+  await a1(promise('fulfilled', a));
+  await heldB(promise('broken', b));
+  assert.match(textIn(section()), /Return.*open.*Bring the key/i, 'A1 → B → A2 rejects both older generations');
+  assert.equal(ui.authoring().navigation.length, 1, 'no late reply or detached click changes focus');
+
+  await ui.start(laterA)(fromUnknown);
+  assert.match(textIn(section()), /unavailable/i);
+  assert.equal(evidence(), undefined);
+  for (const patch of [{ sceneId: b.sceneId }, { projectId: 'foreign-project' }, { subjectEntityId: '' },
+    { sourceRevision: 'foreign-revision' }, { generation: 1 }]) {
+    await ui.start(laterA)(async payload => {
+      const response = await fromUpdated(payload);
+      Object.assign(response.atlasContinuityLedgerSurface.selectedPromises, patch);
+      return response;
+    });
+    assert.doesNotMatch(textIn(section()), /Bring the key/);
+    assert.equal(evidence(), undefined);
+    assert.match(book(), /PROMISE_BROKEN/);
+  }
+
+  await ui.start(laterA)(fromUpdated);
+  const beforeEdit = evidence();
+  ui.edit(savedA.text);
+  assert.doesNotMatch(textIn(section()), /Bring the key/, 'an edit invalidates the mounted readout synchronously');
+  ui.click(beforeEdit);
+  await ui.start(laterA)(fromUpdated);
+  assert.equal(evidence(), undefined, 'a dirty refresh cannot be published as saved scene evidence');
+  ui.acknowledge(1);
+  assert.equal(ui.authoring().dirty, true);
+  assert.equal(evidence(), undefined, 'an old SAVED acknowledgement cannot restore the scope');
+  await ui.start(savedA, acknowledge => acknowledge({ ack: { kind: 'SAVED', savedGeneration: 2 } }))(fromSaved);
+  assert.match(textIn(section()), /Return.*open.*Bring the key/i);
+  assert.equal(evidence().dataset.atlasContinuityEvidenceSceneHash, hashCanonicalValue(savedA.text));
+  assert.deepEqual(ui.authoring(), { text: savedA.text, selection: [3, 7], navigation: ['atlas-continuity-ledger'], dirty: false });
+
+  ui.select({ ...a, sceneId: 'manuscript-view' }, 'manuscript');
+  await ui.start({ ...a, sceneId: '' })(fromOriginal);
+  assert.equal(section(), undefined);
+  assert.match(book(), /PROMISE_CONTRADICTION/);
+  assert.equal(ui.authoring().navigation.length, 1);
 });
