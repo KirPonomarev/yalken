@@ -71,3 +71,11 @@ jobs:
       - name: Exercise packaged MAC-14 Workbench promotion and cold reopen
         timeout-minutes: 3
         run: node test/support/packaged-scene-review-docx.mjs --mac14 dist/mac*/Yalken.app
+      - name: Verify offline app archive readback
+        if: >-
+          ${{ success() && github.run_attempt == '1' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
+          (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action))) }}
+        run: node test/support/packaged-app-transfer.mjs --ci

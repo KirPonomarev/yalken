@@ -782,8 +782,10 @@ async function mac14Editor(cdp, rendererPath) {
     }
   }
 
-  async function click(selector, observeReadiness = false) {
-    const observe = observeReadiness === true && selector === '[data-atlas-surface-button="manualMap"]';
+  async function click(selector, readinessRole) {
+    const readinessPhase = readinessRole === 'warm' ? 'mac14-warm-map-readiness'
+      : readinessRole === 'clean0' ? 'mac14-clean0-map-readiness' : null;
+    const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
     const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
     const read = timeout => evaluate(`(${clickPoint})(${JSON.stringify(selector)}, ${observer})`, timeout);
     let point;
@@ -803,7 +805,7 @@ async function mac14Editor(cdp, rendererPath) {
         if (deadlineError && error === deadlineError) {
           try {
             // This witness precedes the deadline: it belongs to the last completed failed poll.
-            receipt('mac14-clean0-map-readiness', {
+            receipt(readinessPhase, {
               selector, sampleKind: witness ? 'last-completed-failed-poll' : 'unavailable', witness,
             });
           } catch {
@@ -1006,7 +1008,7 @@ async function exerciseMac14Warm(driver, root, setPhase, observe, clean0 = false
 
   setPhase('workbench-preview');
   await click('[data-right-tab="atlas"]');
-  await click('[data-atlas-surface-button="manualMap"]', clean0);
+  await click('[data-atlas-surface-button="manualMap"]', clean0 ? 'clean0' : 'warm');
   await click(`${mac14MapHost} [data-row-kind="node"][data-item-id="${nodeId}"]`);
   await click(`${mac14MapHost} [data-manual-map-promote-scene]`);
   const form = `${mac14MapHost} [data-manual-map-command-form]`;
