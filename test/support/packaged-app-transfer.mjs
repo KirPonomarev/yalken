@@ -693,6 +693,47 @@ async function git(cwd, args, limit) {
   return command(COMMAND.git, ['--no-optional-locks', '-C', cwd, ...args], 'GIT_BINDING', limit);
 }
 
+async function bindCiCommit(root, commit, event, e) {
+  const oid = /^[a-f0-9]{40}$/;
+  requireThat(oid.test(commit), 'CI_CHECKOUT');
+  const checkout = (await git(root, ['rev-parse', '--verify', 'HEAD'])).toString().trim();
+  requireThat(checkout === commit, 'CI_CHECKOUT');
+
+  // A shallow boundary suppresses traversal parents, but not the commit object's parent headers.
+  const raw = await git(root, ['--no-replace-objects', 'cat-file', 'commit', checkout]);
+  const digest = createHash('sha1').update('commit ' + raw.length + '\0').update(raw).digest('hex');
+  const boundary = raw.indexOf('\n\n');
+  requireThat(digest === checkout && boundary > 0 && boundary <= 65_536, 'CI_COMMIT_HEADER');
+  const lines = raw.subarray(0, boundary).toString('latin1').split('\n');
+  const treeLine = lines[0];
+  const tree = treeLine.slice(5);
+  requireThat(treeLine.startsWith('tree ') && oid.test(tree) &&
+    !lines.some(line => /[\r\0]/.test(line)), 'CI_COMMIT_HEADER');
+  const parentList = [];
+  let at = 1;
+  while (lines[at]?.startsWith('parent ')) {
+    const parent = lines[at++].slice(7);
+    requireThat(oid.test(parent) && !parentList.includes(parent), 'CI_COMMIT_HEADER');
+    parentList.push(parent);
+  }
+  requireThat(!lines.slice(at).some(line => /^(tree|parent)(?:[ \t]|$)/.test(line)) &&
+    (await git(root, ['rev-parse', '--verify', 'HEAD^{tree}'])).toString().trim() === tree, 'CI_COMMIT_HEADER');
+
+  if (e.GITHUB_EVENT_NAME === 'push') {
+    requireThat(e.GITHUB_REF === 'refs/heads/main' && e.GITHUB_REF_PROTECTED === 'true' &&
+      event.ref === e.GITHUB_REF && event.after === commit && event.before === parentList[0] &&
+      oid.test(event.before) && event.forced === false, 'CI_PUSH');
+  } else {
+    const pr = event.pull_request;
+    requireThat(e.GITHUB_EVENT_NAME === 'pull_request' && ['opened', 'synchronize', 'reopened'].includes(event.action) &&
+      Number.isSafeInteger(event.number) && event.number > 0 && e.GITHUB_REF === 'refs/pull/' + event.number + '/merge' &&
+      pr?.base?.ref === 'main' && pr.base.repo?.id === event.repository.id && pr.head?.repo?.id === event.repository.id &&
+      pr.head.repo.full_name === event.repository.full_name && parentList.length === 2 &&
+      parentList[0] === pr.base.sha && parentList[1] === pr.head.sha, 'CI_PULL_REQUEST');
+  }
+  return tree;
+}
+
 async function readCiAdmission() {
   const e = process.env;
   const root = e.GITHUB_WORKSPACE;
@@ -720,22 +761,8 @@ async function readCiAdmission() {
   requireThat(event.repository?.full_name === e.GITHUB_REPOSITORY && event.repository.private === false &&
     Number.isSafeInteger(event.repository.id) && event.repository.id > 0, 'CI_REPOSITORY');
 
-  const [actual, tree, parents] = (await git(root, ['show', '-s', '--format=%H%n%T%n%P', 'HEAD'])).toString().trim().split('\n');
-  requireThat(actual === commit && /^[a-f0-9]{40}$/.test(tree) &&
-    (await git(root, ['show', 'HEAD:.node-version'])).toString().trim() === '22.12.0', 'CI_CHECKOUT');
-  const parentList = parents.split(' ');
-  if (e.GITHUB_EVENT_NAME === 'push') {
-    requireThat(e.GITHUB_REF === 'refs/heads/main' && e.GITHUB_REF_PROTECTED === 'true' &&
-      event.ref === e.GITHUB_REF && event.after === commit && event.before === parentList[0] &&
-      /^[a-f0-9]{40}$/.test(event.before) && event.forced === false, 'CI_PUSH');
-  } else {
-    const pr = event.pull_request;
-    requireThat(e.GITHUB_EVENT_NAME === 'pull_request' && ['opened', 'synchronize', 'reopened'].includes(event.action) &&
-      Number.isSafeInteger(event.number) && event.number > 0 && e.GITHUB_REF === 'refs/pull/' + event.number + '/merge' &&
-      pr?.base?.ref === 'main' && pr.base.repo?.id === event.repository.id && pr.head?.repo?.id === event.repository.id &&
-      pr.head.repo.full_name === event.repository.full_name && parentList.length === 2 &&
-      parentList[0] === pr.base.sha && parentList[1] === pr.head.sha, 'CI_PULL_REQUEST');
-  }
+  const tree = await bindCiCommit(root, commit, event, e);
+  requireThat((await git(root, ['show', 'HEAD:.node-version'])).toString().trim() === '22.12.0', 'CI_CHECKOUT');
   const dirs = (await readdir(path.join(root, 'dist'))).filter(name => name.startsWith('mac'));
   const appRoles = [];
   for (const dir of dirs) {
@@ -1207,6 +1234,64 @@ async function fixtureControls(root, handle, size, digest, rows, deadline) {
   requireThat((await readdir(path.join(root, 'restored'))).length === 0, 'FIXTURE_PARTIAL_RESTORE');
 }
 
+async function shallowAdmissionControls(root) {
+  const repo = path.join(root, 'shallow-git-fixture');
+  await mkdir(repo, { mode: 0o700 });
+  await git(repo, ['init', '--quiet', '--template=', '--initial-branch=fixture', '--object-format=sha1']);
+  async function fixtureObject(name, content, type, retain) {
+    const filename = path.join(repo, name);
+    await writeFixtureFile(filename, content);
+    const argv = ['hash-object', '-t', type, ...(retain ? ['-w'] : []), filename];
+    return (await git(repo, argv)).toString().trim();
+  }
+  const tree = await fixtureObject('empty-tree', '', 'tree', true);
+  function fixtureCommit(name, parents, retain) {
+    const person = 'Carrier fixture <fixture@example.invalid> 1700000000 +0000';
+    const lines = ['tree ' + tree, ...parents.map(parent => 'parent ' + parent),
+      'author ' + person, 'committer ' + person, '', name, ''];
+    return fixtureObject(name, lines.join('\n'), 'commit', retain);
+  }
+  const base = await fixtureCommit('base', [], false);
+  const branch = await fixtureCommit('branch', [], false);
+  const push = await fixtureCommit('push', [base], true);
+  const merge = await fixtureCommit('merge', [base, branch], true);
+  await writeFixtureFile(path.join(repo, '.git', 'shallow'), push + '\n' + merge + '\n');
+  assert.equal((await git(repo, ['rev-parse', '--is-shallow-repository'])).toString().trim(), 'true');
+  await assert.rejects(git(repo, ['cat-file', '-e', base]), { code: 'GIT_BINDING' });
+  await assert.rejects(git(repo, ['cat-file', '-e', branch]), { code: 'GIT_BINDING' });
+
+  const repository = { id: 1, full_name: 'fixture/repo' };
+  const pushEnv = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', GITHUB_REF_PROTECTED: 'true' };
+  const pushEvent = { ref: 'refs/heads/main', before: base, after: push, forced: false };
+  await git(repo, ['update-ref', 'HEAD', push]);
+  assert.equal((await git(repo, ['show', '-s', '--format=%P', 'HEAD'])).toString().trim(), '');
+  assert.equal(await bindCiCommit(repo, push, pushEvent, pushEnv), tree);
+  await assert.rejects(bindCiCommit(repo, push, { ...pushEvent, before: branch }, pushEnv), { code: 'CI_PUSH' });
+
+  const prEnv = { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/pull/1/merge' };
+  const prior = { ref: 'main', repo: repository, sha: base };
+  const incoming = { repo: repository, sha: branch };
+  const prEvent = { action: 'opened', number: 1, repository, pull_request: { base: prior, head: incoming } };
+  await git(repo, ['update-ref', 'HEAD', merge]);
+  assert.equal((await git(repo, ['show', '-s', '--format=%P', 'HEAD'])).toString().trim(), '');
+  assert.equal(await bindCiCommit(repo, merge, prEvent, prEnv), tree);
+  assert.equal(await bindCiCommit(repo, merge, { ...pushEvent, after: merge }, pushEnv), tree);
+  await assert.rejects(bindCiCommit(repo, merge, {
+    ...prEvent, pull_request: { base: { ...prior, sha: branch }, head: { ...incoming, sha: base } },
+  }, prEnv), { code: 'CI_PULL_REQUEST' });
+  await assert.rejects(bindCiCommit(repo, push, pushEvent, pushEnv), { code: 'CI_CHECKOUT' });
+  return { accepted: 3, refused: 3 };
+}
+
+async function writeFixtureFile(filename, data) {
+  const handle = await open(filename, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    await handle.writeFile(data);
+  } finally {
+    await handle.close();
+  }
+}
+
 async function selfTest() {
   requireThat(process.platform === 'darwin' && process.arch === 'arm64' && process.version === 'v22.12.0', 'FIXTURE_RUNTIME');
   const root = await makeHolder('/private/tmp');
@@ -1218,7 +1303,8 @@ async function selfTest() {
       (...args) => fixtureControls(root, ...args, deadline));
     requireThat(result.members === 10 && result.metadataCompanions > 0 && result.nativeChanges.inode === result.members,
       'FIXTURE_READBACK');
-    return { status: 'APP_TRANSFER_SELF_TEST_PASS', controls: 6, ...result };
+    const shallowAdmission = await shallowAdmissionControls(root);
+    return { status: 'APP_TRANSFER_SELF_TEST_PASS', controls: 6, shallowAdmission, ...result };
   } finally {
     const end = await physicalDirectory(root, 'HOLDER_PATH');
     requireThat(end.dev === original.dev && end.ino === original.ino && end.uid === original.uid, 'HOLDER_DRIFT');
