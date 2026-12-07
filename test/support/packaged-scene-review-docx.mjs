@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readdirSync, realpathSync, writeFileSync } from 'node:fs';
+  readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -1333,6 +1333,7 @@ const markdownFixture = {
 };
 const markdownEditedContent = [...markdownFixture.content,
   { type: 'paragraph', content: [{ type: 'text', text: markdownFixture.edit }] }];
+const markdownStartupText = 'MAC05 owned startup text';
 const markdownConfirmMessage = 'Markdown: ' + markdownFixture.sourceName
   + '. Bytes: 45. Scenes ready: 1. Losses: 0.\n\nCreate a new project from this Markdown file?';
 const markdownFormat = '[data-import-surface-modal]:not([hidden]) [data-import-surface-format="markdown"]';
@@ -1603,18 +1604,110 @@ async function confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadli
   receipt('mac05-markdown-confirm-accepted', acceptedEvidence);
 }
 
+function markdownDirectoryIdentity(directory, { device, owner }, role) {
+  let stat, physical;
+  try {
+    stat = lstatSync(directory, { bigint: true });
+    if (stat.isDirectory()) physical = realpathSync(directory);
+  } catch {
+    assert.fail('Markdown ' + role + ' directory is unavailable');
+  }
+  assert.ok(stat.isDirectory() && stat.dev === device && stat.uid === owner
+    && (stat.mode & 0o022n) === 0n && physical === directory,
+  'Markdown ' + role + ' must be an owned physical directory');
+  return [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode].join(':');
+}
+
+function assertMarkdownDirectoryNames(directory, names, role) {
+  let entries;
+  try {
+    entries = readdirSync(directory).sort();
+  } catch {
+    assert.fail('Markdown ' + role + ' roster is unavailable');
+  }
+  assert.ok(entries.length === names.length && names.every((name, index) => entries[index] === name),
+    'Markdown ' + role + ' roster differs (count ' + entries.length + ')');
+}
+
+function bindMarkdownWarmRoot(root, tmp) {
+  assert.ok(dirname(root) === tmp && realpathSync(tmp) === tmp, 'Markdown requires its own temporary root');
+  const binding = { root, owner: BigInt(process.getuid()), device: lstatSync(tmp, { bigint: true }).dev };
+  const documents = join(root, 'Documents');
+  const picker = join(documents, 'markdown-input');
+  binding.rootIdentity = markdownDirectoryIdentity(root, binding, 'root');
+  binding.documentsIdentity = markdownDirectoryIdentity(documents, binding, 'Documents');
+  binding.pickerIdentity = markdownDirectoryIdentity(picker, binding, 'input directory');
+  assertMarkdownDirectoryNames(root, ['Documents', 'external-control.txt'], 'fresh root');
+  assertMarkdownDirectoryNames(documents, ['markdown-input'], 'fresh Documents');
+  assertMarkdownDirectoryNames(picker, [markdownFixture.sourceName], 'input directory');
+  return binding;
+}
+
+function seedMarkdownWarmContext(root) {
+  // With blank settings, ordinary Main creates the default book on startup.
+  // A remembered external file keeps this fresh profile on the stock no-project path.
+  const appData = join(root, 'appData');
+  const profile = join(appData, 'craftsman');
+  mkdirSync(appData, { mode: 0o700 });
+  mkdirSync(profile, { mode: 0o700 });
+  const file = join(profile, 'MAC05-owned-startup-context.txt');
+  writeFileSync(file, markdownStartupText, { flag: 'wx', mode: 0o600 });
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify({ lastExternalFilePath: file }) + '\n',
+    { flag: 'wx', mode: 0o600 });
+  return file;
+}
+
+function readMarkdownWarmLibrary(binding, before = null, bookName = null) {
+  const documents = join(binding.root, 'Documents');
+  const picker = join(documents, 'markdown-input');
+  const library = join(documents, 'craftsman');
+  assert.ok(markdownDirectoryIdentity(binding.root, binding, 'root') === binding.rootIdentity,
+    'Markdown root identity changed');
+  assert.ok(markdownDirectoryIdentity(documents, binding, 'Documents') === binding.documentsIdentity,
+    'Markdown Documents identity changed');
+  assertMarkdownDirectoryNames(documents, ['craftsman', 'markdown-input'], 'Documents');
+  assert.ok(markdownDirectoryIdentity(picker, binding, 'input directory') === binding.pickerIdentity,
+    'Markdown input directory identity changed');
+  assertMarkdownDirectoryNames(picker, [markdownFixture.sourceName], 'input directory');
+  const libraryIdentity = markdownDirectoryIdentity(library, binding, 'library');
+  assertMarkdownDirectoryNames(library, bookName ? ['.autosave', bookName] : ['.autosave'], 'library');
+  const autosave = join(library, '.autosave');
+  const autosaveIdentity = markdownDirectoryIdentity(autosave, binding, 'autosave');
+  assertMarkdownDirectoryNames(autosave, [], 'autosave');
+  assert.ok(!before || (libraryIdentity === before.libraryIdentity && autosaveIdentity === before.autosaveIdentity),
+    'Markdown library metadata identity changed');
+  const bookIdentity = bookName ? markdownDirectoryIdentity(join(library, bookName), binding, 'new book') : null;
+  return { libraryIdentity, autosaveIdentity, bookIdentity };
+}
+
+function markdownExternalStartupReady(document, expected) {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  return Boolean(view?.isConnected && view.getClientRects().length && view.editor?.isDestroyed === false
+    && view.editor.view.dom === view && view.textContent === expected
+    && !document.querySelector('.tree__row[data-active-document="true"][aria-current="true"]')
+    && document.querySelector('[data-save-state]')?.textContent === 'Save: saved');
+}
+
 async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, session, phase }) {
-  const { root, deadline, assertProtected } = session;
-  const library = join(root, 'Documents', 'craftsman');
-  const documentsBefore = inventory(join(root, 'Documents'));
-  assert.ok(!Object.keys(documentsBefore).some(name => name.startsWith('craftsman/')),
-    'Markdown must start in an empty owned library');
+  const { root, deadline, assertProtected, warmRoot } = session;
+  const documents = join(root, 'Documents');
+  const library = join(documents, 'craftsman');
+  const before = readMarkdownWarmLibrary(warmRoot);
+  const startup = `(${markdownExternalStartupReady})(document, ${JSON.stringify(markdownStartupText)})`;
+  await until(timeout => driver.evaluate(startup, timeout), 'saved non-project Markdown startup view',
+    workTimeout(deadline, 10000));
+  readMarkdownWarmLibrary(warmRoot, before);
+  assertProtected();
+  const documentsBefore = inventory(documents);
+  readMarkdownWarmLibrary(warmRoot, before);
   const checkNoWrite = () => {
+    readMarkdownWarmLibrary(warmRoot, before);
     const protectedFiles = assertProtected();
-    const documents = inventory(join(root, 'Documents'));
-    assert.deepEqual(documents, documentsBefore,
+    const currentDocuments = inventory(documents);
+    assert.deepEqual(currentDocuments, documentsBefore,
       'Preview and pending confirmation must leave the owned Documents footprint unchanged');
-    return { ...protectedFiles, documents };
+    readMarkdownWarmLibrary(warmRoot, before);
+    return { ...protectedFiles, documents: currentDocuments };
   };
   assert.equal(await driver.evaluate('(' + markdownObserveWarmEditor + ')()'), true);
   phase('preview-confirm');
@@ -1630,9 +1723,15 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   const { projectId, documentId, content } = firstPublication;
   assert.match(projectId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u);
   assert.match(documentId, /^tree-node-[a-f0-9]{32}$/u);
-  const book = join(library, 'Markdown-' + projectId);
-  assert.deepEqual(readdirSync(library), [basename(book)]);
+  const bookName = 'Markdown-' + projectId;
+  const book = join(library, bookName);
+  const createdLibrary = readMarkdownWarmLibrary(warmRoot, before, bookName);
   const imported = markdownBook(book, projectId, documentId, markdownFixture.content);
+  assert.ok([imported.manifest, imported.scene].every(file =>
+    file.dev === String(warmRoot.device) && file.uid === String(warmRoot.owner)),
+  'Markdown new book readback must be on the owned filesystem');
+  assert.ok(readMarkdownWarmLibrary(warmRoot, before, bookName).bookIdentity === createdLibrary.bookIdentity,
+    'Markdown new book identity changed during readback');
   assert.equal(sha256(content), imported.scene.sha256, 'the first warm stock publication must match the imported file');
   const readVisible = timeout => driver.evaluate('(' + markdownVisibleScene + ')()', timeout);
   const visible = await until(readVisible, 'first warm active Markdown scene');
@@ -1787,17 +1886,20 @@ async function mainMarkdownPackaged() {
   assert.equal(sha256(markdownFixture.source), markdownFixture.sha256);
   writeFileSync(source, markdownFixture.source, { flag: 'wx', mode: 0o600 });
   writeFileSync(control, 'Independent MAC-05 control\n', { flag: 'wx', mode: 0o600 });
+  const warmRoot = bindMarkdownWarmRoot(root, tmp);
+  const startup = seedMarkdownWarmContext(root);
   const protectedSource = markdownFile(source);
   const protectedControl = markdownFile(control);
+  const protectedStartup = markdownFile(startup);
   const assertProtected = () => {
     assert.deepEqual(markdownFile(source), protectedSource);
     assert.deepEqual(markdownFile(control), protectedControl);
-    return { source: protectedSource.proof, external: protectedControl.proof };
+    assert.deepEqual(markdownFile(startup), protectedStartup);
+    return { source: protectedSource.proof, external: protectedControl.proof, startup: protectedStartup.proof };
   };
   const session = { root, tmp, source, control, executable, asar, rendererPath: join(asar, 'src', 'renderer', 'index.html'),
-    head, tree, assertBuild, assertProtected, deadline: performance.now() + 120000 };
-  receipt('mac05-markdown-binding', { head, tree, asarSha256, executableProof, modules, root, source: protectedSource.proof,
-    external: protectedControl.proof });
+    head, tree, assertBuild, assertProtected, warmRoot, deadline: performance.now() + 120000 };
+  receipt('mac05-markdown-binding', { head, tree, asarSha256, executableProof, modules, root, ...assertProtected() });
   const warm = await runMarkdownSession(session, 'warm', exerciseMarkdownWarm);
   const beforeCold = await verifyMarkdownPreserved(session, warm.result);
   receipt('mac05-markdown-warm-closed', { pid: warm.pid, continuity: beforeCold, physical: warm.result.saved });
@@ -1848,6 +1950,97 @@ async function testMarkdownPackagedPredicates() {
     const emit = frame => receive.write(JSON.stringify(frame) + '\0');
     return { call, emit, receive, requests };
   }
+
+  await test('the packaged Markdown library admits only its own empty startup metadata and first new book', () => {
+    const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'yalken-mac05-library-proof-'));
+    const fixture = () => {
+      const root = mkdtempSync(join(tmp, 'root-'));
+      const documents = join(root, 'Documents');
+      const picker = join(documents, 'markdown-input');
+      const source = join(picker, markdownFixture.sourceName);
+      const control = join(root, 'external-control.txt');
+      mkdirSync(picker, { recursive: true, mode: 0o700 });
+      writeFileSync(source, markdownFixture.source, { flag: 'wx', mode: 0o600 });
+      writeFileSync(control, 'Independent MAC-05 control\n', { flag: 'wx', mode: 0o600 });
+      const binding = bindMarkdownWarmRoot(root, tmp);
+      const library = join(documents, 'craftsman');
+      mkdirSync(library, { mode: 0o700 });
+      return { binding, documents, library, autosave: join(library, '.autosave'), source, control };
+    };
+    const own = fixture();
+    const startup = seedMarkdownWarmContext(own.binding.root);
+    const settings = join(dirname(startup), 'settings.json');
+    assert.equal(dirname(startup), join(own.binding.root, 'appData', 'craftsman'));
+    assert.equal(markdownFile(startup).bytes.toString(), markdownStartupText);
+    assert.deepEqual(JSON.parse(markdownFile(settings).bytes), { lastExternalFilePath: startup });
+    const protectedPaths = [own.source, own.control, startup, settings];
+    const protectedBefore = protectedPaths.map(markdownFile);
+    assert.throws(() => seedMarkdownWarmContext(own.binding.root), { code: 'EEXIST' });
+    const view = { isConnected: true, textContent: markdownStartupText, getClientRects: () => [1],
+      editor: { isDestroyed: false, view: {} } };
+    view.editor.view.dom = view;
+    let activeScene = null;
+    const doc = { querySelector: selector => selector.startsWith('#editor') ? view
+      : selector.startsWith('.tree__row') ? activeScene : { textContent: 'Save: saved' } };
+    assert.equal(markdownExternalStartupReady(doc, markdownStartupText), true);
+    assert.equal(markdownExternalStartupReady(doc, 'different text'), false);
+    activeScene = {};
+    assert.equal(markdownExternalStartupReady(doc, markdownStartupText), false);
+
+    mkdirSync(own.autosave, { mode: 0o700 });
+    const documentsBefore = inventory(own.documents);
+    const before = readMarkdownWarmLibrary(own.binding);
+    assert.deepEqual(readMarkdownWarmLibrary(own.binding, before), before);
+    assert.deepEqual(inventory(own.documents), documentsBefore);
+    assert.throws(() => bindMarkdownWarmRoot(own.binding.root, tmp), /fresh root roster/u);
+    assert.throws(() => readMarkdownWarmLibrary({ ...own.binding, owner: own.binding.owner + 1n }),
+      /root must be an owned physical directory/u);
+
+    const projectId = 'c6154dc6-7dc7-4e26-a56c-209128ea40df';
+    const bookName = 'Markdown-' + projectId;
+    const book = join(own.library, bookName);
+    const manifest = join(book, 'project.craftsman.json');
+    mkdirSync(book, { mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ projectId }), { flag: 'wx', mode: 0o600 });
+    const manifestBefore = markdownFile(manifest);
+    const withBook = readMarkdownWarmLibrary(own.binding, before, bookName);
+    assert.ok(withBook.bookIdentity && withBook.autosaveIdentity === before.autosaveIdentity);
+    assert.throws(() => readMarkdownWarmLibrary(own.binding), /library roster differs/u);
+    const extra = join(own.library, 'unknown.txt');
+    writeFileSync(extra, 'unchanged', { flag: 'wx', mode: 0o600 });
+    const extraBefore = markdownFile(extra);
+    assert.throws(() => readMarkdownWarmLibrary(own.binding, before, bookName), /library roster differs/u);
+    assert.deepEqual(markdownFile(extra), extraBefore);
+    assert.deepEqual(markdownFile(manifest), manifestBefore);
+    assert.deepEqual(protectedPaths.map(markdownFile), protectedBefore);
+
+    const foreign = fixture();
+    mkdirSync(foreign.autosave, { mode: 0o700 });
+    const draft = join(foreign.autosave, 'autosave.txt');
+    writeFileSync(draft, 'unexpected draft', { flag: 'wx', mode: 0o600 });
+    const draftBefore = markdownFile(draft);
+    assert.throws(() => readMarkdownWarmLibrary(foreign.binding), /autosave roster differs/u);
+    assert.deepEqual(markdownFile(draft), draftBefore);
+
+    const linked = fixture();
+    symlinkSync(own.autosave, linked.autosave);
+    assert.throws(() => readMarkdownWarmLibrary(linked.binding), /autosave must be an owned physical directory/u);
+    assert.ok(lstatSync(linked.autosave).isSymbolicLink());
+    const wrongKind = fixture();
+    writeFileSync(wrongKind.autosave, '', { flag: 'wx', mode: 0o600 });
+    const regularBefore = markdownFile(wrongKind.autosave);
+    assert.throws(() => readMarkdownWarmLibrary(wrongKind.binding), /autosave must be an owned physical directory/u);
+    assert.deepEqual(markdownFile(wrongKind.autosave), regularBefore);
+
+    const distinct = fixture();
+    assert.throws(() => bindMarkdownWarmRoot(distinct.binding.root, tmp), /fresh Documents roster/u);
+    assert.throws(() => readMarkdownWarmLibrary({ ...own.binding, root: distinct.binding.root }), /root identity changed/u);
+    const formerRoot = distinct.binding.root + '-held';
+    renameSync(distinct.binding.root, formerRoot);
+    mkdirSync(distinct.binding.root, { mode: 0o700 });
+    assert.throws(() => readMarkdownWarmLibrary(distinct.binding), /root identity changed/u);
+    assert.equal(markdownDirectoryIdentity(formerRoot, distinct.binding, 'root'), distinct.binding.rootIdentity);
+  });
 
   await test('packaged pipe retains legacy framing and reply isolation', async () => {
     const pipe = fakePipe();
