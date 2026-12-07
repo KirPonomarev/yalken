@@ -8569,6 +8569,7 @@ async function handleFlowModeOpenUiPath() {
       dirty: false,
     };
     expectedFlow = flowModeState;
+    if (typeof atlasTemporalSceneTimeBasis !== 'undefined') invalidateAtlasTemporalSceneTime();
     syncFlowViewModeButtons();
 
     setPlainText(projection.text || composeFlowDocument(scenes));
@@ -22321,7 +22322,7 @@ function invalidateAtlasTemporalSceneTime() {
 }
 
 function getAtlasTemporalSceneTimeBasis() {
-  return atlasTemporalSceneTimeBasis?.current() ? atlasTemporalSceneTimeBasis : null;
+  return !flowModeState.active && atlasTemporalSceneTimeBasis?.current() ? atlasTemporalSceneTimeBasis : null;
 }
 
 async function readAtlasTemporalSceneTimeBasis(projectId, sceneId, current) {
@@ -22347,7 +22348,7 @@ async function readAtlasTemporalSceneTimeBasis(projectId, sceneId, current) {
 }
 
 function appendAtlasTemporalSceneTime(parent, state) {
-  if (!/^tree-node-[a-f0-9]{32}$/u.test(currentDocumentId || '') || !['scene', 'chapter-file'].includes(currentDocumentKind)
+  if (flowModeState.active || !/^tree-node-[a-f0-9]{32}$/u.test(currentDocumentId || '') || !['scene', 'chapter-file'].includes(currentDocumentKind)
     || !isAtlasSurfaceActive('temporal') || currentRightTab !== 'atlas' || state.state === 'loading') return;
   const section = appendAtlasOverviewSection(parent, 'Selected scene date', { open: true });
   section.dataset.atlasTemporalSceneTime = 'true';
@@ -22683,12 +22684,12 @@ async function refreshAtlasTemporalLayout(sliderValue = null, options = {}) {
   const requestScene = currentDocumentId, requestKind = currentDocumentKind;
   if (!basis && sliderValue === null && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'
     && requestProject && /^tree-node-[a-f0-9]{32}$/u.test(requestScene || '')
-    && ['scene', 'chapter-file'].includes(requestKind) && !localDirty && localEditGeneration === lastAckedGeneration) {
+    && ['scene', 'chapter-file'].includes(requestKind) && !flowModeState.active && !localDirty && localEditGeneration === lastAckedGeneration) {
     const commandSequence = atlasCommandPublicationSequence;
     const scope = captureAtlasPublication(() => currentRightTab === 'atlas' && isAtlasSurfaceActive('temporal')
       && atlasTemporalLayoutExplicitOpen && requestKind === currentDocumentKind && commandSequence === atlasCommandPublicationSequence
       && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'
-      && !localDirty && localEditGeneration === lastAckedGeneration);
+      && !flowModeState.active && !localDirty && localEditGeneration === lastAckedGeneration);
     const selected = await readAtlasTemporalSceneTimeBasis(requestProject, requestScene, () => current() && scope());
     if (!current() || !atlasTemporalLayoutExplicitOpen) return;
     if (scope()) basis = atlasTemporalSceneTimeBasis = { current: scope, ...selected };

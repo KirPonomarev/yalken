@@ -17,6 +17,7 @@ import queryRegistry from '../../src/shared/workspaceQueryRegistry.cjs';
 import { applyCoreSequence, CORE_COMMAND_IDS, createInitialCoreState, hashCoreState } from '../../src/core/runtime.mjs';
 import { deriveAtlasTemporalLayout } from '../../src/derived/atlas/deriveAtlasTemporalLayout.mjs';
 import { hashCanonicalValue } from '../../src/derived/deriveView.mjs';
+import { composeFlowDocument, composeFlowReadProjection } from '../../src/renderer/commands/flowMode.mjs';
 
 const projectId = 'temporal-axis-project';
 const sceneIds = ['scene-a', 'scene-b', 'scene-c', 'scene-d'];
@@ -492,6 +493,11 @@ function timelineRenderer(fixture, sceneId) {
   let pendingRefresh;
   let held;
   let alter;
+  let dateBeforeFlowText;
+  const dateNode = () => {
+    const panel = host.querySelector('[data-atlas-temporal-scene-time]');
+    return panel && !panel.hidden ? walk(panel).find(node => node.tag === 'time') : undefined;
+  };
   const noop = () => {};
   const env = createContext({
     document, Element, HTMLElement: Element, HTMLInputElement: Input,
@@ -502,6 +508,18 @@ function timelineRenderer(fixture, sceneId) {
     atlasContinuitySelectedPromisesPublication: null,
     manualMapDraftOwnership: null, manualMapDraftRevision: 0, atlasJourneyDraftRevision: 0,
     localEditGeneration: 1, lastAckedGeneration: 1, localDirty: false, isTiptapMode: false, flowModeState: { active: false },
+    flowModeOpenRequest: null,
+    async runFlowOpenCommand() {
+      const scenes = [...fixture.bytes].slice(0, 2).map(([id, bytes]) => ({
+        nodeId: id, sceneId: id, title: id, kind: 'scene', content: bytes.toString('utf8'),
+      }));
+      return { ok: true, value: { scenes } };
+    },
+    dispatchUiCommand: () => assert.fail('clean Flow open must not save'),
+    composeFlowDocument, composeFlowReadProjection,
+    syncFlowViewModeButtons: noop, updateWordCount: noop, buildFlowModeM9KickoffStatus: noop,
+    showEditorPanelFor: title => assert.equal(title, 'Непрерывно'),
+    setPlainText(value) { dateBeforeFlowText = dateNode()?.textContent; text = value; },
     atlasTemporalLayoutHost: host, atlasTemporalLayoutShell: new Element('div'), atlasTemporalLayoutExplicitOpen: true,
     atlasTemporalLayoutKeyboardBound: false, atlasTemporalLayoutPublication: null,
     atlasTemporalLayoutState: { state: 'empty', projectId }, atlasTemporalSceneTimeBasis: null,
@@ -544,6 +562,7 @@ function timelineRenderer(fixture, sceneId) {
   });
   const names = ['invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication', 'readAtlasQueryProjection',
     'normalizeAtlasAuthoredAssociations',
+    'normalizeFlowSceneRefs', 'handleFlowModeOpenUiPath', 'clearFlowModeState',
     'normalizeAtlasTemporalLayout', 'renderAtlasTemporalLayoutState', 'refreshAtlasTemporalLayout', 'appendAtlasOverviewSection',
     'appendAtlasTemporalLayoutList', 'bindAtlasTemporalLayoutKeyboardNavigation', 'handleAtlasTemporalLayoutKeydown',
     'handleAtlasTemporalLayoutClick', 'handleAtlasTemporalLayoutInput', 'focusAtlasTemporalEvent', 'markAsModified'];
@@ -575,11 +594,22 @@ function timelineRenderer(fixture, sceneId) {
     },
     alter(id, apply) { alter = { id, apply }; },
     select(nextId, kind = 'scene') {
-      run('invalidateAtlasPublications()');
+      run('invalidateAtlasPublications(); clearFlowModeState()');
       env.currentDocumentId = nextId;
       env.currentDocumentKind = kind;
       env.currentTreeContentPublicationId += 1;
       text = fixture.bytes.get(nextId)?.toString('utf8') ?? 'Manuscript';
+    },
+    async enterFlow() {
+      const selectionIdentity = () => [env.currentDocumentId, env.currentDocumentKind,
+        env.currentTreeContentPublicationId, env.localEditGeneration, env.currentAtlasSurface];
+      const before = selectionIdentity();
+      await run('handleFlowModeOpenUiPath()');
+      assert.equal(env.flowModeState.active, true);
+      assert.equal(env.flowModeState.scenes.length, 2);
+      assert.equal(text, env.flowModeState.projection.text);
+      assert.deepEqual(selectionIdentity(), before, 'stock Flow adoption retains the scene identity and generation counters');
+      return dateBeforeFlowText;
     },
     edit(value) { text = value; run('markAsModified()'); },
     acknowledge(generation) {
@@ -588,10 +618,7 @@ function timelineRenderer(fixture, sceneId) {
       return pendingRefresh;
     },
     authoring: () => ({ text, caret: [...caret], draft: { ...draft }, dirty: env.localDirty }),
-    date() {
-      const panel = host.querySelector('[data-atlas-temporal-scene-time]');
-      return panel && !panel.hidden ? walk(panel).find(node => node.tag === 'time') : undefined;
-    },
+    date: dateNode,
     status() {
       const panel = host.querySelector('[data-atlas-temporal-scene-time]');
       return panel && !panel.hidden ? walk(panel).map(node => node.textContent || '').join(' ') : '';
@@ -765,6 +792,30 @@ test('Atlas Timeline renders only the current saved scene date', async t => {
   assert.deepEqual(recorded().sceneTimeSelection, fixture.selector(a));
   assert.deepEqual(ui.authoring(), { text: afterSave, caret: [1, 1],
     draft: { storyDate: 'draft retained', rangeExpanded: true }, dirty: false });
+
+  const readyAtFlowMount = await ui.enterFlow();
+  assert.equal(readyAtFlowMount, undefined, 'ordinary Flow adoption must clear the READY scene date before installing multi-scene text');
+  assert.equal(title(), undefined);
+  assert.deepEqual(ui.book(), bookOnly);
+
+  ui.select(a);
+  await ui.refresh();
+  assert.equal(title(), dates[0], 'adopting an ordinary saved scene restores its own date');
+  const heldSceneDate = ui.hold(timelineId);
+  const pendingSceneDate = ui.refresh();
+  const oldSceneReply = await heldSceneDate.entered;
+  assert.equal(oldSceneReply.atlasTemporalLayout.selectedSceneTime.date, dates[0]);
+  await ui.enterFlow();
+  heldSceneDate.release();
+  await pendingSceneDate;
+  assert.equal(title(), undefined, 'in-flight single-scene READY cannot appear in Flow');
+  assert.equal(ui.status(), '');
+  const inFlow = dossierCalls();
+  await ui.refresh();
+  assert.equal(dossierCalls(), inFlow, 'Flow refresh makes no current-scene Dossier request');
+  assert.equal(hasScope(recorded()), false);
+  assert.deepEqual(ui.book(), bookOnly);
+  ui.select(a);
 
   for (const failDossier of [() => { throw new Error('Dossier connection lost'); }, response => {
     response.atlasRelationDossier.authoredAssociations.sourceScenes = [];
