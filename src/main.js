@@ -20757,6 +20757,8 @@ function normalizeAtlasTemporalLayoutPayload(payload = {}) {
 function normalizeAtlasContinuityLedgerSurfacePayload(payload = {}) {
   const source = isPlainObjectValue(payload) ? payload : {};
   const selectedId = value => typeof value === 'string' && value.length <= 256 && value.trim() === value ? value : '';
+  const requestedSubject = source.subjectEntityId;
+  const subjectEntityId = selectedId(requestedSubject);
   return {
     projectId: typeof source.projectId === 'string' ? source.projectId.trim() : '',
     explicitOpen: source.explicitOpen === true,
@@ -20764,7 +20766,8 @@ function normalizeAtlasContinuityLedgerSurfacePayload(payload = {}) {
     alternativeOffset: Number.isSafeInteger(source.alternativeOffset) && source.alternativeOffset >= 0 ? Math.min(1024, source.alternativeOffset) : 0,
     alternativeFactOffset: Number.isSafeInteger(source.alternativeFactOffset) && source.alternativeFactOffset > 0 ? source.alternativeFactOffset : 0,
     selectedSceneId: selectedId(source.selectedSceneId),
-    subjectEntityId: selectedId(source.subjectEntityId),
+    subjectEntityId,
+    malformedPromiseSubject: Object.hasOwn(source, 'subjectEntityId') && requestedSubject !== '' && !subjectEntityId,
   };
 }
 
@@ -21818,6 +21821,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         previousSnapshot,
         selectedSceneId: safePayload.selectedSceneId,
         subjectEntityId: safePayload.subjectEntityId,
+        ...(safePayload.selectedSceneId && safePayload.malformedPromiseSubject ? { malformedPromiseSubject: true } : {}),
       },
       capabilitySnapshot: {
         platformId: 'node',

@@ -265,6 +265,39 @@ test('the registered continuity query returns the selected scene promise before 
   assert.deepEqual(bound, before);
 });
 
+test('the registered continuity query refuses a malformed explicit promise subject', async () => {
+  const { bound, bookRows, evidence, deriveAtlasContinuityLedgerSurface } = await projectPromises(
+    [['Return', 'Bring the key', 'fulfilled'], ['Return', 'Bring the key', 'broken']]);
+  const before = structuredClone(bound);
+  const read = continuityQuery(() => ({ projectId, coreState: bound }), deriveAtlasContinuityLedgerSurface);
+  const request = { explicitOpen: true, rowLimit: 1, selectedSceneId: opening };
+
+  const omitted = await read(request);
+  const empty = await read({ ...request, subjectEntityId: '' });
+  const valid = await read({ ...request, subjectEntityId });
+  for (const { ok, atlasContinuityLedgerSurface: value } of [omitted, empty, valid]) {
+    assert.equal(ok, true);
+    assert.deepEqual(value.selectedPromises.rows.map(row => [row.factId, row.subjectEntityId, row.promiseState]),
+      [[evidence[0].factId, subjectEntityId, 'fulfilled']]);
+    assert.deepEqual(value.rows, bookRows);
+  }
+  assert.deepEqual(empty, omitted);
+  assert.equal(valid.atlasContinuityLedgerSurface.selectedPromises.subjectEntityId, subjectEntityId);
+
+  const malformedSubject = ' anna';
+  const refused = await read({ ...request, subjectEntityId: malformedSubject });
+  assert.equal(refused.ok, true);
+  const { selectedPromises, rows } = refused.atlasContinuityLedgerSurface;
+  assert.deepEqual(rows, bookRows);
+  assert.deepEqual(bound, before);
+  assert.deepEqual(
+    [selectedPromises.projectId, selectedPromises.sceneId, selectedPromises.subjectEntityId,
+      selectedPromises.state, selectedPromises.reason, selectedPromises.rows],
+    [projectId, opening, '', 'unknown', 'UNKNOWN_SELECTION', []],
+    'a malformed explicit subject must not publish the selected scene promise',
+  );
+});
+
 test('missing, misbound and stale promise evidence stays unknown in the selected scene', async () => {
   const { bound, evidence, apply, snapshot, deriveAtlasContinuityLedgerSurface, hashCoreState, hashCanonicalValue } =
     await projectPromises([['Return', 'Bring the key', 'fulfilled'], ['Return', 'Bring the key', 'broken']]);

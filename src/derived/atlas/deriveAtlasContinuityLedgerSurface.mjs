@@ -521,7 +521,8 @@ function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
     state: 'unknown', reason: 'UNKNOWN_SELECTION', totalCount: null, visibleCount: 0,
     omittedCount: 0, unknownCount: 0, rows: [],
   };
-  if (project.id !== projectId || !sceneId || !Object.hasOwn(project.scenes || {}, sceneId)
+  if (selection.malformedPromiseSubject === true || project.id !== projectId
+    || !sceneId || !Object.hasOwn(project.scenes || {}, sceneId)
     || project.scenes[sceneId]?.id !== sceneId || typeof project.scenes[sceneId].text !== 'string'
     || (subjectEntityId !== '' && (!isContinuityId(subjectEntityId)
       || !Object.hasOwn(project.atlas?.entities || {}, subjectEntityId)
