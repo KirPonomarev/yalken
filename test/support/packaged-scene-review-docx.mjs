@@ -1333,6 +1333,39 @@ const markdownFixture = {
 };
 const markdownEditedContent = [...markdownFixture.content,
   { type: 'paragraph', content: [{ type: 'text', text: markdownFixture.edit }] }];
+const markdownImportedDocument = { type: 'doc', content: markdownFixture.content };
+const markdownSavedDocument = {
+  type: 'doc',
+  attrs: { wordPendingRevisions: null, wordUserBookmarks: null },
+  content: markdownEditedContent.map(node => ({ ...node, attrs: { ...node.attrs, textAlign: null } })),
+};
+
+// The mounted schema adds these defaults before getJSON. The Save envelope
+// keeps only the defaults present in markdownSavedDocument above.
+function expectedMarkdownVisibleDocument(content) {
+  return {
+    type: 'doc',
+    attrs: {
+      wordDefaultTabStop: null,
+      wordPendingRevisions: null,
+      wordUserBookmarks: null,
+      wordStories: null,
+      wordSections: null,
+    },
+    content: content.map(node => ({ ...node, attrs: {
+      ...node.attrs,
+      textAlign: null,
+      wordParagraphIndent: null,
+      wordParagraphTabs: null,
+      wordParagraphSpacing: null,
+      wordParagraphMarkLanguage: null,
+      wordParagraphMarkTypography: null,
+    } })),
+  };
+}
+
+const markdownImportedVisibleDocument = expectedMarkdownVisibleDocument(markdownFixture.content);
+const markdownEditedVisibleDocument = expectedMarkdownVisibleDocument(markdownEditedContent);
 const markdownStartupText = 'MAC05 owned startup text';
 const markdownConfirmMessage = 'Markdown: ' + markdownFixture.sourceName
   + '. Bytes: 45. Scenes ready: 1. Losses: 0.\n\nCreate a new project from this Markdown file?';
@@ -1489,9 +1522,10 @@ function markdownObserveWarmEditor() {
   return true;
 }
 
-function assertMarkdownDocument(doc, expected) {
-  assert.equal(doc?.type, 'doc');
-  assert.deepEqual(documentCodec.canonicalizeDocumentJson(doc), { type: 'doc', content: expected });
+function assertMarkdownVisibleDocument(visible, expected, documentId, state, documentEpoch) {
+  assert.ok(Number.isSafeInteger(documentEpoch) && documentEpoch > 0, 'expected a positive Markdown document epoch');
+  assert.deepEqual([visible?.sceneIds, visible?.state, visible?.documentEpoch], [[documentId], state, documentEpoch]);
+  assert.deepEqual(visible.doc, expected);
 }
 
 function assertMarkdownSave(proof, expected) {
@@ -1518,12 +1552,12 @@ function assertMarkdownSave(proof, expected) {
 
 function assertMarkdownCold(visible, tree, expected, pid, warmPid) {
   assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== warmPid, 'cold Markdown must use a distinct process');
-  assert.deepEqual([tree?.ok, tree?.projectId, visible?.sceneIds, visible?.state],
-    [true, expected.projectId, [expected.documentId], 'Save: saved']);
-  assertMarkdownDocument(visible.doc, markdownEditedContent);
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, expected.projectId]);
+  assertMarkdownVisibleDocument(visible, markdownEditedVisibleDocument, expected.documentId, 'Save: saved',
+    visible?.documentEpoch);
 }
 
-function markdownBook(book, projectId, documentId, expectedContent) {
+function markdownBook(book, projectId, documentId, expectedDocument) {
   const manifestPath = join(book, 'project.craftsman.json');
   const manifest = markdownFile(manifestPath);
   const source = JSON.parse(manifest.bytes);
@@ -1536,15 +1570,20 @@ function markdownBook(book, projectId, documentId, expectedContent) {
   assert.equal(relative(book, scenePath), wireId);
   assert.ok(isWithin(book, scenePath));
   const scene = markdownFile(scenePath);
-  const doc = documentCodec.parseObservablePayload(new TextDecoder('utf-8', { fatal: true }).decode(scene.bytes));
+  const content = new TextDecoder('utf-8', { fatal: true }).decode(scene.bytes);
+  const doc = documentCodec.parseObservablePayload(content);
   assert.equal(doc.issue, null);
   assert.equal(doc.version, 2);
-  assertMarkdownDocument(doc.doc, expectedContent);
+  assert.equal(doc.payloadVersion, 2);
+  assert.deepEqual(doc.doc, expectedDocument);
+  const frameStart = content.indexOf('[doc-v2 length=');
+  const expectedFrame = documentCodec.composeObservablePayload({ doc: expectedDocument });
+  assert.ok(frameStart >= 0 && content.startsWith(expectedFrame, frameStart), 'expected exact Markdown V2 document frame');
   return { manifestPath, scenePath, wireId, manifest: manifest.proof, scene: scene.proof };
 }
 
 async function markdownSaved(book, projectId, documentId) {
-  const saved = markdownBook(book, projectId, documentId, markdownEditedContent);
+  const saved = markdownBook(book, projectId, documentId, markdownSavedDocument);
   const { scenePath, manifestPath } = saved;
   const marker = markdownFile(scenePath + '.wp201-commit.json');
   const wp201 = await projectTransaction.readVerifiedProjectTransaction({ scenePath, manifestPath });
@@ -1726,7 +1765,7 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   const bookName = 'Markdown-' + projectId;
   const book = join(library, bookName);
   const createdLibrary = readMarkdownWarmLibrary(warmRoot, before, bookName);
-  const imported = markdownBook(book, projectId, documentId, markdownFixture.content);
+  const imported = markdownBook(book, projectId, documentId, markdownImportedDocument);
   assert.ok([imported.manifest, imported.scene].every(file =>
     file.dev === String(warmRoot.device) && file.uid === String(warmRoot.owner)),
   'Markdown new book readback must be on the owned filesystem');
@@ -1735,8 +1774,8 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   assert.equal(sha256(content), imported.scene.sha256, 'the first warm stock publication must match the imported file');
   const readVisible = timeout => driver.evaluate('(' + markdownVisibleScene + ')()', timeout);
   const visible = await until(readVisible, 'first warm active Markdown scene');
-  assert.deepEqual([visible.sceneIds, visible.state], [[documentId], 'Save: saved']);
-  assertMarkdownDocument(visible.doc, markdownFixture.content);
+  assertMarkdownVisibleDocument(visible, markdownImportedVisibleDocument, documentId, 'Save: saved',
+    visible.documentEpoch);
   assertProtected();
   receipt('mac05-markdown-warm-imported', { projectId, documentId, physical: imported, visible });
 
@@ -1750,10 +1789,9 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   await driver.send('Input.insertText', { text: markdownFixture.edit });
   await driver.waitSave('Save: unsaved', 'MAC-05 deliberate visible draft before Save');
   const dirty = await readVisible();
-  assert.deepEqual([dirty?.sceneIds, dirty?.documentEpoch, dirty?.state],
-    [[documentId], visible.documentEpoch, 'Save: unsaved']);
-  assertMarkdownDocument(dirty.doc, markdownEditedContent);
-  assert.deepEqual(markdownBook(book, projectId, documentId, markdownFixture.content), imported);
+  assertMarkdownVisibleDocument(dirty, markdownEditedVisibleDocument, documentId, 'Save: unsaved',
+    visible.documentEpoch);
+  assert.deepEqual(markdownBook(book, projectId, documentId, markdownImportedDocument), imported);
   const beforeSave = await driver.evaluate(warmEvidence);
   assert.deepEqual([beforeSave.saves.length, beforeSave.acks.length, beforeSave.outcomes.length], [0, 0, 0]);
   const priorMarker = stopFileEvidence(imported.scenePath + '.wp201-commit.json');
@@ -1772,8 +1810,8 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   assert.notEqual(saved.scene.sha256, imported.scene.sha256);
   assert.notEqual('sha256:' + saved.marker.sha256, priorMarker.sha256);
   const after = await readVisible();
-  assert.deepEqual([after?.sceneIds, after?.state], [[documentId], 'Save: saved']);
-  assertMarkdownDocument(after.doc, markdownEditedContent);
+  assertMarkdownVisibleDocument(after, markdownEditedVisibleDocument, documentId, 'Save: saved',
+    visible.documentEpoch);
   const continuity = mac14Continuity(root, projectId, book, saved.wireId);
   assertProtected();
   receipt('mac05-markdown-warm-saved', { ...save, physical: saved, continuity });
@@ -2124,6 +2162,41 @@ async function testMarkdownPackagedPredicates() {
     assert.throws(() => expired.observe(open), /deadline/u);
   });
 
+  await test('Markdown document claims distinguish visible schema from the stored V2 body', () => {
+    const documentId = 'tree-node-9581456973974a0f820457dec4415f84';
+    const first = { sceneIds: [documentId], doc: markdownImportedVisibleDocument,
+      state: 'Save: saved', documentEpoch: 4 };
+    const edited = { ...first, doc: markdownEditedVisibleDocument, state: 'Save: unsaved' };
+    assertMarkdownVisibleDocument(first, markdownImportedVisibleDocument, documentId, 'Save: saved', 4);
+    assertMarkdownVisibleDocument(edited, markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4);
+    assert.deepEqual(documentCodec.canonicalizeDocumentJson(edited.doc), markdownSavedDocument);
+    assert.throws(() => assertMarkdownVisibleDocument({ ...first, doc: markdownImportedDocument },
+      markdownImportedVisibleDocument, documentId, 'Save: saved', 4));
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, doc: markdownSavedDocument },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+
+    for (const change of [
+      doc => { doc.attrs.unknown = null; },
+      doc => { doc.content[2].attrs.unknown = true; },
+      doc => { doc.attrs.wordUserBookmarks = {}; },
+      doc => { doc.content[0].attrs.textAlign = 'center'; },
+      doc => { delete doc.content[1].attrs.textAlign; },
+      doc => { doc.content[0].content[0].attrs = { textAlign: null }; },
+      doc => { doc.content[0].content[0].text = 'Café 🧭'; },
+      doc => { doc.content[0].type = 'paragraph'; },
+      doc => { delete doc.content[1].content[1].marks; },
+    ]) {
+      const doc = structuredClone(edited.doc);
+      change(doc);
+      assert.throws(() => assertMarkdownVisibleDocument({ ...edited, doc }, markdownEditedVisibleDocument,
+        documentId, 'Save: unsaved', 4));
+    }
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, sceneIds: ['other'] },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+    assert.throws(() => assertMarkdownVisibleDocument({ ...edited, documentEpoch: 5 },
+      markdownEditedVisibleDocument, documentId, 'Save: unsaved', 4));
+  });
+
   await test('Markdown Save and cold claims require exact fresh ownership', async () => {
     const own = { projectId: 'project', documentId: 'scene', documentEpoch: 4 };
     const row = { dataset: { documentId: own.documentId }, getClientRects: () => [1] };
@@ -2184,14 +2257,15 @@ async function testMarkdownPackagedPredicates() {
       adjust(stale);
       assert.throws(() => assertMarkdownSave(stale, own));
     }
-    const doc = { type: 'doc', content: markdownEditedContent };
-    const visible = { sceneIds: [own.documentId], doc, state: 'Save: saved' };
+    const visible = { sceneIds: [own.documentId], doc: markdownEditedVisibleDocument,
+      state: 'Save: saved', documentEpoch: 2 };
     const tree = { ok: true, projectId: own.projectId };
     assertMarkdownCold(visible, tree, own, 42, 41);
     assert.throws(() => assertMarkdownCold(visible, tree, own, 41, 41), /distinct process/u);
     assert.throws(() => assertMarkdownCold({ ...visible, sceneIds: ['other'] }, tree, own, 42, 41));
+    assert.throws(() => assertMarkdownCold({ ...visible, documentEpoch: 0 }, tree, own, 42, 41), /positive Markdown document epoch/u);
     assert.throws(() => assertMarkdownCold(visible, { ...tree, projectId: 'other' }, own, 42, 41));
-    assert.throws(() => assertMarkdownCold({ ...visible, doc: { ...doc, content: markdownFixture.content } }, tree, own, 42, 41));
+    assert.throws(() => assertMarkdownCold({ ...visible, doc: markdownImportedVisibleDocument }, tree, own, 42, 41));
   });
 }
 
