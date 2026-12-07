@@ -1445,10 +1445,30 @@ function markdownVisibleScene() {
     documentEpoch: document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0 };
 }
 
+function markdownEditFocused(document, owner, expected) {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.getClientRects().length);
+  const epoch = document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0;
+  if (!owner || !view?.isConnected || !view.getClientRects().length || view.editor?.isDestroyed !== false
+    || view.editor.view.dom !== view || rows.length !== 1 || rows[0].dataset.documentId !== expected.documentId
+    || epoch !== expected.documentEpoch || (owner.view && (owner.view !== view || owner.editor !== view.editor))) {
+    throw new Error('editable Markdown scene changed while waiting for focus');
+  }
+  if (!owner.view) {
+    owner.view = view;
+    owner.editor = view.editor;
+    // On Chromium Tiptap may defer the actual DOM focus to the next frame.
+    view.editor.commands.focus('end');
+  }
+  return document.activeElement === view;
+}
+
 function markdownObserveWarmEditor() {
   const evidence = { publications: [], saves: [], acks: [], outcomes: [] };
   const retain = (list, value) => { if (list.length < 2) list.push(value); };
   window.__mac05MarkdownEvidence = evidence;
+  window.__mac05MarkdownEditOwner = {};
   window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
     retain(evidence.publications, { projectId, documentId, content });
   });
@@ -1622,13 +1642,11 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   receipt('mac05-markdown-warm-imported', { projectId, documentId, physical: imported, visible });
 
   phase('one-visible-edit');
-  const readyForEdit = await driver.evaluate('(' + (() => {
-    const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
-    if (!view?.getClientRects().length || view.editor?.view.dom !== view) return false;
-    view.editor.commands.focus('end');
-    return document.activeElement === view;
-  }) + ')()');
-  assert.equal(readyForEdit, true, 'expected the editable owned Tiptap scene');
+  const editOwner = { documentId, documentEpoch: visible.documentEpoch };
+  const readFocus = `(${markdownEditFocused})(document, window.__mac05MarkdownEditOwner, ${JSON.stringify(editOwner)})`;
+  const focusDeadline = performance.now() + workTimeout(deadline, 9000);
+  await until(timeout => driver.evaluate(readFocus, timeout), 'focused editable owned Markdown scene', workTimeout(focusDeadline, 9000));
+  workTimeout(focusDeadline, 9000);
   await markdownKey(driver.send, 'Enter', 'Enter', 13);
   await driver.send('Input.insertText', { text: markdownFixture.edit });
   await driver.waitSave('Save: unsaved', 'MAC-05 deliberate visible draft before Save');
@@ -1913,8 +1931,44 @@ async function testMarkdownPackagedPredicates() {
     assert.throws(() => expired.observe(open), /deadline/u);
   });
 
-  await test('Markdown Save and cold claims require exact fresh ownership', () => {
+  await test('Markdown Save and cold claims require exact fresh ownership', async () => {
     const own = { projectId: 'project', documentId: 'scene', documentEpoch: 4 };
+    const row = { dataset: { documentId: own.documentId }, getClientRects: () => [1] };
+    const view = { isConnected: true, getClientRects: () => [1] };
+    let activeView = view;
+    let focusNextFrame;
+    const focusCalls = [];
+    const document = { activeElement: {}, querySelector: selector => selector === '#status'
+      ? { ordinarySaveDocumentEpoch: own.documentEpoch } : activeView, querySelectorAll: () => [row] };
+    view.editor = { view: { dom: view }, isDestroyed: false, commands: { focus(position) {
+      focusCalls.push(position);
+      focusNextFrame = () => { document.activeElement = view; };
+    } } };
+    const focusOwner = {};
+    const focusSamples = [];
+    const focused = until(async () => {
+      const sample = markdownEditFocused(document, focusOwner, own);
+      focusSamples.push(sample);
+      if (focusSamples.length === 1) {
+        await new Promise(resolve => setImmediate(resolve));
+        focusNextFrame();
+      }
+      return sample;
+    }, 'inert deferred Markdown focus', 500);
+    assert.deepEqual(focusSamples, [false]);
+    assert.equal(await focused, true);
+    assert.deepEqual(focusSamples, [false, true]);
+    document.activeElement = {};
+    await assert.rejects(until(() => markdownEditFocused(document, focusOwner, own),
+      'inert focus loss without a second focus request', 10), /readiness deadline/u);
+    assert.throws(() => markdownEditFocused(document, undefined, own), /editable Markdown scene changed/u);
+    row.dataset.documentId = 'other';
+    assert.throws(() => markdownEditFocused(document, focusOwner, own), /editable Markdown scene changed/u);
+    row.dataset.documentId = own.documentId;
+    activeView = { ...view, editor: { ...view.editor } };
+    activeView.editor.view = { dom: activeView };
+    assert.throws(() => markdownEditFocused(document, focusOwner, own), /editable Markdown scene changed/u);
+    assert.deepEqual(focusCalls, ['end']);
     const pending = { id: 'presentation', attempt: 9, ...own, generation: 7 };
     const fresh = {
       saves: [{ requestId: 'snapshot', attempt: 9, presentationId: 'presentation', state: 'Save: unsaved', pending }],
