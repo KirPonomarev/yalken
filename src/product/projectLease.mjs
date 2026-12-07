@@ -78,13 +78,13 @@ function probeProcessInstanceGuard(endpoint, timeoutMs = 500) {
 async function startProcessInstanceGuard(ownerTokenDigest) {
   const endpoint = processInstanceGuardEndpoint(ownerTokenDigest);
   if (process.platform !== 'win32') {
-    const active = await probeProcessInstanceGuard(endpoint);
-    if (active) {
+    const absent = await fs.lstat(endpoint).then(
+      () => false,
+      (error) => error?.code === 'ENOENT',
+    );
+    if (!absent) {
       throw typedError('E_PROJECT_LEASE_PROCESS_GUARD_COLLISION', 'PROJECT_LEASE_PROCESS_GUARD_COLLISION');
     }
-    await fs.unlink(endpoint).catch((error) => {
-      if (error?.code !== 'ENOENT') throw error;
-    });
   }
   const server = net.createServer((socket) => socket.destroy());
   await new Promise((resolve, reject) => {
