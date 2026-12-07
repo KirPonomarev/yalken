@@ -72,14 +72,16 @@ function inventory(root) {
   }));
 }
 
-async function until(read, label, timeout = 9000) {
+async function until(read, label, timeout = 9000, onDeadline) {
   const deadline = performance.now() + timeout;
   for (let remaining = timeout; remaining > 0; remaining = deadline - performance.now()) {
     const found = await read(Math.ceil(remaining));
     if (found) return found;
     await delay(Math.max(0, Math.min(80, deadline - performance.now())));
   }
-  throw new Error(`${label}: readiness deadline exceeded`);
+  const error = new Error(`${label}: readiness deadline exceeded`);
+  onDeadline?.(error);
+  throw error;
 }
 
 function stopFileEvidence(file) {
@@ -718,15 +720,101 @@ async function mac14Editor(cdp, rendererPath) {
     return reply.result.value;
   }
   await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout), 'MAC-14 stock Tiptap');
-  async function click(selector) {
-    const point = await until(timeout => evaluate(`(() => {
-      const button = document.querySelector(${JSON.stringify(selector)});
-      if (!button?.getClientRects().length || button.disabled) return null;
-      button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      const rect = button.getBoundingClientRect();
-      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-      return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
-    })()`, timeout), selector);
+  function clickPoint(selector, observeFailure) {
+    const button = document.querySelector(selector);
+    if (!button?.getClientRects().length) {
+      return observeFailure?.(selector, {
+        branch: button ? 'no-client-rect' : 'selector-absent', button, clientRects: button ? false : null,
+      }) ?? null;
+    }
+    const disabled = button.disabled;
+    if (disabled) return observeFailure?.(selector, { branch: 'disabled', button, clientRects: true, disabled }) ?? null;
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const rect = button.getBoundingClientRect();
+    const left = rect.left, width = rect.width, x = left + width / 2;
+    const top = rect.top, height = rect.height, y = top + height / 2;
+    const hit = document.elementFromPoint(x, y);
+    if (button.contains(hit)) return { x, y };
+    return observeFailure?.(selector, {
+      branch: 'center-miss', button, clientRects: true, disabled, geometry: { left, top, width, height, x, y }, hit,
+    }) ?? null;
+  }
+
+  function normalizeMapWitness(witness) {
+    if (!witness || typeof witness !== 'object' || Array.isArray(witness)) return null;
+    const member = (value, allowed) => allowed.includes(value) ? value : null;
+    const flag = value => typeof value === 'boolean' ? value : null;
+    const css = (value, minimum = -1_000_000) => Number.isFinite(value) && value >= minimum && value <= 1_000_000 ? value : null;
+    return {
+      branch: member(witness.branch, ['selector-absent', 'no-client-rect', 'disabled', 'center-miss']),
+      selectedRightTab: member(witness.selectedRightTab, ['inspector', 'comments', 'history', 'atlas']),
+      matchCount: member(witness.matchCount, [0, 1, 2]),
+      present: flag(witness.present), connected: flag(witness.connected), disabled: flag(witness.disabled),
+      clientRects: flag(witness.clientRects), finiteRect: flag(witness.finiteRect), finiteCenter: flag(witness.finiteCenter),
+      left: css(witness.left), top: css(witness.top), width: css(witness.width, 0), height: css(witness.height, 0),
+      x: css(witness.x), y: css(witness.y),
+      centerHitPresent: flag(witness.centerHitPresent), hitWithinTarget: flag(witness.hitWithinTarget), hitIsTarget: flag(witness.hitIsTarget),
+      hitTag: member(witness.hitTag, ['button', 'div', 'span', 'nav', 'svg', 'path', 'main', 'aside', 'dialog', 'html', 'body', 'other']),
+      hitClass: member(witness.hitClass, ['right-rail-atlas-nav__button', 'right-rail-atlas-nav', 'x101-tab-button', 'sidebar__tree', 'other']),
+    };
+  }
+
+  function observeMapFailure(selector, { branch, button, clientRects, disabled, geometry, hit }, normalize) {
+    try {
+      const selected = document.querySelectorAll('[data-right-tabs] [data-right-tab][aria-selected="true"]');
+      const hitTag = hit?.localName;
+      const tags = ['button', 'div', 'span', 'nav', 'svg', 'path', 'main', 'aside', 'dialog', 'html', 'body'];
+      const classes = ['right-rail-atlas-nav__button', 'right-rail-atlas-nav', 'x101-tab-button', 'sidebar__tree'];
+      return { point: null, witness: normalize({
+        branch, selectedRightTab: selected.length === 1 ? selected[0].dataset.rightTab : null,
+        matchCount: Math.min(document.querySelectorAll(selector).length, 2), present: Boolean(button),
+        connected: button?.isConnected, disabled, clientRects,
+        finiteRect: geometry ? [geometry.left, geometry.top, geometry.width, geometry.height].every(Number.isFinite) : null,
+        finiteCenter: geometry ? [geometry.x, geometry.y].every(Number.isFinite) : null,
+        ...geometry,
+        centerHitPresent: geometry ? Boolean(hit) : null, hitWithinTarget: geometry ? false : null,
+        hitIsTarget: geometry ? hit === button : null,
+        hitTag: hit ? (tags.includes(hitTag) ? hitTag : 'other') : null,
+        hitClass: hit ? (classes.find(name => hit.classList.contains(name)) || 'other') : null,
+      }) };
+    } catch {
+      return null;
+    }
+  }
+
+  async function click(selector, observeReadiness = false) {
+    const observe = observeReadiness === true && selector === '[data-atlas-surface-button="manualMap"]';
+    const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
+    const read = timeout => evaluate(`(${clickPoint})(${JSON.stringify(selector)}, ${observer})`, timeout);
+    let point;
+    if (observe) {
+      let deadlineError, witness = null;
+      try {
+        point = await until(async timeout => {
+          const result = await read(timeout);
+          witness = null;
+          if (result && Object.hasOwn(result, 'witness')) {
+            witness = normalizeMapWitness(result.witness);
+            return null;
+          }
+          return result;
+        }, selector, undefined, error => { deadlineError = error; });
+      } catch (error) {
+        if (deadlineError && error === deadlineError) {
+          try {
+            // This witness precedes the deadline: it belongs to the last completed failed poll.
+            receipt('mac14-clean0-map-readiness', {
+              selector, sampleKind: witness ? 'last-completed-failed-poll' : 'unavailable', witness,
+            });
+          } catch {
+            // The diagnostic cannot replace the original readiness failure.
+          }
+        }
+        throw error;
+      }
+    } else {
+      point = await until(read, selector);
+    }
     await send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
     await send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
   }
@@ -918,7 +1006,7 @@ async function exerciseMac14Warm(driver, root, setPhase, observe, clean0 = false
 
   setPhase('workbench-preview');
   await click('[data-right-tab="atlas"]');
-  await click('[data-atlas-surface-button="manualMap"]');
+  await click('[data-atlas-surface-button="manualMap"]', clean0);
   await click(`${mac14MapHost} [data-row-kind="node"][data-item-id="${nodeId}"]`);
   await click(`${mac14MapHost} [data-manual-map-promote-scene]`);
   const form = `${mac14MapHost} [data-manual-map-command-form]`;
