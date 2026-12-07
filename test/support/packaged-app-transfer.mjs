@@ -48,6 +48,25 @@ const PLIST_CHECKS = new Set([
   'APP_ATS_ARBITRARY_LOADS', 'APP_ATS_LOCAL_NETWORKING',
 ]);
 
+const SUPPLIER_HELPER_OMISSIONS = new Map([
+  ['SUPPLIER_HELPER_DEFAULT', {
+    path: 'Contents/Frameworks/Electron Helper.app/Contents/Info.plist',
+    sha256: 'c1d0a91da16b4ea637fc10bcc3218cd2769cd43ba1190be028d9859d3987e873',
+  }],
+  ['SUPPLIER_HELPER_RENDERER', {
+    path: 'Contents/Frameworks/Electron Helper (Renderer).app/Contents/Info.plist',
+    sha256: '33cb04a5fbb8cea228504c81abaa224b16e8ac1770c1620df49b2e791104238a',
+  }],
+  ['SUPPLIER_HELPER_PLUGIN', {
+    path: 'Contents/Frameworks/Electron Helper (Plugin).app/Contents/Info.plist',
+    sha256: '345d730254acfadbf6db99d84c2bd82442ed69d13648169d1da6aefbc188bd2c',
+  }],
+  ['SUPPLIER_HELPER_GPU', {
+    path: 'Contents/Frameworks/Electron Helper (GPU).app/Contents/Info.plist',
+    sha256: '5d5f4b055c19317ade0399989ce99a210a7b471a9cb6aa72a19c7a84f0aac27d',
+  }],
+]);
+
 class TransferError extends Error {
   constructor(code) {
     super(code);
@@ -972,15 +991,14 @@ async function outerComposition(app, root, source, appRows, project, lock, deadl
         } else {
           checkPlist(info.CFBundleIdentifier === baseId, appPlistRole, 'APP_ROOT_IDENTITY');
         }
-        // This stock GPU plist omits the key that Builder writes in the packaged copy.
-        const verifiedGpuOmission = supplierPlistRole === 'SUPPLIER_HELPER_GPU' &&
-          originalRole === 'Contents/Frameworks/Electron Helper (GPU).app/Contents/Info.plist' &&
-          expected === '5d5f4b055c19317ade0399989ce99a210a7b471a9cb6aa72a19c7a84f0aac27d' &&
+        // Builder writes the executable key in the packaged copy of these stock helper plists.
+        const omission = SUPPLIER_HELPER_OMISSIONS.get(supplierPlistRole);
+        const verifiedOmission = omission?.path === originalRole && omission.sha256 === expected &&
           electronVersion === '43.8.4' &&
           lock.packages?.['node_modules/app-builder-lib']?.version === '26.15.7' &&
           lock.packages?.['node_modules/electron-builder']?.version === '26.15.7' &&
           old !== null && typeof old === 'object' && !Array.isArray(old) && !Object.hasOwn(old, 'CFBundleExecutable');
-        if (!verifiedGpuOmission) {
+        if (!verifiedOmission) {
           checkPlist(typeof old.CFBundleExecutable === 'string', supplierPlistRole, 'SUPPLIER_EXECUTABLE_TYPE');
           checkPlist(old.CFBundleExecutable.startsWith('Electron'), supplierPlistRole, 'SUPPLIER_EXECUTABLE_PREFIX');
         }
