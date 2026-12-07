@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const Module = require('node:module');
@@ -203,7 +205,183 @@ async function recordStartup(root, mode, projectId) {
   }
 }
 
+
+function initialLeaseGuardFixture({ indeterminate = false, lateCollision = false } = {}) {
+  const source = fs.readFileSync(path.join(__dirname, '../../src/product/projectLease.mjs'), 'utf8');
+  const declarations = source.indexOf('export const PROJECT_LEASE_SCHEMA_VERSION');
+  const workerStart = source.indexOf('  async function startWorkerHeartbeat(');
+  const workerEnd = source.indexOf('  async function startHeartbeat(', workerStart);
+  assert.ok(declarations >= 0 && workerStart > declarations && workerEnd > workerStart);
+  const leaseSource = (source.slice(declarations, workerStart) + source.slice(workerEnd)).replace(/^export /gmu, '');
+  const records = new Map();
+  const effects = [];
+  const writes = [];
+  const publishedPaths = [];
+  const book = { scene: 'saved scene', manifest: 'saved manifest', wp201: 'saved commit' };
+  const error = code => Object.assign(new Error(code), { code });
+  let nextInode = 1;
+  let nextToken = 1;
+  let lateObject;
+
+  function record(key, kind, bytes = '') {
+    const entry = Object.freeze({ kind, bytes, dev: 1, ino: nextInode++, uid: 501, mode: 0o700 });
+    records.set(key, entry);
+    return entry;
+  }
+
+  function read(key) {
+    if (!records.has(key)) throw error('ENOENT');
+    return records.get(key);
+  }
+
+  const virtualPath = {
+    resolve: key => 'memory:' + key,
+    parse: () => ({ root: 'memory:' }),
+    join: (base, ...segments) => [base.startsWith('memory:') ? base : 'memory:' + base, ...segments].join('|'),
+  };
+  const fileEffects = {
+    async mkdir(key, { recursive = false } = {}) {
+      if (!records.has(key)) record(key, 'directory');
+      else if (!recursive) throw error('EEXIST');
+    },
+    async readFile(key) { return read(key).bytes; },
+    async writeFile(key, bytes, { flag } = {}) {
+      writes.push(key);
+      if (flag === 'wx' && records.has(key)) throw error('EEXIST');
+      record(key, 'file', bytes);
+    },
+    async rename(from, to) {
+      records.set(to, read(from));
+      records.delete(from);
+      publishedPaths.push(to);
+    },
+    async unlink(key) {
+      effects.push(['unlink', key]);
+      if (!records.delete(key)) throw error('ENOENT');
+    },
+    async rm(key) {
+      for (const name of records.keys()) {
+        if (name === key || name.startsWith(key + '|')) records.delete(name);
+      }
+    },
+    async lstat(key) {
+      effects.push(['lstat', key]);
+      if (indeterminate) throw error('EACCES');
+      return read(key);
+    },
+  };
+  const networkEffects = {
+    createConnection() { assert.fail('initial acquisition must not probe the endpoint'); },
+    createServer() {
+      effects.push(['createServer', endpoint]);
+      const server = new EventEmitter();
+      server.listen = key => {
+        effects.push(['listen', key]);
+        if (lateCollision) lateObject = record(key, 'socket', 'late guard bytes');
+        if (records.has(key)) {
+          queueMicrotask(() => server.emit('error', error('EADDRINUSE')));
+          return;
+        }
+        record(key, 'socket');
+        queueMicrotask(() => server.emit('listening'));
+      };
+      server.unref = () => effects.push(['unref', endpoint]);
+      server.close = () => assert.fail('guard close is outside the initial acquisition fixture');
+      return server;
+    },
+  };
+
+  const sandbox = vm.createContext({
+    fs: fileEffects,
+    net: networkEffects,
+    path: virtualPath,
+    Buffer,
+    createHash,
+    randomUUID: () => 'synthetic-token-' + nextToken++,
+    process: { platform: 'darwin', pid: 1, hrtime: { bigint: () => 10_000_000_000n } },
+    Date: { now: () => 10_000 },
+    stage10ProjectPathIdentity: id => ({ ok: true, projectId: id, canonicalKey: id, legacyKey: id }),
+  });
+  const stock = vm.runInContext(
+    leaseSource + '\n({ createProjectLeaseManager, processInstanceGuardEndpoint, tokenDigest })', sandbox,
+  );
+  const projectId = 'synthetic-book';
+  const owner = stock.createProjectLeaseManager({
+    leaseRoot: 'lease-fixture', processInstanceId: 'candidate', useHeartbeatWorker: false,
+  });
+  const endpoint = stock.processInstanceGuardEndpoint(stock.tokenDigest('synthetic-token-1'));
+  return {
+    projectId, owner, endpoint, record, book, writes, publishedPaths,
+    entry: key => records.get(key),
+    lateObject: () => lateObject,
+    leaseRecords: () => [...records].filter(([key]) => key !== endpoint),
+    endpointEffects: () => effects.filter(([, key]) => key === endpoint).map(([effect]) => effect),
+  };
+}
+
 function registerTests() {
+  test('project lease guard preserves unowned object', async () => {
+    const collision = { code: 'E_PROJECT_LEASE_PROCESS_GUARD_COLLISION', op: 'project.lease',
+      reason: 'PROJECT_LEASE_PROCESS_GUARD_COLLISION' };
+    const cases = [
+      { name: 'occupied', outcome: collision, effects: ['lstat'] },
+      { name: 'unknown', indeterminate: true, outcome: collision, effects: ['lstat'] },
+      { name: 'late EADDRINUSE', lateCollision: true, outcome: { code: 'EADDRINUSE' },
+        effects: ['lstat', 'createServer', 'listen'] },
+    ];
+    for (const { name, outcome, effects, ...options } of cases) {
+      const fixture = initialLeaseGuardFixture(options);
+      const { projectId, owner, endpoint, book } = fixture;
+      const paths = owner.paths(projectId);
+      fixture.record(paths.root, 'directory');
+      fixture.record(paths.fence, 'file', 'prior fence bytes');
+      const incumbent = options.lateCollision ? null : fixture.record(endpoint, 'socket', 'unowned guard bytes');
+      const previous = fixture.leaseRecords();
+      const savedBook = { ...book };
+
+      await assert.rejects(owner.withLease(projectId, () => {
+        book.scene = 'unexpected publication';
+        assert.fail('publication must not run when guard acquisition fails');
+      }), outcome, name);
+
+      const preserved = incumbent ?? fixture.lateObject();
+      assert.ok(preserved, name);
+      assert.strictEqual(fixture.entry(endpoint), preserved, name);
+      assert.equal(preserved.bytes, incumbent ? 'unowned guard bytes' : 'late guard bytes', name);
+      assert.deepEqual(fixture.endpointEffects(), effects, name);
+      assert.deepEqual(fixture.leaseRecords(), previous, name);
+      assert.deepEqual(fixture.writes, [], name);
+      assert.deepEqual(fixture.publishedPaths, [], name);
+      assert.deepEqual(book, savedBook, name);
+    }
+  });
+
+  test('project lease guard acquires an absent endpoint', async () => {
+    const fixture = initialLeaseGuardFixture();
+    const { projectId, owner, endpoint, book } = fixture;
+    const savedBook = { ...book };
+    assert.equal(fixture.entry(endpoint), undefined);
+    const lease = await owner.acquire(projectId);
+
+    assert.equal(lease.processInstanceGuard.endpoint, endpoint);
+    assert.equal(fixture.entry(endpoint).kind, 'socket');
+    assert.deepEqual(fixture.endpointEffects(), ['lstat', 'createServer', 'listen', 'unref']);
+    const { fence, metadata, heartbeat } = lease.paths;
+    assert.deepEqual(fixture.publishedPaths, [fence, metadata, heartbeat]);
+    const owned = await owner.assertOwned(lease);
+    const fenceRecord = JSON.parse(fixture.entry(fence).bytes);
+    const ownerRecord = JSON.parse(fixture.entry(metadata).bytes);
+    const heartbeatRecord = JSON.parse(fixture.entry(heartbeat).bytes);
+    for (const record of [owned, fenceRecord, ownerRecord, heartbeatRecord]) {
+      assert.equal(record.projectId, projectId);
+      assert.equal(record.processInstanceId, owner.processInstanceId);
+      assert.equal(record.ownerTokenDigest, lease.ownerTokenDigest);
+      assert.equal(record.fencingGeneration, 1);
+    }
+    assert.equal(owned.ownerToken, lease.ownerToken);
+    assert.deepEqual(book, savedBook);
+  });
+
   test('Create explains pending recovery and preserves the unnamed draft', async t => {
     const host = await openMain(t);
     t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
