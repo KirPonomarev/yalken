@@ -3059,19 +3059,22 @@ function mac07DirectoryStamp(stat) {
 }
 
 function mac07ObserveAuthoring() {
-  const evidence = { publications: 0, saveAcks: 0, changes: 0, lastPublication: null, view: null };
+  const evidence = { publications: 0, saveAcks: 0, lastSaveAck: null, changes: 0, lastPublication: null, view: null };
   window.__mac07Authoring = evidence;
   window.electronAPI.onEditorSetText(({ projectId, documentId }) => {
     evidence.publications += 1;
     evidence.lastPublication = { projectId, documentId };
   });
-  window.electronAPI.onSetDirty(({ ack }) => {
-    if (ack?.kind === 'SAVED') evidence.saveAcks += 1;
+  window.electronAPI.onSetDirty(({ state, ack }) => {
+    if (ack?.kind === 'SAVED') {
+      evidence.saveAcks += 1;
+      evidence.lastSaveAck = { state, savedGeneration: ack.savedGeneration, latestEditGeneration: ack.latestEditGeneration };
+    }
   });
   return true;
 }
 
-function mac07BindDraft() {
+function mac07BindEditor() {
   const evidence = window.__mac07Authoring;
   const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
   if (!evidence || evidence.view || !view || view.editor?.view.dom !== view) return false;
@@ -3082,14 +3085,15 @@ function mac07BindDraft() {
   return true;
 }
 
-function mac07DraftState(readScene) {
+function mac07EditorState(readScene) {
   const mounted = readScene();
   const evidence = window.__mac07Authoring;
   const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror')?.editor?.view;
   if (!mounted || !evidence || !view || evidence.view !== view) return null;
   return { mounted, anchor: view.state.selection.anchor, head: view.state.selection.head,
-    publications: evidence.publications, saveAcks: evidence.saveAcks, changes: evidence.changes,
-    publication: evidence.lastPublication };
+    publications: evidence.publications, saveAcks: evidence.saveAcks, lastSaveAck: evidence.lastSaveAck,
+    changes: evidence.changes, publication: evidence.lastPublication,
+    savePending: document.querySelector('#status')?.ordinarySavePending != null };
 }
 
 async function mac07CheckSavedAuthority(protectedBook) {
@@ -3099,6 +3103,13 @@ async function mac07CheckSavedAuthority(protectedBook) {
   assert.equal(wp201.manifestDigest, sha256(readOwnedFile(manifestPath)));
   return { transactionId: wp201.transactionId, revision: wp201.revision,
     sceneDigest: wp201.sceneDigest, manifestDigest: wp201.manifestDigest };
+}
+
+function assertMac07StoredDocument(scenePath, expectedText, expectedDocument) {
+  const { issue, text, doc, version, payloadVersion } =
+    documentCodec.parseObservablePayload(readOwnedFile(scenePath).toString());
+  assert.deepEqual([issue, text, version, payloadVersion], [null, expectedText, 2, 2]);
+  assert.deepEqual(doc, documentCodec.canonicalizeDocumentJson(expectedDocument));
 }
 
 function appendMac07WriteOrder(witness, record) {
@@ -3322,7 +3333,13 @@ async function mainMac07DocxOwned() {
         'owned MAC-07 editable view focus');
     };
     const savedText = 'Saved MAC07 protected scene';
+    const savedDocument = expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(savedText).content);
     await focus();
+    assert.equal(await driver.evaluate('(' + mac07BindEditor + ')()'), true);
+    const state = () => driver.evaluate('(' + mac07EditorState + ')(' + markdownVisibleScene + ')');
+    const beforeSetupEdit = await state();
+    const documentEpoch = beforeSetupEdit?.mounted.documentEpoch;
+    assert.deepEqual(beforeSetupEdit?.publication, { projectId, documentId });
     await driver.send('Input.insertText', { text: savedText });
     await driver.waitSave('Save: unsaved', 'MAC-07 setup edit');
     await driver.command('mac07-setup-save', 'cmd.project.save');
@@ -3332,24 +3349,22 @@ async function mainMac07DocxOwned() {
     preserved = () => mac07ReadProtected(documents, book, projectId, documentId, root);
     const initialProtection = preserved();
     const initialSaved = await mac07CheckSavedAuthority(initialProtection);
-    assert.equal(documentCodec.parseObservablePayload(readOwnedFile(initialProtection.scenePath).toString()).text, savedText);
-    checkpoint = 'draft-setup';
-    await focus();
-    assert.equal(await driver.evaluate('(' + mac07BindDraft + ')()'), true);
-    await driver.send('Input.insertText', { text: ' plus isolated unsaved draft' });
-    await driver.waitSave('Save: unsaved', 'MAC-07 measured edit');
-    const state = () => driver.evaluate('(' + mac07DraftState + ')(' + markdownVisibleScene + ')');
-    const draft = await state();
-    assert.deepEqual(draft.mounted?.sceneIds, [documentId]);
-    assert.equal(draft.mounted.state, 'Save: unsaved');
-    assert.ok(Number.isSafeInteger(draft.mounted.documentEpoch) && draft.mounted.documentEpoch > 0 && draft.changes > 0);
-    assert.deepEqual(draft.publication, { projectId, documentId });
+    const savedEditor = await state();
+    assertMarkdownVisibleDocument(savedEditor?.mounted, savedDocument, documentId, 'Save: saved', documentEpoch);
+    assert.deepEqual(savedEditor.publication, { projectId, documentId });
+    assert.ok(savedEditor.changes > beforeSetupEdit.changes && savedEditor.saveAcks > beforeSetupEdit.saveAcks);
+    assert.ok(Number.isSafeInteger(initialSaved.revision) && initialSaved.revision > 0 && !savedEditor.savePending);
+    assert.deepEqual(savedEditor.lastSaveAck, {
+      state: false, savedGeneration: initialSaved.revision, latestEditGeneration: initialSaved.revision,
+    });
+    assertMac07StoredDocument(initialProtection.scenePath, savedText, savedDocument);
     for (const ordinal of [0, 1]) {
       previewOrdinal = ordinal;
       comparison = null;
       checkpoint = 'preview-ingress';
       const current = await markdownTopFrame(driver, cdp, rendererPath);
       assert.deepEqual(current, frame);
+      assert.deepEqual(await state(), savedEditor, 'expected the same saved editor before Preview');
       observer.arm();
       await clickMac07DocxImport(driver, cdp, rendererPath, frame);
       checkpoint = 'visible-outcome';
@@ -3384,15 +3399,31 @@ async function mainMac07DocxOwned() {
       assert.deepEqual(await mac07CheckSavedAuthority(initialProtection), initialSaved);
       checkpoint = 'external-inputs';
       for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
-      checkpoint = 'draft-comparison';
-      assert.deepEqual(await state(), draft, 'exact mounted dirty draft, no save or editor publication during Preview');
+      checkpoint = 'saved-editor-comparison';
+      assert.deepEqual(await state(), savedEditor, 'expected the same saved editor, selection, generation and publication after Preview');
       checkpoint = 'preview-cancel';
       if (ordinal === 0) await driver.click('[data-docx-import-preview-modal]:not([hidden]) button[data-docx-import-preview-cancel]');
     }
-    finalDraft = documentCodec.deriveVisibleTextFromDocument(draft.mounted.doc);
-    verified = true;
     receipt('mac07-owned-docx-preview-visible', { positive: true, over: true, noWrite: true,
       evidence: 'finalized Main bridge replies and owned Renderer outcome', traces: readTraces });
+
+    checkpoint = 'eof-draft-setup';
+    previewOrdinal = null;
+    comparison = null;
+    await focus();
+    assert.deepEqual(await state(), savedEditor, 'expected the same saved editor before the separate EOF edit');
+    const suffix = ' plus isolated unsaved draft';
+    await driver.send('Input.insertText', { text: suffix });
+    await driver.waitSave('Save: unsaved', 'MAC-07 measured edit');
+    const draft = await state();
+    const text = savedText + suffix;
+    const doc = expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(text).content);
+    assertMarkdownVisibleDocument(draft?.mounted, doc, documentId, 'Save: unsaved', documentEpoch);
+    assert.deepEqual(draft.publication, savedEditor.publication);
+    assert.deepEqual([draft.publications, draft.saveAcks, draft.lastSaveAck, draft.savePending, draft.changes],
+      [savedEditor.publications, savedEditor.saveAcks, savedEditor.lastSaveAck, false, savedEditor.changes + 1]);
+    finalDraft = { text, doc, revision: initialSaved.revision + 1, initialProtection, initialSaved };
+    verified = true;
   } catch (error) {
     try {
       receipt('mac07-owned-docx-first-failure', { checkpoint, ordinal: previewOrdinal,
@@ -3415,8 +3446,13 @@ async function mainMac07DocxOwned() {
       observer.assertNoLateDuplicate();
       assert.ok(mac14EofAccepted('eof', outcome, alreadyExited, performance.now() <= workDeadline));
       const after = preserved();
+      assert.deepEqual([after.scenePath, after.manifestPath],
+        [finalDraft.initialProtection.scenePath, finalDraft.initialProtection.manifestPath]);
       const saved = await mac07CheckSavedAuthority(after);
-      assert.equal(documentCodec.parseObservablePayload(readOwnedFile(after.scenePath).toString()).text, finalDraft);
+      assert.equal(saved.revision, finalDraft.revision);
+      assert.notEqual(saved.transactionId, finalDraft.initialSaved.transactionId);
+      assert.notEqual(saved.sceneDigest, finalDraft.initialSaved.sceneDigest);
+      assertMac07StoredDocument(after.scenePath, finalDraft.text, finalDraft.doc);
       for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
       assert.deepEqual(markdownFile(asar).proof, launch.asar);
       assert.deepEqual(markdownFile(executable).proof, launch.executable);
