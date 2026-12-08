@@ -3863,6 +3863,9 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   const { nodeId: sibling } = await command('mac16-own-sibling', 'cmd.project.tree.createNode',
     { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Соседняя сцена MAC16' });
   assert.ok(sibling && sibling !== first);
+  await focusEnd(first);
+  await typeText(archive);
+  await save(first, archive);
   await open(sibling);
   await focusEnd(sibling);
   await typeText(siblingText);
@@ -3877,9 +3880,6 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
 
   mark('checkpoint-setup');
   await open(first);
-  await focusEnd(first);
-  await typeText(archive);
-  await save(first, archive);
   const firstNote = await addNote(first, archive, offset(archive), noteText);
   await mac16VisibleReference(editor, first, noteText, offset(archive));
   const selected = mac16Scene(book, projectId, first);
