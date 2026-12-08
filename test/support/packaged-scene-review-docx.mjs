@@ -3553,6 +3553,57 @@ function mac16ReadEditor() {
   };
 }
 
+function mac16SiblingCaretOwner() {
+  const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  const [view] = views;
+  const [row] = rows;
+  const editor = view?.editor;
+  const pm = editor?.view;
+  if (views.length !== 1 || rows.length !== 1 || !view.isConnected || !view.getClientRects().length
+    || editor?.isDestroyed !== false || editor.isEditable !== true || pm?.dom !== view || !pm.state?.doc) return null;
+  const status = document.querySelector('#status');
+  const wire = window.__mac16Authoring;
+  return { view, editor, pm, row, doc: pm.state.doc, epoch: status?.ordinarySaveDocumentEpoch,
+    publication: wire?.last, serial: wire?.serial,
+    saved: status?.ordinarySavePending == null && document.querySelector('[data-save-state]')?.textContent === 'Save: saved' };
+}
+
+function mac16SiblingCaretSample(readOwner, expected, target) {
+  const focusOwner = window.__mac16FocusOwner;
+  const pinned = focusOwner?.caret;
+  const current = readOwner();
+  if (!pinned || !current) return 'unavailable';
+  if (current.row.dataset.documentId !== expected.documentId || current.publication?.documentId !== expected.documentId
+    || current.publication.projectId !== expected.projectId) return 'scene';
+  if (!Number.isSafeInteger(current.epoch) || current.epoch <= 0
+    || current.epoch !== expected.epoch || current.epoch !== pinned.epoch) return 'epoch';
+  const { view, editor, pm, doc } = current;
+  if (view !== focusOwner.view || editor !== focusOwner.editor || view !== pinned.view || editor !== pinned.editor
+    || pm !== pinned.pm || doc !== pinned.doc || current.row !== pinned.row
+    || current.publication !== pinned.publication || current.serial !== pinned.serial
+    || current.serial !== expected.serial) return 'owner';
+  if (!current.saved || !pinned.saved) return 'saved';
+  if (document.activeElement !== view) return 'focus';
+
+  const native = view.ownerDocument.getSelection();
+  if (!native?.anchorNode || !native.focusNode) return 'native-unavailable';
+  if (native.rangeCount !== 1 || native.isCollapsed !== true || native.anchorNode !== native.focusNode
+    || native.anchorOffset !== native.focusOffset) return 'native-range';
+  if (!view.contains(native.anchorNode) || !view.contains(native.focusNode)) return 'native-owner';
+  let position;
+  try {
+    position = pm.posAtDOM(native.anchorNode, native.anchorOffset, 1);
+  } catch {
+    return 'native-unavailable';
+  }
+  if (!Number.isSafeInteger(position) || position < 0 || position > doc.content.size
+    || doc.textBetween(0, position, '\n').length !== target) return 'native-position';
+  const { selection } = pm.state;
+  return selection.empty && selection.from === position && selection.to === position ? 'ready' : 'await-pm';
+}
+
 function mac16ObserveAuthoring() {
   const state = { serial: 0, ackCount: 0, updates: 0, last: null, ack: null };
   window.__mac16Authoring = state;
@@ -3809,26 +3860,33 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   const { send, evaluate, click, command, readTree, waitSave } = driver;
   await send('Page.enable');
   const frame = await markdownTopFrame(driver, cdp, rendererPath);
-  const sameFrame = async () => assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  const sameFrame = async bound => {
+    const boundSend = (method, params) => send(method, params, workTimeout(bound, 10000));
+    const boundCdp = (method, params, sessionId) => cdp(method, params, sessionId, workTimeout(bound, 10000));
+    assert.deepEqual(await markdownTopFrame(bound === undefined ? driver : { ...driver, send: boundSend },
+      bound === undefined ? cdp : boundCdp, rendererPath), frame);
+  };
   assert.equal(await evaluate('(' + mac16ObserveAuthoring + ')()'), true);
   const { projectId, documentId: first, created, stage10Bootstrap } = await command(
     'mac16-own-book', 'cmd.project.lifecycle.create', { projectName });
   assert.ok(created && stage10Bootstrap?.ok && projectId && first);
-  const editor = () => evaluate('(' + mac16ReadEditor + ')()');
+  const editor = timeout => evaluate('(' + mac16ReadEditor + ')()', timeout);
   const history = () => evaluate('(' + mac16ReadHistory + ')()');
-  const visible = (id, value, after = 0, onDeadline) => until(async () => {
-    const state = await editor();
+  const visible = (id, value, after = 0, onDeadline, timeout) => until(async remaining => {
+    const state = await editor(timeout === undefined ? undefined : remaining);
     return state?.sceneId === id && state.epoch > 0 && state.save === 'Save: saved' && state.wire?.serial > after
       && state.wire.last?.projectId === projectId && state.wire.last.documentId === id
       && (value === undefined || documentCodec.deriveVisibleTextFromDocument(state.doc) === value) && state;
-  }, 'MAC-16 current published scene', undefined, onDeadline);
-  const focusEnd = async id => {
+  }, 'MAC-16 current published scene', timeout, onDeadline);
+  const focusEnd = async (id, pinCaret = false) => {
     const state = await visible(id);
     const owner = JSON.stringify({ documentId: id, documentEpoch: state.epoch });
     await sameFrame();
-    await evaluate('window.__mac16FocusOwner = {}; true');
+    const pin = pinCaret ? '{ caret: (' + mac16SiblingCaretOwner + ')() }' : '{}';
+    await evaluate('window.__mac16FocusOwner = ' + pin + '; true');
     await until(timeout => evaluate('(' + markdownEditFocused + ')(document, window.__mac16FocusOwner, ' + owner + ')', timeout),
       'MAC-16 owned editor focus');
+    return state;
   };
   const key = (name, code) => markdownKey(send, name, name, code);
   const typeText = async value => {
@@ -3838,21 +3896,55 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     }
   };
   const caret = async (id, value, at, observe) => {
-    await focusEnd(id);
-    const state = await visible(id, value);
+    const focused = await focusEnd(id, Boolean(observe));
+    // The existing post-focus readiness window also bounds any later selection adoption.
+    const caretDeadline = observe ? Math.min(deadline, performance.now() + 9000) : undefined;
+    const state = await visible(id, value, 0, undefined, observe ? workTimeout(caretDeadline, 9000) : undefined);
+    const siblingSample = async target => {
+      const expected = JSON.stringify({ projectId, documentId: id, epoch: focused.epoch, serial: focused.wire.serial });
+      await sameFrame(caretDeadline);
+      const result = await evaluate('(' + mac16SiblingCaretSample + ')(' + mac16SiblingCaretOwner
+        + ', ' + expected + ', ' + target + ')', workTimeout(caretDeadline, 9000));
+      await sameFrame(caretDeadline);
+      workTimeout(caretDeadline, 9000);
+      return result;
+    };
     observe?.('sibling-note-caret-initial-end');
     assert.equal(state.to, value.length);
+    if (observe) assert.ok(await siblingSample(value.length) === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
     observe?.('sibling-note-caret');
     for (const _ of value.slice(at)) await key('ArrowLeft', 37);
-    const after = await editor();
-    if (observe) {
-      let predicate = 'sibling-note-caret-after-position';
-      if (!after) predicate = 'sibling-note-caret-after-unavailable';
-      else if (after.sceneId !== id) predicate = 'sibling-note-caret-after-scene';
-      else if (after.epoch !== state.epoch) predicate = 'sibling-note-caret-after-epoch';
-      observe(predicate);
+    if (!observe) {
+      const after = await editor();
+      assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
+      return;
     }
-    assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
+    const afterPredicates = {
+      unavailable: 'sibling-note-caret-after-unavailable',
+      scene: 'sibling-note-caret-after-scene',
+      epoch: 'sibling-note-caret-after-epoch',
+      focus: 'sibling-note-caret-after-focus',
+      saved: 'sibling-note-caret-after-saved',
+      'native-unavailable': 'sibling-note-caret-after-native-unavailable',
+      'native-range': 'sibling-note-caret-after-native-range',
+      'native-owner': 'sibling-note-caret-after-native-owner',
+      'native-position': 'sibling-note-caret-after-native-position',
+    };
+    const adopted = async () => {
+      observe('sibling-note-caret-after-owner');
+      const result = await siblingSample(at);
+      if (result === 'ready') return true;
+      if (result === 'await-pm') {
+        observe('sibling-note-caret-after-adoption');
+        return false;
+      }
+      if (Object.hasOwn(afterPredicates, result)) observe(afterPredicates[result]);
+      assert.fail('MAC16_SIBLING_CARET_AFTER_NOT_READY');
+    };
+    if (!await adopted()) {
+      await until(adopted, 'MAC-16 sibling caret adoption', workTimeout(caretDeadline, 9000),
+        () => observe('sibling-note-caret-after-adoption-deadline'));
+    }
   };
   const save = async (id, text, observe) => {
     await waitSave('Save: unsaved', 'MAC-16 scoped author input');
