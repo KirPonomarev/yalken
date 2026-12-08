@@ -3642,7 +3642,7 @@ function mac16SiblingCaretOwner(requireVisible = true) {
     saved: status?.ordinarySavePending == null && document.querySelector('[data-save-state]')?.textContent === 'Save: saved' };
 }
 
-function mac16SiblingCaretSample(readOwner, expected, target) {
+function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason = false) {
   const focusOwner = window.__mac16FocusOwner;
   const pinned = focusOwner?.caret;
   const current = readOwner();
@@ -3652,10 +3652,12 @@ function mac16SiblingCaretSample(readOwner, expected, target) {
   if (!Number.isSafeInteger(current.epoch) || current.epoch <= 0
     || current.epoch !== expected.epoch || current.epoch !== pinned.epoch) return 'epoch';
   const { view, editor, pm, doc } = current;
+  const ownerRefusal = reason => includeOwnerReason ? { status: 'owner', reason } : 'owner';
   if (view !== focusOwner.view || editor !== focusOwner.editor || view !== pinned.view || editor !== pinned.editor
-    || pm !== pinned.pm || doc !== pinned.doc || current.row !== pinned.row
-    || current.publication !== pinned.publication || current.serial !== pinned.serial
-    || current.serial !== expected.serial) return 'owner';
+    || pm !== pinned.pm || doc !== pinned.doc) return ownerRefusal('view-editor-pm-document');
+  if (current.row !== pinned.row) return ownerRefusal('row');
+  if (current.publication !== pinned.publication || current.serial !== pinned.serial
+    || current.serial !== expected.serial) return ownerRefusal('publication-serial');
   if (!current.saved || !pinned.saved) return 'saved';
   if (document.activeElement !== view) return 'focus';
 
@@ -4016,12 +4018,19 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     // The existing post-focus readiness window also bounds any later selection adoption.
     const caretDeadline = observe ? Math.min(deadline, performance.now() + 9000) : undefined;
     const state = await visible(id, value, 0, undefined, observe ? workTimeout(caretDeadline, 9000) : undefined);
-    const siblingSample = async target => {
+    const siblingSample = async (target, markAfterKey) => {
       const expected = JSON.stringify({ projectId, documentId: id, epoch: focused.epoch, serial: focused.wire.serial });
+      markAfterKey?.('sibling-note-caret-after-pre-frame');
       await sameFrame(caretDeadline);
-      const result = await evaluate('(' + mac16SiblingCaretSample + ')(' + mac16SiblingCaretOwner
-        + ', ' + expected + ', ' + target + ')', workTimeout(caretDeadline, 9000));
+      const expression = '(' + mac16SiblingCaretSample + ')(' + mac16SiblingCaretOwner
+        + ', ' + expected + ', ' + target + (markAfterKey ? ', true)' : ')');
+      markAfterKey?.('sibling-note-caret-after-runtime-budget');
+      const timeout = workTimeout(caretDeadline, 9000);
+      markAfterKey?.('sibling-note-caret-after-runtime');
+      const result = await evaluate(expression, timeout);
+      markAfterKey?.('sibling-note-caret-after-post-frame');
       await sameFrame(caretDeadline);
+      markAfterKey?.('sibling-note-caret-after-final-budget');
       workTimeout(caretDeadline, 9000);
       return result;
     };
@@ -4055,14 +4064,21 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       'native-position': 'sibling-note-caret-after-native-position',
     };
     const adopted = async () => {
-      observe('sibling-note-caret-after-owner');
-      const result = await siblingSample(at);
+      const result = await siblingSample(at, observe);
+      observe('sibling-note-caret-after-classification');
       if (result === 'ready') return true;
       if (result === 'await-pm') {
         observe('sibling-note-caret-after-adoption');
         return false;
       }
-      if (Object.hasOwn(afterPredicates, result)) observe(afterPredicates[result]);
+      if (result?.status === 'owner' && Object.hasOwn(result, 'status') && Object.hasOwn(result, 'reason')
+        && Object.keys(result).length === 2 && ['row', 'view-editor-pm-document', 'publication-serial'].includes(result.reason)) {
+        observe('sibling-note-caret-after-owner-' + result.reason);
+      } else if (typeof result === 'string' && Object.hasOwn(afterPredicates, result)) {
+        observe(afterPredicates[result]);
+      } else {
+        observe(result == null ? 'sibling-note-caret-after-result-missing' : 'sibling-note-caret-after-result-unknown');
+      }
       assert.fail('MAC16_SIBLING_CARET_AFTER_NOT_READY');
     };
     if (!await adopted()) {
