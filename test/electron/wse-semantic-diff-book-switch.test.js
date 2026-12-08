@@ -48,11 +48,20 @@ function rendererFunction(name, source = editor) {
 }
 
 function adoptionBlock(marker) {
-  const start = editor.indexOf(marker);
-  const assignment = editor.indexOf('      if (nextProjectId !== currentProjectId) {', start);
-  const end = editor.indexOf('\n      }', assignment);
-  assert.ok(start >= 0 && assignment > start && end > assignment, marker);
-  return editor.slice(assignment, end + '\n      }'.length);
+  let owner;
+  if (marker === 'loadTreeForPresentation') {
+    owner = rendererFunction(marker);
+  } else {
+    assert.equal(marker, 'window.electronAPI.onEditorSetText(');
+    const start = editor.indexOf(marker);
+    const end = editor.indexOf('\n  });\n', start);
+    assert.ok(start >= 0 && end > start, marker);
+    owner = editor.slice(start, end);
+  }
+  const assignment = owner.indexOf('      if (nextProjectId !== currentProjectId) {');
+  const end = owner.indexOf('\n      }', assignment);
+  assert.ok(assignment >= 0 && end > assignment, marker);
+  return owner.slice(assignment, end + '\n      }'.length);
 }
 
 class Element {
@@ -326,7 +335,16 @@ test('Semantic Diff keeps only the active book’s confirmed comparison', async 
     assert.deepEqual(ui.visible().quotes, []);
   });
 
-  const writers = ['async function loadTree()', 'window.electronAPI.onEditorSetText('];
+  const presentations = [];
+  const loadTree = vm.runInNewContext('(' + rendererFunction('loadTree') + ')', {
+    async loadTreeForPresentation(...args) { presentations.push(args); return 'published'; },
+  });
+  const saveAck = { kind: 'SAVED', savedGeneration: 1 };
+  assert.equal(await loadTree(), 'published');
+  assert.equal(await loadTree(saveAck), 'published');
+  assert.deepEqual(presentations, [[undefined, undefined, undefined], [undefined, undefined, saveAck]]);
+
+  const writers = ['loadTreeForPresentation', 'window.electronAPI.onEditorSetText('];
   for (const [index, writer] of writers.entries()) {
     await t.test(writer, async () => {
       const ui = ledgerRenderer(fromA, a, model);
