@@ -989,6 +989,10 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
         && frameWitness?.current(frame) === true;
       const expected = JSON.stringify({ url: frame?.url, projectId: note.projectId, documentId: note.documentId });
       let lastRefusal, lastHit;
+      const refuseHostFrame = () => {
+        lastHit.reason = 'host-frame';
+        delete lastHit.owner;
+      };
       point = await until(async timeout => {
         noteWitness('sibling-note-create-readiness');
         const hostAtStart = hostCurrent();
@@ -1012,10 +1016,10 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
         }
         lastRefusal = result.noteReadiness;
         lastHit = lastRefusal === 'center-miss' ? mac16NoteHitReceipt(result.noteHit) : undefined;
-        if (lastHit && lastHit.reason !== 'invalid-transport' && (!hostAtStart || !hostCurrent())) lastHit.reason = 'host-frame';
+        if (lastHit && lastHit.reason !== 'invalid-transport' && (!hostAtStart || !hostCurrent())) refuseHostFrame();
         return null;
       }, selector, undefined, () => {
-        if (lastHit && lastHit.reason !== 'invalid-transport' && !hostCurrent()) lastHit.reason = 'host-frame';
+        if (lastHit && lastHit.reason !== 'invalid-transport' && !hostCurrent()) refuseHostFrame();
         noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'), lastHit);
       });
     } else {
@@ -3636,21 +3640,48 @@ function mac16ReadEditor() {
   };
 }
 
-function mac16SiblingCaretOwner(requireVisible = true) {
+function mac16SiblingCaretOwner(requireVisible = true, observeRefusal) {
   const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
+  let disconnectedRow = false;
   const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
-    .filter(row => row.isConnected && (!requireVisible || row.getClientRects().length));
+    .filter(row => {
+      if (!row.isConnected) {
+        disconnectedRow = true;
+        return false;
+      }
+      return !requireVisible || row.getClientRects().length;
+    });
   const [view] = views;
   const [row] = rows;
   const editor = view?.editor;
   const pm = editor?.view;
-  if (views.length !== 1 || rows.length !== 1 || !view.isConnected || (requireVisible && !view.getClientRects().length)
-    || editor?.isDestroyed !== false || editor.isEditable !== true || pm?.dom !== view || !pm.state?.doc) return null;
+  const unavailable = operand => {
+    observeRefusal?.(operand);
+    return null;
+  };
+  const viewCount = views.length;
+  if (viewCount !== 1) return unavailable(viewCount === 0 ? 'lookup-view-missing' : 'lookup-view-ambiguous');
+  const rowCount = rows.length;
+  if (rowCount > 1) return unavailable('lookup-row-ambiguous');
+  if (rowCount === 0) return unavailable(disconnectedRow ? 'lookup-row-disconnected' : 'lookup-row-missing');
+  if (!view.isConnected) return unavailable('lookup-view-disconnected');
+  if (requireVisible && !view.getClientRects().length) return null;
+  if (editor?.isDestroyed !== false) return unavailable(editor == null ? 'lookup-editor-missing' : 'lookup-editor-liveness');
+  if (editor.isEditable !== true) return unavailable('lookup-editor-editable');
+  if (pm?.dom !== view) return unavailable(pm == null ? 'lookup-pm-missing' : 'lookup-pm-view');
+  const state = pm.state;
+  if (!state?.doc) return unavailable(state == null ? 'lookup-pm-state' : 'lookup-pm-document');
   const status = document.querySelector('#status');
   const wire = window.__mac16Authoring;
-  return { view, editor, pm, row, doc: pm.state.doc, epoch: status?.ordinarySaveDocumentEpoch,
-    publication: wire?.last, serial: wire?.serial,
-    saved: status?.ordinarySavePending == null && document.querySelector('[data-save-state]')?.textContent === 'Save: saved' };
+  const owner = { view, editor, pm, row, doc: pm.state.doc, epoch: status?.ordinarySaveDocumentEpoch,
+    publication: wire?.last, serial: wire?.serial, saved: false };
+  if (status?.ordinarySavePending != null) {
+    observeRefusal?.('lookup-save-pending');
+  } else {
+    owner.saved = document.querySelector('[data-save-state]')?.textContent === 'Save: saved';
+    if (!owner.saved) observeRefusal?.('lookup-save-status');
+  }
+  return owner;
 }
 
 function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason = false) {
@@ -3710,9 +3741,11 @@ function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason
 
 function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
   const unknown = { rect: 'unmeasured', primary: 'unmeasured', viewport: 'unmeasured', reason };
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 4
+  if (!value || typeof value !== 'object' || Array.isArray(value)
     || !['rect', 'primary', 'viewport', 'reason'].every(key => Object.hasOwn(value, key))) return unknown;
   const { rect, primary, viewport, reason: observed } = value;
+  const hasOwner = observed === 'renderer-owner';
+  if (Object.keys(value).length !== (hasOwner ? 5 : 4) || (hasOwner && !Object.hasOwn(value, 'owner'))) return unknown;
   if (!['finite', 'non-positive', 'non-finite'].includes(rect)
     || !['outside-button', 'no-hit'].includes(primary)
     || !['inside', 'outside', 'unmeasured'].includes(viewport)) return unknown;
@@ -3723,7 +3756,25 @@ function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
       || viewport !== (observed === 'outside-viewport' ? 'outside' : 'inside')) return unknown;
   } else if (!['host-frame', 'renderer-document', 'renderer-owner', 'notes-button', 'viewport',
     'stack-unsupported', 'stack-incoherent', 'read-exception'].includes(observed)) return unknown;
-  return { rect, primary, viewport, reason: observed };
+  if (!hasOwner) return { rect, primary, viewport, reason: observed };
+  const owner = value.owner;
+  if (!owner || typeof owner !== 'object' || Array.isArray(owner) || Object.keys(owner).length !== 2
+    || !Object.hasOwn(owner, 'stage') || !Object.hasOwn(owner, 'operand')) return unknown;
+  const { stage, operand } = owner;
+  if (!['before-stack', 'after-stack'].includes(stage) || ![
+    'focus-missing', 'pin-missing', 'pin-saved-unknown', 'pin-unsaved', 'focus-changed', 'pin-changed',
+    'lookup-view-missing', 'lookup-view-ambiguous', 'lookup-row-missing', 'lookup-row-disconnected',
+    'lookup-row-ambiguous', 'lookup-view-disconnected', 'lookup-editor-missing', 'lookup-editor-liveness',
+    'lookup-editor-editable', 'lookup-pm-missing', 'lookup-pm-view', 'lookup-pm-state', 'lookup-pm-document',
+    'lookup-save-pending', 'lookup-save-status', 'lookup-unknown', 'saved-unknown', 'focus-view', 'focus-editor',
+    'pin-view', 'pin-editor', 'pin-pm', 'row-object', 'row-document', 'pm-document', 'publication-object',
+    'row-scene', 'publication-scene', 'publication-project', 'publication-serial', 'epoch-integer',
+    'epoch-positive', 'epoch-value',
+  ].includes(operand)) return unknown;
+  if (stage === 'after-stack' && (rect !== 'finite' || viewport === 'unmeasured'
+    || (viewport === 'outside' && primary === 'outside-button')
+    || operand === 'focus-missing' || operand === 'pin-missing')) return unknown;
+  return { rect, primary, viewport, reason: observed, owner: { stage, operand } };
 }
 
 function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, readOwner, hostCurrent) {
@@ -3745,18 +3796,39 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
     const pinned = focus?.caret;
     const sameDocument = () => ownTopDocument() && window.location.href === expected.url
       && (!pinned || pinned.view.ownerDocument === document);
-    const sameOwner = () => {
-      if (!pinned?.saved || window.__mac16FocusOwner !== focus || focus.caret !== pinned) return false;
+    const ownerRefusal = () => {
+      const pinnedSaved = pinned?.saved;
+      if (!pinnedSaved) {
+        if (!focus) return 'focus-missing';
+        if (!pinned) return 'pin-missing';
+        return pinnedSaved === undefined ? 'pin-saved-unknown' : 'pin-unsaved';
+      }
+      if (window.__mac16FocusOwner !== focus) return 'focus-changed';
+      if (focus.caret !== pinned) return 'pin-changed';
+
       // Notes hides the Project tree and may hide the editor without replacing the scene.
-      const current = readOwner(false);
-      return current?.saved && current.view === focus.view && current.editor === focus.editor
-        && current.view === pinned.view && current.editor === pinned.editor && current.pm === pinned.pm
-        && current.row === pinned.row && current.row.ownerDocument === document
-        && current.doc === pinned.doc && current.publication === pinned.publication
-        && current.row.dataset.documentId === expected.documentId && current.publication?.documentId === expected.documentId
-        && current.publication.projectId === expected.projectId && current.serial === pinned.serial
-        && Number.isSafeInteger(current.epoch) && current.epoch > 0 && current.epoch === pinned.epoch;
+      let lookupRefusal;
+      const current = readOwner(false, operand => { lookupRefusal ??= operand; });
+      if (!current?.saved) return lookupRefusal ?? (current ? 'saved-unknown' : 'lookup-unknown');
+      if (current.view !== focus.view) return 'focus-view';
+      if (current.editor !== focus.editor) return 'focus-editor';
+      if (current.view !== pinned.view) return 'pin-view';
+      if (current.editor !== pinned.editor) return 'pin-editor';
+      if (current.pm !== pinned.pm) return 'pin-pm';
+      if (current.row !== pinned.row) return 'row-object';
+      if (current.row.ownerDocument !== document) return 'row-document';
+      if (current.doc !== pinned.doc) return 'pm-document';
+      if (current.publication !== pinned.publication) return 'publication-object';
+      if (current.row.dataset.documentId !== expected.documentId) return 'row-scene';
+      if (current.publication?.documentId !== expected.documentId) return 'publication-scene';
+      if (current.publication.projectId !== expected.projectId) return 'publication-project';
+      if (current.serial !== pinned.serial) return 'publication-serial';
+      if (!Number.isSafeInteger(current.epoch)) return 'epoch-integer';
+      if (!(current.epoch > 0)) return 'epoch-positive';
+      if (current.epoch !== pinned.epoch) return 'epoch-value';
+      return null;
     };
+    const reportOwner = (stage, operand) => ({ ...report('renderer-owner'), owner: { stage, operand } });
     const currentNotes = () => {
       const panels = document.querySelectorAll('[data-notes-workspace]:not([hidden])');
       const buttons = document.querySelectorAll(selector);
@@ -3766,7 +3838,8 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
         && button.getClientRects().length && notes.contains(button) ? notes : null;
     };
     if (!sameDocument()) return report('renderer-document');
-    if (!sameOwner()) return report('renderer-owner');
+    const beforeStack = ownerRefusal();
+    if (beforeStack) return reportOwner('before-stack', beforeStack);
     const notes = currentNotes();
     if (!notes) return report('notes-button');
     if (facts.viewport === 'unmeasured' || (hit && facts.viewport === 'outside')) return report('viewport');
@@ -3774,7 +3847,8 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
 
     const stack = document.elementsFromPoint(x, y);
     if (!sameDocument()) return report('renderer-document');
-    if (!sameOwner()) return report('renderer-owner');
+    const afterStack = ownerRefusal();
+    if (afterStack) return reportOwner('after-stack', afterStack);
     if (currentNotes() !== notes) return report('notes-button');
     if (document.documentElement !== viewport || viewport.clientWidth !== width || viewport.clientHeight !== height) {
       facts.viewport = 'unmeasured';
