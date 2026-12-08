@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
@@ -2410,7 +2410,1067 @@ async function testMarkdownPackagedPredicates() {
   });
 }
 
-if (process.argv[2] === '--mac14') await mainMac14();
+
+const mac07DocxTexts = [
+  'Точный размер DOCX.', 'Янтарь и море.', 'Мох и слива.', 'Графит и снег.', 'Контроль Preview без записи.',
+];
+const mac07DocxSha = 'c6154dc6f8f5d79dc8330869e5f5cb5c15473d24aa7445b49d52e4e323e5e302';
+const mac07DocxLimit = 16 * 1024 * 1024;
+const mac07DocxNames = ['DOCX-EXACT-16MIB-TEXT.docx', 'DOCX-EXACT-16MIB-PLUS-ONE.docx'];
+const mac07RearmLabel = 'YALKEN_DOCX_REARM_V1 ';
+const mac07ReadLabel = 'YALKEN_DOCX_OWNED_V1 ';
+
+function mac07DocxFixture(over, crc32) {
+  const contentTypes = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>';
+  const relationships = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+  const prefix = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>';
+  const suffix = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>';
+  const line = '\n' + ' '.repeat(71);
+  const gap = line.repeat(58248) + line.slice(0, 47);
+  const paragraphs = mac07DocxTexts.map(text => '<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>');
+  const document = prefix + paragraphs.slice(0, 4).join(gap)
+    + gap.slice(0, over ? gap.length : -1) + paragraphs[4] + suffix;
+  const entries = [
+    ['[Content_Types].xml', contentTypes], ['_rels/.rels', relationships], ['word/document.xml', document],
+  ];
+  const local = [];
+  const central = [];
+  let offset = 0;
+  for (const [member, xml] of entries) {
+    const name = Buffer.from(member);
+    const body = Buffer.from(xml);
+    const metadata = Buffer.alloc(26);
+    metadata.writeUInt16LE(20, 0);
+    metadata.writeUInt16LE(0x5d87, 8);
+    metadata.writeUInt32LE(crc32(body), 10);
+    metadata.writeUInt32LE(body.length, 14);
+    metadata.writeUInt32LE(body.length, 18);
+    metadata.writeUInt16LE(name.length, 22);
+    local.push(Buffer.from([0x50, 0x4b, 3, 4]), metadata, name, body);
+    const directoryEntry = Buffer.alloc(46);
+    directoryEntry.writeUInt32LE(0x02014b50, 0);
+    directoryEntry.writeUInt16LE(0x0314, 4);
+    metadata.copy(directoryEntry, 6);
+    directoryEntry.writeUInt32LE(0x81a40000, 38);
+    directoryEntry.writeUInt32LE(offset, 42);
+    central.push(directoryEntry, name);
+    offset += 30 + name.length + body.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  const bytes = Buffer.concat([...local, directory, end]);
+  assert.equal(bytes.length, mac07DocxLimit + Number(over));
+  if (!over) assert.equal(sha256(bytes), mac07DocxSha);
+  return bytes;
+}
+
+function mac07OwnedIdentity(file, directory, stamped) {
+  assert.equal(realpathSync(file), file);
+  const stat = lstatSync(file, { bigint: true });
+  assert.equal(stat.uid, BigInt(process.geteuid()));
+  assert.equal(stat.mode & 0o7777n, directory ? 0o700n : 0o400n);
+  assert.ok(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n);
+  const fields = ['dev', 'ino', 'uid', 'gid', 'mode'];
+  if (stamped) fields.push('nlink', 'size', 'mtimeNs', 'ctimeNs');
+  return fields.map(field => String(stat[field]));
+}
+
+function observeMac07Rearm() {
+  const contexts = new Map();
+  const seenIds = new Set();
+  const completed = new Set();
+  let owner;
+  let selected;
+  let marker;
+  let armed = false;
+  let invalid = false;
+  let repeated = false;
+  function observe(event) {
+    if (!owner || event.sessionId !== owner.sessionId) {
+      if (event.method === 'Target.detachedFromTarget' && event.params?.sessionId === owner?.sessionId) invalid = true;
+      return;
+    }
+    const params = event.params || {};
+    if (event.method === 'Runtime.executionContextCreated') {
+      const context = params.context;
+      if (!Number.isSafeInteger(context?.id) || context.id < 1 || typeof context?.uniqueId !== 'string'
+        || !context.uniqueId || seenIds.has(context.id) || contexts.size >= 24) { invalid = true; return; }
+      seenIds.add(context.id);
+      contexts.set(context.id, context);
+      if (selected && context.auxData?.frameId === owner.frameId) invalid = true;
+    } else if (event.method === 'Runtime.executionContextDestroyed') {
+      if (selected && (params.executionContextId === selected.id || params.executionContextUniqueId === selected.uniqueId)) invalid = true;
+      contexts.delete(params.executionContextId);
+    } else if (event.method === 'Runtime.executionContextsCleared') {
+      contexts.clear();
+      if (selected) invalid = true;
+    } else if (event.method === 'Page.frameNavigated' && params.frame?.id === owner.frameId
+      || event.method === 'Page.frameDetached' && params.frameId === owner.frameId) {
+      invalid = true;
+    } else if (event.method === 'Runtime.consoleAPICalled') {
+      const args = params.args;
+      if (!args?.some(arg => typeof arg.value === 'string' && arg.value.startsWith(mac07RearmLabel))) return;
+      const value = args[0]?.value;
+      const callsite = params.stackTrace?.callFrames?.[0];
+      const correlation = typeof value === 'string' ? value.slice(mac07RearmLabel.length) : '';
+      if (args.some(arg => typeof arg.value === 'string' && arg.value.startsWith(mac07RearmLabel)
+        && completed.has(arg.value.slice(mac07RearmLabel.length)))) {
+        repeated = true;
+        invalid = true;
+      }
+      if (!armed) return;
+      if (marker || params.type !== 'info' || args.length !== 1 || args[0].type !== 'string'
+        || !value.startsWith(mac07RearmLabel) || !/^corr-[a-z0-9-]{8,122}$/u.test(correlation)
+        || contextFor(params.executionContextId) !== selected
+        || !owner.preloadUrls.includes(callsite?.url) || callsite?.lineNumber !== owner.preloadLine - 1
+        || typeof callsite?.scriptId !== 'string' || callsite.scriptId.length === 0) {
+        invalid = true;
+        return;
+      }
+      marker = { correlation, preloadLine: callsite.lineNumber + 1 };
+    }
+  }
+  function contextFor(id) {
+    return contexts.get(id);
+  }
+  return {
+    observe,
+    bind(value) {
+      assert.equal(owner, undefined);
+      owner = value;
+    },
+    arm() {
+      assert.ok(owner && !armed && !invalid && !marker);
+      const eligible = [...contexts.values()].filter(context => context.name === 'Electron Isolated Context'
+        && context.origin === owner.securityOrigin && context.auxData?.frameId === owner.frameId
+        && context.auxData.isDefault === false && context.auxData.type === 'isolated');
+      assert.equal(eligible.length, 1, 'expected one current isolated preload context');
+      if (selected) assert.strictEqual(eligible[0], selected);
+      selected = eligible[0];
+      armed = true;
+    },
+    finish(trace, ordinal) {
+      assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
+      assert.equal(trace.ordinal, ordinal);
+      assert.equal(trace.correlationSha256, sha256(marker.correlation));
+      assert.equal(trace.receipts, 1);
+      assert.equal(trace.receiptLine, marker.preloadLine);
+      assert.ok(Number.isSafeInteger(trace.receiptOrdinal) && trace.receiptOrdinal > 0);
+      if (ordinal === 0) {
+        assert.ok(Number.isSafeInteger(trace.readOrdinal) && trace.receiptOrdinal < trace.readOrdinal
+          && Number.isSafeInteger(trace.readCalls) && trace.readCalls > 0 && trace.firstBytes > 0,
+        'DOCX actual read was not independently ordered after renderer rearm');
+      } else {
+        assert.deepEqual([trace.readOrdinal, trace.readCalls, trace.firstBytes], [null, 0, 0]);
+      }
+      completed.add(marker.correlation);
+      marker = undefined;
+      armed = false;
+    },
+    assertNoLateDuplicate() {
+      assert.equal(repeated, false, 'duplicate terminal DOCX rearm marker');
+    },
+  };
+}
+
+async function testOwnedDocxBase() {
+  const { test } = await import('node:test');
+  const { runInNewContext } = await import('node:vm');
+  const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
+  const preload = readFileSync(new URL('../../src/preload.js', import.meta.url), 'utf8');
+  assert.equal(sha256(main), '5a8be86ad5328ce9b8bed17b65ac7bffa6b6f23739528fc997d4c2d3f6bd772f');
+  assert.equal(sha256(preload), '9d7638e44b000ffa706092d5e670afa2b3b8fbfffb2270839ee30457347f1b45');
+  await test('stock native selection describes a path without an assisted ownership receipt', async () => {
+    const calls = [];
+    const picked = '/inert/only.docx';
+    const picker = runInNewContext(main.slice(
+      main.indexOf('async function pickDocxImportLocalFilePreviewFile('),
+      main.indexOf('async function readDocxImportLocalFilePreviewBytes('),
+    ) + '\npickDocxImportLocalFilePreviewFile', {
+      dialog: { showOpenDialog: async () => ({ filePaths: [picked] }) },
+      mainWindow: {}, fileManager: { getDocumentsPath: () => '/inert' },
+      fs: { stat: async path => { calls.push(path); return { isFile: () => true, size: 16777216 }; } },
+      path: { basename }, normalizeDocxImportLocalFilePreviewRequestId: x => x,
+    });
+    const result = await picker({ requestId: 'old-fixture' });
+    assert.deepEqual(calls, [picked]);
+    assert.equal(result.size, 16777216);
+    assert.equal(result.path, picked);
+  });
+  await test('inert putative assisted read inside the stock dialog wait runs with the timer paused', async () => {
+    const marks = [];
+    let active = false;
+    let signal;
+    const commandId = 'cmd.project.docx.previewLocalFile';
+    const correlationId = 'old-fixture';
+    const budget = runInNewContext(preload.slice(
+      preload.indexOf('function withManualMapNativeDialogBudget('),
+      preload.indexOf('function invokeManualMapNativeDialogCommand('),
+    ) + '\nwithManualMapNativeDialogBudget', {
+      performance: { now: () => 0 },
+      isManualMapNativeDialogCommand: value => value === commandId,
+      setTimeout: () => { active = true; return 1; },
+      clearTimeout: () => { active = false; },
+    });
+    const notify = phase => signal({ v: 1, correlationId, commandId, phase });
+    await budget(async () => {
+      notify('open');
+      marks.push(active); // Instrument the proposed machine read without opening a file.
+      notify('closed');
+      marks.push(active);
+    }, { timeoutMs: 120000, correlationId, commandId, subscribe: listener => {
+      signal = listener;
+      return () => {};
+    } });
+    assert.deepEqual(marks, [false, true]);
+  });
+}
+
+
+async function testOwnedDocxQualified() {
+  const { test } = await import('node:test');
+  const { runInNewContext } = await import('node:vm');
+  const { EventEmitter } = await import('node:events');
+  const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
+  const preload = readFileSync(new URL('../../src/preload.js', import.meta.url), 'utf8');
+  const repoRequire = createRequire(import.meta.url);
+  const { createDocxImportLocalFilePreview } = repoRequire('../../src/utils/docxImportLocalFilePreview.js');
+  const { crc32 } = repoRequire('../../src/export/archive/projectArchiveExportHandler.js');
+  const exact = mac07DocxFixture(false, crc32);
+  const over = mac07DocxFixture(true, crc32);
+  const owner = 501n;
+  const fixtureRoot = '/inert/own';
+  const picker = fixtureRoot + '/docx-input';
+  const allowedFields = ['dev', 'ino', 'uid', 'gid', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'];
+  const stamp = (ino, dir, size = 0, props = {}) => ({
+    dev: 1n, ino: BigInt(ino), uid: owner, gid: 20n, mode: dir ? 0o40700n : 0o100400n,
+    nlink: 1n, size: BigInt(size), mtimeNs: 1n, ctimeNs: 2n,
+    isFile: () => !dir, isDirectory: () => dir, ...props,
+  });
+  const rootStamp = stamp(20, true);
+  const directoryStamp = stamp(21, true);
+  const fileStamp = stamp(22, false, exact.length);
+  const overStamp = stamp(23, false, over.length);
+  const fields = (stat, length = allowedFields.length) => allowedFields.slice(0, length).map(field => String(stat[field]));
+  const fixtures = new Map([
+    [fixtureRoot, rootStamp], [picker, directoryStamp], [join(picker, mac07DocxNames[0]), fileStamp],
+    [join(picker, mac07DocxNames[1]), overStamp],
+  ]);
+  const configuration = JSON.stringify({ root: fields(rootStamp, 5),
+    directory: fields(directoryStamp), files: [fields(fileStamp), fields(overStamp)] });
+  const correlation = 'corr-old00001-actual';
+  const source = main.slice(main.indexOf('const docxOwnedInputNames'), main.indexOf('async function pickDocxImportLocalFilePreviewFile('));
+  function fixture({ bytes = exact, ancestors = () => {}, paths = fixtures, descriptors = fixtures,
+    afterOpen, afterRead, failedOpen = false, budget, flags = constants } = {}) {
+    const calls = [];
+    const window = new EventEmitter();
+    window.mainFrame = {};
+    let active = true;
+    const current = () => { if (!active) throw Error('fixture stale'); };
+    const fakePath = { join, sep: '/' };
+    const realpath = file => file;
+    realpath.native = realpath;
+    const realm = runInNewContext(source + '\ncreateDocxOwnedInput', {
+      fsSync: { constants: flags, realpathSync: realpath, lstatSync: file => paths.get(file) },
+      fs: { async open(file, flags) {
+        calls.push(['open', file, flags]);
+        if (failedOpen && file !== picker) throw Error('fixture open refused');
+        afterOpen?.(file);
+        return {
+          stat: async () => descriptors.get(file),
+          async close() { calls.push(['close', file]); },
+          async read(buffer, offset, length, position) {
+            calls.push(['read', file]);
+            afterRead?.();
+            return { bytesRead: bytes.copy(buffer, offset, position, position + length) };
+          },
+        };
+      } },
+      process: { platform: 'darwin', arch: 'arm64', geteuid: () => Number(owner),
+        env: { YALKEN_AUTONOMOUS_APP_PATH_ROOT: fixtureRoot } },
+      app: { isPackaged: true, getPath: () => fixtureRoot + '/Documents' },
+      path: fakePath, os: { tmpdir: () => '/inert' }, __dirname: '/inert/build',
+      getProjectRootPath: () => fixtureRoot + '/Documents/craftsman/book',
+      getAutonomousAppPathRoot: () => fixtureRoot,
+      isPlainObjectValue: value => value !== null && typeof value === 'object' && !Array.isArray(value),
+      require: () => ({ assertNoFollowComponents: ancestors }), DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
+      mainWindow: { webContents: window }, pathToFileURL: path => ({ href: 'file://' + path }),
+      Buffer, crypto: { createHash }, console: { info: line => calls.push(['info', line]) },
+    });
+    const notify = () => window.emit('console-message', {
+      frame: window.mainFrame, level: 'info', message: mac07RearmLabel + correlation,
+      sourceId: '/inert/build/preload.bundle.cjs', lineNumber: 92,
+    });
+    const wait = budget ? callback => budget(callback, notify) : async callback => {
+      calls.push(['port']);
+      const selected = callback();
+      notify();
+      return selected;
+    };
+    const attach = (requestId = 'owned', config = configuration, port = { run: wait, docxOwnedCorrelation: correlation }) =>
+      realm(config, port, requestId, current);
+    return { calls, attach, stale: () => { active = false; } };
+  }
+  const readCount = ({ calls }) => calls.filter(([op]) => op === 'read').length;
+  const closeCount = ({ calls }) => calls.filter(([op]) => op === 'close').length;
+  const negative = async (probe, expected) => {
+    const input = probe.attach();
+    try { await assert.rejects(input.select(), expected); } finally { await input.finish(); }
+    assert.equal(readCount(probe), 0);
+  };
+  await test('owned handles open before the stock pause and bytes begin only after metadata and closure', async () => {
+    const times = [];
+    let listener;
+    let active = false;
+    const commandId = 'cmd.project.docx.previewLocalFile';
+    const arm = runInNewContext(preload.slice(preload.indexOf('function withManualMapNativeDialogBudget('),
+      preload.indexOf('function invokeManualMapNativeDialogCommand(')) + '\nwithManualMapNativeDialogBudget', {
+      isManualMapNativeDialogCommand: () => true,
+      performance: { now: () => 1 },
+      setTimeout: () => { active = true; return 1; },
+      clearTimeout: () => { active = false; },
+      process: { env: { YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT: '{}' } }, console: { info: () => times.push('rearmed') },
+    });
+    const probe = fixture({ budget: (callback, notify) => arm(async () => {
+      assert.deepEqual(probe.calls.map(row => row[0]), ['open', 'open']);
+      listener({ v: 1, correlationId: correlation, commandId, phase: 'open' });
+      assert.equal(active, false);
+      const selection = callback();
+      assert.equal(probe.calls.length, 2);
+      listener({ v: 1, correlationId: correlation, commandId, phase: 'closed' });
+      assert.equal(active, true);
+      notify();
+      return selection;
+    }, { timeoutMs: 120000, correlationId: correlation, commandId, subscribe: next => {
+      listener = next;
+      return () => {};
+    } }) });
+    const input = probe.attach();
+    let trace;
+    try { assert.equal(sha256(await input.read(await input.select())), mac07DocxSha); } finally { trace = await input.finish(); }
+    assert.deepEqual(times, ['rearmed']);
+    assert.ok(trace.receiptOrdinal < trace.readOrdinal && trace.firstBytes > 0);
+    assert.equal(closeCount(probe), 2);
+  });
+  await test('the accepted exact fixture reaches stock parser, plan and same content preview without a write', async () => {
+    const probe = fixture();
+    const input = probe.attach();
+    try {
+      const preview = await createDocxImportLocalFilePreview({ requestId: 'owned' }, {
+        pickLocalFile: input.select, readLocalFileBytes: input.read, novelImport: true, oneWayManuscript: true,
+        contentPreviewBudgets: { maxBlocks: 50000, maxWorkerOutputBytes: 64 * 1024 * 1024 },
+      });
+      assert.equal(preview.code, 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_READY', JSON.stringify(preview.diagnostics || preview.error));
+      assert.equal(preview.writeEffects, false);
+      assert.equal(preview.docxContentPreviewReport.sourceArtifactSha256.replace(/^sha256:/u, ''), mac07DocxSha);
+      assertDocxOwnedParagraphs(preview.docxImportPreviewPlan);
+      const { buildDocxNovelImportPreviewPlanFromContentPreview } = await import('../../src/io/revisionBridge/index.mjs');
+      const plan = buildDocxNovelImportPreviewPlanFromContentPreview(preview.docxContentPreviewReport);
+      assertDocxOwnedParagraphs(plan);
+      assert.equal(plan.source.sourceArtifactSha256, preview.docxImportPreviewPlan.source.sourceArtifactSha256);
+      const { prepareDocxNewProject } = await import('../../src/core/docx-new-project-v1.mjs');
+      const { summary } = prepareDocxNewProject({ plan, projectId: 'ba40cac1-cdd2-4c00-8c55-ef5f61e65fcb',
+        projectName: 'Synthetic preview', operationId: 'docx-new-6eff8ea5-1da8-4645-8ca6-e424a420c450',
+        createdAtUtc: '2026-12-07T00:00:00.000Z' });
+      assert.deepEqual([summary.sceneCount, summary.revisionCount, summary.noteCount, summary.commentCount], [1, 0, 0, 0]);
+    } finally { await input.finish(); }
+  });
+  await test('the valid one-byte-over selection returns the stock size refusal before content or worker', async () => {
+    const probe = fixture({ bytes: over });
+    await probe.attach('first').finish();
+    const input = probe.attach('second');
+    let workers = 0;
+    try {
+      const reply = await createDocxImportLocalFilePreview({ requestId: 'second' }, {
+        pickLocalFile: input.select, readLocalFileBytes: input.read, oneWayManuscript: true,
+        computePreview: () => { workers += 1; },
+      });
+      assert.equal(reply.error?.code, 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE');
+      assert.equal(reply.error.details.maxBytes, mac07DocxLimit);
+      assert.equal(reply.docxImportPreviewPlan, undefined);
+      assert.equal(readCount(probe), 0);
+      assert.equal(workers, 0);
+    } finally { await input.finish(); }
+    assert.equal(closeCount(probe), 2);
+  });
+  await test('the ordinary DOCX picker still uses the stock native dialog', async () => {
+    const selected = '/stock/input.docx';
+    const pickerSource = main.slice(main.indexOf('async function pickDocxImportLocalFilePreviewFile('),
+      main.indexOf('async function readDocxImportLocalFilePreviewBytes('));
+    const native = runInNewContext(pickerSource + '\npickDocxImportLocalFilePreviewFile', {
+      dialog: { showOpenDialog: async () => ({ filePaths: [selected] }) }, mainWindow: {},
+      fileManager: { getDocumentsPath: () => '/stock' }, path: { basename }, normalizeDocxImportLocalFilePreviewRequestId: x => x,
+      fs: { stat: async () => ({ size: 12, isFile: () => true }) },
+    });
+    assert.equal((await native()).path, selected);
+  });
+  await test('missing port, unavailable descriptor flag and malformed ownership opt-in fail closed', () => {
+    assert.throws(() => fixture().attach('a', configuration, {}), /OWNED_INPUT_REFUSED/u);
+    assert.throws(() => fixture().attach('a', '{}'), /OWNED_INPUT_REFUSED/u);
+    assert.throws(() => fixture({ flags: {} }).attach(), /OWNED_INPUT_REFUSED/u);
+  });
+  await test('an invalidated owned attempt cannot read its accepted file', async () => {
+    const probe = fixture();
+    const input = probe.attach();
+    try {
+      const selected = await input.select();
+      probe.stale();
+      await assert.rejects(input.read(selected), /fixture stale/u);
+      assert.equal(readCount(probe), 0);
+    } finally { await input.finish(); }
+    assert.equal(closeCount(probe), 2);
+  });
+  await test('symlink ancestry and a replaced input directory fail before a content open', async () => {
+    const bad = fixture({ ancestors: () => { throw Error('foreign ancestor'); } });
+    await negative(bad, /foreign ancestor/u);
+    assert.ok(!bad.calls.some(([op]) => op === 'open'));
+    await negative(fixture({ paths: new Map(fixtures).set(picker, stamp(201, true)) }), /OWNED_INPUT_REFUSED/u);
+  });
+  await test('foreign leaf stat, hard links and a different opened inode refuse with no read', async () => {
+    const file = join(picker, mac07DocxNames[0]);
+    for (const props of [{ uid: 502n }, { nlink: 2n }, { isFile: () => false }, { mode: 0o100644n }]) {
+      await negative(fixture({ paths: new Map(fixtures).set(file, stamp(22, false, exact.length, props)) }), /OWNED_INPUT_REFUSED/u);
+    }
+    await negative(fixture({ descriptors: new Map(fixtures).set(file, stamp(220, false, exact.length)) }), /OWNED_INPUT_REFUSED/u);
+  });
+  await test('partial open and late failure close only the actual held handles once', async () => {
+    const partial = fixture({ failedOpen: true });
+    await negative(partial, /fixture open refused/u);
+    assert.equal(closeCount(partial), 1);
+    let opened;
+    opened = fixture({ afterOpen: file => { if (file !== picker) opened.stale(); } });
+    await negative(opened, /fixture stale/u);
+    assert.equal(closeCount(opened), 2);
+  });
+  await test('same-size wrong bytes and in-flight identity change never yield parser input', async () => {
+    const wrong = Buffer.from(exact);
+    wrong[wrong.length - 1] ^= 1;
+    const registry = new Map(fixtures);
+    const changes = () => registry.set(join(picker, mac07DocxNames[0]), stamp(22, false, exact.length + 1));
+    for (const probe of [fixture({ bytes: wrong }), fixture({ paths: registry, afterRead: changes })]) {
+      const input = probe.attach();
+      try { await assert.rejects(input.read(await input.select()), /OWNED_INPUT_REFUSED/u); } finally { await input.finish(); }
+      assert.ok(readCount(probe) > 0);
+      assert.equal(closeCount(probe), 2);
+    }
+  });
+  await test('one shot per actual owned request and exactly two ordered file roles', async () => {
+    const probe = fixture();
+    await probe.attach('first').finish();
+    assert.throws(() => probe.attach('first'), /OWNED_INPUT_REFUSED/u);
+    await probe.attach('second').finish();
+    assert.throws(() => probe.attach('third'), /OWNED_INPUT_REFUSED/u);
+    assert.equal(readCount(probe), 0);
+  });
+  await test('the passive producer must survive in its exact world and precede the held-read mark', () => {
+    const owner = { sessionId: 'session', frameId: 'frame', securityOrigin: 'file://',
+      preloadUrls: ['file:///packed/preload.bundle.cjs'], preloadLine: 30 };
+    const context = { id: 2, uniqueId: 'isolated-generation', name: 'Electron Isolated Context',
+      origin: owner.securityOrigin, auxData: { frameId: owner.frameId, type: 'isolated', isDefault: false } };
+    const marker = { type: 'info', executionContextId: 2, args: [{ type: 'string', value: mac07RearmLabel + correlation }],
+      stackTrace: { callFrames: [{ url: owner.preloadUrls[0], lineNumber: 29, scriptId: '8' }] } };
+    const trace = { correlationSha256: sha256(correlation), ordinal: 0, receipts: 1, receiptOrdinal: 1, receiptLine: 30,
+      readOrdinal: 2, readCalls: 2, firstBytes: 1 };
+    const setup = () => {
+      const observer = observeMac07Rearm();
+      observer.bind(owner);
+      const send = (method, params) => observer.observe({ sessionId: owner.sessionId, method, params });
+      send('Runtime.executionContextCreated', { context });
+      return { observer, send };
+    };
+    const good = setup();
+    good.send('Runtime.consoleAPICalled', marker);
+    good.observer.arm();
+    good.send('Runtime.consoleAPICalled', marker);
+    good.observer.finish(trace, 0);
+    good.observer.arm();
+    const secondCorrelation = correlation + '2';
+    good.send('Runtime.consoleAPICalled', { ...marker, args: [{ type: 'string', value: mac07RearmLabel + secondCorrelation }] });
+    good.observer.finish({ ...trace, correlationSha256: sha256(secondCorrelation),
+      ordinal: 1, readOrdinal: null, readCalls: 0, firstBytes: 0 }, 1);
+    good.send('Runtime.consoleAPICalled', marker);
+    assert.throws(() => good.observer.assertNoLateDuplicate(), /duplicate terminal/u);
+    for (const alter of [
+      (send, report) => send('Runtime.consoleAPICalled', { ...report, executionContextId: 1 }),
+      (send, report) => send('Runtime.consoleAPICalled', { ...report, args: [{ type: 'object', value: report.args[0].value }] }),
+      (send, report) => send('Runtime.consoleAPICalled', { ...report, stackTrace: { callFrames: [{ ...report.stackTrace.callFrames[0], lineNumber: 31 }] } }),
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Runtime.consoleAPICalled', report); },
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Runtime.executionContextsCleared', {}); },
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Runtime.executionContextDestroyed', { executionContextId: 2 }); },
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Runtime.executionContextCreated', { context }); },
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Page.frameNavigated', { frame: { id: owner.frameId } }); },
+      (send, report) => { send('Runtime.consoleAPICalled', report); send('Page.frameDetached', { frameId: owner.frameId }); },
+      () => {},
+    ]) {
+      const bad = setup();
+      bad.observer.arm();
+      alter(bad.send, marker);
+      assert.throws(() => bad.observer.finish(trace, 0));
+    }
+    const wrongWorld = setup();
+    wrongWorld.send('Runtime.executionContextCreated', { context: { ...context, id: 3, uniqueId: 'other-world' } });
+    assert.throws(() => wrongWorld.observer.arm(), /one current/u);
+    const late = setup();
+    late.observer.arm();
+    late.send('Runtime.consoleAPICalled', marker);
+    assert.throws(() => late.observer.finish({ ...trace, receiptOrdinal: 2 }, 0), /not independently ordered/u);
+    const world = {};
+    const webContents = { mainFrame: world };
+    const window = { webContents, isDestroyed: () => false };
+    const job = { window, context: 'saved-project-context', requestId: 'live-request', controller: new AbortController() };
+    const replySource = main.slice(main.indexOf('const docxOwnedInputSha256'), main.indexOf('const docxOwnedInputRequests'));
+    const projected = [];
+    const realCanvas = createRequire(import.meta.url)('../../src/shared/commandBridgeResponse.cjs');
+    const project = runInNewContext(replySource + '\n({ bind(probe) { docxOwnedReplyProbe = probe; }, recordDocxOwnedReply })', {
+      mainWindow: window, docxImportComputeJob: job, captureDocxImportPreviewContext: () => job.context,
+      DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID: 'cmd.project.docx.previewLocalFile',
+      DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
+      crypto: { createHash }, require: createRequire(import.meta.url.replace('/test/support/', '/src/')),
+      console: { info: line => projected.push(JSON.parse(line.slice(mac07ReadLabel.length))) },
+    });
+    const control = (change = 'none') => {
+      projected.length = 0;
+      const requestId = job.requestId;
+      const probe = { correlation, requestId, job, frame: world, step: 'local', usedCorrelations: new Set(),
+        trace: { ...trace, ordinal: change === 'over' ? 1 : 0,
+          ...(change === 'over' ? { readCalls: 0, readOrdinal: null, firstBytes: 0 } : {}) } };
+      project.bind(probe);
+      const contentRef = '1'.repeat(64), planRef = '2'.repeat(64);
+      const source = { sourceArtifactSha256: change === 'digest' ? 'c'.repeat(64) : mac07DocxSha };
+      const plan = { ok: true, type: 'docx.import.preview', schemaVersion: 'revision-bridge.docx-import-preview.v1',
+        writeEffects: false, source, candidateCreatePlan: { mode: 'create-only',
+          entries: [{ content: change === 'paragraphs' ? mac07DocxTexts.slice(1).join('\n') : mac07DocxTexts.join('\n') }] } };
+      const send = (commandId, payload, response, corr) => {
+        const held = JSON.stringify(response);
+        project.recordDocxOwnedReply(probe, webContents, change === 'frame' ? {} : world, commandId, payload, corr, response);
+        assert.equal(JSON.stringify(response), held);
+      };
+      const firstCommand = 'cmd.project.docx.previewLocalFile';
+      const firstPayload = { requestId, target: 'new-project' };
+      const first = realCanvas.makeCommandBridgeSuccess({ ok: true, requestId, status: 'preview',
+        code: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_READY', contentPreviewOk: true, importPreviewOk: true,
+        writeEffects: false, docxContentPreviewRef: contentRef, docxContentPreviewReport: { sourceArtifactSha256: mac07DocxSha } });
+      const planCommand = 'cmd.project.docx.previewImportPlan';
+      const rawPlan = realCanvas.makeCommandBridgeSuccess({ ok: true, requestId, importPreviewOk: true,
+        docxImportPreviewPlan: plan, docxImportPreviewRef: change === 'same-ref' ? contentRef : planRef });
+      if (change === 'over') {
+        const error = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE',
+          reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE', details: { maxBytes: mac07DocxLimit } };
+        send(firstCommand, firstPayload, realCanvas.makeCommandBridgeFailure(error.reason, { ok: false, error }), correlation);
+        return;
+      }
+      if (change === 'order') send(planCommand, { requestId, docxContentPreviewRef: contentRef }, rawPlan, 'corr-plan0001-actual');
+      send(firstCommand, firstPayload, first, correlation);
+      if (change === 'duplicate') send(firstCommand, firstPayload, first, correlation);
+      send(planCommand, { requestId: change === 'request' ? 'foreign-request' : requestId,
+        docxContentPreviewRef: change === 'content-ref' ? planRef : contentRef }, rawPlan, 'corr-plan0001-actual');
+      send('cmd.project.lifecycle.create', { requestId, action: change === 'create' ? 'create' : 'preview',
+        docxImportPreviewRef: change === 'plan-ref' ? contentRef : planRef },
+      realCanvas.makeCommandBridgeSuccess({ ok: true, target: 'new-project', requestId, preview: true,
+        writeEffects: false, summary: { sceneCount: 1, revisionCount: 0, commentCount: 0, noteCount: 0 } }), 'corr-summary0001-actual');
+    };
+    control();
+    assert.deepEqual(projected.map(row => [row.phase, row.correlations, row.distinctRefs, row.paragraphCount]), [['preview', 3, true, 5]]);
+    for (const bad of ['order', 'duplicate', 'frame', 'request', 'digest', 'paragraphs', 'same-ref', 'create', 'content-ref', 'plan-ref']) {
+      control(bad);
+      assert.deepEqual(projected.map(row => row.phase), ['refused'], bad);
+    }
+    control('over');
+    assert.deepEqual(projected.map(row => [row.phase, row.readCalls, row.readOrdinal]), [['over-limit', 0, null]]);
+
+  });
+  await test('stock transfer independently checks Git bytes before four producer pins', async () => {
+    const stock = readFileSync(new URL('./packaged-app-transfer.mjs', import.meta.url), 'utf8');
+    const map = stock.slice(stock.indexOf('const STOCK_UNPACKED_PRODUCER'), stock.indexOf('const STOCK_EMPTY_LOCALE_ROLES'));
+    const composition = stock.slice(stock.indexOf('async function ciComposition('), stock.indexOf('async function makeSyntheticFixture('));
+    const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+    const workflow = '.github/workflows/product.yml';
+    const result = async (replacement, gitMatches) => {
+      let verified;
+      const read = role => role === workflow && replacement ? Buffer.from(replacement) : readFileSync(join(root, role));
+      const fakeSource = { async file(role, mode) {
+        if (role.startsWith('node_modules')) return 'licenses';
+        const bytes = read(role);
+        return mode ? bytes : sha256(bytes);
+      } };
+      const actual = runInNewContext(map + composition + '\nciComposition', {
+        parseJson: bytes => JSON.parse(bytes.toString()), LIMIT: { metadata: 1 }, sha: sha256,
+        git: async (_, [, role]) => role === 'HEAD:' + workflow && !gitMatches ? Buffer.from('different') : read(role.slice(5)),
+        requireThat: (valid, code) => { if (!valid) throw Error(code); },
+        outerComposition: async (_app, _root, _source, _rows, _pkg, _lock, _deadline, v) => { verified = v; },
+        packedComposition: async () => ({}), APP: 'app',
+      });
+      await actual(null, root, fakeSource, new Map(), 0);
+      return verified;
+    };
+    assert.equal(await result(null, true), true);
+    assert.equal(await result('foreign valid Git bytes', true), false);
+    await assert.rejects(result('drift', false), /COMPOSITION_PRODUCER_GIT/u);
+  });
+}
+
+function assertDocxOwnedParagraphs(plan) {
+  assert.ok(plan?.ok && plan.writeEffects === false);
+  assert.equal(plan.candidateCreatePlan.entries.length, 1);
+  const { doc, issue, text } = documentCodec.parseObservablePayload(plan.candidateCreatePlan.entries[0].content);
+  assert.equal(issue, null);
+  const document = doc || documentCodec.buildParagraphDocumentFromText(text);
+  const paragraphs = document.content.map(node => {
+    assert.equal(node.type, 'paragraph');
+    assert.ok(node.content.every(child => child.type === 'text'));
+    return node.content.map(child => child.text).join('');
+  });
+  assert.deepEqual(paragraphs, mac07DocxTexts);
+}
+
+
+function mac07ReadProtected(documents, book, projectId, documentId, root) {
+  const { manifestPath, nodes } = mac14Book(book, projectId);
+  const node = nodes[documentId];
+  assert.deepEqual([node?.kind, node?.present], ['scene', true]);
+  assert.match(node.bindingKey, /^file:roman\/[^\r\n]+\.txt$/u);
+  const wireId = node.bindingKey.slice(5);
+  const scenePath = resolve(book, wireId);
+  assert.ok(isWithin(book, scenePath) && relative(book, scenePath) === wireId);
+  const proof = {};
+  function collect(directory) {
+    const id = lstatSync(directory, { bigint: true });
+    assert.ok(id.isDirectory() && id.uid === BigInt(process.geteuid()) && realpathSync(directory) === directory);
+    proof[relative(documents, directory)] = mac07DirectoryStamp(id);
+    for (const entry of readdirSync(directory).sort()) {
+      const target = join(directory, entry);
+      if (lstatSync(target).isDirectory()) collect(target);
+      else proof[relative(documents, target)] = markdownFile(target).proof;
+    }
+  }
+  collect(documents);
+  const continuity = mac14Continuity(root, projectId, book, wireId);
+  return { proof, continuity, scenePath, manifestPath };
+}
+
+function mac07DirectoryStamp(stat) {
+  return Object.fromEntries(['dev', 'ino', 'uid', 'gid', 'mode', 'nlink', 'mtimeNs', 'ctimeNs']
+    .map(field => [field, String(stat[field])]));
+}
+
+function mac07ObserveAuthoring() {
+  const evidence = { publications: 0, saveAcks: 0, lastSaveAck: null, changes: 0, lastPublication: null, view: null };
+  window.__mac07Authoring = evidence;
+  window.electronAPI.onEditorSetText(({ projectId, documentId }) => {
+    evidence.publications += 1;
+    evidence.lastPublication = { projectId, documentId };
+  });
+  window.electronAPI.onSetDirty(({ state, ack }) => {
+    if (ack?.kind === 'SAVED') {
+      evidence.saveAcks += 1;
+      evidence.lastSaveAck = { state, savedGeneration: ack.savedGeneration, latestEditGeneration: ack.latestEditGeneration };
+    }
+  });
+  return true;
+}
+
+function mac07BindEditor() {
+  const evidence = window.__mac07Authoring;
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  if (!evidence || evidence.view || !view || view.editor?.view.dom !== view) return false;
+  evidence.view = view.editor.view;
+  // Use the stock editor's document-update event to detect changes even if the
+  // final editor JSON returns to the same content.
+  view.editor.on('update', () => { evidence.changes += 1; });
+  return true;
+}
+
+function mac07EditorState(readScene) {
+  const mounted = readScene();
+  const evidence = window.__mac07Authoring;
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror')?.editor?.view;
+  if (!mounted || !evidence || !view || evidence.view !== view) return null;
+  return { mounted, anchor: view.state.selection.anchor, head: view.state.selection.head,
+    publications: evidence.publications, saveAcks: evidence.saveAcks, lastSaveAck: evidence.lastSaveAck,
+    changes: evidence.changes, publication: evidence.lastPublication,
+    savePending: document.querySelector('#status')?.ordinarySavePending != null };
+}
+
+async function mac07CheckSavedAuthority(protectedBook) {
+  const { scenePath, manifestPath } = protectedBook;
+  const wp201 = await projectTransaction.readVerifiedProjectTransaction({ scenePath, manifestPath });
+  assert.equal(wp201.sceneDigest, sha256(readOwnedFile(scenePath)));
+  assert.equal(wp201.manifestDigest, sha256(readOwnedFile(manifestPath)));
+  return { transactionId: wp201.transactionId, revision: wp201.revision,
+    sceneDigest: wp201.sceneDigest, manifestDigest: wp201.manifestDigest };
+}
+
+function assertMac07StoredDocument(scenePath, expectedText, expectedDocument) {
+  const { issue, text, doc, version, payloadVersion } =
+    documentCodec.parseObservablePayload(readOwnedFile(scenePath).toString());
+  assert.deepEqual([issue, text, version, payloadVersion], [null, expectedText, 2, 2]);
+  assert.deepEqual(doc, documentCodec.canonicalizeDocumentJson(expectedDocument));
+}
+
+function appendMac07WriteOrder(witness, record) {
+  const phase = record?.phase;
+  const keys = (...expected) => Object.keys(record).sort().join(',') === expected.sort().join(',');
+  const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+  const position = value => Number.isSafeInteger(value) && value >= 1 && value <= 32;
+  if (!['preview-order', 'project-write-order', 'order-overflow'].includes(phase)) return false;
+  if (witness.invalid) return true;
+  if (phase === 'order-overflow' || witness.records.length >= 16
+    || !position(record.start) || !position(record.end) || record.start >= record.end
+    || witness.positions.has(record.start) || witness.positions.has(record.end) || !hex(record.sceneSha256)) {
+    witness.invalid = true;
+    return true;
+  }
+  if (phase === 'preview-order') {
+    witness.invalid = !keys('phase', 'start', 'end', 'sceneSha256', 'requestSha256') || !hex(record.requestSha256)
+      || witness.records.some(previous => previous.phase === phase && previous.requestSha256 === record.requestSha256);
+  } else {
+    const verified = record.outcome === 'verified';
+    const claim = verified ? ['transactionSha256', 'revision', 'sceneDigest', 'manifestDigest'] : [];
+    witness.invalid = !keys('phase', 'start', 'end', 'kind', 'sceneSha256', 'projectSha256', 'outcome', ...claim)
+      || !hex(record.projectSha256) || !['ordinary-save', 'autosave', 'unknown'].includes(record.kind)
+      || !['verified', 'idempotent', 'unverified'].includes(record.outcome)
+      || verified && (!hex(record.transactionSha256) || !hex(record.sceneDigest) || !hex(record.manifestDigest)
+        || !Number.isSafeInteger(record.revision) || record.revision < 0);
+  }
+  if (!witness.invalid) {
+    witness.positions.add(record.start);
+    witness.positions.add(record.end);
+    witness.records.push(record);
+  }
+  return true;
+}
+
+function classifyMac07Write(witness, trace, subject, before, after) {
+  const unknown = reason => ({ producer: 'unknown', timing: 'unknown', reason });
+  if (!after || !before) return unknown('physical-unverified');
+  if (['transactionId', 'revision', 'sceneDigest', 'manifestDigest'].every(key => after[key] === before[key])) {
+    return unknown('wp201-unchanged');
+  }
+  if (witness.invalid) return unknown('order-invalid');
+  const attempt = witness.records.find(record => record.phase === 'preview-order'
+    && record.requestSha256 === trace?.requestSha256 && record.sceneSha256 === subject.sceneSha256);
+  if (!attempt) return unknown('preview-order-missing');
+  const transactionSha256 = sha256(after.transactionId);
+  const candidates = witness.records.filter(record => record.phase === 'project-write-order'
+    && record.outcome === 'verified' && record.transactionSha256 === transactionSha256);
+  if (candidates.length !== 1) return unknown(candidates.length ? 'writer-ambiguous' : 'writer-unjoined');
+  const [write] = candidates;
+  if (write.sceneSha256 !== subject.sceneSha256 || write.projectSha256 !== subject.projectSha256
+    || write.revision !== after.revision || write.sceneDigest !== after.sceneDigest || write.manifestDigest !== after.manifestDigest) {
+    return unknown('writer-mismatch');
+  }
+  if (write.kind === 'unknown') return unknown('writer-unknown');
+  const timing = write.end < attempt.start ? 'before-preview'
+    : attempt.end < write.start ? 'after-preview'
+    : attempt.start < write.start && write.end < attempt.end ? 'within-preview-bounds' : 'overlap';
+  return { producer: write.kind, timing, transactionSha256, revision: write.revision,
+    writeStart: write.start, writeEnd: write.end, previewStart: attempt.start, previewEnd: attempt.end };
+}
+
+async function mac07FailureWriteEvidence(comparison) {
+  const unknown = () => ({ producer: 'unknown', timing: 'unknown', reason: 'physical-unverified' });
+  if (!comparison) return unknown();
+  const { baseline, observed, initial, documents, projectId, witness, trace } = comparison;
+  try {
+    const { scenePath, manifestPath, proof } = observed;
+    if (scenePath !== initial.scenePath || manifestPath !== initial.manifestPath) return unknown();
+    const after = await mac07CheckSavedAuthority(observed);
+    const scene = relative(documents, scenePath);
+    const manifest = relative(documents, manifestPath);
+    const marker = markdownFile(scenePath + '.wp201-commit.json').proof;
+    if (proof[scene]?.sha256 !== after.sceneDigest || proof[manifest]?.sha256 !== after.manifestDigest) return unknown();
+    assert.deepEqual(marker, proof[scene + '.wp201-commit.json']);
+    return classifyMac07Write(witness, trace, { sceneSha256: sha256(scenePath), projectSha256: sha256(projectId) }, baseline, after);
+  } catch { return unknown(); }
+}
+
+async function clickMac07DocxImport(driver, cdp, rendererPath, frame) {
+  const dialogSelector = '[role="dialog"][aria-label="Content Import"]';
+  const formatSelector = 'button[data-import-surface-format="docx"]';
+  function contentImportState(dialogSelector, formatSelector) {
+    const modals = document.querySelectorAll('[data-import-surface-modal]');
+    const dialogs = document.querySelectorAll(dialogSelector);
+    if (modals.length !== 1 || dialogs.length !== 1) return 'unowned';
+    const [modal] = modals;
+    const [dialog] = dialogs;
+    if (!modal.isConnected || !modal.contains(dialog) || dialog.getAttribute('aria-modal') !== 'true') return 'unowned';
+    if (modal.hidden) return dialog.getClientRects().length ? 'unowned' : 'closed';
+    const buttons = dialog.querySelectorAll(formatSelector);
+    if (buttons.length !== 1) return 'unowned';
+    const [button] = buttons;
+    return dialog.getClientRects().length && button.isConnected && !button.disabled && button.getClientRects().length
+      ? 'ready' : 'opening';
+  }
+  const state = timeout => driver.evaluate(
+    `(${contentImportState})(${JSON.stringify(dialogSelector)}, ${JSON.stringify(formatSelector)})`, timeout);
+  assert.equal(await state(), 'closed', 'expected the owned Content Import closed before DOCX shortcut');
+  await markdownKey(driver.send, 'I', 'KeyI', 73, 12);
+  await until(async timeout => {
+    const current = await state(timeout);
+    assert.ok(current === 'closed' || current === 'opening' || current === 'ready', 'unowned DOCX Content Import');
+    return current === 'ready';
+  }, 'stock DOCX Content Import');
+  assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  await driver.click(`[data-import-surface-modal]:not([hidden]) ${dialogSelector}[aria-modal="true"] ${formatSelector}`);
+}
+
+async function mainMac07DocxOwned() {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.arch, 'arm64');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true');
+  assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+  assert.equal(process.argv.length, 4, 'expected one verified app bundle');
+  const app = realpathSync(process.argv[3]);
+  assert.ok(basename(app) === 'Yalken.app' && isWithin(realpathSync('dist'), app));
+  const executable = join(app, 'Contents', 'MacOS', 'Yalken');
+  const asar = join(app, 'Contents', 'Resources', 'app.asar');
+  const rendererPath = join(asar, 'src', 'renderer', 'index.html');
+  const preloadPath = join(asar, 'src', 'preload.bundle.cjs');
+  const readGit = ref => execFileSync('git', ['--no-optional-locks', 'show', ref], { maxBuffer: 8 * 1024 * 1024 });
+  const head = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.equal(head, process.env.GITHUB_SHA);
+  const { extractFile } = createRequire(import.meta.url)('@electron/asar');
+  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
+    const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path)) : readGit(head + ':' + path);
+    assert.ok(extractFile(asar, path).equals(expected), 'packaged role differs from its admitted bytes');
+  }
+  const preload = extractFile(asar, 'src/preload.bundle.cjs').toString('utf8');
+  const preloadLines = preload.split('\n').flatMap((line, index) =>
+    /console\.info\(["']YALKEN_DOCX_REARM_V1 ["']/u.test(line) ? [index + 1] : []);
+  assert.equal(preloadLines.length, 1, 'packaged rearm producer must be unique');
+  const launch = { executable: markdownFile(executable).proof, asar: markdownFile(asar).proof };
+  const tmp = realpathSync(tmpdir());
+  const root = mkdtempSync(join(tmp, 'yalken-mac07-docx-'));
+  const picker = join(root, 'docx-input');
+  mkdirSync(picker, { mode: 0o700 });
+  const { crc32 } = createRequire(import.meta.url)('../../src/export/archive/projectArchiveExportHandler.js');
+  const inputs = mac07DocxNames.map((name, index) => {
+    const file = join(picker, name);
+    const bytes = mac07DocxFixture(index === 1, crc32);
+    const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400);
+    try { writeFileSync(fd, bytes); } finally { closeSync(fd); }
+    const physical = markdownFile(file).proof;
+    assert.equal(physical.sha256, sha256(bytes));
+    return { file, physical };
+  });
+  assert.deepEqual(readdirSync(picker).sort(), [...mac07DocxNames].sort());
+  const owned = { root: mac07OwnedIdentity(root, true, false), directory: mac07OwnedIdentity(picker, true, true),
+    files: inputs.map(({ file }) => mac07OwnedIdentity(file, false, true)) };
+  const workDeadline = performance.now() + workWindowMs;
+  const child = spawn(executable, ['--remote-debugging-pipe'], {
+    cwd: root,
+    env: { HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmp, YALKEN_AUTONOMOUS_APP_PATH_ROOT: root,
+      YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT: JSON.stringify(owned) },
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  const exited = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
+  const observer = observeMac07Rearm();
+  const pipe = connectPipe(child, observer.observe);
+  const cdp = (method, params, sessionId, timeout = 10000) =>
+    pipe(method, params, sessionId, workTimeout(workDeadline, timeout));
+  const readTraces = [];
+  const writeWitness = { records: [], positions: new Set(), invalid: false };
+  let diagnosticsInvalid = false;
+  let pending = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    if (diagnosticsInvalid) return;
+    pending += chunk;
+    for (let split; (split = pending.indexOf('\n')) >= 0;) {
+      const line = pending.slice(0, split);
+      pending = pending.slice(split + 1);
+      if (!line.startsWith(mac07ReadLabel)) continue;
+      try {
+        assert.ok(line.length < 1024);
+        const trace = JSON.parse(line.slice(mac07ReadLabel.length));
+        if (appendMac07WriteOrder(writeWitness, trace)) continue;
+        assert.ok(readTraces.length < 2);
+        const common = ['correlationSha256', 'correlations', 'firstBytes', 'ordinal', 'phase',
+          'readCalls', 'readOrdinal', 'receiptLine', 'receiptOrdinal', 'receipts', 'requestSha256'];
+        const phase = trace.phase === 'preview' ? ['distinctRefs', 'paragraphCount', 'paragraphSha256', 'sourceSha256', 'writeEffects']
+          : trace.phase === 'over-limit' ? ['maxBytes'] : null;
+        assert.ok(phase && Object.keys(trace).length === common.length + phase.length);
+        assert.ok([...common, ...phase].every(key => Object.hasOwn(trace, key)));
+        readTraces.push(trace);
+      } catch {
+        diagnosticsInvalid = true;
+      }
+    }
+    if (pending.length > 8192) diagnosticsInvalid = true;
+  });
+  child.stderr.resume();
+  let preserved;
+  let finalDraft;
+  let verified = false;
+  let checkpoint = 'setup', previewOrdinal = null, comparison = null;
+  try {
+    const driver = await mac14Editor(cdp, rendererPath, 'MAC-07');
+    await driver.send('Page.enable');
+    const frame = await markdownTopFrame(driver, cdp, rendererPath);
+    const { frameTree } = await driver.send('Page.getFrameTree');
+    const securityOrigin = frameTree?.frame?.securityOrigin;
+    assert.ok(typeof securityOrigin === 'string' && securityOrigin.length > 0 && securityOrigin !== 'null');
+    observer.bind({ ...frame, securityOrigin, preloadLine: preloadLines[0],
+      preloadUrls: [preloadPath, 'file://' + preloadPath, pathToFileURL(preloadPath).href] });
+    await driver.send('Runtime.enable');
+    assert.equal(await driver.evaluate('(' + mac07ObserveAuthoring + ')()'), true);
+    const { projectId, documentId, created, stage10Bootstrap } = await driver.command(
+      'mac07-own-book', 'cmd.project.lifecycle.create', { projectName: 'MAC07 protected DOCX preview' });
+    assert.ok(created && stage10Bootstrap?.ok && projectId && documentId);
+    await until(async () => {
+      const current = await driver.evaluate('window.__mac07Authoring.lastPublication');
+      return current?.projectId === projectId && current.documentId === documentId;
+    }, 'owned MAC-07 scene publication');
+    const focus = async () => {
+      await driver.evaluate("document.querySelector('#editor .tiptap.ProseMirror').editor.commands.focus('end')");
+      await until(() => driver.evaluate("document.activeElement === document.querySelector('#editor .tiptap.ProseMirror')"),
+        'owned MAC-07 editable view focus');
+    };
+    const savedText = 'Saved MAC07 protected scene';
+    const savedDocument = expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(savedText).content);
+    await focus();
+    assert.equal(await driver.evaluate('(' + mac07BindEditor + ')()'), true);
+    const state = () => driver.evaluate('(' + mac07EditorState + ')(' + markdownVisibleScene + ')');
+    const beforeSetupEdit = await state();
+    const documentEpoch = beforeSetupEdit?.mounted.documentEpoch;
+    assert.deepEqual(beforeSetupEdit?.publication, { projectId, documentId });
+    await driver.send('Input.insertText', { text: savedText });
+    await driver.waitSave('Save: unsaved', 'MAC-07 setup edit');
+    await driver.command('mac07-setup-save', 'cmd.project.save');
+    await driver.waitSave('Save: saved', 'MAC-07 setup Save');
+    const documents = join(root, 'Documents');
+    const book = join(documents, 'craftsman', 'MAC07 protected DOCX preview');
+    preserved = () => mac07ReadProtected(documents, book, projectId, documentId, root);
+    const initialProtection = preserved();
+    const initialSaved = await mac07CheckSavedAuthority(initialProtection);
+    const savedEditor = await state();
+    assertMarkdownVisibleDocument(savedEditor?.mounted, savedDocument, documentId, 'Save: saved', documentEpoch);
+    assert.deepEqual(savedEditor.publication, { projectId, documentId });
+    assert.ok(savedEditor.changes > beforeSetupEdit.changes && savedEditor.saveAcks > beforeSetupEdit.saveAcks);
+    assert.ok(Number.isSafeInteger(initialSaved.revision) && initialSaved.revision > 0 && !savedEditor.savePending);
+    assert.deepEqual(savedEditor.lastSaveAck, {
+      state: false, savedGeneration: initialSaved.revision, latestEditGeneration: initialSaved.revision,
+    });
+    assertMac07StoredDocument(initialProtection.scenePath, savedText, savedDocument);
+    for (const ordinal of [0, 1]) {
+      previewOrdinal = ordinal;
+      comparison = null;
+      checkpoint = 'preview-ingress';
+      const current = await markdownTopFrame(driver, cdp, rendererPath);
+      assert.deepEqual(current, frame);
+      assert.deepEqual(await state(), savedEditor, 'expected the same saved editor before Preview');
+      observer.arm();
+      await clickMac07DocxImport(driver, cdp, rendererPath, frame);
+      checkpoint = 'visible-outcome';
+      await until(() => driver.evaluate(ordinal === 0
+        ? "Boolean(document.querySelector('[data-docx-import-preview-modal]:not([hidden]) [data-docx-import-preview-confirm]:not(:disabled)')) && document.querySelector('[data-docx-import-preview-message]').textContent.startsWith('Ready to create a new project.')"
+        : "Boolean(document.querySelector('[data-docx-import-preview-modal][hidden]')) && document.querySelector('#status').textContent.includes('Файл DOCX превышает 16 МиБ.')"),
+      'MAC-07 stock visible Preview outcome');
+      checkpoint = 'preview-receipt';
+      const trace = await until(() => {
+        assert.ok(!diagnosticsInvalid);
+        return readTraces[ordinal];
+      }, 'MAC-07 same owned read trace');
+      assert.match(trace.requestSha256, /^[a-f0-9]{64}$/u);
+      assert.equal(trace.phase, ordinal === 0 ? 'preview' : 'over-limit');
+      if (ordinal === 0) {
+        assert.deepEqual([trace.correlations, trace.distinctRefs, trace.sourceSha256, trace.paragraphCount, trace.paragraphSha256, trace.writeEffects],
+          [3, true, mac07DocxSha, 5, sha256(mac07DocxTexts.join('\n')), false]);
+      } else {
+        assert.notEqual(trace.requestSha256, readTraces[0].requestSha256);
+        assert.notEqual(trace.correlationSha256, readTraces[0].correlationSha256);
+        assert.deepEqual([trace.correlations, trace.maxBytes], [1, mac07DocxLimit]);
+      }
+      observer.finish(trace, ordinal);
+      checkpoint = 'preview-frame';
+      assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+      checkpoint = 'protected-files';
+      const observed = preserved();
+      comparison = { observed, initial: initialProtection, documents, projectId, baseline: initialSaved, trace,
+        witness: { records: [...writeWitness.records], invalid: writeWitness.invalid || diagnosticsInvalid } };
+      assert.deepEqual(observed, initialProtection);
+      checkpoint = 'protected-wp201';
+      assert.deepEqual(await mac07CheckSavedAuthority(initialProtection), initialSaved);
+      checkpoint = 'external-inputs';
+      for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
+      checkpoint = 'saved-editor-comparison';
+      assert.deepEqual(await state(), savedEditor, 'expected the same saved editor, selection, generation and publication after Preview');
+      checkpoint = 'preview-cancel';
+      if (ordinal === 0) await driver.click('[data-docx-import-preview-modal]:not([hidden]) button[data-docx-import-preview-cancel]');
+    }
+    receipt('mac07-owned-docx-preview-visible', { positive: true, over: true, noWrite: true,
+      evidence: 'finalized Main bridge replies and owned Renderer outcome', traces: readTraces });
+
+    checkpoint = 'eof-draft-setup';
+    previewOrdinal = null;
+    comparison = null;
+    await focus();
+    assert.deepEqual(await state(), savedEditor, 'expected the same saved editor before the separate EOF edit');
+    const suffix = ' plus isolated unsaved draft';
+    await driver.send('Input.insertText', { text: suffix });
+    await driver.waitSave('Save: unsaved', 'MAC-07 measured edit');
+    const draft = await state();
+    const text = savedText + suffix;
+    const doc = expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(text).content);
+    assertMarkdownVisibleDocument(draft?.mounted, doc, documentId, 'Save: unsaved', documentEpoch);
+    assert.deepEqual(draft.publication, savedEditor.publication);
+    assert.deepEqual([draft.publications, draft.saveAcks, draft.lastSaveAck, draft.savePending, draft.changes],
+      [savedEditor.publications, savedEditor.saveAcks, savedEditor.lastSaveAck, false, savedEditor.changes + 1]);
+    finalDraft = { text, doc, revision: initialSaved.revision + 1, initialProtection, initialSaved };
+    verified = true;
+  } catch (error) {
+    try {
+      receipt('mac07-owned-docx-first-failure', { checkpoint, ordinal: previewOrdinal,
+        failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
+        write: await mac07FailureWriteEvidence(comparison) });
+    } catch { /* Preserve the original failure. */ }
+    throw error;
+  } finally {
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+    child.stdio[3].end();
+    const inBudget = Math.max(0, Math.min(quitWindowMs, workDeadline - performance.now()));
+    const outcome = await Promise.race([exited, delay(inBudget, null, { ref: false })]);
+    if (!outcome) {
+      child.stdio.forEach(stream => stream?.destroy());
+      child.unref();
+    }
+    receipt('mac07-owned-docx-eof', { outcome, alreadyExited });
+    if (verified) {
+      assert.ok(!diagnosticsInvalid && readTraces.length === 2, 'unexpected late DOCX bridge receipt');
+      observer.assertNoLateDuplicate();
+      assert.ok(mac14EofAccepted('eof', outcome, alreadyExited, performance.now() <= workDeadline));
+      const after = preserved();
+      assert.deepEqual([after.scenePath, after.manifestPath],
+        [finalDraft.initialProtection.scenePath, finalDraft.initialProtection.manifestPath]);
+      const saved = await mac07CheckSavedAuthority(after);
+      assert.equal(saved.revision, finalDraft.revision);
+      assert.notEqual(saved.transactionId, finalDraft.initialSaved.transactionId);
+      assert.notEqual(saved.sceneDigest, finalDraft.initialSaved.sceneDigest);
+      assertMac07StoredDocument(after.scenePath, finalDraft.text, finalDraft.doc);
+      for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
+      assert.deepEqual(markdownFile(asar).proof, launch.asar);
+      assert.deepEqual(markdownFile(executable).proof, launch.executable);
+      receipt('mac07-owned-docx-draft-at-eof', { saved: true, revision: saved.revision });
+    }
+  }
+}
+
+if (process.argv[2] === '--mac07-docx-owned-input') {
+  try {
+    await mainMac07DocxOwned();
+  } catch {
+    process.exitCode = 1;
+    console.error('MAC07_DOCX_OWNED_INPUT_FAILED');
+  }
+} else if (process.argv[2] === '--mac07-docx-owned-input-selftest=base') await testOwnedDocxBase();
+else if (process.argv[2] === '--mac07-docx-owned-input-selftest=qualified') await testOwnedDocxQualified();
+else if (process.argv[2] === '--mac14') await mainMac14();
 else if (process.argv[2] === '--mac05-markdown') await mainMarkdownPackaged();
 else if (process.argv[2] === '--mac05-markdown-selftest') await testMarkdownPackagedPredicates();
 else await main();

@@ -82,3 +82,6 @@ jobs:
       - name: Exercise packaged MAC-05 Markdown import and cold reopen
         timeout-minutes: 3
         run: node test/support/packaged-scene-review-docx.mjs --mac05-markdown dist/mac*/Yalken.app
+      - name: Exercise packaged MAC-07 DOCX Preview byte boundary
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac07-docx-owned-input dist/mac*/Yalken.app
