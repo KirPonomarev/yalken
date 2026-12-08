@@ -11,6 +11,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
+import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
+import { buildEmptyNotesDocument, computeNotesHash } from '../../src/core/notesStorage.mjs';
 
 const profile = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
 const projectName = 'Synthetic packaged scene Review DOCX';
@@ -975,8 +977,6 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
     const readinessPhase = readinessRole === 'warm' ? 'mac14-warm-map-readiness'
       : readinessRole === 'clean0' ? 'mac14-clean0-map-readiness' : null;
     const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
-    const note = readinessRole?.kind === 'mac16-sibling-add-note' && selector === mac16AddNote ? readinessRole : null;
-    const noteWitness = note?.record;
     const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
     const clean0Atlas = readinessRole === 'clean0-atlas' && selector === '[data-right-tab="atlas"]';
     const clean0Map = observe && readinessRole === 'clean0';
@@ -1029,47 +1029,6 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
         }
         throw error;
       }
-    } else if (noteWitness) {
-      const { frame, frameWitness } = note;
-      const hostCurrent = () => frame?.targetId === target.targetId && frame.sessionId === sessionId
-        && frameWitness?.current(frame) === true;
-      const expected = JSON.stringify({ url: frame?.url, projectId: note.projectId, documentId: note.documentId,
-        rowSave: note.rowSave });
-      let lastRefusal, lastHit;
-      const refuseHostFrame = () => {
-        lastHit.reason = 'host-frame';
-        delete lastHit.owner;
-        delete lastHit.coverRole;
-      };
-      point = await until(async timeout => {
-        noteWitness('sibling-note-create-readiness');
-        const hostAtStart = hostCurrent();
-        const noteObserver = `(candidate, sample) => ({ noteReadiness: sample.branch,
-          noteHit: sample.branch === 'center-miss'
-            ? (${mac16AddNoteHitStack})(candidate, sample, ${expected}, ${mac16SiblingCaretOwner}, ${hostAtStart})
-            : undefined })`;
-        let result;
-        try {
-          result = await evaluate(`(${clickPoint})(${JSON.stringify(selector)}, ${noteObserver})`, timeout);
-        } catch (error) {
-          noteWitness('sibling-note-create-readiness-evaluate', mac16NoteHitReceipt(undefined, 'evaluate-failed'));
-          throw error;
-        }
-        if (!['selector-absent', 'no-client-rect', 'disabled', 'center-miss'].includes(result?.noteReadiness)) {
-          if (!result) {
-            lastRefusal = undefined;
-            lastHit = mac16NoteHitReceipt();
-          }
-          return result;
-        }
-        lastRefusal = result.noteReadiness;
-        lastHit = lastRefusal === 'center-miss' ? mac16NoteHitReceipt(result.noteHit) : undefined;
-        if (lastHit && lastHit.reason !== 'invalid-transport' && (!hostAtStart || !hostCurrent())) refuseHostFrame();
-        return null;
-      }, selector, undefined, () => {
-        if (lastHit && lastHit.reason !== 'invalid-transport' && !hostCurrent()) refuseHostFrame();
-        noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'), lastHit);
-      });
     } else if (trace) {
       const mac16Observer = '(_, sample) => ({ mac16Readiness: sample.branch })';
       point = await until(async timeout => {
@@ -1086,11 +1045,9 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
       point = await until(read, selector);
       if (clean0Atlas && point.atlas?.code) throw atlasRefusal(point.atlas);
     }
-    if (!noteWitness) trace?.at('click-press');
-    noteWitness?.('sibling-note-create-press');
+    trace?.at('click-press');
     await send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
-    if (!noteWitness) trace?.at('click-release');
-    noteWitness?.('sibling-note-create-release');
+    trace?.at('click-release');
     await send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
   }
   async function command(step, commandId, payload = {}) {
@@ -3707,8 +3664,6 @@ const mac16Fixture = Object.freeze({
 const mac16History = '[data-right-panel-history]:not([hidden]) [data-scene-history-host]';
 const mac16Restore = mac16History + ' [data-scene-history-restore]';
 const mac16Undo = mac16History + ' [data-scene-history-restore-undo]';
-const mac16AddNote = '[data-notes-workspace]:not([hidden]) .notes-capture__footer > button[type="button"]:not([data-document-stories-open])';
-
 function mac16FocusEvaluation(focus, document, owner, expected, pinMatches) {
   let ownedRefusal;
   try {
@@ -3769,299 +3724,6 @@ function mac16ReadEditor() {
     })),
     wire: window.__mac16Authoring ?? null,
   };
-}
-
-function mac16SiblingCaretOwner(requireVisible = true, observeRefusal) {
-  const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
-  let disconnectedRow = false;
-  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
-    .filter(row => {
-      if (!row.isConnected) {
-        disconnectedRow = true;
-        return false;
-      }
-      return !requireVisible || row.getClientRects().length;
-    });
-  const [view] = views;
-  const [row] = rows;
-  const editor = view?.editor;
-  const pm = editor?.view;
-  const unavailable = operand => {
-    observeRefusal?.(operand);
-    return null;
-  };
-  const viewCount = views.length;
-  if (viewCount !== 1) return unavailable(viewCount === 0 ? 'lookup-view-missing' : 'lookup-view-ambiguous');
-  const rowCount = rows.length;
-  if (rowCount > 1) return unavailable('lookup-row-ambiguous');
-  if (rowCount === 0) return unavailable(disconnectedRow ? 'lookup-row-disconnected' : 'lookup-row-missing');
-  if (!view.isConnected) return unavailable('lookup-view-disconnected');
-  if (requireVisible && !view.getClientRects().length) return null;
-  if (editor?.isDestroyed !== false) return unavailable(editor == null ? 'lookup-editor-missing' : 'lookup-editor-liveness');
-  if (editor.isEditable !== true) return unavailable('lookup-editor-editable');
-  if (pm?.dom !== view) return unavailable(pm == null ? 'lookup-pm-missing' : 'lookup-pm-view');
-  const state = pm.state;
-  if (!state?.doc) return unavailable(state == null ? 'lookup-pm-state' : 'lookup-pm-document');
-  const status = document.querySelector('#status');
-  const wire = window.__mac16Authoring;
-  const owner = { view, editor, pm, row, doc: pm.state.doc, epoch: status?.ordinarySaveDocumentEpoch,
-    publication: wire?.last, serial: wire?.serial, saved: false };
-  if (status?.ordinarySavePending != null) {
-    observeRefusal?.('lookup-save-pending');
-  } else {
-    owner.saved = document.querySelector('[data-save-state]')?.textContent === 'Save: saved';
-    if (!owner.saved) observeRefusal?.('lookup-save-status');
-  }
-  return owner;
-}
-
-function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason = false) {
-  const focusOwner = window.__mac16FocusOwner;
-  const pinned = focusOwner?.caret;
-  const current = readOwner();
-  if (!pinned || !current) return 'unavailable';
-  if (current.row.dataset.documentId !== expected.documentId || current.publication?.documentId !== expected.documentId
-    || current.publication.projectId !== expected.projectId) return 'scene';
-  if (!Number.isSafeInteger(current.epoch) || current.epoch <= 0
-    || current.epoch !== expected.epoch || current.epoch !== pinned.epoch) return 'epoch';
-  const { view, editor, pm, doc } = current;
-  const ownerRefusal = reason => includeOwnerReason ? { status: 'owner', reason } : 'owner';
-  if (view !== focusOwner.view || editor !== focusOwner.editor || view !== pinned.view || editor !== pinned.editor
-    || pm !== pinned.pm || doc !== pinned.doc) return ownerRefusal('view-editor-pm-document');
-  const rowChanged = current.row !== pinned.row;
-  const rowSave = includeOwnerReason && rowChanged ? expected.rowSave : null;
-  if (rowChanged && !rowSave) return ownerRefusal('row');
-  if (current.publication !== pinned.publication || current.serial !== pinned.serial
-    || current.serial !== expected.serial) return ownerRefusal('publication-serial');
-  if (!current.saved || !pinned.saved) return 'saved';
-  if (document.activeElement !== view) return 'focus';
-
-  const native = view.ownerDocument.getSelection();
-  if (!native?.anchorNode) return 'native-anchor-missing';
-  if (!native.focusNode) return 'native-focus-missing';
-  if (native.rangeCount !== 1) return 'native-range-count';
-  if (native.isCollapsed !== true) return 'native-not-collapsed';
-  if (native.anchorNode !== native.focusNode) return 'native-node-mismatch';
-  if (native.anchorOffset !== native.focusOffset) return 'native-offset-mismatch';
-  if (!view.contains(native.anchorNode)) return 'native-anchor-owner';
-  if (!view.contains(native.focusNode)) return 'native-focus-owner';
-  let position;
-  try {
-    position = pm.posAtDOM(native.anchorNode, native.anchorOffset, 1);
-  } catch {
-    return 'native-map-throw';
-  }
-  if (!Number.isSafeInteger(position)) return 'native-map-noninteger';
-  if (position < 0 || position > doc.content.size) return 'native-map-range';
-  if (doc.textBetween(0, position, '\n').length !== target) return 'native-text-offset';
-  const { selection } = pm.state;
-  const ready = selection.empty && selection.from === position && selection.to === position;
-  if (!rowChanged) return ready ? 'ready' : 'await-pm';
-  if (!ready) return ownerRefusal('row');
-
-  const wire = window.__mac16Authoring;
-  if (wire?.last !== pinned.publication || wire.serial !== rowSave.serial || wire.ackCount !== rowSave.ackCount
-    || wire.ack?.dirty !== false || wire.ack.saved !== rowSave.generation || wire.ack.latest !== rowSave.generation
-    || expected.projectId !== rowSave.projectId || expected.documentId !== rowSave.documentId || expected.epoch !== rowSave.epoch
-    || view.ownerDocument !== document || current.row.ownerDocument !== document || pinned.row.ownerDocument !== document) {
-    return ownerRefusal('row');
-  }
-  const trees = document.querySelectorAll('[data-tree]');
-  if (trees.length !== 1 || trees[0].matchesSavedNavigatorRowReplacement?.(pinned.row, current.row, rowSave) !== true) {
-    return ownerRefusal('row');
-  }
-  // This pin is usable by Notes only if the existing host frame and budget checks also succeed.
-  focusOwner.caret = { ...pinned, row: current.row };
-  return 'row-replacement-ready';
-}
-
-function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
-  const unknown = { rect: 'unmeasured', primary: 'unmeasured', viewport: 'unmeasured', reason };
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || !['rect', 'primary', 'viewport', 'reason'].every(key => Object.hasOwn(value, key))) return unknown;
-  const { rect, primary, viewport, reason: observed } = value;
-  const hasOwner = observed === 'renderer-owner';
-  const hasCoverRole = observed === 'cover-outside-notes';
-  if (Object.keys(value).length !== (hasOwner || hasCoverRole ? 5 : 4)
-    || (hasOwner && !Object.hasOwn(value, 'owner')) || (hasCoverRole && !Object.hasOwn(value, 'coverRole'))) return unknown;
-  if (!['finite', 'non-positive', 'non-finite'].includes(rect)
-    || !['outside-button', 'no-hit'].includes(primary)
-    || !['inside', 'outside', 'unmeasured'].includes(viewport)) return unknown;
-  const placement = ['cover-in-notes', 'cover-outside-notes', 'target-absent'].includes(observed);
-  const empty = ['no-hit', 'outside-viewport'].includes(observed);
-  if (placement || empty) {
-    if (rect !== 'finite' || primary !== (empty ? 'no-hit' : 'outside-button')
-      || viewport !== (observed === 'outside-viewport' ? 'outside' : 'inside')) return unknown;
-  } else if (!['host-frame', 'renderer-document', 'renderer-owner', 'notes-button', 'viewport',
-    'stack-unsupported', 'stack-incoherent', 'read-exception'].includes(observed)) return unknown;
-  if (hasCoverRole) {
-    const { coverRole } = value;
-    if (!['project-tree', 'editor-shell', 'other-explicitly-qualified-known-surface', 'UNKNOWN'].includes(coverRole)) return unknown;
-    return { rect, primary, viewport, reason: observed, coverRole };
-  }
-  if (!hasOwner) return { rect, primary, viewport, reason: observed };
-  const owner = value.owner;
-  if (!owner || typeof owner !== 'object' || Array.isArray(owner) || Object.keys(owner).length !== 2
-    || !Object.hasOwn(owner, 'stage') || !Object.hasOwn(owner, 'operand')) return unknown;
-  const { stage, operand } = owner;
-  if (!['before-stack', 'after-stack'].includes(stage) || ![
-    'focus-missing', 'pin-missing', 'pin-saved-unknown', 'pin-unsaved', 'focus-changed', 'pin-changed',
-    'lookup-view-missing', 'lookup-view-ambiguous', 'lookup-row-missing', 'lookup-row-disconnected',
-    'lookup-row-ambiguous', 'lookup-view-disconnected', 'lookup-editor-missing', 'lookup-editor-liveness',
-    'lookup-editor-editable', 'lookup-pm-missing', 'lookup-pm-view', 'lookup-pm-state', 'lookup-pm-document',
-    'lookup-save-pending', 'lookup-save-status', 'lookup-unknown', 'saved-unknown', 'focus-view', 'focus-editor',
-    'pin-view', 'pin-editor', 'pin-pm', 'row-object', 'row-document', 'pm-document', 'publication-object',
-    'row-scene', 'publication-scene', 'publication-project', 'publication-serial', 'epoch-integer',
-    'epoch-positive', 'epoch-value',
-  ].includes(operand)) return unknown;
-  if (stage === 'after-stack' && (rect !== 'finite' || viewport === 'unmeasured'
-    || (viewport === 'outside' && primary === 'outside-button')
-    || operand === 'focus-missing' || operand === 'pin-missing')) return unknown;
-  return { rect, primary, viewport, reason: observed, owner: { stage, operand } };
-}
-
-function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, readOwner, hostCurrent) {
-  const { left, top, width: rectWidth, height: rectHeight, x, y } = geometry;
-  const rect = ![left, top, rectWidth, rectHeight, x, y].every(Number.isFinite) ? 'non-finite'
-    : rectWidth <= 0 || rectHeight <= 0 ? 'non-positive' : 'finite';
-  const facts = { rect, primary: hit ? 'outside-button' : 'no-hit', viewport: 'unmeasured' };
-  const report = reason => ({ ...facts, reason });
-  try {
-    const viewport = document.documentElement;
-    const width = viewport?.clientWidth, height = viewport?.clientHeight;
-    const ownTopDocument = () => window === window.top && document.defaultView === window;
-    if (ownTopDocument() && rect === 'finite' && [width, height].every(value => Number.isFinite(value) && value > 0)) {
-      facts.viewport = x < 0 || y < 0 || x >= width || y >= height ? 'outside' : 'inside';
-    }
-    if (!hostCurrent) return report('host-frame');
-
-    const focus = window.__mac16FocusOwner;
-    const pinned = focus?.caret;
-    const sameDocument = () => ownTopDocument() && window.location.href === expected.url
-      && (!pinned || pinned.view.ownerDocument === document);
-    let sampledRow;
-    const ownerRefusal = (afterStack = false) => {
-      const pinnedSaved = pinned?.saved;
-      if (!pinnedSaved) {
-        if (!focus) return 'focus-missing';
-        if (!pinned) return 'pin-missing';
-        return pinnedSaved === undefined ? 'pin-saved-unknown' : 'pin-unsaved';
-      }
-      if (window.__mac16FocusOwner !== focus) return 'focus-changed';
-      if (focus.caret !== pinned) return 'pin-changed';
-
-      // Notes hides the Project tree and may hide the editor without replacing the scene.
-      let lookupRefusal;
-      const current = readOwner(false, operand => { lookupRefusal ??= operand; });
-      if (!current?.saved) return lookupRefusal ?? (current ? 'saved-unknown' : 'lookup-unknown');
-      if (current.view !== focus.view) return 'focus-view';
-      if (current.editor !== focus.editor) return 'focus-editor';
-      if (current.view !== pinned.view) return 'pin-view';
-      if (current.editor !== pinned.editor) return 'pin-editor';
-      if (current.pm !== pinned.pm) return 'pin-pm';
-      if (afterStack && current.row !== sampledRow) return 'row-object';
-      if (current.row !== pinned.row) {
-        const { rowSave } = expected;
-        if (!rowSave || rowSave.projectId !== expected.projectId || rowSave.documentId !== expected.documentId
-          || rowSave.epoch !== pinned.epoch || rowSave.epoch !== current.epoch || rowSave.serial !== pinned.serial
-          || rowSave.serial !== current.serial || current.view.ownerDocument !== document
-          || pinned.row.ownerDocument !== document || current.row.ownerDocument !== document) return 'row-object';
-        const wire = window.__mac16Authoring;
-        if (!wire || wire.last !== pinned.publication || wire.serial !== rowSave.serial || wire.ackCount !== rowSave.ackCount
-          || wire.ack?.dirty !== false || wire.ack.saved !== rowSave.generation || wire.ack.latest !== rowSave.generation) {
-          return 'row-object';
-        }
-        const trees = document.querySelectorAll('[data-tree]');
-        if (trees.length !== 1 || trees[0].matchesSavedNavigatorRowReplacement?.(pinned.row, current.row, rowSave) !== true) {
-          return 'row-object';
-        }
-      }
-      if (current.row.ownerDocument !== document) return 'row-document';
-      if (current.doc !== pinned.doc) return 'pm-document';
-      if (current.publication !== pinned.publication) return 'publication-object';
-      if (current.row.dataset.documentId !== expected.documentId) return 'row-scene';
-      if (current.publication?.documentId !== expected.documentId) return 'publication-scene';
-      if (current.publication.projectId !== expected.projectId) return 'publication-project';
-      if (current.serial !== pinned.serial) return 'publication-serial';
-      if (!Number.isSafeInteger(current.epoch)) return 'epoch-integer';
-      if (!(current.epoch > 0)) return 'epoch-positive';
-      if (current.epoch !== pinned.epoch) return 'epoch-value';
-      if (!afterStack) sampledRow = current.row;
-      return null;
-    };
-    const reportOwner = (stage, operand) => ({ ...report('renderer-owner'), owner: { stage, operand } });
-    const currentNotes = () => {
-      const panels = document.querySelectorAll('[data-notes-workspace]:not([hidden])');
-      const buttons = document.querySelectorAll(selector);
-      const notes = panels[0];
-      return panels.length === 1 && notes.isConnected && notes.ownerDocument === document && notes.getClientRects().length
-        && buttons.length === 1 && buttons[0] === button && button.isConnected && button.ownerDocument === document
-        && button.getClientRects().length && notes.contains(button) ? notes : null;
-    };
-    if (!sameDocument()) return report('renderer-document');
-    const beforeStack = ownerRefusal();
-    if (beforeStack) return reportOwner('before-stack', beforeStack);
-    const notes = currentNotes();
-    if (!notes) return report('notes-button');
-    if (facts.viewport === 'unmeasured' || (hit && facts.viewport === 'outside')) return report('viewport');
-    if (typeof document.elementsFromPoint !== 'function') return report('stack-unsupported');
-
-    const outsideCover = () => {
-      try {
-        if (!hit || notes.contains(hit)) return null;
-        const unique = selector => {
-          const nodes = document.querySelectorAll(selector);
-          const root = nodes[0];
-          return nodes.length === 1 && root.isConnected && root.ownerDocument === document ? root : null;
-        };
-        const layout = unique('.app-layout');
-        const sidebar = unique('aside.sidebar--left');
-        const main = unique('main.main-content');
-        const tree = unique('#left-panel-project[data-tree]');
-        const editor = unique('.editor-panel-wrapper');
-        const backdrop = unique('button[data-left-rail-overlay-backdrop]');
-        if (!layout || !sidebar || !main || !tree || !editor || !backdrop
-          || sidebar.parentElement !== layout || main.parentElement !== layout || tree.parentElement !== sidebar
-          || notes.parentElement !== main || editor.parentElement !== main || backdrop.parentElement !== layout
-          || !tree.contains(sampledRow) || !editor.contains(pinned.view)) return null;
-        const surfaces = [tree, editor, backdrop];
-        if (surfaces.some((surface, index) => surfaces.some((other, otherIndex) =>
-          index !== otherIndex && surface.contains(other)))) return null;
-        const matches = [
-          [tree.contains(hit), !tree.hidden && !sidebar.hidden, 'project-tree'],
-          [editor.contains(hit), !editor.hidden && !main.hidden, 'editor-shell'],
-          [hit === backdrop, !backdrop.hidden && backdrop.getAttribute('aria-hidden') === 'false',
-            'other-explicitly-qualified-known-surface'],
-        ].filter(([containsHit]) => containsHit);
-        const role = matches.length === 1 && matches[0][1] ? matches[0][2] : 'UNKNOWN';
-        return { roots: [layout, sidebar, main, ...surfaces], role };
-      } catch {
-        return null;
-      }
-    };
-    const coverBefore = outsideCover();
-    const stack = document.elementsFromPoint(x, y);
-    if (!sameDocument()) return report('renderer-document');
-    const afterStack = ownerRefusal(true);
-    if (afterStack) return reportOwner('after-stack', afterStack);
-    if (currentNotes() !== notes) return report('notes-button');
-    if (document.documentElement !== viewport || viewport.clientWidth !== width || viewport.clientHeight !== height) {
-      facts.viewport = 'unmeasured';
-      return report('viewport');
-    }
-    if (!Array.isArray(stack) || (hit ? stack[0] !== hit || button.contains(hit) : stack.length !== 0)
-      || stack.some(element => !element?.isConnected || element.ownerDocument !== document)) return report('stack-incoherent');
-    if (facts.viewport === 'outside') return report('outside-viewport');
-    if (!hit) return report('no-hit');
-    if (!stack.slice(1).some(element => button.contains(element))) return report('target-absent');
-    if (notes.contains(hit)) return report('cover-in-notes');
-    const coverAfter = coverBefore && outsideCover();
-    const stableCover = coverAfter && coverBefore.role === coverAfter.role
-      && coverBefore.roots.every((root, index) => root === coverAfter.roots[index]);
-    return { ...report('cover-outside-notes'), coverRole: stableCover ? coverAfter.role : 'UNKNOWN' };
-  } catch {
-    return report(hostCurrent ? 'read-exception' : 'host-frame');
-  }
 }
 
 function mac16ObserveAuthoring() {
@@ -4128,8 +3790,8 @@ function mac16Note(notes, id, leaf, body, text, offset, expected, trace) {
   trace?.at('note-reference-body');
   assert.equal(documentCodec.deriveVisibleTextFromDocument(manuscript.body), body);
   trace?.at('note-reference-source');
-  assert.deepEqual([reference?.sceneId, reference?.offsetUtf16, reference?.sourceTextSha256],
-    [leaf, offset, sha256(text)]);
+  assert.deepEqual([reference?.sceneId, reference?.offsetUtf16, reference?.sourceTextSha256, reference?.affinity],
+    [leaf, offset, sha256(text), 'after']);
   trace?.at('note-retained-values');
   if (expected) assert.deepEqual(note, { ...expected, manuscript: { ...expected.manuscript,
     reference: { ...expected.manuscript.reference, offsetUtf16: offset, sourceTextSha256: sha256(text) } } });
@@ -4144,9 +3806,9 @@ function mac16Notes(book, projectId, allowMissing = false, trace) {
     const document = JSON.parse(file.bytes);
     trace?.at('notes-document-owner');
     assert.ok(document.projectId === projectId && Array.isArray(document.notes));
-    return document.notes;
+    return document;
   } catch (error) {
-    if (allowMissing && error?.code === 'ENOENT') return [];
+    if (allowMissing && error?.code === 'ENOENT') return buildEmptyNotesDocument(projectId);
     throw error;
   }
 }
@@ -4282,13 +3944,11 @@ function mac16Confirmations(trace) {
   };
 }
 
-function mac16NotesFrameWitness() {
-  let owner, frame, qualifiedGeneration, blocked = false;
-  let generation = {};
+function mac16FocusFrameWitness() {
   let focusOwner, focusFrame, focusGeneration = {}, focusBlocked = false;
   const focusLoading = new Set();
 
-  function observeFocus(method, sessionId, params) {
+  function observe({ method, sessionId, params }) {
     if (!focusOwner || focusBlocked) return;
     if (method === 'Target.detachedFromTarget' && (params?.sessionId === focusOwner.sessionId || params?.targetId === focusOwner.targetId)
       || ['Target.targetDestroyed', 'Target.targetCrashed'].includes(method) && params?.targetId === focusOwner.targetId
@@ -4324,67 +3984,11 @@ function mac16NotesFrameWitness() {
       focusLoading.delete(id);
     }
   }
-  const loading = new Set();
   return {
     begin(driver) {
-      owner = { targetId: driver.targetId, sessionId: driver.sessionId };
-      focusOwner = owner;
+      focusOwner = { sessionId: driver.sessionId, targetId: driver.targetId };
     },
-    observe({ method, sessionId, params }) {
-      observeFocus(method, sessionId, params);
-      if (!owner || blocked) return;
-      if (method === 'Target.detachedFromTarget' && (params?.sessionId === owner.sessionId || params?.targetId === owner.targetId)
-        || ['Target.targetDestroyed', 'Target.targetCrashed'].includes(method) && params?.targetId === owner.targetId
-        || method === 'Target.attachedToTarget' && params?.targetInfo?.targetId === owner.targetId
-          && params.sessionId !== owner.sessionId) {
-        blocked = true;
-        return;
-      }
-      if (method === 'Target.targetInfoChanged' && params?.targetInfo?.targetId === owner.targetId) {
-        const info = params.targetInfo;
-        if (info.type !== 'page' || info.attached !== true || (frame && info.url !== frame.url)) blocked = true;
-        return;
-      }
-      if (!['Page.frameStartedLoading', 'Page.frameStoppedLoading', 'Page.frameNavigated',
-        'Page.navigatedWithinDocument', 'Page.frameDetached'].includes(method)
-        || (sessionId != null && sessionId !== owner.sessionId)) return;
-      const id = params?.frame?.id ?? params?.frameId;
-      if (sessionId !== owner.sessionId || typeof id !== 'string' || !id) {
-        blocked = true;
-        return;
-      }
-      if (method === 'Page.frameNavigated' && params.frame?.parentId && id !== frame?.frameId) return;
-      if (frame && (method === 'Page.frameNavigated' || id === frame.frameId
-        && ['Page.navigatedWithinDocument', 'Page.frameDetached'].includes(method))) {
-        blocked = true;
-        return;
-      }
-      generation = {};
-      if (method === 'Page.frameStartedLoading') {
-        loading.add(id);
-        if (loading.size > 16) blocked = true;
-      } else if (method === 'Page.frameStoppedLoading' || method === 'Page.frameDetached') {
-        loading.delete(id);
-      }
-    },
-    snapshotToken() {
-      return generation;
-    },
-    bind(candidate, token) {
-      if (!blocked && token === generation && candidate.targetId === owner?.targetId
-        && candidate.sessionId === owner.sessionId && candidate.frameId && candidate.loaderId && candidate.url
-        && !loading.has(candidate.frameId)) {
-        frame = candidate;
-      }
-    },
-    afterKey(candidate, token, ready) {
-      // Traffic during a bracket cannot be erased by a later caret adoption poll.
-      if (token !== generation) blocked = true;
-      qualifiedGeneration = ready && !blocked && frame === candidate && !loading.has(candidate.frameId) ? token : undefined;
-    },
-    current(candidate) {
-      return !blocked && frame === candidate && qualifiedGeneration === generation;
-    },
+    observe,
     focusToken(candidate) {
       if (!focusFrame && focusOwner && candidate?.targetId === focusOwner.targetId && candidate.sessionId === focusOwner.sessionId
         && candidate.frameId && candidate.loaderId && candidate.url) focusFrame = candidate;
@@ -4394,34 +3998,27 @@ function mac16NotesFrameWitness() {
       return !!token && !focusBlocked && focusFrame === candidate && focusGeneration === token
         && !focusLoading.has(candidate.frameId);
     },
-    close() {
-      owner = undefined;
-      frame = undefined;
-      qualifiedGeneration = undefined;
-      loading.clear();
-    },
   };
 }
 
 function mac16FirstFailure() {
-  let phaseName = 'package', checkpoint = 'preflight', predicate, operand, noteHit, emitted = false;
+  let phaseName = 'package', checkpoint = 'preflight', operand, emitted = false;
   function reset(next) {
     checkpoint = next;
-    predicate = operand = noteHit = undefined;
+    operand = undefined;
   }
   return {
     phase(name) { phaseName = name; reset('startup'); },
     checkpoint: reset,
     at(check) { operand = check; },
     test(check, value) { if (!value) operand = check; return value; },
-    predicate(check, hit) { predicate = check; noteHit = hit; },
     fail(error) {
       if (emitted) return;
       emitted = true;
       try {
         receipt('mac16-history-first-failure', { phaseName, checkpoint,
           failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
-          ...(predicate ? { predicate } : {}), ...(operand ? { operand } : {}), ...(noteHit ? { noteHit } : {}) });
+          ...(operand ? { operand } : {}) });
       } catch {
         // A failure in the diagnostic cannot replace the original error.
       }
@@ -4429,14 +4026,15 @@ function mac16FirstFailure() {
   };
 }
 
-async function mac16HistorySession(session, phase, exercise, trace) {
+async function mac16HistorySession(session, phase, exercise, trace, deadline = performance.now() + workWindowMs) {
   trace.phase(phase);
   const { root, asar, executable, tmp, sealed, assertProfile } = session;
   trace.at('profile-identity');
   assertProfile();
   trace.at('package-role-pins');
   assert.deepEqual([markdownFile(asar).proof, markdownFile(executable).proof], sealed);
-  const deadline = performance.now() + workWindowMs;
+  trace.at('child-budget');
+  workTimeout(deadline, workWindowMs);
   trace.at('child-spawn');
   const child = spawn(executable, ['--remote-debugging-pipe'], {
     cwd: root,
@@ -4450,11 +4048,11 @@ async function mac16HistorySession(session, phase, exercise, trace) {
   child.stdout.resume();
   child.stderr.resume();
   const confirm = phase === 'warm' ? mac16Confirmations(trace) : null;
-  const notesFrame = confirm ? mac16NotesFrameWitness() : null;
+  const focusFrame = phase === 'cold' ? null : mac16FocusFrameWitness();
   trace.at('pipe-setup');
-  const pipe = connectPipe(child, confirm ? event => {
-    notesFrame.observe(event);
-    confirm.observe(event);
+  const pipe = connectPipe(child, focusFrame ? event => {
+    focusFrame.observe(event);
+    confirm?.observe(event);
   } : undefined, confirm ? 3 : 1);
   const cdp = (method, params, sessionId, timeout = 10000, focusReply) =>
     pipe(method, params, sessionId, workTimeout(deadline, timeout), focusReply);
@@ -4466,8 +4064,8 @@ async function mac16HistorySession(session, phase, exercise, trace) {
     trace.at('editor-startup');
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16', trace);
     trace.at('session-exercise');
-    const result = await exercise({ driver, cdp, rendererPath, confirm, notesFrame, deadline, pid: child.pid,
-      trace, mark: trace.checkpoint, markPredicate: trace.predicate });
+    const result = await exercise({ driver, cdp, rendererPath, confirm, focusFrame, deadline, pid: child.pid,
+      trace, mark: trace.checkpoint });
     trace.at('session-confirm-sequence');
     confirm?.complete();
     completed = true;
@@ -4499,45 +4097,101 @@ async function mac16HistorySession(session, phase, exercise, trace) {
   }
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesFrame, deadline, trace, mark, markPredicate }, root) {
+function mac16PreparedNoteIntent(projection, { projectId, leaf, content, text, offset, body, documentHash }) {
+  const author = projection?.manuscriptAuthoring;
+  assert.deepEqual([projection?.ok, projection?.state, projection?.scope, projection?.projectId, projection?.documentHash],
+    [true, 'ready', 'manuscript', projectId, documentHash], 'MAC-16 fresh Notes projection');
+  assert.deepEqual([author?.available, author?.projectId, author?.sceneId, author?.expectedSceneSha256, author?.sourceTextSha256],
+    [true, projectId, leaf, sha256(content), sha256(text)], 'MAC-16 saved note source');
+  assert.ok(typeof author.subjectId === 'string' && author.subjectId.length > 0, 'MAC-16 current authoring subject');
+  const document = documentCodec.buildParagraphDocumentFromText(body);
+  const manuscript = manuscriptNotes.bindManuscriptPayload({
+    kind: 'footnote', body: document, sceneId: leaf, offsetUtf16: offset, sceneContent: content,
+  });
+  assert.equal(manuscriptNotes.validateNoteBody(document).text, body);
+  const payload = {
+    projectId, subjectId: author.subjectId, expectedSceneSha256: author.expectedSceneSha256,
+    expectedDocumentHash: documentHash,
+    manuscript: { kind: 'footnote', offsetUtf16: offset, bodyJson: JSON.stringify(document) },
+  };
+  return { payload, manuscript };
+}
+
+async function mac16ReadPreparedBook(root, prepared, trace) {
+  const { projectId, first, sibling, book, documents, firstNote, neighborNote, neighborTransaction } = prepared;
+  const { intro, passage, siblingText, noteText, siblingNoteText } = mac16Fixture;
+  assert.notEqual(first, sibling);
+  const selected = mac16Scene(book, projectId, first, trace);
+  const neighbor = mac16Scene(book, projectId, sibling, trace);
+  const archived = readOwnedFile(selected.file);
+  mac16KnownScene(archived, intro + passage);
+  assert.notEqual(selected.file, neighbor.file);
+  const neighborBefore = [markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')];
+  mac16KnownScene(neighborBefore[0].bytes, siblingText);
+  const marker = JSON.parse(neighborBefore[1].bytes);
+  assert.deepEqual([marker.scenePath, marker.manifestPath, marker.sceneDigest, marker.transactionId, marker.revision, marker.manifestDigest],
+    [neighbor.file, selected.manifestPath, sha256(neighborBefore[0].bytes),
+      neighborTransaction.transactionId, neighborTransaction.revision, neighborTransaction.manifestDigest]);
+  const { notes } = mac16Notes(book, projectId, false, trace);
+  assert.equal(notes.length, 2);
+  assert.notEqual(firstNote.id, neighborNote.id);
+  mac16Note(notes, firstNote.id, selected.leaf, noteText, intro + passage, 49, firstNote, trace);
+  mac16Note(notes, neighborNote.id, neighbor.leaf, siblingNoteText, siblingText, 25, neighborNote, trace);
+  const protectedBook = mac07ReadProtected(documents, book, projectId, first, root);
+  const transaction = await mac07CheckSavedAuthority(protectedBook, trace);
+  return { selected, neighbor, neighborBefore, archived, protectedBook, transaction };
+}
+
+function mac16AssertPreparedReadback(before, after) {
+  // Opening the same scene may refresh the profile's continuity revision.
+  const protectedRoles = ({ protectedBook, ...book }) => {
+    const { continuity: { revision: _revision, ...continuity }, ...roles } = protectedBook;
+    return { ...book, protectedBook: { ...roles, continuity } };
+  };
+  assert.deepEqual(protectedRoles(after), protectedRoles(before));
+}
+
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark }, root, prepared) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
   const offset = text => text.indexOf('маяк') + 'маяк'.length;
   const siblingOffset = siblingText.indexOf(' подъём');
   trace.at('fixture-offsets');
-  assert.deepEqual([offset(current), offset(archive)], [82, 49]);
+  assert.deepEqual([offset(current), offset(archive), siblingOffset], [82, 49, 25]);
   const documents = join(root, 'Documents');
   const book = join(documents, 'craftsman', projectName);
   const { send, evaluate, click, command, readTree, waitSave } = driver;
   trace.at('frame-observer-bind');
-  notesFrame?.begin(driver);
+  focusFrame.begin(driver);
   trace.at('page-enable');
   await send('Page.enable');
-  const notesSnapshot = notesFrame?.snapshotToken();
   trace.at('frame-initial');
   const frame = await markdownTopFrame(driver, cdp, rendererPath, trace);
-  notesFrame?.bind(frame, notesSnapshot);
-  const sameFrame = async bound => {
-    const boundSend = (method, params) => send(method, params, workTimeout(bound, 10000));
-    const boundCdp = (method, params, sessionId) => cdp(method, params, sessionId, workTimeout(bound, 10000));
+  const sameFrame = async () => {
     trace.at('frame-current');
-    assert.deepEqual(await markdownTopFrame(bound === undefined ? driver : { ...driver, send: boundSend },
-      bound === undefined ? cdp : boundCdp, rendererPath, trace), frame);
+    assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath, trace), frame);
   };
   trace.at('authoring-observer');
   assert.equal(await evaluate('(' + mac16ObserveAuthoring + ')()'), true);
-  trace.at('create-reply');
-  const { projectId, documentId: first, created, stage10Bootstrap } = await command(
-    'mac16-own-book', 'cmd.project.lifecycle.create', { projectName });
-  trace.at('create-fields');
-  assert.ok(trace.test('create-flag', created) && trace.test('create-stage10', stage10Bootstrap?.ok)
-    && trace.test('create-project', projectId) && trace.test('create-scene', first));
+
+  let projectId, first;
+  if (prepared) {
+    ({ projectId, first } = prepared);
+    assert.deepEqual([prepared.book, prepared.documents], [book, documents]);
+  } else {
+    trace.at('create-reply');
+    const created = await command('mac16-own-book', 'cmd.project.lifecycle.create', { projectName });
+    ({ projectId, documentId: first } = created);
+    trace.at('create-fields');
+    assert.ok(trace.test('create-flag', created.created) && trace.test('create-stage10', created.stage10Bootstrap?.ok)
+      && trace.test('create-project', projectId) && trace.test('create-scene', first));
+  }
   const editor = timeout => evaluate('(' + mac16ReadEditor + ')()', timeout);
   const history = () => evaluate('(' + mac16ReadHistory + ')()');
-  const visible = (id, value, after = 0, onDeadline, timeout) => until(async remaining => {
+  const visible = (id, value, after = 0) => until(async () => {
     trace.at('visible-read');
-    const state = await editor(timeout === undefined ? undefined : remaining);
+    const state = await editor();
     if (state?.sceneId !== id) { trace.at(state == null ? 'visible-absent' : 'visible-scene'); return false; }
     if (!(state.epoch > 0)) { trace.at('visible-epoch'); return false; }
     if (state.save !== 'Save: saved') { trace.at('visible-saved-status'); return false; }
@@ -4548,20 +4202,19 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     if (value !== undefined && documentCodec.deriveVisibleTextFromDocument(state.doc) !== value) return false;
     trace.at(undefined);
     return state;
-  }, 'MAC-16 current published scene', timeout, onDeadline);
-  const focusEnd = async (id, pinCaret = false) => {
+  }, 'MAC-16 current published scene');
+  const focusEnd = async id => {
     const state = await visible(id);
     const owner = JSON.stringify({ documentId: id, documentEpoch: state.epoch });
-    const focusToken = notesFrame?.focusToken(frame);
+    const focusToken = focusFrame.focusToken(frame);
     trace.at('focus-frame');
     await sameFrame();
-    const pin = pinCaret ? '{ caret: (' + mac16SiblingCaretOwner + ')() }' : '{}';
     trace.at('focus-pin');
-    await evaluate('window.__mac16FocusOwner = ' + pin + '; window.__mac16FocusDocument = document; true');
+    await evaluate('window.__mac16FocusOwner = {}; window.__mac16FocusDocument = document; true');
     const { expression, site } = mac16FocusRequest(owner);
     await until(async timeout => {
       trace.at('focus-evaluate');
-      const current = () => notesFrame?.focusCurrent(frame, focusToken) === true;
+      const current = () => focusFrame.focusCurrent(frame, focusToken);
       const focused = await evaluate(expression, timeout, { site, current, record: trace.at });
       if (!focused) trace.at(focused === false ? 'focus-not-active' : 'focus-result-unavailable');
       return focused;
@@ -4577,137 +4230,33 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
       if (line) await send('Input.insertText', { text: line });
     }
   };
-  const nativeRefusals = ['native-anchor-missing', 'native-focus-missing', 'native-range-count', 'native-not-collapsed',
-    'native-node-mismatch', 'native-offset-mismatch', 'native-anchor-owner', 'native-focus-owner',
-    'native-map-throw', 'native-map-noninteger', 'native-map-range', 'native-text-offset'];
-  const caret = async (id, value, at, observe, rowSave) => {
-    trace.at('caret-focus');
-    const focused = await focusEnd(id, Boolean(observe));
-    // The existing post-focus readiness window also bounds any later selection adoption.
-    const caretDeadline = observe ? Math.min(deadline, performance.now() + 9000) : undefined;
-    trace.at('caret-visible');
-    const state = await visible(id, value, 0, undefined, observe ? workTimeout(caretDeadline, 9000) : undefined);
-    const siblingSample = async (target, markAfterKey) => {
-      const expected = JSON.stringify({ projectId, documentId: id, epoch: focused.epoch, serial: focused.wire.serial,
-        ...(markAfterKey && rowSave ? { rowSave } : {}) });
-      trace.at('caret-pre-frame');
-      markAfterKey?.('sibling-note-caret-after-pre-frame');
-      await sameFrame(caretDeadline);
-      const expression = '(' + mac16SiblingCaretSample + ')(' + mac16SiblingCaretOwner
-        + ', ' + expected + ', ' + target + (markAfterKey ? ', true)' : ')');
-      trace.at('caret-runtime-budget');
-      markAfterKey?.('sibling-note-caret-after-runtime-budget');
-      const timeout = workTimeout(caretDeadline, 9000);
-      markAfterKey?.('sibling-note-caret-after-runtime');
-      trace.at('caret-sample');
-      const result = await evaluate(expression, timeout);
-      trace.at('caret-post-frame');
-      markAfterKey?.('sibling-note-caret-after-post-frame');
-      const finalFrameToken = markAfterKey ? notesFrame?.snapshotToken() : undefined;
-      await sameFrame(caretDeadline);
-      trace.at('caret-final-budget');
-      markAfterKey?.('sibling-note-caret-after-final-budget');
-      workTimeout(caretDeadline, 9000);
-      return { result, finalFrameToken };
-    };
-    observe?.('sibling-note-caret-initial-end');
-    trace.at('caret-before-end');
-    assert.equal(state.to, value.length);
-    if (observe) {
-      observe('sibling-note-caret-initial-binding');
-      const { result: initial } = await siblingSample(value.length);
-      if (['unavailable', 'scene', 'epoch', 'owner', 'saved', 'focus', 'await-pm', ...nativeRefusals].includes(initial)) {
-        observe('sibling-note-caret-initial-' + initial);
-      }
-      trace.at('caret-initial-binding');
-      assert.ok(initial === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
-    }
-    observe?.('sibling-note-caret');
-    trace.at('caret-keys');
-    for (const _ of value.slice(at)) await key('ArrowLeft', 37);
-    if (!observe) {
-      const after = await editor();
-      trace.at('caret-ordinary-selection');
-      assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
-      return;
-    }
-    const afterPredicates = {
-      unavailable: 'sibling-note-caret-after-unavailable',
-      scene: 'sibling-note-caret-after-scene',
-      epoch: 'sibling-note-caret-after-epoch',
-      focus: 'sibling-note-caret-after-focus',
-      saved: 'sibling-note-caret-after-saved',
-    };
-    const adopted = async () => {
-      const { result, finalFrameToken } = await siblingSample(at, observe);
-      observe('sibling-note-caret-after-classification');
-      const replaced = result === 'row-replacement-ready';
-      notesFrame?.afterKey(frame, finalFrameToken, result === 'ready' || replaced);
-      if (result === 'ready' || (replaced && rowSave && notesFrame?.current(frame))) return true;
-      if (replaced) observe('sibling-note-caret-after-owner-row');
-      if (result === 'await-pm') {
-        observe('sibling-note-caret-after-adoption');
-        return false;
-      }
-      if (result?.status === 'owner' && Object.hasOwn(result, 'status') && Object.hasOwn(result, 'reason')
-        && Object.keys(result).length === 2 && ['row', 'view-editor-pm-document', 'publication-serial'].includes(result.reason)) {
-        observe('sibling-note-caret-after-owner-' + result.reason);
-      } else if (nativeRefusals.includes(result)) {
-        observe('sibling-note-caret-after-' + result);
-      } else if (typeof result === 'string' && Object.hasOwn(afterPredicates, result)) {
-        observe(afterPredicates[result]);
-      } else if (!replaced) {
-        observe(result == null ? 'sibling-note-caret-after-result-missing' : 'sibling-note-caret-after-result-unknown');
-      }
-      trace.at('caret-after-classification');
-      assert.fail('MAC16_SIBLING_CARET_AFTER_NOT_READY');
-    };
-    if (!await adopted()) {
-      await until(adopted, 'MAC-16 sibling caret adoption', workTimeout(caretDeadline, 9000),
-        () => observe('sibling-note-caret-after-adoption-deadline'));
-    }
-  };
-  const save = async (id, text, observe) => {
+  const save = async (id, text) => {
     trace.at('save-dirty-status');
     await waitSave('Save: unsaved', 'MAC-16 scoped author input');
     trace.at('save-initial-editor');
     const before = await editor();
     trace.at('save-reply');
     await command('mac16-setup-save', 'cmd.project.save');
-    observe?.('sibling-save-status');
     trace.at('save-saved-status');
     await waitSave('Save: saved', 'MAC-16 ordinary setup Save');
-    observe?.('sibling-save-scene');
-    const after = await visible(id, text, 0, observe && (() => observe('sibling-save-scene-deadline')));
-    observe?.('sibling-save-pending');
+    const after = await visible(id, text);
     trace.at('save-pending');
     assert.equal(after.pending, false);
-    observe?.('sibling-save-fresh-ack');
     trace.at('save-ack-count');
     assert.ok(after.wire.ackCount > before.wire.ackCount);
-    observe?.('sibling-save-ack-agreement');
     trace.at('save-ack-agreement');
     assert.deepEqual([after.wire.ack.dirty, after.wire.ack.saved], [false, after.wire.ack.latest]);
-    observe?.('sibling-save-document');
     trace.at('save-document');
     assert.deepEqual(after.doc, mac16Document(text));
-    observe?.('sibling-save-v2');
     trace.at('save-scene-role');
     const scene = mac16Scene(book, projectId, id, trace);
     trace.at('save-v2');
     mac16KnownScene(readOwnedFile(scene.file), text);
-    observe?.('sibling-save-wp201');
     trace.at('save-wp201');
     const durable = await mac07CheckSavedAuthority({ scenePath: scene.file, manifestPath: scene.manifestPath }, trace);
-    observe?.('sibling-save-revision');
     trace.at('save-wp201-revision');
     assert.equal(durable.revision, after.wire.ack.saved);
-    const rowSave = observe && after.wire.ackCount === before.wire.ackCount + 1
-      && before.wire.serial === after.wire.serial && before.epoch === after.epoch
-      && before.wire.last?.projectId === projectId && before.wire.last.documentId === id
-      ? { projectId, documentId: id, generation: durable.revision, epoch: after.epoch,
-        serial: after.wire.serial, ackCount: after.wire.ackCount } : null;
-    return { durable, rowSave };
+    return durable;
   };
   const open = async id => {
     trace.at('open-prior-serial');
@@ -4716,129 +4265,84 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     assert.equal((await command('mac16-setup-open', 'cmd.project.document.open', { projectId, nodeId: id })).documentId, id);
     return visible(id, undefined, before);
   };
-  const addNote = async (id, value, at, body, observe, rowSave) => {
-    observe?.('sibling-note-owner');
-    trace.at('note-initial-frame');
-    await sameFrame();
-    trace.at('note-scene-role');
-    const scene = mac16Scene(book, projectId, id, trace);
-    trace.at('note-prior-inventory');
-    const known = new Set(mac16Notes(book, projectId, true, trace).map(note => note.id));
-    observe?.('sibling-note-caret');
-    await caret(id, value, at, observe, rowSave);
-    observe?.('sibling-note-control');
-    trace.at('note-tab');
-    await click('[data-left-tab="notes"]');
-    trace.at('note-control-ready');
-    await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'),
-      'MAC-16 Notes add control', undefined, observe && (() => observe('sibling-note-control-deadline')));
-    trace.at('note-control-label');
-    assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
-    observe?.('sibling-note-create');
-    try {
-      trace.at('note-create-input');
-      await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe,
-        frame, frameWitness: notesFrame, projectId, documentId: id, rowSave });
-    } finally {
-      if (observe) notesFrame?.close();
-    }
-    let waitingForFocus = false;
-    const noteId = await until(async () => {
-      observe?.('sibling-note-create-inventory');
-      trace.at('note-inventory');
-      const added = mac16Notes(book, projectId, true, trace).filter(note => !known.has(note.id));
-      waitingForFocus = added.length !== 0;
-      if (!added.length) {
-        trace.at('note-inventory-missing');
-        return null;
-      }
-      trace.at('note-inventory-cardinality');
-      assert.equal(added.length, 1);
-      const [note] = added;
-      observe?.('sibling-note-anchor');
-      trace.at('note-anchor');
-      assert.deepEqual([note.manuscript?.reference.sceneId, note.manuscript?.reference.offsetUtf16], [scene.leaf, at]);
-      observe?.('sibling-note-focus');
-      trace.at('note-body-focus');
-      const focused = await evaluate('document.activeElement?.closest(".manuscript-note-editor")?.getAttribute("aria-label")');
-      return trace.test('note-body-focus-missing', focused === 'Сноска рукописи')
-        && trace.test('note-inventory-identity', note.id);
-    }, 'MAC-16 new scoped footnote editor', undefined, observe && (() => {
-      observe(waitingForFocus ? 'sibling-note-focus-deadline' : 'sibling-note-create-deadline');
-    }));
-    observe?.('sibling-note-body');
-    trace.at('note-body-input');
-    await send('Input.insertText', { text: body });
-    trace.at('note-save-input');
-    await click('[data-notes-workspace]:not([hidden]) [data-notes-save]:not(:disabled)');
-    await until(async () => {
-      trace.at('note-saved-inventory');
-      const durable = mac16Notes(book, projectId, false, trace).find(note => note.id === noteId);
-      trace.at('note-status');
-      const status = await evaluate('document.querySelector("[data-notes-status]")?.textContent');
-      return trace.test('note-saved-entry-missing', durable)
-        && trace.test('note-saved-body', documentCodec.deriveVisibleTextFromDocument(durable.manuscript.body) === body)
-        && trace.test('note-saved-menu-status', /^\d+ входящих$/u.test(status));
-    }, 'MAC-16 saved footnote body and refreshed Notes', undefined,
-      observe && (() => observe('sibling-note-body-deadline')));
-    observe?.('sibling-note-reference');
-    trace.at('note-physical-reference');
-    const physically = mac16Note(mac16Notes(book, projectId, false, trace), noteId, scene.leaf, body, value, at, undefined, trace);
-    observe?.('sibling-note-return');
-    trace.at('note-project-tab');
-    await click('[data-left-tab="project"]');
-    return physically;
-  };
-  mark('sibling-setup');
-  await visible(first);
-  trace.at('tree-reply');
-  const tree = await readFreshTree(readTree, 'MAC-16 owned fixture tree');
-  trace.at('tree-project');
-  assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
-  trace.at('tree-roman');
-  const roman = tree.root.children.find(node => node.kind === 'roman-root');
-  const parent = roman?.children.find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === first));
-  trace.at('tree-parent');
-  assert.ok(parent?.nodeId);
-  trace.at('sibling-create-reply');
-  const { nodeId: sibling } = await command('mac16-own-sibling', 'cmd.project.tree.createNode',
-    { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Соседняя сцена MAC16' });
-  trace.at('sibling-create-identity');
-  assert.ok(trace.test('sibling-result-missing', sibling) && trace.test('sibling-result-aliased', sibling !== first));
-  await focusEnd(first);
-  await typeText(archive);
-  await save(first, archive);
-  await open(sibling);
-  await focusEnd(sibling);
-  await typeText(siblingText);
-  // Arm only once the sibling's ordinary Save has returned. Other scenes and phases keep the existing receipt.
-  const { durable: neighborTransaction, rowSave } = await save(sibling, siblingText, markPredicate);
-  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText, markPredicate, rowSave);
-  await mac16VisibleReference(editor, sibling, siblingNoteText, siblingOffset, markPredicate, trace);
-  markPredicate('sibling-marker-read');
-  trace.at('sibling-scene-role');
-  const neighbor = mac16Scene(book, projectId, sibling, trace);
-  trace.at('sibling-marker-read');
-  const neighborBefore = [markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')];
-  markPredicate('sibling-marker-decode');
-  trace.at('sibling-marker-decode');
-  const neighborMarker = JSON.parse(neighborBefore[1].bytes);
-  markPredicate('sibling-marker-match');
-  trace.at('sibling-marker-identity');
-  assert.deepEqual([neighborMarker.transactionId, neighborMarker.sceneDigest],
-    [neighborTransaction.transactionId, sha256(neighborBefore[0].bytes)]);
-  markPredicate(undefined);
+
+  if (!prepared) {
+    const queryNotes = () => evaluate(`window.electronAPI.invokeWorkspaceQueryBridge(${JSON.stringify({
+      queryId: 'query.projectNotes', payload: { projectId, scope: 'manuscript' },
+    })})`);
+    const saveWithNote = async (id, text, at, body) => {
+      await open(id);
+      await focusEnd(id);
+      await typeText(text);
+      const transaction = await save(id, text);
+      const scene = mac16Scene(book, projectId, id, trace);
+      const content = mac16KnownScene(readOwnedFile(scene.file), text);
+      const prior = mac16Notes(book, projectId, true, trace);
+      const before = await visible(id, text);
+      assert.equal(before.pending, false);
+      await sameFrame();
+      trace.at('prepared-note-intent');
+      const { payload, manuscript } = mac16PreparedNoteIntent(await queryNotes(), {
+        projectId, leaf: scene.leaf, content, text, offset: at, body, documentHash: computeNotesHash(prior),
+      });
+      const currentEditor = await editor();
+      assert.deepEqual(currentEditor, before, 'MAC-16 note source changed after query');
+      await sameFrame();
+      trace.at('prepared-note-create');
+      const result = await command('mac16-prepared-note-created', 'cmd.project.notes.create', payload);
+      assert.deepEqual([result?.ok, result?.receipt?.commandId, result?.receipt?.operation],
+        [true, 'cmd.project.notes.create', 'create']);
+      const noteId = result.receipt.noteId;
+      assert.ok(typeof noteId === 'string' && noteId.length > 0 && !prior.notes.some(note => note.id === noteId));
+      assert.deepEqual([result.note?.id, result.note?.body, result.note?.manuscript], [noteId, body, manuscript]);
+      await sameFrame();
+      trace.at('prepared-note-readback');
+      const final = mac16Notes(book, projectId, false, trace);
+      const projection = await queryNotes();
+      assert.deepEqual([projection?.ok, projection?.projectId, projection?.documentHash, computeNotesHash(final)],
+        [true, projectId, result.receipt.documentHash, result.receipt.documentHash]);
+      const shown = projection.notes.filter(note => note.id === noteId);
+      assert.equal(shown.length, 1);
+      assert.deepEqual([shown[0].body, shown[0].manuscript], [body, manuscript]);
+      assert.deepEqual(final.notes.filter(note => note.id !== noteId), prior.notes);
+      const note = mac16Note(final.notes, noteId, scene.leaf, body, text, at, undefined, trace);
+      return { note, transaction };
+    };
+
+    mark('sibling-setup');
+    await visible(first);
+    trace.at('tree-reply');
+    const tree = await readFreshTree(readTree, 'MAC-16 owned fixture tree');
+    trace.at('tree-project');
+    assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
+    trace.at('tree-roman');
+    const roman = tree.root.children.find(node => node.kind === 'roman-root');
+    const parent = roman?.children.find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === first));
+    trace.at('tree-parent');
+    assert.ok(parent?.nodeId);
+    trace.at('sibling-create-reply');
+    const { nodeId: sibling } = await command('mac16-own-sibling', 'cmd.project.tree.createNode',
+      { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Соседняя сцена MAC16' });
+    trace.at('sibling-create-identity');
+    assert.ok(trace.test('sibling-result-missing', sibling) && trace.test('sibling-result-aliased', sibling !== first));
+    const { note: neighborNote, transaction: neighborTransaction } = await saveWithNote(sibling, siblingText, siblingOffset, siblingNoteText);
+    mark('selected-setup');
+    const { note: firstNote, transaction } = await saveWithNote(first, archive, offset(archive), noteText);
+    const fixture = { projectId, first, sibling, documents, book, firstNote, neighborNote, neighborTransaction };
+    trace.at('prepared-book-readback');
+    const readback = await mac16ReadPreparedBook(root, fixture, trace);
+    assert.deepEqual(readback.transaction, transaction);
+    return { ...fixture, readback };
+  }
 
   mark('checkpoint-setup');
+  const { firstNote, neighborNote } = prepared;
   await open(first);
-  const firstNote = await addNote(first, archive, offset(archive), noteText);
-  await mac16VisibleReference(editor, first, noteText, offset(archive), undefined, trace);
-  trace.at('checkpoint-scene-role');
-  const selected = mac16Scene(book, projectId, first, trace);
-  trace.at('checkpoint-original-read');
-  const archived = readOwnedFile(selected.file);
-  trace.at('checkpoint-original-v2');
-  mac16KnownScene(archived, archive);
+  await mac16VisibleReference(editor, first, noteText, offset(archive), trace);
+  trace.at('prepared-book-warm-readback');
+  const readback = await mac16ReadPreparedBook(root, prepared, trace);
+  mac16AssertPreparedReadback(prepared.readback, readback);
+  const { selected, neighbor, neighborBefore, archived } = readback;
   trace.at('history-tab');
   await click('[data-right-tab="history"]');
   trace.at('history-ready');
@@ -4854,10 +4358,18 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
   trace.at('checkpoint-created-role');
   const chosen = mac16AddedSnapshot(snapshots, selected.file, archived);
   mark('current-setup');
-  await caret(first, archive, intro.length);
+  await focusEnd(first);
+  const beforeCaret = await visible(first, archive);
+  trace.at('caret-before-end');
+  assert.equal(beforeCaret.to, archive.length);
+  for (const _ of archive.slice(intro.length)) await key('ArrowLeft', 37);
+  const afterCaret = await editor();
+  trace.at('caret-ordinary-selection');
+  assert.deepEqual([afterCaret.sceneId, afterCaret.epoch, afterCaret.from, afterCaret.to],
+    [first, beforeCaret.epoch, intro.length, intro.length]);
   await typeText(insertion);
   await save(first, current);
-  await mac16VisibleReference(editor, first, noteText, offset(current), undefined, trace);
+  await mac16VisibleReference(editor, first, noteText, offset(current), trace);
   trace.at('current-v2-read');
   const fresh = readOwnedFile(selected.file);
   trace.at('expected-diff');
@@ -4865,8 +4377,13 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
   const protection = () => mac07ReadProtected(documents, book, projectId, first, root);
   trace.at('current-protected-read');
   const before = protection();
+  trace.at('current-notes-read');
+  const currentNotes = mac16Notes(book, projectId, false, trace).notes;
+  assert.equal(currentNotes.length, 2);
+  mac16Note(currentNotes, firstNote.id, selected.leaf, noteText, current, 82, firstNote, trace);
+  mac16Note(currentNotes, neighborNote.id, neighbor.leaf, siblingNoteText, siblingText, siblingOffset, neighborNote, trace);
   trace.at('current-wp201');
-  const baseline = await mac07CheckSavedAuthority(before, trace);
+  const baseline = await mac16CheckRebasedAuthority(before, trace);
   trace.at('current-manifest');
   const manifest = JSON.parse(markdownFile(selected.manifestPath).bytes);
   trace.at('history-view-pin');
@@ -4894,7 +4411,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     trace.at('cancel-protected');
     assert.deepEqual(protection(), before);
     trace.at('cancel-wp201');
-    assert.deepEqual(await mac07CheckSavedAuthority(before, trace), baseline);
+    assert.deepEqual(await mac16CheckRebasedAuthority(before, trace), baseline);
     trace.at('cancel-editor');
     assert.deepEqual(await editor(), beforeEditor);
   };
@@ -4922,7 +4439,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     trace.at('version-ack-count');
     assert.equal(published.wire.ackCount, beforeEditor.wire.ackCount);
     trace.at('version-note-widget');
-    assert.deepEqual(await mac16VisibleReference(editor, first, noteText, anchor, undefined, trace), [{
+    assert.deepEqual(await mac16VisibleReference(editor, first, noteText, anchor, trace), [{
       label: 'Сноска 1: ' + noteText, ordinal: '1', offset: anchor,
     }]);
     trace.at('version-undo-affordance');
@@ -4930,7 +4447,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     trace.at('version-protected-read');
     const saved = protection();
     trace.at('version-wp201');
-    const transaction = await mac07CheckSavedAuthority(saved, trace);
+    const transaction = await mac16CheckRebasedAuthority(saved, trace);
     trace.at('version-transaction');
     assert.notEqual(transaction.transactionId, oldTx.transactionId);
     trace.at('version-scene-digest');
@@ -4940,7 +4457,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     trace.at('version-manifest');
     mac16AssertManifest(manifest, JSON.parse(markdownFile(selected.manifestPath).bytes));
     trace.at('version-notes-read');
-    const notes = mac16Notes(book, projectId, false, trace);
+    const { notes } = mac16Notes(book, projectId, false, trace);
     trace.at('version-note-cardinality');
     assert.equal(notes.length, 2);
     trace.at('version-current-note');
@@ -4982,15 +4499,13 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
   return { projectId, first, current, book, documents, selected, undone };
 }
 
-async function mac16VisibleReference(editor, sceneId, noteText, offset, observe, trace) {
+async function mac16VisibleReference(editor, sceneId, noteText, offset, trace) {
   const expected = [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset }];
   return until(async () => {
-    observe?.('sibling-widget-read');
     trace?.at('widget-read');
     const state = await editor();
     if (state?.sceneId !== sceneId) { trace?.at('widget-scene'); return null; }
     if (state.widgets.length === 0) { trace?.at('widget-missing'); return null; }
-    observe?.('sibling-widget-binding');
     trace?.at('widget-view');
     assert.ok(state.sameView !== false);
     trace?.at('widget-count');
@@ -5000,8 +4515,17 @@ async function mac16VisibleReference(editor, sceneId, noteText, offset, observe,
     // During normal remapping the same existing widget can still show its old offset.
     trace?.at('widget-offset');
     return state.widgets[0].offset === offset ? state.widgets : null;
-  }, 'MAC-16 owned footnote widget at exact UTF-16 offset', undefined,
-    observe && (() => observe('sibling-widget-deadline')));
+  }, 'MAC-16 owned footnote widget at exact UTF-16 offset');
+}
+
+async function mac16CheckRebasedAuthority(protectedBook, trace) {
+  trace?.at('rebased-wp201-marker');
+  const marker = JSON.parse(readOwnedFile(projectTransaction.commitPathFor(protectedBook.scenePath)));
+  assert.deepEqual([marker.schemaVersion, marker.noteState?.mode],
+    ['yalken.project-transaction.commit.v5', 'MANUSCRIPT_POINT_REBASE_V1']);
+  const verified = await mac07CheckSavedAuthority(protectedBook, trace);
+  assert.equal(verified.transactionId, marker.transactionId);
+  return verified;
 }
 
 async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark }, root, expected, warmPid) {
@@ -5020,7 +4544,7 @@ async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark },
   trace.at('cold-first-automatic-saved');
   assert.ok(trace.test('cold-epoch', firstVisible.epoch > 0) && trace.test('cold-pending', !firstVisible.pending));
   trace.at('cold-note-widget');
-  await mac16VisibleReference(read, first, mac16Fixture.noteText, 82, undefined, trace);
+  await mac16VisibleReference(read, first, mac16Fixture.noteText, 82, trace);
   trace.at('cold-tree-read');
   const tree = await readFreshTree(driver.readTree, 'MAC-16 cold owned tree');
   trace.at('cold-tree-owner');
@@ -5032,7 +4556,7 @@ async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark },
   trace.at('cold-protected');
   assert.deepEqual(closed, undone.saved);
   trace.at('cold-wp201');
-  assert.deepEqual(await mac07CheckSavedAuthority(closed, trace), undone.transaction);
+  assert.deepEqual(await mac16CheckRebasedAuthority(closed, trace), undone.transaction);
   receipt('mac16-history-cold', { sceneId: first, transactionId: undone.transaction.transactionId, wireObserved: false });
 }
 
@@ -5083,7 +4607,25 @@ async function mainMac16History(trace) {
   const session = { root, executable, asar, sealed, tmp, assertProfile };
   trace.at('package-receipt');
   receipt('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256 });
-  const warm = await mac16HistorySession(session, 'warm', actor => exerciseMac16History(actor, root), trace);
+  await runMac16History(session, trace);
+}
+
+async function runMac16History(session, trace) {
+  const { root, asar, executable, sealed, assertProfile } = session;
+  const warmDeadline = performance.now() + workWindowMs;
+  const prep = await mac16HistorySession(session, 'prep', actor => exerciseMac16History(actor, root), trace, warmDeadline);
+  trace.checkpoint('closed-prepared-book');
+  trace.at('prepared-profile');
+  assertProfile();
+  const prepared = prep.result;
+  const readback = await mac16ReadPreparedBook(root, prepared, trace);
+  mac16AssertPreparedReadback(prepared.readback, readback);
+  receipt('mac16-history-prepared', { projectId: prepared.projectId, sceneId: prepared.first, siblingId: prepared.sibling,
+    noteId: prepared.firstNote.id, siblingNoteId: prepared.neighborNote.id, transactionId: readback.transaction.transactionId });
+  const warm = await mac16HistorySession(session, 'warm', actor => {
+    assert.notEqual(actor.pid, prep.pid);
+    return exerciseMac16History(actor, root, prepared);
+  }, trace, warmDeadline);
   const { first, projectId, book, documents, undone } = warm.result;
   const checkClosed = async () => {
     trace.at('closed-profile');
@@ -5093,7 +4635,7 @@ async function mainMac16History(trace) {
     trace.at('closed-protected');
     assert.deepEqual(closed, undone.saved);
     trace.at('closed-wp201');
-    assert.deepEqual(await mac07CheckSavedAuthority(closed, trace), undone.transaction);
+    assert.deepEqual(await mac16CheckRebasedAuthority(closed, trace), undone.transaction);
     trace.at('closed-package');
     assert.deepEqual([markdownFile(asar).proof, markdownFile(executable).proof], sealed);
   };
@@ -5368,6 +4910,104 @@ async function testMac16History() {
       reference: { ...note.manuscript.reference, affinity: 'foreign' } } }], 'owned', 'scene', 'note', 'text', 4, note));
   });
 
+  await test('prepared Notes intent requires its saved source, a fresh Notes hash and a valid UTF-16 anchor', () => {
+    const { intro, passage, noteText: body } = mac16Fixture;
+    const text = intro + passage;
+    const content = documentCodec.composeObservablePayload({ doc: mac16Document(text) });
+    const leaf = 'roman/Imported/01.txt';
+    const projectId = own.projectId;
+    const documentHash = computeNotesHash(buildEmptyNotesDocument(projectId));
+    const input = { projectId, leaf, content, text, body, documentHash, offset: 49 };
+    const manuscriptAuthoring = { available: true, projectId, sceneId: leaf, subjectId: 'live-authoring-subject',
+      expectedSceneSha256: sha256(content), sourceTextSha256: sha256(text) };
+    const projection = { ok: true, state: 'ready', scope: 'manuscript', projectId, documentHash, manuscriptAuthoring };
+    const { payload, manuscript } = mac16PreparedNoteIntent(projection, input);
+    assert.deepEqual(payload, { projectId, subjectId: manuscriptAuthoring.subjectId, expectedSceneSha256: sha256(content),
+      expectedDocumentHash: documentHash,
+      manuscript: { kind: 'footnote', offsetUtf16: 49, bodyJson: JSON.stringify(documentCodec.buildParagraphDocumentFromText(body)) } });
+    assert.deepEqual(manuscript.reference, { sceneId: leaf, sourceTextSha256: sha256(text), affinity: 'after', offsetUtf16: 49 });
+    for (const change of [{ projectId: 'foreign' }, { documentHash: sha256('stale') }, { scope: 'inbox' }, { state: 'corrupt' }]) {
+      assert.throws(() => mac16PreparedNoteIntent({ ...projection, ...change }, input), /fresh Notes projection/);
+    }
+    for (const change of [{ projectId: 'foreign' }, { sceneId: 'foreign' }, { available: false },
+      { expectedSceneSha256: sha256('stale source') }, { sourceTextSha256: sha256('stale text') }]) {
+      assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, ...change } }, input),
+        /saved note source/);
+    }
+    assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, subjectId: '' } }, input),
+      /current authoring subject/);
+    assert.throws(() => mac16PreparedNoteIntent(projection, { ...input, offset: text.indexOf('🧭') + 1 }),
+      { code: 'NOTE_REFERENCE_BOUNDARY' });
+  });
+
+  await test('History starts only after owned prep EOF and an unchanged physical readback, inside the original budget', async () => {
+    const transaction = { transactionId: 'first-saved' };
+    const protectedBook = { proof: { scene: 'exact-scene', sibling: 'exact-neighbor', notes: 'exact-notes' },
+      continuity: { projectId: own.projectId, wireId: own.nodeId, revision: 1 } };
+    const readback = { protectedBook, transaction };
+    const prepared = { readback, projectId: own.projectId, first: own.nodeId, sibling: 'sibling',
+      firstNote: { id: 'target-note' }, neighborNote: { id: 'sibling-note' } };
+    const undone = { saved: protectedBook, transaction: { transactionId: 'undo-saved' } };
+    const warmResult = { ...prepared, book: '/book', documents: '/documents', undone };
+
+    const afterPrep = structuredClone(readback);
+    afterPrep.protectedBook.continuity.revision++;
+    mac16AssertPreparedReadback(readback, afterPrep);
+    assert.throws(() => mac16AssertPreparedReadback(readback, { ...readback, transaction: { transactionId: 'foreign' } }));
+    assert.throws(() => mac16AssertPreparedReadback(readback, { ...readback, protectedBook: {
+      ...protectedBook, continuity: { ...protectedBook.continuity, projectId: 'foreign' },
+    } }));
+
+    function scenario({ prepExit = 0, samePid = false, foreignProfile = false, closed = afterPrep } = {}) {
+      const calls = [];
+      const ownSession = { root: '/profile', executable: 'exe', asar: 'asar', sealed: ['ASAR', 'EXE'],
+        assertProfile() { if (foreignProfile) assert.fail('foreign profile'); } };
+      const deps = {
+        assert, performance: { now: () => 10 }, workWindowMs,
+        mac16HistorySession: async (session, phase, exercise, trace, deadline) => {
+          assert.equal(session, ownSession);
+          calls.push([phase, deadline]);
+          const pid = phase === 'prep' || samePid ? 101 : phase === 'warm' ? 102 : 103;
+          const result = await exercise({ pid });
+          if (phase === 'prep') assert.ok(mac14EofAccepted('eof', { code: prepExit, signal: null }, false, true), 'prep EOF refused');
+          return { pid, result };
+        },
+        exerciseMac16History: async (_actor, root, fixture) => {
+          assert.equal(root, ownSession.root);
+          if (!fixture) return prepared;
+          assert.equal(fixture, prepared);
+          return warmResult;
+        },
+        mac16ReadPreparedBook: async () => { calls.push(['prep-readback']); return closed; },
+        mac16AssertPreparedReadback, receipt: name => calls.push([name]),
+        mac07ReadProtected: () => protectedBook, mac16CheckRebasedAuthority: async () => undone.transaction,
+        markdownFile: path => ({ proof: path.toUpperCase() }),
+        mac16ColdHistory: async (actor, root, expected, warmPid) => {
+          assert.deepEqual([actor.pid, root, expected, warmPid], [103, '/profile', warmResult, 102]);
+        },
+      };
+      const run = new Function(...Object.keys(deps), 'return (' + runMac16History + ')')(...Object.values(deps));
+      return { run: () => run(ownSession, mac16FirstFailure()), calls };
+    }
+    const accepted = scenario();
+    await accepted.run();
+    assert.deepEqual(accepted.calls, [['prep', 10 + workWindowMs], ['prep-readback'], ['mac16-history-prepared'],
+      ['warm', 10 + workWindowMs], ['cold', undefined]]);
+    const failedEof = scenario({ prepExit: 1 });
+    await assert.rejects(failedEof.run, /prep EOF refused/);
+    assert.deepEqual(failedEof.calls, [['prep', 10 + workWindowMs]]);
+    for (const scenarioInput of [{ foreignProfile: true }, { closed: { ...readback, protectedBook: {
+      ...protectedBook, proof: { ...protectedBook.proof, sibling: 'changed' },
+    } } }]) {
+      const rejected = scenario(scenarioInput);
+      await assert.rejects(rejected.run);
+      assert.ok(rejected.calls.every(([phase]) => phase !== 'warm'));
+    }
+    const reusedActor = scenario({ samePid: true });
+    await assert.rejects(reusedActor.run);
+    assert.equal(reusedActor.calls.at(-1)[0], 'warm');
+  });
+
   await test('literal cold proof requires a distinct actor, first automatic owned scene and exact verified EOF/roles', async () => {
     const text = mac16Fixture.intro + mac16Fixture.insertion + mac16Fixture.passage;
     const visible = { sceneId: own.nodeId, doc: mac16Document(text), save: 'Save: saved', epoch: 1, pending: false };
@@ -5381,14 +5021,19 @@ async function testMac16History() {
         assert, receipt: name => calls.push(name), mac16Fixture, mac16Document, mac16ReadEditor,
         until: async check => check(), mac16VisibleReference: async () => {},
         readFreshTree: async read => read(), markdownTopFrame: async () => browserFrame,
-        mac07ReadProtected: () => before, mac07CheckSavedAuthority: async () => wp201,
+        mac07ReadProtected: () => before, mac16CheckRebasedAuthority: async () => wp201,
       };
       const deps = { ...defaults, ...changed };
       const run = new Function(...Object.keys(deps), 'return (' + mac16ColdHistory + ')')(...Object.values(deps));
       return { run, calls };
     }
     const actor = { pid: 13, mark: () => {}, trace: mac16FirstFailure(), driver: {
-      evaluate: async () => visible, readTree: async () => ({ ok: true, projectId: own.projectId }),
+      evaluate: async expression => {
+        assert.equal(expression, '(' + mac16ReadEditor + ')()');
+        return visible;
+      },
+      command: () => assert.fail('cold readback cannot issue an explicit Open or Save'),
+      readTree: async () => ({ ok: true, projectId: own.projectId }),
     } };
     const accept = cold();
     await accept.run(actor, '/root', expected, 12);
@@ -5396,7 +5041,7 @@ async function testMac16History() {
     await assert.rejects(cold().run(actor, '/root', expected, 13));
     await assert.rejects(cold().run({ ...actor, driver: { ...actor.driver,
       evaluate: async () => ({ ...visible, sceneId: 'foreign' }) } }, '/root', expected, 12));
-    await assert.rejects(cold({ mac07CheckSavedAuthority: async () => ({ ...wp201, transactionId: 'foreign' }) })
+    await assert.rejects(cold({ mac16CheckRebasedAuthority: async () => ({ ...wp201, transactionId: 'foreign' }) })
       .run(actor, '/root', expected, 12));
     assert.ok(mac14EofAccepted('eof', { code: 0, signal: null }, false, true));
     assert.ok(!mac14EofAccepted('eof', { code: 0, signal: null }, true, true));
