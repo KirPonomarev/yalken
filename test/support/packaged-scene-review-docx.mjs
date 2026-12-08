@@ -4152,7 +4152,7 @@ function mac16AssertPreparedReadback(before, after) {
 }
 
 async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, trace) {
-  const { evaluate, send, readTree } = driver;
+  const { evaluate, send, click, readTree } = driver;
   const name = 'Соседняя сцена MAC16';
   const parentId = JSON.stringify(parent.nodeId);
   const title = JSON.stringify(name);
@@ -4167,11 +4167,11 @@ async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, t
   })()`), true);
   trace.at('sibling-context-menu');
   await markdownKey(send, 'F10', 'F10', 121, 8);
-  await until(() => evaluate(`Boolean(document.activeElement?.matches(
-    '[data-context-menu]:not([hidden]) button[data-command-id="cmd.project.tree.createNode"]:not(:disabled)')
+  const menuCommand = '[data-context-menu]:not([hidden]) button[data-command-id="cmd.project.tree.createNode"]:not(:disabled)';
+  await until(() => evaluate(`Boolean(document.activeElement?.matches(${JSON.stringify(menuCommand)})
     && document.activeElement.textContent === 'Новая сцена')`), 'MAC-16 stock scene creation command');
   await sameFrame();
-  await markdownKey(send, 'Enter', 'Enter', 13);
+  await click(menuCommand);
   trace.at('sibling-name-dialog');
   await until(() => evaluate(`(() => {
     const dialog = document.querySelector('dialog[open][aria-labelledby="link-dialog-title"]');
@@ -4965,7 +4965,7 @@ async function testMac16History() {
       reference: { ...note.manuscript.reference, affinity: 'foreign' } } }], 'owned', 'scene', 'note', 'text', 4, note));
   });
 
-  await test('stock renderer Create publishes the owned sibling row before Open; a retained tree stops preparation', async () => {
+  await test('a stock menu click opens the owned name dialog and Create publishes its row before Open', async () => {
     const source = cut('async function handleCreateNode(', 'async function handleRenameNode(');
     const parent = { nodeId: 'chapter', kind: 'chapter-folder', children: [{ nodeId: own.nodeId, kind: 'scene' }] };
     const roman = { nodeId: 'roman', kind: 'roman-root', children: [parent] };
@@ -4973,13 +4973,18 @@ async function testMac16History() {
     const name = 'Соседняя сцена MAC16';
     const newScene = { nodeId: siblingId, kind: 'scene', label: name };
     const target = { projectId: own.projectId, nodeId: parent.nodeId };
-    function scenario({ refresh = true, wrongRow = false } = {}) {
+    function scenario({ refresh = true, wrongRow = false, rawMenuEnter = false } = {}) {
       const calls = [];
-      let stage = 'focus', typed, creation, bookTree = roman, navigatorTree = roman;
+      let stage = 'focus', typed, creation, submitName, bookTree = roman, navigatorTree = roman;
       const stockCreate = new Function('captureNodeNameTarget', 'openNodeNameDialog', 'normalizeNodeName',
         'isNodeNameTargetCurrent', 'dispatchUiCommand', 'EXTRA_COMMAND_IDS', 'loadTree', 'return (' + source + ')')(
         node => { assert.equal(node, parent); return target; },
-        async ({ title }) => { assert.equal(title, 'Название сцены'); return typed; },
+        ({ title }) => {
+          assert.equal(title, 'Название сцены');
+          calls.push('name-dialog');
+          stage = 'dialog';
+          return new Promise(resolve => { submitName = resolve; });
+        },
         value => ({ ok: value === name }), seen => seen === target,
         async (commandId, payload) => {
           assert.equal(commandId, 'cmd.project.tree.createNode');
@@ -5009,6 +5014,12 @@ async function testMac16History() {
           return navigatorTree.children[0].children.some(node => node.nodeId === siblingId)
             ? wrongRow ? 'tree-node-' + 'b'.repeat(32) : siblingId : null;
         },
+        click: async selector => {
+          assert.equal(selector, '[data-context-menu]:not([hidden]) button[data-command-id="cmd.project.tree.createNode"]:not(:disabled)');
+          assert.equal(stage, 'menu');
+          calls.push('click-scene-command');
+          creation = stockCreate(parent, 'scene', 'Название сцены');
+        },
         send: async (method, input) => {
           if (method === 'Input.insertText') {
             assert.equal(stage, 'dialog');
@@ -5022,10 +5033,10 @@ async function testMac16History() {
             stage = 'menu';
           } else {
             assert.equal(input.key, 'Enter');
-            if (stage === 'menu') stage = 'dialog';
+            if (stage === 'menu') calls.push('raw-menu-enter');
             else {
               assert.equal(stage, 'dialog');
-              creation = stockCreate(parent, 'scene', 'Название сцены');
+              submitName(typed);
             }
           }
         },
@@ -5033,7 +5044,14 @@ async function testMac16History() {
       };
       const deps = { assert, markdownKey, requireTreeChild, readFreshTree: read => read(),
         until: async (check, label) => { const result = await check(); assert.ok(result, label); return result; } };
-      const create = new Function(...Object.keys(deps), 'return (' + mac16CreateSibling + ')')(...Object.values(deps));
+      let createSource = String(mac16CreateSibling);
+      if (rawMenuEnter) {
+        // Replay the former activation with the same renderer Create and input model.
+        const previousActivation = createSource.replace('await click(menuCommand);', "await markdownKey(send, 'Enter', 'Enter', 13);");
+        assert.notEqual(previousActivation, createSource);
+        createSource = previousActivation;
+      }
+      const create = new Function(...Object.keys(deps), 'return (' + createSource + ')')(...Object.values(deps));
       const run = async () => {
         const sibling = await create(driver, own.projectId, roman, parent, async () => {}, mac16FirstFailure());
         calls.push('open:' + sibling);
@@ -5041,15 +5059,19 @@ async function testMac16History() {
       };
       return { run, calls };
     }
+    const raw = scenario({ rawMenuEnter: true });
+    await assert.rejects(raw.run, /owned scene name dialog/);
+    assert.deepEqual(raw.calls, ['raw-menu-enter']);
+    const createCalls = ['click-scene-command', 'name-dialog', 'create', 'renderer-load-tree', 'visible-row'];
     const retained = scenario({ refresh: false });
     await assert.rejects(retained.run, /visible published sibling row/);
-    assert.deepEqual(retained.calls, ['create', 'renderer-load-tree', 'visible-row']);
+    assert.deepEqual(retained.calls, createCalls);
     const published = scenario();
     assert.equal(await published.run(), siblingId);
-    assert.deepEqual(published.calls, ['create', 'renderer-load-tree', 'visible-row', 'canonical-tree', 'open:' + siblingId]);
+    assert.deepEqual(published.calls, [...createCalls, 'canonical-tree', 'open:' + siblingId]);
     const foreign = scenario({ wrongRow: true });
     await assert.rejects(foreign.run, /expected one direct scene/);
-    assert.deepEqual(foreign.calls, ['create', 'renderer-load-tree', 'visible-row', 'canonical-tree']);
+    assert.deepEqual(foreign.calls, [...createCalls, 'canonical-tree']);
   });
 
   await test('prepared Notes intent requires its saved source, a fresh Notes hash and a valid UTF-16 anchor', () => {
