@@ -1,4 +1,6 @@
 import { hashCanonicalValue } from './browser-safe-hash.mjs';
+import { buildAuthoredTimeKnowledgeInput } from './atlas-authored-time-knowledge-v1.mjs';
+import { ATLAS_CAUSAL_RELATION, compileAtlasThreadsCausality } from './atlas-threads-causality-v1.mjs';
 
 export const ATLAS_AUTHORED_ASSOCIATION_SCHEMA = 'atlas.authoredAssociation.v1';
 export const ATLAS_AUTHORED_ASSOCIATION_LIMITS = Object.freeze({ records: 10_000, revisions: 128, bytes: 8 * 1024 * 1024, quote: 4096 });
@@ -22,6 +24,20 @@ function id(value, max = 200) { return typeof value === 'string' && value.length
 function label(value) { return typeof value === 'string' && Boolean(value.trim()) && value.length <= 200 && !/[\u0000-\u001f\u007f]/u.test(value); }
 function offset(value) { return Number.isSafeInteger(value) && value >= 0 && value <= 10_000_000; }
 const scopes = ['BOOK', 'SCENE', 'FRAGMENT'], directions = ['DIRECTED', 'UNDIRECTED'];
+const causalKey = 'causalIntentV1';
+const causalRelations = Object.values(ATLAS_CAUSAL_RELATION);
+
+export function hasAtlasCausalAssociationIntent(payload) {
+  return Boolean(payload && typeof payload === 'object' && causalKey in payload);
+}
+
+function validateCausalIntent(intent, payload) {
+  if (!exact(intent, ['schemaVersion', 'relation', 'sourcePropositionId', 'targetPropositionId', 'expectedTimeKnowledgeDigest'])
+    || intent.schemaVersion !== 'atlas.authoredCausalIntent.v1' || !causalRelations.includes(intent.relation)
+    || !id(intent.sourcePropositionId, 256) || !id(intent.targetPropositionId, 256)
+    || intent.sourcePropositionId === intent.targetPropositionId || !digest(intent.expectedTimeKnowledgeDigest)
+    || payload.direction !== 'DIRECTED' || payload.scopeKind !== 'FRAGMENT') fail('CAUSAL_INTENT_INVALID');
+}
 
 // This validator also runs on raw Main input, before JSON cloning or reading
 // IDs/source coordinates. Transport editorMode is validated/removed by Main.
@@ -29,13 +45,17 @@ export function validateAtlasAssociationPayload(payload) {
   const common = ['operation', 'projectId', 'associationId', 'expectedManifestRevision', 'expectedAssociationHash'];
   if (!dataObject(payload)) fail('PAYLOAD_INVALID');
   const record = payload.operation === 'record', retract = payload.operation === 'retract';
-  const keys = record ? [...common, 'associationKind', 'direction', 'sourceEntityId', 'targetEntityId', 'scopeKind', 'source', 'expectedSceneRevision'] : common;
+  const causal = hasAtlasCausalAssociationIntent(payload);
+  const keys = record ? [...common, 'associationKind', 'direction', 'sourceEntityId', 'targetEntityId', 'scopeKind', 'source', 'expectedSceneRevision',
+    ...(causal ? [causalKey] : [])] : common;
   if ((!record && !retract) || !exact(payload, keys) || !id(payload.projectId) || !id(payload.associationId)
     || !digest(payload.expectedManifestRevision) || (payload.expectedAssociationHash !== '' && !hex(payload.expectedAssociationHash))) fail('PAYLOAD_INVALID');
   if (record && (!label(payload.associationKind) || !directions.includes(payload.direction) || !scopes.includes(payload.scopeKind)
     || !id(payload.sourceEntityId) || !id(payload.targetEntityId) || !digest(payload.expectedSceneRevision)
     || !exact(payload.source, ['sceneId', 'startOffset', 'endOffset', 'sceneTextHash']) || !id(payload.source.sceneId)
     || !offset(payload.source.startOffset) || !offset(payload.source.endOffset) || !hex(payload.source.sceneTextHash))) fail('PAYLOAD_INVALID');
+  if (causal) validateCausalIntent(payload[causalKey], payload);
+  return payload;
 }
 
 function sourceValid(source) {
@@ -55,6 +75,84 @@ export function atlasAuthoredAssociationSemanticKey(revision) {
 function budget(records) {
   if (new TextEncoder().encode(JSON.stringify(records)).byteLength > ATLAS_AUTHORED_ASSOCIATION_LIMITS.bytes) fail('CAPACITY');
 }
+
+function propositionBasis(authoredTime, propositionId, entityId) {
+  const fact = authoredTime.factsById.get(propositionId), cell = authoredTime.cellsById.get(propositionId);
+  const record = authoredTime.recordsById.get(propositionId);
+  if (!fact || !record || !cell || fact.subjectEntityId !== entityId || cell.propositionId !== propositionId) return null;
+  const anchor = fact.evidenceAnchor;
+  return {
+    propositionId, entityId, cellId: cell.cellId, factSourceHash: fact.sourceHash, timeRecordHash: hashCanonicalValue(record),
+    sceneId: anchor.sceneId, sceneRevision: cell.scope.sceneRevision, anchorId: anchor.anchorId,
+    startOffset: anchor.startOffset, endOffset: anchor.endOffset, quoteHash: anchor.quoteHash, sceneTextHash: anchor.sceneTextHash,
+  };
+}
+
+export function captureAtlasCausalAssociationBasis(project, payload, graphemeBoundary) {
+  const authoredTime = buildAuthoredTimeKnowledgeInput(project, payload.projectId, graphemeBoundary);
+  const { relation, sourcePropositionId, targetPropositionId, expectedTimeKnowledgeDigest } = payload[causalKey];
+  const snapshot = authoredTime.input?.snapshot, time = authoredTime.input?.timeKnowledgeProjection;
+  const source = propositionBasis(authoredTime, sourcePropositionId, payload.sourceEntityId);
+  const target = propositionBasis(authoredTime, targetPropositionId, payload.targetEntityId);
+  if (!source || !target || !snapshot || time.projectionDigest !== expectedTimeKnowledgeDigest
+    || source.sceneId !== payload.source.sceneId || source.sceneRevision !== payload.expectedSceneRevision
+    || source.startOffset !== payload.source.startOffset || source.endOffset !== payload.source.endOffset
+    || source.sceneTextHash !== payload.source.sceneTextHash) fail('CAUSAL_SOURCE_STALE');
+  return {
+    schemaVersion: 'atlas.authoredCausalAssociation.v1', originProjectId: project.id, relation,
+    threadId: 'causal-thread:' + hashCanonicalValue([sourcePropositionId, targetPropositionId].sort()),
+    edgeId: payload.associationId, authoredManifestRevision: snapshot.manifestRevision,
+    authoredProjectRevision: snapshot.projectRevisionId, authoredTimeKnowledgeDigest: expectedTimeKnowledgeDigest, source, target,
+  };
+}
+
+function validBasis(basis) {
+  return exact(basis, ['propositionId', 'entityId', 'cellId', 'factSourceHash', 'timeRecordHash', 'sceneId', 'sceneRevision',
+    'anchorId', 'startOffset', 'endOffset', 'quoteHash', 'sceneTextHash'])
+    && id(basis.propositionId, 256) && id(basis.entityId) && id(basis.cellId, 256)
+    && hex(basis.factSourceHash) && hex(basis.timeRecordHash) && id(basis.sceneId) && digest(basis.sceneRevision)
+    && id(basis.anchorId, 256) && offset(basis.startOffset) && offset(basis.endOffset) && basis.endOffset > basis.startOffset
+    && hex(basis.quoteHash) && hex(basis.sceneTextHash);
+}
+
+function validCausalRevision(row, associationId) {
+  const causal = row.causal;
+  return exact(causal, ['schemaVersion', 'originProjectId', 'relation', 'threadId', 'edgeId',
+    'authoredManifestRevision', 'authoredProjectRevision', 'authoredTimeKnowledgeDigest', 'source', 'target'])
+    && causal.schemaVersion === 'atlas.authoredCausalAssociation.v1' && id(causal.originProjectId)
+    && causalRelations.includes(causal.relation) && id(causal.threadId) && causal.edgeId === associationId
+    && digest(causal.authoredManifestRevision) && digest(causal.authoredProjectRevision) && digest(causal.authoredTimeKnowledgeDigest)
+    && validBasis(causal.source) && validBasis(causal.target) && causal.source.propositionId !== causal.target.propositionId
+    && row.direction === 'DIRECTED' && row.scopeKind === 'FRAGMENT'
+    && row.sourceEntityId === causal.source.entityId && row.targetEntityId === causal.target.entityId
+    && row.source.manifestRevision === causal.authoredManifestRevision
+    && ['sceneId', 'sceneRevision', 'startOffset', 'endOffset', 'quoteHash', 'sceneTextHash']
+      .every(key => row.source[key] === causal.source[key]);
+}
+
+export function buildAtlasAuthoredCausalContext(project, authoredTime, records = readAtlasAuthoredAssociationRecords(project.atlas, project.id), selectedSceneId = '') {
+  if (!authoredTime.input) return null;
+  const threads = new Map(), causalEdges = [], quoteByEdgeId = {};
+  for (const record of Object.values(records)) {
+    const row = record.revisions.at(-1), causal = row.causal;
+    if (!causal || row.status !== 'active' || causal.originProjectId !== project.id) continue;
+    const { source, target } = causal;
+    if (selectedSceneId && source.sceneId !== selectedSceneId) continue;
+    if (![source, target].every(basis => hashCanonicalValue(basis) === hashCanonicalValue(
+      propositionBasis(authoredTime, basis.propositionId, basis.entityId)))) continue;
+    const sourceFact = authoredTime.factsById.get(source.propositionId), targetFact = authoredTime.factsById.get(target.propositionId);
+    threads.set(causal.threadId, { threadId: causal.threadId, threadKind: 'PLOT', state: 'UNKNOWN',
+      participantEntityIds: [source.entityId, target.entityId], propositionIds: [source.propositionId, target.propositionId],
+      evidenceCellIds: [source.cellId, target.cellId] });
+    causalEdges.push({ edgeId: causal.edgeId, sourcePropositionId: source.propositionId, targetPropositionId: target.propositionId,
+      relation: causal.relation, epistemicState: 'ASSERTED', evidenceCellIds: [source.cellId] });
+    quoteByEdgeId[causal.edgeId] = { projectId: project.id, ...source, quote: sourceFact.evidenceAnchor.quote,
+      sourceLabel: sourceFact.factLabel, targetLabel: targetFact.factLabel, evidenceState: 'current' };
+  }
+  if (!causalEdges.length) return null;
+  const threadsCausalityProjection = compileAtlasThreadsCausality({ ...authoredTime.input, threads: [...threads.values()], causalEdges });
+  return { ...authoredTime.input, threadsCausalityProjection, quoteByEdgeId };
+}
 export function readAtlasAuthoredAssociationRecords(atlas, projectId) {
   if (!dataObject(atlas) || atlas.schemaVersion !== 'atlas.author.v1' || !dataObject(atlas.entities)) fail('SCHEMA_UNSUPPORTED');
   if (!own(atlas, 'authoredAssociations')) return {};
@@ -73,7 +171,7 @@ export function readAtlasAuthoredAssociationRecords(atlas, projectId) {
       if (!dataObject(r) || r.revision !== index + 1 || !Number.isSafeInteger(r.commandSeq) || r.commandSeq <= previous
         || !['active', 'retracted'].includes(r.status) || !label(r.associationKind) || !directions.includes(r.direction)
         || !id(r.sourceEntityId) || !id(r.targetEntityId) || r.sourceEntityId === r.targetEntityId || !scopes.includes(r.scopeKind)
-        || !sourceValid(r.source)) fail('SCHEMA_UNSUPPORTED');
+        || !sourceValid(r.source) || own(r, 'causal') && !validCausalRevision(r, key)) fail('SCHEMA_UNSUPPORTED');
       previous = r.commandSeq;
     }
     const latest = record.revisions.at(-1), semantic = atlasAuthoredAssociationSemanticKey(latest);
@@ -121,6 +219,7 @@ export function recordAtlasAuthoredAssociation(project, payload, commandSeq, gra
       sourceEntityId: payload.sourceEntityId, targetEntityId: payload.targetEntityId, scopeKind: payload.scopeKind,
       source: { schemaVersion: 'atlas.authoredAssociationSource.v1', anchorId: `atlas-association-source:${payload.associationId}:${revision}`,
         ...clone(input), quote, quoteHash: hashCanonicalValue(quote), sceneRevision: payload.expectedSceneRevision, manifestRevision: payload.expectedManifestRevision } };
+    if (hasAtlasCausalAssociationIntent(payload)) nextRevision.causal = captureAtlasCausalAssociationBasis(project, payload, graphemeBoundary);
     const semantic = atlasAuthoredAssociationSemanticKey(nextRevision);
     for (const [id, record] of Object.entries(records)) {
       if (id !== payload.associationId && record.revisions.at(-1).status === 'active'
@@ -130,6 +229,10 @@ export function recordAtlasAuthoredAssociation(project, payload, commandSeq, gra
   const next = clone(records);
   next[payload.associationId] = existing ? { ...clone(existing), revisions: [...clone(existing.revisions), nextRevision] }
     : { schemaVersion: ATLAS_AUTHORED_ASSOCIATION_SCHEMA, id: payload.associationId, projectId: project.id, source: 'author', revisions: [nextRevision] };
+  if (hasAtlasCausalAssociationIntent(payload)) {
+    try { buildAtlasAuthoredCausalContext(project, buildAuthoredTimeKnowledgeInput(project, project.id, graphemeBoundary), next); }
+    catch { fail('CAUSAL_GRAPH_INVALID'); }
+  }
   budget(next); return next;
 }
 

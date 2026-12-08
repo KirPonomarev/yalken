@@ -1,3 +1,4 @@
+import { hasAtlasCausalAssociationIntent, validateAtlasAssociationPayload } from './atlas-authored-associations-v1.mjs';
 import { assertObjectCustodyState } from './atlas-object-custody-v1.mjs';
 import { assertAuthoredAlternativeCoreState, AUTHORED_ALTERNATIVE_COMMAND, AUTHORED_ALTERNATIVE_ERROR, validateAuthoredAlternativeIntent } from './atlas-authored-alternative-v1.mjs';
 import { assertRevisionPassCoreState, REVISION_PASS_COMMAND, REVISION_PASS_ERROR, validateRevisionPassIntent } from './writer-revision-pass-v1.mjs';
@@ -77,7 +78,12 @@ const decisionPolicy = Object.freeze({ validate: validateAtlasAuthorDecisionInte
 const disclosurePolicy = Object.freeze({ validate: validateReaderDisclosureIntent, errorCode: READER_DISCLOSURE_ERROR });
 const revisionPassPolicy = Object.freeze({ validate: validateRevisionPassIntent, errorCode: REVISION_PASS_ERROR });
 const alternativePolicy = Object.freeze({ validate: validateAuthoredAlternativeIntent, errorCode: AUTHORED_ALTERNATIVE_ERROR });
-export function atlasBookCommandPolicy(commandId) {
+export const ATLAS_CAUSAL_SOURCE_STALE = 'E_ATLAS_ASSOCIATION_CAUSAL_SOURCE_STALE';
+export const ATLAS_CAUSAL_RECOVERY_REQUIRED = 'E_ATLAS_ASSOCIATION_CAUSAL_RECOVERY_REQUIRED';
+const causalAssociationPolicy = Object.freeze({ validate: validateAtlasAssociationPayload,
+  errorCode: ATLAS_CAUSAL_SOURCE_STALE, causalAssociation: true });
+export function atlasBookCommandPolicy(commandId, payload) {
+  if (commandId === 'atlas.association.record' && hasAtlasCausalAssociationIntent(payload)) return causalAssociationPolicy;
   if (commandId === AUTHORED_ALTERNATIVE_COMMAND) return alternativePolicy;
   if (commandId === REVISION_PASS_COMMAND) return revisionPassPolicy;
   if (commandId === READER_DISCLOSURE_COMMAND) return disclosurePolicy;

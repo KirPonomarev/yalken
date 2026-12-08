@@ -1,4 +1,4 @@
-import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy } from '../core/atlas-reader-disclosure-v1.mjs';
+import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy, ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED } from '../core/atlas-reader-disclosure-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState } from '../core/atlas-authored-decision-memory-v1.mjs';
 import { readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../core/atlas-authored-time-knowledge-v1.mjs';
 import fs from 'node:fs/promises';
@@ -2016,9 +2016,41 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     },
     async commitStage10State(projectId, nextBundleInput, options = {}) {
       assertRawAuthoredTimeBundle(nextBundleInput);
-      const sourcePolicy = atlasBookCommandPolicy(readAtlasAuthoredTimeKnowledgeOwnData(options, 'reason'));
+      const reason = readAtlasAuthoredTimeKnowledgeOwnData(options, 'reason');
+      const events = nextBundleInput?.session?.eventLog?.events;
+      const event = Array.isArray(events) ? events.at(-1) : null;
+      const envelope = event?.operationEnvelope;
+      const eventPolicy = atlasBookCommandPolicy(envelope?.commandId, envelope?.payload);
+      const causalPolicy = reason === 'atlas.association.record' || events?.length === options.expectedPreviousRevision + 1
+        ? eventPolicy : null;
+      const sourcePolicy = causalPolicy?.causalAssociation ? causalPolicy : atlasBookCommandPolicy(reason);
+      const causal = sourcePolicy?.causalAssociation === true;
       const assertSourceCurrent = sourcePolicy ? readAtlasAuthoredTimeKnowledgeOwnData(options, 'assertSourceCurrent') : null;
+      const refuseCausal = (code, message) => ({ ok: false, storageWritten: false, error: typedError(code, message, { storageWritten: false }) });
+      if (causal && (reason !== event.commandId || envelope.projectId !== projectId || typeof assertSourceCurrent !== 'function')) {
+        return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
+      }
       if (sourcePolicy && typeof assertSourceCurrent !== 'function') throw typedError(sourcePolicy.errorCode, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
+      const paths = pathsFor(projectId);
+      const causalRootReady = async () => {
+        try {
+          let current = anchorRoot;
+          if (!(await fs.lstat(current)).isDirectory()) return false;
+          for (const part of paths.projectKey.split(path.sep)) {
+            current = path.join(current, part);
+            if (!(await fs.lstat(current)).isDirectory()) return false;
+          }
+          if (await physicallyPresent(path.join(anchorRoot, paths.legacyProjectKey))
+            || await physicallyPresent(paths.transaction)
+            || await physicallyPresent(path.join(paths.anchorRoot, 'import-copy-intent.v1.json'))
+            || input.importCopyIntent && !importedCopyCompleted) return false;
+          const anchor = await fs.lstat(paths.anchor);
+          return anchor.isFile() && anchor.nlink === 1;
+        } catch (error) {
+          if (error?.code === 'ENOENT') return false;
+          throw error;
+        }
+      };
       const notesLease = notesCommits.get(options);
       const commit = async lease => {
         assertRawAuthoredTimeBundle(nextBundleInput);
@@ -2026,8 +2058,12 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         if (!isPlainObject(nextBundle.session) || !isPlainObject(nextBundle.authorityStore) || !isPlainObject(nextBundle.integrityAnchor)) {
           throw typedError('E_STAGE10_PERSISTENCE_BUNDLE_INVALID', 'PERSISTENCE_BUNDLE_REQUIRED');
         }
-        const copyIntent = await recoverImportedCopy(projectId, lease);
-        await recoverPendingTransaction(projectId, lease);
+        if (causal) {
+          await lease.assertOwned();
+          if (!await causalRootReady()) return refuseCausal(ATLAS_CAUSAL_RECOVERY_REQUIRED, 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
+        }
+        const copyIntent = causal ? null : await recoverImportedCopy(projectId, lease);
+        if (!causal) await recoverPendingTransaction(projectId, lease);
         const previousBundle = await readRawBundle(projectId);
         const expectedPreviousDigest = normalizeString(options.expectedPreviousIntegrityAnchorDigest);
         const actualPreviousDigest = normalizeString(previousBundle?.integrityAnchor?.integrityAnchorDigest);
@@ -2061,6 +2097,9 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           throw typedError('E_NOTES_PUBLICATION_PENDING', 'NOTES_PUBLICATION_PENDING');
         }
         const projectTruthMutation = normalizeProjectTruthMutation(projectId, options.projectTruthMutation);
+        if (causal && (!projectTruthMutation || projectTruthMutation.externalArtifactMutation)) {
+          return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
+        }
         if (sourcePolicy && !projectTruthMutation) throw typedError(sourcePolicy.errorCode, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
         let externalArtifactReservation = null;
         if (projectTruthMutation) {
@@ -2078,7 +2117,19 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           if (sourcePolicy) {
             // This is the admission point under the SAME lease used by Save.
             // No new recoverable decision exists before this callback succeeds.
-            await assertSourceCurrent();
+            if (causal) {
+              const expected = nextBundle.session.coreState?.data?.projects?.[projectId]?.atlas?.authoredAssociations?.[
+                envelope.payload.associationId]?.revisions?.at(-1)?.causal;
+              let current;
+              try { current = await assertSourceCurrent(); }
+              catch (error) {
+                if (error?.code !== ATLAS_CAUSAL_SOURCE_STALE) throw error;
+                return refuseCausal(error.code, error.message);
+              }
+              if (!expected || !current || !sameValue(current, expected)) {
+                return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'TRUSTED_CAUSAL_BASIS_MISMATCH');
+              }
+            } else await assertSourceCurrent();
             await lease.assertOwned();
           }
           await writeProjectTruthRecovery(
@@ -2114,7 +2165,6 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           leaseOwnerTokenDigest: lease.ownerTokenDigest,
         };
         transaction.fencingBindingDigest = transactionFencingBindingDigest(transaction);
-        const paths = pathsFor(projectId);
         await lease.renew();
         await writeJson(paths.transaction, transaction, 'transaction', lease);
         await killpoint('after-transaction-write');
@@ -2196,8 +2246,11 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           bundle: cloneJson(verified),
         };
       };
+      if (notesLease && causal) return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'SAVE_LEASE_REQUIRED');
       if (notesLease) return commit(notesLease);
-      await ensureProjectAnchorRootBinding(projectId);
+      if (causal) {
+        if (!await causalRootReady()) return refuseCausal(ATLAS_CAUSAL_RECOVERY_REQUIRED, 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
+      } else await ensureProjectAnchorRootBinding(projectId);
       return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, commit));
     },
     async writeRecoverySnapshot(projectId, snapshotId, snapshotRecord) {

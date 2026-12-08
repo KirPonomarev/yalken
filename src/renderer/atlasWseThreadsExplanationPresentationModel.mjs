@@ -31,6 +31,9 @@ export function normalizeWseThreadsExplanationPresentation(source, selectedView 
   return Object.freeze({
     schemaVersion: 'renderer.atlasWseThreadsExplanationPresentation.v1',
     projectId: clean(input.projectId),
+    sourceRevision: clean(input.sourceRevision),
+    generation: count(input.generation, null),
+    hasAuthoredCausalEvidence: views.whyWhyNot.rows.some(row => plain(row.sourceQuote)),
     state: clean(input.state) || 'empty',
     projectionDigest: clean(input.projectionDigest),
     viewId,
@@ -51,4 +54,18 @@ export function wseThreadsRowEvidence(row) {
     }
   }
   return null;
+}
+
+export function readWseAuthoredCausalQuote(row, projectId, sceneId) {
+  const quote = row?.sourceQuote;
+  const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+  return row?.relationState === 'EXPLICIT' && row.epistemicState === 'ASSERTED' && plain(quote)
+    && quote.projectId === projectId && quote.sceneId === sceneId && quote.evidenceState === 'current'
+    && quote.propositionId === row.sourcePropositionId && Boolean(clean(quote.anchorId))
+    && Boolean(clean(quote.sourceLabel)) && Boolean(clean(quote.targetLabel))
+    && /^sha256:[a-f0-9]{64}$/u.test(quote.sceneRevision || '')
+    && Number.isSafeInteger(quote.startOffset) && quote.startOffset >= 0
+    && Number.isSafeInteger(quote.endOffset) && quote.endOffset > quote.startOffset
+    && typeof quote.quote === 'string' && quote.quote.length === quote.endOffset - quote.startOffset
+    && quote.quote.length <= 4096 && hex(quote.quoteHash) && hex(quote.sceneTextHash) ? quote : null;
 }

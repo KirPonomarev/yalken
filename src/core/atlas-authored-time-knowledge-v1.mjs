@@ -1,4 +1,6 @@
-import { ATLAS_KNOWLEDGE_STATE, ATLAS_KNOWLEDGE_MODALITY, ATLAS_TIME_CERTAINTY, ATLAS_TIME_KNOWLEDGE_MAX_ORDINAL, ATLAS_TIME_KNOWLEDGE_MAX_CELLS } from './atlas-time-knowledge-v1.mjs';
+import { hashCanonicalValue } from './browser-safe-hash.mjs';
+import { createAtlasBookSnapshot } from './atlas-book-snapshot-v1.mjs';
+import { compileAtlasTimeKnowledge, ATLAS_KNOWLEDGE_STATE, ATLAS_KNOWLEDGE_MODALITY, ATLAS_TIME_CERTAINTY, ATLAS_TIME_KNOWLEDGE_MAX_ORDINAL, ATLAS_TIME_KNOWLEDGE_MAX_CELLS } from './atlas-time-knowledge-v1.mjs';
 // Explicit author records in the existing Atlas project domain. No I/O or inference.
 export const ATLAS_AUTHORED_TIME_KNOWLEDGE_SCHEMA = 'atlas.authoredTimeKnowledge.v1';
 const ERROR = 'E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID';
@@ -161,4 +163,85 @@ export function assertAtlasAuthoredTimeKnowledgeCoreState(state) {
     const atlas = readAtlasAuthoredTimeKnowledgeOwnData(project, 'atlas');
     readAtlasAuthoredTimeKnowledgeRecords(atlas);
   }
+}
+
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export function isContinuityId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
+}
+
+export function isCurrentAuthoredContinuityFact(project, projectId, id, fact, ledgerKind, graphemeBoundary) {
+  if (!isPlainObject(fact) || project.id !== projectId) return false;
+  const sceneId = fact.sceneId, subjectEntityId = fact.subjectEntityId;
+  const scene = Object.hasOwn(project.scenes || {}, sceneId) ? project.scenes[sceneId] : null;
+  const subject = Object.hasOwn(project.atlas?.entities || {}, subjectEntityId) ? project.atlas.entities[subjectEntityId] : null;
+  if (!isPlainObject(scene) || scene.id !== sceneId || typeof scene.text !== 'string'
+    || !isPlainObject(subject) || subject.id !== subjectEntityId
+    || (ledgerKind === 'knowledge' && subject.entityKind !== 'character')) return false;
+  const text = scene.text, textHash = hashCanonicalValue(text), { sourceHash, ...base } = fact, anchor = fact.evidenceAnchor;
+  return fact.schemaVersion === 'atlas.continuityFact.v1' && isContinuityId(id) && fact.id === id
+    && fact.projectId === projectId && fact.ledgerKind === ledgerKind && fact.source === 'author'
+    && typeof fact.factLabel === 'string' && fact.factLabel.trim().length > 0
+    && typeof fact.factValue === 'string' && fact.factValue.trim().length > 0
+    && typeof sourceHash === 'string' && /^[a-f0-9]{64}$/u.test(sourceHash) && sourceHash === hashCanonicalValue(base)
+    && isPlainObject(anchor) && anchor.schemaVersion === 'atlas.evidenceAnchor.v1' && isContinuityId(anchor.anchorId)
+    && anchor.projectId === projectId && anchor.sceneId === sceneId && anchor.entityId === subjectEntityId
+    && Number.isSafeInteger(anchor.startOffset) && Number.isSafeInteger(anchor.endOffset)
+    && anchor.startOffset >= 0 && anchor.endOffset > anchor.startOffset && anchor.endOffset <= text.length
+    && typeof anchor.quote === 'string' && anchor.quote.length > 0 && anchor.quote.length <= 4096
+    && text.slice(anchor.startOffset, anchor.endOffset) === anchor.quote
+    && anchor.quoteHash === hashCanonicalValue(anchor.quote) && anchor.sceneTextHash === textHash
+    && graphemeBoundary(text, anchor.startOffset, anchor.endOffset) === true;
+}
+
+export function buildAuthoredTimeKnowledgeInput(project, projectId, graphemeBoundary) {
+  const ledger = isPlainObject(project.atlas?.continuityFactLedgers?.knowledge) ? project.atlas.continuityFactLedgers.knowledge : {};
+  const rawRecords = project.atlas?.authoredTimeKnowledge?.recordsByFactId;
+  const totalRecords = new Set([...Object.keys(ledger), ...Object.keys(isPlainObject(rawRecords) ? rawRecords : {})]).size;
+  const unknown = reason => ({ input: null, cellsById: new Map(), factsById: new Map(), recordsById: new Map(), totalCount: 0,
+    unknownCount: totalRecords, state: 'unknown', reason });
+  try {
+    const records = readAtlasAuthoredTimeKnowledgeRecords(project.atlas);
+    if (!Object.keys(records).length) return unknown('UNKNOWN_NOT_RECORDED');
+    if (project.id !== projectId || project.revisionScope !== 'WHOLE_PROJECT') return unknown('UNKNOWN_CURRENT_BOOK_SNAPSHOT');
+    const sceneOrder = project.sceneOrder;
+    const snapshot = createAtlasBookSnapshot({ projectId, projectRevisionId: project.projectRevisionId, manifestRevision: project.manifestRevision,
+      sceneOrder, sceneRevisionsById: Object.fromEntries(sceneOrder.map(id => [id, project.scenes[id]?.sceneRevision])),
+      dependenciesBySceneId: Object.fromEntries(sceneOrder.map(id => [id, [project.scenes[id]?.sceneRevision]])) });
+    const currentSnapshotIdentity = { projectId, projectRevisionId: snapshot.projectRevisionId, manifestRevision: snapshot.manifestRevision,
+      orderDigest: snapshot.orderDigest, dependencyDigest: snapshot.dependencyDigest };
+    const eligible = [], evidenceHashes = new Map(), conflicts = new Set();
+    for (const [id, record] of Object.entries(records)) {
+      const fact = Object.hasOwn(ledger, id) ? ledger[id] : null;
+      if (!isCurrentAuthoredContinuityFact(project, projectId, id, fact, 'knowledge', graphemeBoundary) || record.factSourceHash !== fact.sourceHash
+        || project.atlas.entities[fact.subjectEntityId].mergeState === 'MERGED') continue;
+      const anchor = fact.evidenceAnchor, anchorHash = hashCanonicalValue(anchor);
+      if (evidenceHashes.has(anchor.anchorId) && evidenceHashes.get(anchor.anchorId) !== anchorHash) conflicts.add(anchor.anchorId);
+      evidenceHashes.set(anchor.anchorId, anchorHash); eligible.push({ id, record, fact });
+    }
+    const cells = [], anchors = new Map(), factsById = new Map();
+    for (const { id, record, fact } of eligible) {
+      const anchor = fact.evidenceAnchor;
+      if (conflicts.has(anchor.anchorId)) continue;
+      const sceneRevision = project.scenes[fact.sceneId].sceneRevision;
+      anchors.set(anchor.anchorId, { anchorId: anchor.anchorId, anchorLineageId: anchor.anchorId,
+        sceneId: fact.sceneId, sceneRevision, startOffset: anchor.startOffset, endOffset: anchor.endOffset });
+      cells.push({ cellId: id, propositionId: id, perspectiveEntityId: fact.subjectEntityId,
+        epistemicState: record.epistemicState, modality: record.modality, evidenceAnchorIds: [anchor.anchorId],
+        tripleTime: { storyTime: record.storyTime, knowledgeTime: record.knowledgeTime,
+          narrativeTime: { certainty: 'EXACT', ordinal: snapshot.sceneOrder.indexOf(fact.sceneId) } },
+        scope: { kind: 'FRAGMENT', projectId, projectRevisionId: snapshot.projectRevisionId, sceneId: fact.sceneId, sceneRevision,
+          anchorLineageId: anchor.anchorId, startOffset: anchor.startOffset, endOffset: anchor.endOffset } });
+      factsById.set(id, fact);
+    }
+    if (!cells.length) return unknown(conflicts.size ? 'UNKNOWN_CONFLICTING_EVIDENCE_ID' : 'UNKNOWN_STALE_OR_INVALID_AUTHOR_TIME');
+    const timeKnowledgeProjection = compileAtlasTimeKnowledge({ snapshot, currentSnapshotIdentity, evidenceAnchors: [...anchors.values()], cells });
+    const unknownCount = totalRecords - timeKnowledgeProjection.cellCount;
+    return { input: { snapshot, currentSnapshotIdentity, timeKnowledgeProjection },
+      cellsById: new Map(timeKnowledgeProjection.cells.map(cell => [cell.cellId, cell])), factsById,
+      recordsById: new Map([...factsById.keys()].map(id => [id, records[id]])),
+      totalCount: timeKnowledgeProjection.cellCount, unknownCount, state: unknownCount ? 'partial' : 'ready',
+      reason: unknownCount ? 'UNKNOWN_STALE_INVALID_OR_UNRECORDED_AUTHOR_TIME' : '' };
+  } catch (error) { return unknown(error.code || 'UNKNOWN_AUTHOR_TIME_INPUT_INVALID'); }
 }
