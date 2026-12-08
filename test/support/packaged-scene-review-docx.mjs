@@ -3625,15 +3625,15 @@ function mac16ReadEditor() {
   };
 }
 
-function mac16SiblingCaretOwner() {
+function mac16SiblingCaretOwner(requireVisible = true) {
   const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
   const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
-    .filter(row => row.isConnected && row.getClientRects().length);
+    .filter(row => row.isConnected && (!requireVisible || row.getClientRects().length));
   const [view] = views;
   const [row] = rows;
   const editor = view?.editor;
   const pm = editor?.view;
-  if (views.length !== 1 || rows.length !== 1 || !view.isConnected || !view.getClientRects().length
+  if (views.length !== 1 || rows.length !== 1 || !view.isConnected || (requireVisible && !view.getClientRects().length)
     || editor?.isDestroyed !== false || editor.isEditable !== true || pm?.dom !== view || !pm.state?.doc) return null;
   const status = document.querySelector('#status');
   const wire = window.__mac16Authoring;
@@ -3681,23 +3681,25 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
     const focus = window.__mac16FocusOwner;
     const pinned = focus?.caret;
     const { x, y } = geometry;
-    if (!pinned || ![x, y].every(Number.isFinite) || typeof document.elementsFromPoint !== 'function') return 'unavailable';
+    if (!pinned?.saved || ![x, y].every(Number.isFinite) || typeof document.elementsFromPoint !== 'function') return 'unavailable';
     const currentNotes = () => {
       if (window !== window.top || document.defaultView !== window || window.location.href !== expected.url
         || window.__mac16FocusOwner !== focus || focus.caret !== pinned || pinned.view.ownerDocument !== document) return null;
-      const current = readOwner();
+      // Notes hides the Project tree and may hide the editor without replacing the scene.
+      const current = readOwner(false);
       if (!current?.saved || current.view !== focus.view || current.editor !== focus.editor
         || current.view !== pinned.view || current.editor !== pinned.editor || current.pm !== pinned.pm
-        || current.row !== pinned.row || current.doc !== pinned.doc || current.publication !== pinned.publication
+        || current.row !== pinned.row || current.row.ownerDocument !== document
+        || current.doc !== pinned.doc || current.publication !== pinned.publication
         || current.row.dataset.documentId !== expected.documentId || current.publication?.documentId !== expected.documentId
         || current.publication.projectId !== expected.projectId || current.serial !== pinned.serial
         || !Number.isSafeInteger(current.epoch) || current.epoch <= 0 || current.epoch !== pinned.epoch) return null;
       const panels = document.querySelectorAll('[data-notes-workspace]:not([hidden])');
       const buttons = document.querySelectorAll(selector);
       const notes = panels[0];
-      return panels.length === 1 && notes.isConnected && notes.ownerDocument === document
+      return panels.length === 1 && notes.isConnected && notes.ownerDocument === document && notes.getClientRects().length
         && buttons.length === 1 && buttons[0] === button && button.isConnected && button.ownerDocument === document
-        && notes.contains(button) ? notes : null;
+        && button.getClientRects().length && notes.contains(button) ? notes : null;
     };
     const notes = currentNotes();
     const viewport = document.documentElement;
