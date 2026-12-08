@@ -2565,6 +2565,22 @@ function observeMac07Rearm() {
       selected = eligible[0];
       armed = true;
     },
+    describe(trace) {
+      const match = (available, equal) => !available ? 'unavailable' : equal ? 'match' : 'mismatch';
+      const evidence = { isolated: 'absent', correlation: 'unavailable', callsite: 'unavailable' };
+      if (invalid || !armed || !selected || contextFor(selected.id) !== selected) {
+        return { ...evidence, isolated: 'invalid-or-stale' };
+      }
+      if (!marker) return evidence;
+      const correlation = trace?.correlationSha256;
+      const line = trace?.receiptLine;
+      return {
+        isolated: 'observed',
+        correlation: match(typeof correlation === 'string' && /^[a-f0-9]{64}$/u.test(correlation),
+          correlation === sha256(marker.correlation)),
+        callsite: match(Number.isSafeInteger(line) && line > 0, line === marker.preloadLine),
+      };
+    },
     finish(trace, ordinal) {
       assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
       assert.equal(trace.ordinal, ordinal);
@@ -3500,9 +3516,16 @@ async function mainMac07DocxOwned() {
     verified = true;
   } catch (error) {
     try {
+      let rearm;
+      if (['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
+        'preview-main-receipt-shape', 'preview-isolated-rearm'].includes(checkpoint)) {
+        const trace = readTraces[previewOrdinal];
+        const main = diagnosticsInvalid || (trace && trace.ordinal !== previewOrdinal) ? 'invalid' : trace ? 'present' : 'absent';
+        rearm = { main, ...observer.describe(main === 'present' ? trace : undefined) };
+      }
       receipt('mac07-owned-docx-first-failure', { checkpoint, ordinal: previewOrdinal,
         failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
-        write: await mac07FailureWriteEvidence(comparison) });
+        ...(rearm ? { rearm } : {}), write: await mac07FailureWriteEvidence(comparison) });
     } catch { /* Preserve the original failure. */ }
     throw error;
   } finally {
@@ -3934,7 +3957,12 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     assert.equal(state.to, value.length);
     if (observe) {
       observe('sibling-note-caret-initial-binding');
-      assert.ok(await siblingSample(value.length) === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
+      const initial = await siblingSample(value.length);
+      if (['unavailable', 'scene', 'epoch', 'owner', 'saved', 'focus', 'native-unavailable', 'native-range',
+        'native-owner', 'native-position', 'await-pm'].includes(initial)) {
+        observe('sibling-note-caret-initial-' + initial);
+      }
+      assert.ok(initial === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
     }
     observe?.('sibling-note-caret');
     for (const _ of value.slice(at)) await key('ArrowLeft', 37);
