@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, promises as fsPromises, readFileSync,
   readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -3165,7 +3165,7 @@ function assertDocxOwnedParagraphs(plan) {
 }
 
 
-function mac07ReadProtected(documents, book, projectId, documentId, root) {
+function mac07ReadProtected(documents, book, projectId, documentId, root, stableDirectories = false) {
   const { manifestPath, nodes } = mac14Book(book, projectId);
   const node = nodes[documentId];
   assert.deepEqual([node?.kind, node?.present], ['scene', true]);
@@ -3183,6 +3183,8 @@ function mac07ReadProtected(documents, book, projectId, documentId, root) {
       if (lstatSync(target).isDirectory()) collect(target);
       else proof[relative(documents, target)] = markdownFile(target).proof;
     }
+    if (stableDirectories) assert.deepEqual(mac07DirectoryStamp(lstatSync(directory, { bigint: true })),
+      proof[relative(documents, directory)], 'protected directory changed while reading');
   }
   collect(documents);
   const continuity = mac14Continuity(root, projectId, book, wireId);
@@ -4117,7 +4119,72 @@ function mac16PreparedNoteIntent(projection, { projectId, leaf, content, text, o
   return { payload, manuscript };
 }
 
-async function mac16ReadPreparedBook(root, prepared, trace) {
+async function mac16PreparedAuthority({ scenePath, manifestPath, proof }, documents, archived, trace, stage) {
+  const witness = { stage, outcome: 'refused' };
+  const markerPath = projectTransaction.commitPathFor(scenePath);
+  let verifierManifest;
+  const fsAdapter = { ...fsPromises, async readFile(file, encoding) {
+    if (file === markerPath) {
+      trace.at('prepared-wp201-marker-physical-read');
+      const { bytes, proof: markerProof } = markdownFile(file);
+      witness.marker = markerProof;
+      const text = bytes.toString('utf8');
+      assert.equal(encoding, 'utf8');
+      assert.ok(bytes.equals(Buffer.from(text, 'utf8')));
+      assert.deepEqual(markerProof, proof[relative(documents, markerPath)]);
+      trace.at('prepared-wp201-marker-binding');
+      const { scenePath: scene, manifestPath: manifest, manifestDigest, transactionId, revision } = JSON.parse(text);
+      assert.deepEqual([scene, manifest], [scenePath, manifestPath]);
+      assert.match(manifestDigest, /^[a-f0-9]{64}$/u);
+      assert.match(transactionId, /^[a-f0-9]{64}$/u);
+      assert.ok(Number.isSafeInteger(revision));
+      witness.markerClaim = { manifestDigest, transactionId, revision };
+      trace.at('prepared-wp201-manifest-digest');
+      assert.equal(manifestDigest, verifierManifest?.sha256);
+      trace.at('prepared-wp201-cohort');
+      return text;
+    }
+    if (file !== manifestPath) return fsPromises.readFile(file, encoding);
+    trace.at('prepared-wp201-manifest-physical-read');
+    assert.equal(encoding, 'utf8');
+    assert.equal(verifierManifest, undefined, 'expected one WP201 manifest read');
+    const observed = markdownFile(file);
+    const text = observed.bytes.toString('utf8');
+    verifierManifest = observed.proof;
+    witness.verifierManifest = { ...verifierManifest, utf8Sha256: sha256(text) };
+    trace.at('prepared-wp201-manifest-utf8-roundtrip');
+    assert.ok(observed.bytes.equals(Buffer.from(text, 'utf8')));
+    trace.at('prepared-wp201-cohort');
+    return text;
+  } };
+  try {
+    trace.at('prepared-wp201-cohort');
+    const wp201 = await projectTransaction.readVerifiedProjectTransaction({ scenePath, manifestPath, fsAdapter });
+    const { transactionId, revision, sceneDigest, manifestDigest } = wp201;
+    const transaction = { transactionId, revision, sceneDigest, manifestDigest };
+    witness.transaction = transaction;
+    trace.at('prepared-wp201-scene-digest');
+    assert.equal(sceneDigest, proof[relative(documents, scenePath)]?.sha256);
+    assert.equal(sceneDigest, sha256(archived));
+    trace.at('prepared-manifest-physical-read');
+    const physical = markdownFile(manifestPath).proof;
+    witness.physicalManifest = physical;
+    trace.at('prepared-manifest-physical-identity');
+    assert.deepEqual(physical, verifierManifest);
+    assert.deepEqual(physical, proof[relative(documents, manifestPath)]);
+    trace.at('prepared-wp201-manifest-digest');
+    assert.equal(manifestDigest, physical.sha256);
+    witness.outcome = 'matched';
+    return transaction;
+  } catch (error) {
+    if (typeof error?.code === 'string' && /^[A-Z0-9_]{1,80}$/u.test(error.code)) witness.refusal = error.code;
+    throw error;
+  } finally {
+    if (stage) receipt('mac16-prepared-authority', witness);
+  }
+}
+
+async function mac16ReadPreparedBook(root, prepared, trace, stage) {
   const { projectId, first, sibling, book, documents, firstNote, neighborNote, neighborTransaction } = prepared;
   const { intro, passage, siblingText, noteText, siblingNoteText } = mac16Fixture;
   assert.notEqual(first, sibling);
@@ -4126,9 +4193,11 @@ async function mac16ReadPreparedBook(root, prepared, trace) {
   const archived = readOwnedFile(selected.file);
   mac16KnownScene(archived, intro + passage);
   assert.notEqual(selected.file, neighbor.file);
+  trace.at('prepared-neighbor-read');
   const neighborBefore = [markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')];
   mac16KnownScene(neighborBefore[0].bytes, siblingText);
   const marker = JSON.parse(neighborBefore[1].bytes);
+  trace.at('prepared-neighbor-wp201');
   assert.deepEqual([marker.scenePath, marker.manifestPath, marker.sceneDigest, marker.transactionId, marker.revision, marker.manifestDigest],
     [neighbor.file, selected.manifestPath, sha256(neighborBefore[0].bytes),
       neighborTransaction.transactionId, neighborTransaction.revision, neighborTransaction.manifestDigest]);
@@ -4137,18 +4206,76 @@ async function mac16ReadPreparedBook(root, prepared, trace) {
   assert.notEqual(firstNote.id, neighborNote.id);
   mac16Note(notes, firstNote.id, selected.leaf, noteText, intro + passage, 49, firstNote, trace);
   mac16Note(notes, neighborNote.id, neighbor.leaf, siblingNoteText, siblingText, 25, neighborNote, trace);
-  const protectedBook = mac07ReadProtected(documents, book, projectId, first, root);
-  const transaction = await mac07CheckSavedAuthority(protectedBook, trace);
+  trace.at('prepared-inventory-physical-read');
+  const protectedBook = mac07ReadProtected(documents, book, projectId, first, root, true);
+  const transaction = await mac16PreparedAuthority(protectedBook, documents, archived, trace, stage);
   return { selected, neighbor, neighborBefore, archived, protectedBook, transaction };
 }
 
-function mac16AssertPreparedReadback(before, after) {
+function mac16AssertPreparedReadback(before, after, trace, stage, qualifyStartup) {
   // Opening the same scene may refresh the profile's continuity revision.
   const protectedRoles = ({ protectedBook, ...book }) => {
-    const { continuity: { revision: _revision, ...continuity }, ...roles } = protectedBook;
+    const { proof: _proof, continuity: { revision: _revision, ...continuity }, ...roles } = protectedBook;
     return { ...book, protectedBook: { ...roles, continuity } };
   };
+  trace?.at('prepared-book-source');
   assert.deepEqual(protectedRoles(after), protectedRoles(before));
+  const prior = before.protectedBook.proof;
+  const current = after.protectedBook.proof;
+  trace?.at('prepared-book-inventory');
+  let outcome = 'refused';
+  try {
+    if (qualifyStartup) qualifyStartup(prior, current);
+    else assert.deepEqual(current, prior);
+    outcome = 'matched';
+  } finally {
+    if (stage) {
+      const added = Object.keys(current).filter(role => !Object.hasOwn(prior, role));
+      const missing = Object.keys(prior).filter(role => !Object.hasOwn(current, role));
+      const changed = Object.keys(prior).filter(role => Object.hasOwn(current, role) &&
+        JSON.stringify(prior[role]) !== JSON.stringify(current[role]));
+      const bounded = roles => ({ count: roles.length, roles: roles.slice(0, 16).map(role => role.slice(0, 128)) });
+      receipt('mac16-prepared-inventory', { stage, outcome, added: bounded(added), missing: bounded(missing),
+        changed: { ...bounded(changed), stamps: changed.slice(0, 16).map(role => [prior[role], current[role]]) } });
+    }
+  }
+}
+
+function mac16FirstStartupInventory(book, documents) {
+  assert.ok(isWithin(documents, book));
+  const allowed = new Set([
+    'materials/Вырезки', 'materials/Заметки', 'materials/Идеи_черновики', 'materials/Исследования',
+    'reference/Локации', 'reference/Персонажи', 'reference/События_таймлайн', 'reference/Термины_глоссарий',
+    '.yalken', '.yalken/recovery', 'backups/revision-bridge-apply-journal',
+  ].map(role => relative(documents, join(book, role))));
+  let checked = false;
+  return (before, after) => {
+    assert.equal(checked, false, 'MAC-16 startup already qualified');
+    checked = true;
+    const added = Object.keys(after).filter(role => !Object.hasOwn(before, role));
+    const childCounts = new Map();
+    for (const role of added) {
+      assert.ok(allowed.has(role) && !Object.hasOwn(after[role], 'sha256'), 'unexpected startup role: ' + role);
+      const parent = dirname(role);
+      assert.ok(Object.hasOwn(after, parent) && !Object.hasOwn(after[parent], 'sha256'));
+      assert.deepEqual([after[role].dev, after[role].uid], [after[parent].dev, after[parent].uid]);
+      childCounts.set(parent, (childCounts.get(parent) ?? 0n) + 1n);
+    }
+    for (const [role, prior] of Object.entries(before)) {
+      assert.ok(Object.hasOwn(after, role), 'protected role disappeared: ' + role);
+      const current = after[role];
+      const children = childCounts.get(role);
+      if (children === undefined) {
+        assert.deepEqual(current, prior, 'protected role changed: ' + role);
+        continue;
+      }
+      assert.ok(!Object.hasOwn(prior, 'sha256') && !Object.hasOwn(current, 'sha256'));
+      const { mtimeNs: _beforeMtime, ctimeNs: _beforeCtime, nlink: oldLinks, ...oldIdentity } = prior;
+      const { mtimeNs: _afterMtime, ctimeNs: _afterCtime, nlink: newLinks, ...newIdentity } = current;
+      assert.deepEqual(newIdentity, oldIdentity, 'startup parent identity changed: ' + role);
+      assert.equal(BigInt(newLinks) - BigInt(oldLinks), children, 'unexpected startup parent link count: ' + role);
+    }
+  };
 }
 
 async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, trace) {
@@ -4209,7 +4336,7 @@ async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, t
   return sibling;
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark }, root, prepared) {
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark }, root, prepared, startup) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
@@ -4392,11 +4519,12 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
 
   mark('checkpoint-setup');
   const { firstNote, neighborNote } = prepared;
+  const beforeOpen = await mac16ReadPreparedBook(root, prepared, trace, 'warm-before-open');
+  mac16AssertPreparedReadback(startup.readback, beforeOpen, trace, 'warm-startup', startup.qualify);
   await open(first);
   await mac16VisibleReference(editor, first, noteText, offset(archive), trace);
-  trace.at('prepared-book-warm-readback');
-  const readback = await mac16ReadPreparedBook(root, prepared, trace);
-  mac16AssertPreparedReadback(prepared.readback, readback);
+  const readback = await mac16ReadPreparedBook(root, prepared, trace, 'warm-after-open');
+  mac16AssertPreparedReadback(beforeOpen, readback, trace, 'warm-open');
   const { selected, neighbor, neighborBefore, archived } = readback;
   trace.at('history-tab');
   await click('[data-right-tab="history"]');
@@ -4673,13 +4801,14 @@ async function runMac16History(session, trace) {
   trace.at('prepared-profile');
   assertProfile();
   const prepared = prep.result;
-  const readback = await mac16ReadPreparedBook(root, prepared, trace);
-  mac16AssertPreparedReadback(prepared.readback, readback);
+  const readback = await mac16ReadPreparedBook(root, prepared, trace, 'post-prep');
+  mac16AssertPreparedReadback(prepared.readback, readback, trace, 'prep-eof');
   receipt('mac16-history-prepared', { projectId: prepared.projectId, sceneId: prepared.first, siblingId: prepared.sibling,
     noteId: prepared.firstNote.id, siblingNoteId: prepared.neighborNote.id, transactionId: readback.transaction.transactionId });
+  const startup = { readback, qualify: mac16FirstStartupInventory(prepared.book, prepared.documents) };
   const warm = await mac16HistorySession(session, 'warm', actor => {
     assert.notEqual(actor.pid, prep.pid);
-    return exerciseMac16History(actor, root, prepared);
+    return exerciseMac16History(actor, root, prepared, startup);
   }, trace, warmDeadline);
   const { first, projectId, book, documents, undone } = warm.result;
   const checkClosed = async () => {
@@ -5104,12 +5233,87 @@ async function testMac16History() {
       { code: 'NOTE_REFERENCE_BOUNDARY' });
   });
 
+  await test('the first startup admits empty stock directories and their exact parent stamps once', () => {
+    const docs = '/documents', book = join(docs, 'craftsman', 'book');
+    const parent = relative(docs, join(book, 'materials'));
+    const child = join(parent, 'Вырезки');
+    const scene = relative(docs, join(book, 'roman', 'scene.txt'));
+    const parentStamp = { ino: '100', uid: '12', gid: '12', dev: '1', mode: '16832',
+      nlink: '2', mtimeNs: '100', ctimeNs: '100' };
+    const before = { [parent]: parentStamp, [scene]: { ino: '200', sha256: sha256('scene') } };
+    const after = { ...before, [parent]: { ...parentStamp, nlink: '3', mtimeNs: '102', ctimeNs: '102' },
+      [child]: { ...parentStamp, ino: '300' } };
+    const qualify = mac16FirstStartupInventory(book, docs);
+    qualify(before, after);
+    assert.throws(() => qualify(before, after), /already qualified/);
+    const reject = create => assert.throws(() => mac16FirstStartupInventory(book, docs)(before, create(structuredClone(after))));
+    for (const change of [
+      snapshot => ({ ...snapshot, [join(parent, 'unexpected')]: snapshot[child] }),
+      snapshot => ({ ...snapshot, [join(child, 'unexpected.txt')]: { sha256: sha256('foreign') } }),
+      snapshot => ({ ...snapshot, [child]: { ...snapshot[child], sha256: sha256('file') } }),
+      snapshot => ({ ...snapshot, [child]: { ...snapshot[child], uid: '99' } }),
+      snapshot => ({ ...snapshot, [scene]: { ...snapshot[scene], ino: '999' } }),
+      snapshot => ({ ...snapshot, [scene]: { ...snapshot[scene], sha256: sha256('changed') } }),
+      snapshot => ({ ...snapshot, [parent]: { ...snapshot[parent], ino: '999' } }),
+      snapshot => ({ ...snapshot, [parent]: { ...snapshot[parent], mode: '16833' } }),
+      snapshot => ({ ...snapshot, [parent]: { ...snapshot[parent], nlink: '4' } }),
+    ]) reject(change);
+    reject(({ [scene]: _missing, ...snapshot }) => snapshot);
+    const other = relative(docs, book);
+    assert.throws(() => mac16FirstStartupInventory(book, docs)(
+      { ...before, [other]: parentStamp }, { ...after, [other]: { ...parentStamp, ctimeNs: '200' } }), /protected role changed/);
+  });
+
+  await test('prepared WP201 distinguishes a digest mismatch, a foreign marker and a split or unsafe physical read', async t => {
+    const documents = mkdtempSync(join(realpathSync(tmpdir()), 'yalken-mac16-wp201-'));
+    t.after(() => fsPromises.rm(documents, { recursive: true, force: true }));
+    const manifestPath = join(documents, 'project.craftsman.json');
+    const scenePath = join(documents, 'scene.txt');
+    const markerPath = projectTransaction.commitPathFor(scenePath);
+    const manifestContent = '{"book":"Каfé"}';
+    const sceneContent = 'Сохранённая сцена';
+    writeFileSync(manifestPath, manifestContent);
+    await projectTransaction.commitProjectTransaction({ scenePath, sceneContent, manifestPath, manifestContent,
+      expectedSceneContent: null, expectedManifestContent: manifestContent, revision: 1, publishManifest: async () => {} });
+    const marker = JSON.parse(readOwnedFile(markerPath));
+    const inventory = () => ({ manifestPath, scenePath, proof: Object.fromEntries([manifestPath, scenePath, markerPath]
+      .map(file => [basename(file), markdownFile(file).proof])) });
+    let site;
+    const trace = { at: value => { site = value; } };
+    const verify = (protectedBook = inventory()) => mac16PreparedAuthority(protectedBook, documents, Buffer.from(sceneContent), trace);
+    assert.equal((await verify()).transactionId, marker.transactionId);
+    writeFileSync(markerPath, JSON.stringify({ ...marker, manifestDigest: sha256('foreign manifest') }));
+    await assert.rejects(verify);
+    assert.equal(site, 'prepared-wp201-manifest-digest');
+    writeFileSync(markerPath, JSON.stringify({ ...marker, scenePath: join(documents, 'foreign.txt') }));
+    await assert.rejects(verify);
+    assert.equal(site, 'prepared-wp201-marker-binding');
+    writeFileSync(markerPath, JSON.stringify(marker));
+    const before = inventory();
+    const alternate = join(documents, 'same-bytes.json');
+    writeFileSync(alternate, manifestContent);
+    let reads = 0;
+    const splitFile = file => {
+      if (file === manifestPath && ++reads === 2) return markdownFile(alternate);
+      return markdownFile(file);
+    };
+    const isolated = new Function('assert', 'markdownFile', 'fsPromises', 'projectTransaction', 'relative', 'sha256',
+      'return (' + mac16PreparedAuthority + ')')(assert, splitFile, fsPromises, projectTransaction, relative, sha256);
+    await assert.rejects(() => isolated(before, documents, Buffer.from(sceneContent), trace));
+    assert.equal(site, 'prepared-manifest-physical-identity');
+    renameSync(manifestPath, join(documents, 'held-manifest.json'));
+    symlinkSync(alternate, manifestPath);
+    await assert.rejects(() => verify(before), /physical path/);
+    assert.equal(site, 'prepared-wp201-manifest-physical-read');
+  });
+
   await test('History starts only after owned prep EOF and an unchanged physical readback, inside the original budget', async () => {
     const transaction = { transactionId: 'first-saved' };
     const protectedBook = { proof: { scene: 'exact-scene', sibling: 'exact-neighbor', notes: 'exact-notes' },
       continuity: { projectId: own.projectId, wireId: own.nodeId, revision: 1 } };
     const readback = { protectedBook, transaction };
-    const prepared = { readback, projectId: own.projectId, first: own.nodeId, sibling: 'sibling',
+    const prepared = { readback, book: '/documents/book', documents: '/documents',
+      projectId: own.projectId, first: own.nodeId, sibling: 'sibling',
       firstNote: { id: 'target-note' }, neighborNote: { id: 'sibling-note' } };
     const undone = { saved: protectedBook, transaction: { transactionId: 'undo-saved' } };
     const warmResult = { ...prepared, book: '/book', documents: '/documents', undone };
@@ -5136,14 +5340,17 @@ async function testMac16History() {
           if (phase === 'prep') assert.ok(mac14EofAccepted('eof', { code: prepExit, signal: null }, false, true), 'prep EOF refused');
           return { pid, result };
         },
-        exerciseMac16History: async (_actor, root, fixture) => {
+        exerciseMac16History: async (_actor, root, fixture, startup) => {
           assert.equal(root, ownSession.root);
           if (!fixture) return prepared;
           assert.equal(fixture, prepared);
+          assert.equal(startup.readback, closed);
+          assert.equal(typeof startup.qualify, 'function');
           return warmResult;
         },
         mac16ReadPreparedBook: async () => { calls.push(['prep-readback']); return closed; },
-        mac16AssertPreparedReadback, receipt: name => calls.push([name]),
+        mac16AssertPreparedReadback: (before, after) => mac16AssertPreparedReadback(before, after),
+        mac16FirstStartupInventory, receipt: name => calls.push([name]),
         mac07ReadProtected: () => protectedBook, mac16CheckRebasedAuthority: async () => undone.transaction,
         markdownFile: path => ({ proof: path.toUpperCase() }),
         mac16ColdHistory: async (actor, root, expected, warmPid) => {
