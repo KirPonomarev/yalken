@@ -21812,6 +21812,45 @@ async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}, sceneTimeAd
   }
 }
 
+function resolveAtlasCausalScenePath(binding, sceneId) {
+  const node = collectAtlasOverviewSceneNodes(binding.roots).find(item => item.nodeId === sceneId);
+  if (!node) return null;
+  const target = getResolvedTreeDocumentTarget({ projectId: binding.projectId, projectRoot: binding.projectRoot,
+    manifestPath: binding.manifestPath, manifest: binding.manifest, nodeId: sceneId,
+    nodePath: typeof node.nodePath === 'string' ? node.nodePath : node.path, kind: node.kind });
+  const result = sanitizePathFieldsWithinRoot({ file: target.filePath }, ['file'], binding.projectRoot,
+    { mode: 'any', resolveSymlinks: true });
+  return result.ok ? result.payload?.file || null : null;
+}
+
+async function readAtlasAssociationChoicesForSavedSelection(projectId, sceneId, descriptor) {
+  const unavailable = () => ({ ok: true, atlasContinuityLedgerSurface: { state: 'unavailable', projectId,
+    unavailableReason: 'ATLAS_CAUSAL_ASSOCIATION_CHOICES_UNAVAILABLE' } });
+  if (!projectId || !descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return unavailable();
+  try {
+    const commandId = 'atlas.association.record';
+    const guard = captureAtlasAssociationPreparationGuard(commandId, getProductCommandRecord(commandId));
+    guard();
+    const [codec, { isGraphemeBoundaryAligned }] = await Promise.all([
+      import(pathToFileURL(path.join(__dirname, 'core', 'atlas-authored-associations-v1.mjs')).href), loadCoreRuntimeModule(),
+    ]);
+    const request = codec.readAtlasCausalAssociationChoicesRequest(descriptor.value);
+    if (!request || request.scope.sceneId !== sceneId) return unavailable();
+    const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+    if (projectId !== binding.projectId) return unavailable();
+    await guard(binding, request.scope.manifestRevision.slice('sha256:'.length));
+    const selected = sanitizePathFieldsWithinRoot({ file: currentFilePath }, ['file'], binding.projectRoot,
+      { mode: 'any', resolveSymlinks: true });
+    if (!selected.ok || !selected.payload?.file || resolveAtlasCausalScenePath(binding, sceneId) !== selected.payload.file) return unavailable();
+    const choices = codec.projectAtlasCausalAssociationChoices(binding.coreState.data.projects[projectId], request, isGraphemeBoundaryAligned);
+    guard();
+    return choices ? { ok: true, atlasContinuityLedgerSurface: { state: 'ready', projectId, causalAssociationChoices: choices } } : unavailable();
+  } catch (error) {
+    logDevError('query.atlasContinuityLedgerSurface', error);
+    return unavailable();
+  }
+}
+
 async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null) {
   const safePayload = normalizeAtlasContinuityLedgerSurfacePayload(payload);
   if (safePayload.explicitOpen !== true) {
@@ -21819,6 +21858,10 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       ok: true,
       atlasContinuityLedgerSurface: makeAtlasContinuityLedgerSurfaceFallback(safePayload.projectId, 'ATLAS_CONTINUITY_LEDGER_EXPLICIT_OPEN_REQUIRED'),
     };
+  }
+  if (isPlainObjectValue(payload) && Object.hasOwn(payload, 'causalAssociationChoices')) {
+    return readAtlasAssociationChoicesForSavedSelection(safePayload.projectId, safePayload.selectedSceneId,
+      Object.getOwnPropertyDescriptor(payload, 'causalAssociationChoices'));
   }
   const requestOwner = activeStage10ApplicationBootstrap, window = requestOwner ? mainWindow : null;
   const file = window ? currentFilePath : null, session = window ? commentAuthoringSessionId : null;
@@ -46575,15 +46618,9 @@ async function prepareAtlasAssociationIntent(payload, binding, previousHash, gua
     const capture = source => captureCausalBasis(source.coreState.data.projects[binding.projectId], payload, isGraphemeBoundaryAligned);
     const admitted = capture(binding);
     const resolveSources = source => [admitted.source.sceneId, admitted.target.sceneId].map(sceneId => {
-      const node = collectAtlasOverviewSceneNodes(source.roots).find(item => item.nodeId === sceneId);
-      if (!node) refuse('CAUSAL_SOURCE_STALE');
-      const target = getResolvedTreeDocumentTarget({ projectId: source.projectId, projectRoot: source.projectRoot,
-        manifestPath: source.manifestPath, manifest: source.manifest, nodeId: sceneId,
-        nodePath: typeof node.nodePath === 'string' ? node.nodePath : node.path, kind: node.kind });
-      const qualified = sanitizePathFieldsWithinRoot({ file: target.filePath }, ['file'], source.projectRoot,
-        { mode: 'any', resolveSymlinks: true });
-      if (!qualified.ok || !qualified.payload?.file) refuse('CAUSAL_SOURCE_STALE');
-      return qualified.payload.file;
+      const file = resolveAtlasCausalScenePath(source, sceneId);
+      if (!file) refuse('CAUSAL_SOURCE_STALE');
+      return file;
     });
     const admittedPaths = resolveSources(binding);
     assertSourceCurrent = async () => {

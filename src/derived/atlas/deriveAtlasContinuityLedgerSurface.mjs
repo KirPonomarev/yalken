@@ -546,12 +546,10 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
     schemaVersion: 'derived.atlas.authoredTimeKnowledge.v1', projectId,
     sceneId: normalizeString(selection.selectedSceneId), subjectEntityId: normalizeString(selection.subjectEntityId),
     sourceRevision: meta.invalidationKey, generation: 0, wseProjectionDigest: wseRevisionTimeObject.projectionDigest,
-    manifestRevision: project.manifestRevision,
-    timeKnowledgeProjectionDigest: authoredTime.input?.timeKnowledgeProjection.projectionDigest || '',
     state: authoredTime.state, reason: authoredTime.reason, totalCount: authoredTime.totalCount, unknownCount: authoredTime.unknownCount,
     rows: wseRevisionTimeObject.views.storyClock.rows.map(row => {
       const fact = authoredTime.factsById.get(row.id);
-      return { id: row.id, factId: fact.id, label: fact.factLabel, claim: fact.factValue, subjectEntityId: fact.subjectEntityId,
+      return { id: row.id, factId: fact.id, label: fact.factLabel, claim: fact.factValue,
         subjectName: project.atlas.entities[fact.subjectEntityId].name, sceneName: project.scenes[fact.sceneId].title,
         evidence: { ...fact.evidenceAnchor, factId: fact.id, evidenceState: 'current' } };
     }),

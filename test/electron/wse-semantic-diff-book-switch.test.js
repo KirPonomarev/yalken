@@ -369,7 +369,7 @@ async function causalBook(t, inspectCausalAuthority = false) {
   const ok = reply => { assert.equal(reply?.ok, true, JSON.stringify(reply)); return reply; };
   const hashBytes = bytes => createHash('sha256').update(bytes).digest('hex');
 
-  async function create(projectName) {
+  async function create(projectName, { pagedChoices = false } = {}) {
     const { projectId, documentId } = ok(await command('cmd.project.lifecycle.create', { projectName })).value;
     t.diagnostic('CAUSAL_FIXTURE_CREATED');
     const book = path.join(host.documents, 'craftsman', projectName);
@@ -413,9 +413,18 @@ async function causalBook(t, inspectCausalAuthority = false) {
       });
     };
     for (const [entityId, name] of [['anna', 'Anna'], ['ben', 'Ben']]) ok(await author('atlas.entity.create', { entityId, name, entityKind: 'character' }));
+    async function addEarlierChoices(scene, entityId, quote) {
+      if (!pagedChoices) return;
+      for (let index = 0; index < 16; index++) {
+        const name = `early-${entityId}-${String(index).padStart(2, '0')}`;
+        ok(await record(scene, name, entityId, quote, `Earlier assertion ${index + 1}`, 0));
+      }
+    }
     await save(source);
+    await addEarlierChoices(source, 'anna', 'Anna reads');
     ok(await record(source, 'warning', 'anna', 'Anna reads', 'The warning is read', 1));
     await save(target);
+    await addEarlierChoices(target, 'ben', 'Ben closes');
     ok(await record(target, 'closing', 'ben', 'Ben closes', 'The gate closes', 2));
     await openScene(source);
     const promiseQuote = 'Anna reads';
@@ -435,7 +444,7 @@ async function causalBook(t, inspectCausalAuthority = false) {
       const projection = (await query()).atlasContinuityLedgerSurface;
       const clock = projection.wseRevisionTimeObject.views.storyClock;
       assert.equal(clock.state, 'ready');
-      assert.ok(clock.rows.some(row => row.propositionId === 'warning') && clock.rows.some(row => row.propositionId === 'closing'));
+      if (causal) assert.ok(clock.rows.some(row => row.propositionId === 'warning') && clock.rows.some(row => row.propositionId === 'closing'));
       assert.match(clock.projectionDigest, /^sha256:[0-9a-f]{64}$/);
       return {
         operation: 'record', associationId, associationKind: causal ? 'CAUSES' : 'ordinary', direction: 'DIRECTED',
@@ -460,12 +469,12 @@ async function causalBook(t, inspectCausalAuthority = false) {
   return { host, create, command, ok, hashCanonicalValue };
 }
 
-async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue) {
+async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue, expectedDigest) {
   const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
   const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
   const { registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
   const { COMMAND_BUS_ROUTE, runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
-  const registry = createCommandRegistry(), root = new Element('root');
+  const registry = createCommandRegistry(), root = new Element('root'), reads = [];
   let wire;
   const electronAPI = { async invokeUiCommandBridge({ commandId, payload }) {
     assert.equal(commandId, 'atlas.association.record');
@@ -494,7 +503,15 @@ async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue) 
     getSelectionOffsets: () => ({ start: 3, end: 13 }), getPlainText: () => scene.text,
     composeDocumentContent: () => host.editor.content,
     parseDocumentContent: content => require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload(content),
-    invokeWorkspaceQueryBridge: (id, payload) => host.invoke('ui:workspace-query-bridge', id, structuredClone(payload)),
+    async invokeWorkspaceQueryBridge(id, payload) {
+      const request = structuredClone(payload);
+      const response = await host.invoke('ui:workspace-query-bridge', id, request);
+      if (request.causalAssociationChoices) {
+        assert.equal(id, ledgerQuery);
+        reads.push({ request, choices: response.atlasContinuityLedgerSurface?.causalAssociationChoices });
+      }
+      return response;
+    },
     normalizeAtlasRelationDossier: value => value, normalizeAtlasCurrentSceneDossier: value => value,
     reviewSurfaceIsPlainObject: value => !!value && typeof value === 'object' && !Array.isArray(value),
     renderAtlasCurrentSceneState() {}, renderAtlasRelationDossierState() {}, renderAtlasWorkspaceState() {}, updateStatusText() {},
@@ -504,7 +521,7 @@ async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue) 
     'refreshAtlasCurrentScene', 'refreshAtlasRelationDossier', 'isIdeaMeaningSceneSourceCurrent', 'getIdeaMeaningSceneOrigin',
     'normalizeAtlasAuthoredAssociations', 'getAtlasAssociationDraft', 'getAtlasAssociationState', 'getAtlasAssociationSelectedRow',
     'isAtlasAssociationPresentationCurrent', 'isAtlasAssociationSourceCurrent', 'getAtlasAssociationCausalOptions',
-    'syncAtlasAssociationForm', 'getAtlasAssociationAuthorForm', 'captureAtlasAssociationSource', 'runAtlasAssociationCommand',
+    'refreshAtlasAssociationCausalChoices', 'syncAtlasAssociationForm', 'getAtlasAssociationAuthorForm', 'captureAtlasAssociationSource', 'runAtlasAssociationCommand',
     'withEditorModeCommandPayload', 'dispatchUiCommand'];
   vm.runInContext(names.map(name => rendererFunction(name)).join('\n'), env);
   await vm.runInContext('refreshAtlasRelationDossier()', env);
@@ -523,14 +540,34 @@ async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue) 
   choose('causalRelation', 'CAUSES');
   assert.equal(entry.actions.record.disabled, true);
   await entry.actions.source.send('click');
-  assert.deepEqual(Array.from(entry.controls.sourcePropositionId.children, option => option.value), ['', 'warning'], JSON.stringify({
-    status: entry.status, source: entry.source?.sceneId, basis: entry.causalBasis?.state, rows: entry.causalBasis?.rows.map(row => row.factId),
-    dossier: env.atlasRelationDossierState?.state, currentScene: env.atlasCurrentSceneState?.state,
-    currentSceneIssue: env.atlasCurrentSceneState?.unavailableReason, sceneHash: env.atlasCurrentSceneState?.summary?.sceneTextHash,
-  }));
-  assert.deepEqual(Array.from(entry.controls.targetPropositionId.children, option => option.value), ['', 'closing']);
-  choose('sourcePropositionId', 'warning');
-  choose('targetPropositionId', 'closing');
+  const options = key => Array.from(entry.controls[key].children, option => option.value);
+  for (const [key, owner, wanted] of [['sourcePropositionId', 'anna', 'warning'], ['targetPropositionId', 'ben', 'closing']]) {
+    const next = entry.actions[key + 'Next'];
+    assert.equal(next?.disabled, false, `the eligible ${owner} proposition beyond the initial page must be reachable through the form`);
+    assert.deepEqual(options(key).filter(Boolean).map(id => id.split('-').slice(0, 2).join('-')), Array(16).fill(`early-${owner}`));
+    await next.send('click');
+    assert.ok(options(key).includes(wanted), 'the next page comes from the eligible set for this participant');
+    choose(key, wanted);
+  }
+  await entry.actions.sourcePropositionIdPrevious.send('click');
+  assert.equal(entry.controls.sourcePropositionId.value, 'warning', 'paging back keeps the qualified off-page selection visible');
+  assert.deepEqual(reads.map(({ choices }) => [choices.source.offset, choices.target.offset]), [[0, 0], [16, 0], [16, 16], [0, 16]]);
+  for (const { choices } of reads) {
+    assert.equal(choices.timeKnowledgeProjectionDigest, expectedDigest);
+    assert.deepEqual([choices.source.totalCount, choices.target.totalCount], [17, 17]);
+    assert.ok(choices.source.rows.length <= 16 && choices.target.rows.length <= 16);
+  }
+  const last = structuredClone(reads.at(-1).request);
+  assert.equal(last.causalAssociationChoices.expectedTimeKnowledgeDigest, expectedDigest);
+  last.causalAssociationChoices.expectedTimeKnowledgeDigest = 'sha256:' + '0'.repeat(64);
+  const stale = await host.invoke('ui:workspace-query-bridge', ledgerQuery, last);
+  assert.equal(stale.atlasContinuityLedgerSurface.state, 'unavailable');
+  assert.equal(stale.atlasContinuityLedgerSurface.causalAssociationChoices, undefined);
+  const badRange = structuredClone(reads[0].request);
+  badRange.causalAssociationChoices.scope.startOffset = 1; // Inside the opening non-BMP character.
+  const refusedRange = await host.invoke('ui:workspace-query-bridge', ledgerQuery, badRange);
+  assert.equal(refusedRange.atlasContinuityLedgerSurface.state, 'unavailable');
+  assert.equal(refusedRange.atlasContinuityLedgerSurface.causalAssociationChoices, undefined);
   assert.equal(entry.actions.record.disabled, false);
   await entry.actions.record.send('click');
   assert.equal(entry.dirty, false, entry.notice.textContent);
@@ -543,10 +580,14 @@ test('MAC15 saves an authored causal link and selects its current quote in Why',
   const { host, create, command, ok, hashCanonicalValue } = await causalBook(t);
   const timeModel = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
   const whyModel = await import('../../src/renderer/atlasWseThreadsExplanationPresentationModel.mjs');
-  const a = await create('Causal own book');
+  const a = await create('Causal own book', { pagedChoices: true });
+  const global = (await a.query()).atlasContinuityLedgerSurface.wseRevisionTimeObject.views.storyClock;
+  assert.equal(global.totalCount, 34);
+  assert.equal(global.rows.length, 32);
+  assert.equal(global.rows.some(row => ['warning', 'closing'].includes(row.propositionId)), false);
   ok(await a.author('atlas.association.record', await a.recordAssociation('legacy-a', false)));
   const memory = (await a.query()).atlasContinuityLedgerSurface.authorDecisionMemory;
-  const decision = memory.rows.find(row => row.factId === 'warning');
+  const decision = memory.rows.find(row => row.factId === 'early-anna-00');
   assert.equal(decision.decisionEligible, true);
   const { projectRevisionId, snapshotId, generation, memoryDigest } = memory.context;
   ok(await a.author('atlas.authorDecision.record', { ledgerKind: 'knowledge', factId: decision.factId, candidateId: decision.candidateId,
@@ -554,7 +595,8 @@ test('MAC15 saves an authored causal link and selects its current quote in Why',
   const sceneBytes = [a.source, a.target].map(scene => fs.readFileSync(scene.file));
   const readAtlas = () => JSON.parse(fs.readFileSync(a.manifest, 'utf8')).atlas;
   const before = readAtlas();
-  const { wire: result, associationId } = await recordCausalFromAssociationForm(host, a.source, hashCanonicalValue);
+  const currentClock = (await a.query()).atlasContinuityLedgerSurface.wseRevisionTimeObject.views.storyClock;
+  const { wire: result, associationId } = await recordCausalFromAssociationForm(host, a.source, hashCanonicalValue, currentClock.projectionDigest);
   const projection = await a.query();
   const ui = ledgerRenderer(projection, a.source, { ...timeModel, ...whyModel, hashCanonicalValue });
   await ui.start(a.source)(projection);

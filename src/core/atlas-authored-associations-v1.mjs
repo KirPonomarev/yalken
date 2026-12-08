@@ -1,4 +1,5 @@
 import { hashCanonicalValue } from './browser-safe-hash.mjs';
+import { ATLAS_TIME_KNOWLEDGE_MAX_CELLS } from './atlas-time-knowledge-v1.mjs';
 import { buildAuthoredTimeKnowledgeInput } from './atlas-authored-time-knowledge-v1.mjs';
 import { ATLAS_CAUSAL_RELATION, compileAtlasThreadsCausality } from './atlas-threads-causality-v1.mjs';
 
@@ -74,6 +75,52 @@ export function atlasAuthoredAssociationSemanticKey(revision) {
 }
 function budget(records) {
   if (new TextEncoder().encode(JSON.stringify(records)).byteLength > ATLAS_AUTHORED_ASSOCIATION_LIMITS.bytes) fail('CAPACITY');
+}
+
+export function readAtlasCausalAssociationChoicesRequest(value) {
+  if (!exact(value, ['scope', 'source', 'target', 'expectedTimeKnowledgeDigest'])) return null;
+  const { scope, source, target, expectedTimeKnowledgeDigest } = value;
+  if (!exact(scope, ['sceneId', 'manifestRevision', 'sceneRevision', 'sceneTextHash', 'startOffset', 'endOffset'])
+    || !id(scope.sceneId) || !digest(scope.manifestRevision) || !digest(scope.sceneRevision) || !hex(scope.sceneTextHash)
+    || !offset(scope.startOffset) || !offset(scope.endOffset) || scope.endOffset <= scope.startOffset
+    || scope.endOffset - scope.startOffset > ATLAS_AUTHORED_ASSOCIATION_LIMITS.quote
+    || expectedTimeKnowledgeDigest !== '' && !digest(expectedTimeKnowledgeDigest)) return null;
+  const validSide = side => exact(side, ['entityId', 'offset', 'factId']) && id(side.entityId)
+    && Number.isSafeInteger(side.offset) && side.offset >= 0 && side.offset < ATLAS_TIME_KNOWLEDGE_MAX_CELLS
+    && (side.factId === '' || id(side.factId, 256));
+  if (!validSide(source) || !validSide(target) || source.entityId === target.entityId
+    || !expectedTimeKnowledgeDigest && (source.offset !== 0 || target.offset !== 0)) return null;
+  return value;
+}
+
+export function projectAtlasCausalAssociationChoices(project, request, graphemeBoundary) {
+  const { scope, source, target, expectedTimeKnowledgeDigest } = request;
+  const scene = project.scenes?.[scope.sceneId];
+  if (project.manifestRevision !== scope.manifestRevision || scene?.sceneRevision !== scope.sceneRevision
+    || typeof scene.text !== 'string' || hashCanonicalValue(scene.text) !== scope.sceneTextHash
+    || scope.endOffset > scene.text.length || !graphemeBoundary(scene.text, scope.startOffset, scope.endOffset)
+    || !areAtlasAssociationEntitiesCurrent(project.atlas?.entities, { sourceEntityId: source.entityId, targetEntityId: target.entityId })) return null;
+  const { input, factsById, cellsById } = buildAuthoredTimeKnowledgeInput(project, project.id, graphemeBoundary);
+  const projectionDigest = input?.timeKnowledgeProjection.projectionDigest;
+  if (!projectionDigest || expectedTimeKnowledgeDigest && expectedTimeKnowledgeDigest !== projectionDigest) return null;
+  const pageSize = 16, sourceRows = [], targetRows = [];
+  for (const cell of cellsById.values()) {
+    const fact = factsById.get(cell.propositionId), anchor = fact.evidenceAnchor;
+    if (fact.subjectEntityId === source.entityId && anchor.sceneId === scope.sceneId
+      && anchor.startOffset === scope.startOffset && anchor.endOffset === scope.endOffset) sourceRows.push(cell);
+    if (fact.subjectEntityId === target.entityId) targetRows.push(cell);
+  }
+  const order = cell => cell.tripleTime.storyTime.ordinal ?? Number.MAX_SAFE_INTEGER;
+  const option = cell => ({ factId: cell.propositionId, label: factsById.get(cell.propositionId).factLabel });
+  const page = (rows, requested) => {
+    rows.sort((left, right) => order(left) - order(right) || left.cellId.localeCompare(right.cellId));
+    const selected = rows.find(cell => cell.propositionId === requested.factId);
+    return { entityId: requested.entityId, offset: requested.offset, totalCount: rows.length,
+      rows: rows.slice(requested.offset, requested.offset + pageSize).map(option), selected: selected ? option(selected) : null };
+  };
+  if (source.offset >= Math.max(1, sourceRows.length) || target.offset >= Math.max(1, targetRows.length)) return null;
+  return { scope, timeKnowledgeProjectionDigest: projectionDigest, pageSize,
+    source: page(sourceRows, source), target: page(targetRows, target) };
 }
 
 function propositionBasis(authoredTime, propositionId, entityId) {
