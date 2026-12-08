@@ -736,7 +736,7 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     return reply.result.value;
   }
   await until(timeout => evaluate(`(${stockRendererReady})(document, window)`, timeout), `${label} stock Tiptap`);
-  function clickPoint(selector, observeFailure) {
+  function clickPoint(selector, observeFailure, acceptPoint) {
     const button = document.querySelector(selector);
     if (!button?.getClientRects().length) {
       return observeFailure?.(selector, {
@@ -750,7 +750,7 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     const left = rect.left, width = rect.width, x = left + width / 2;
     const top = rect.top, height = rect.height, y = top + height / 2;
     const hit = document.elementFromPoint(x, y);
-    if (button.contains(hit)) return { x, y };
+    if (button.contains(hit)) return acceptPoint ? acceptPoint(button, { x, y }) : { x, y };
     return observeFailure?.(selector, {
       branch: 'center-miss', button, clientRects: true, disabled, geometry: { left, top, width, height, x, y }, hit,
     }) ?? null;
@@ -798,32 +798,172 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     }
   }
 
+  function armClean0AtlasTab(button, point) {
+    const key = '__mac14Clean0AtlasTab';
+    const unique = selector => {
+      const entries = document.querySelectorAll(selector);
+      return entries.length === 1 && entries[0].isConnected ? entries[0] : null;
+    };
+    const rail = unique('[data-right-tabs]');
+    const panel = unique('[data-right-panel-atlas]');
+    const historyPanel = unique('[data-right-panel-history]');
+    const map = unique('[data-atlas-surface-button="manualMap"]');
+    const live = () => rail && panel && historyPanel && map && unique('[data-right-tabs]') === rail
+      && unique('[data-right-tab="atlas"]') === button && rail.contains(button)
+      && unique('[data-right-panel-atlas]') === panel && panel.parentElement === rail.parentElement
+      && unique('[data-right-panel-history]') === historyPanel && historyPanel.parentElement === rail.parentElement
+      && unique('[data-atlas-surface-button="manualMap"]') === map && panel.contains(map);
+    const knownTab = value => ['inspector', 'comments', 'history', 'atlas'].includes(value) ? value : null;
+    const selected = () => {
+      if (!live()) return null;
+      const current = knownTab(rail.dataset.activeRightTab);
+      const choices = rail.querySelectorAll('[data-right-tab][aria-selected="true"]');
+      if (!current || choices.length !== 1 || choices[0].dataset.rightTab !== current
+        || panel.hidden !== (current !== 'atlas') || historyPanel.hidden !== (current !== 'history')
+        || (current === 'atlas' && (choices[0] !== button
+          || rail.dataset.activeRightProvider !== 'query.atlasCurrentScene'))) return null;
+      return current;
+    };
+    const before = selected();
+    if (!before || window[key]) return { atlas: { code: 'MAC14_ATLAS_OWNER_CHANGED' } };
+
+    let delivery = 'unseen', captured = null, after = null, count = 0, code = null;
+    const transitions = [];
+    const record = records => {
+      for (let i = 0; i < records.length && !code; i += 1) {
+        const from = knownTab(records[i].oldValue);
+        const to = knownTab(i + 1 < records.length ? records[i + 1].oldValue : rail.dataset.activeRightTab);
+        if (!from || !to) code = 'MAC14_ATLAS_OWNER_CHANGED';
+        else if (from !== to) {
+          if (transitions.length === 6) code = 'MAC14_ATLAS_OBSERVER_OVERFLOW';
+          else transitions.push({ from, to });
+        }
+      }
+    };
+    const observer = new MutationObserver(record);
+    observer.observe(rail, { attributes: true, attributeOldValue: true, attributeFilter: ['data-active-right-tab'] });
+    const dispose = () => {
+      observer.disconnect();
+      window.removeEventListener('click', capture, true);
+      window.removeEventListener('click', bubble);
+      window.removeEventListener('pagehide', dispose);
+      if (window[key] === probe) delete window[key];
+    };
+    function capture(event) {
+      // CDP uses CSS pixels and MouseEvent may round fractional coordinates.
+      if (event.button !== 0 || event.detail !== 1 || !Number.isFinite(event.clientX)
+        || !Number.isFinite(event.clientY) || Math.abs(event.clientX - point.x) > 1
+        || Math.abs(event.clientY - point.y) > 1) return;
+      record(observer.takeRecords());
+      count = Math.min(count + 1, 2);
+      if (code) return;
+      if (count !== 1 || selected() !== before || transitions.length) code = 'MAC14_ATLAS_OWNER_CHANGED';
+      else if (event.isTrusted !== true) { delivery = 'untrusted'; code = 'MAC14_ATLAS_UNTRUSTED'; }
+      else if (event.target?.closest?.('[data-right-tab]') !== button
+        || !event.composedPath().includes(button) || !event.composedPath().includes(rail)) {
+        delivery = 'wrong'; code = 'MAC14_ATLAS_WRONG_TARGET';
+      } else {
+        delivery = 'atlas';
+        captured = event;
+      }
+    }
+    function bubble(event) {
+      // The delegated click runs on the rail before this window listener.
+      if (event !== captured || after || code) return;
+      after = selected();
+      if (!after) {
+        code = 'MAC14_ATLAS_OWNER_CHANGED';
+        return;
+      }
+      // Another listener may already have changed the same rail before this sample.
+      record(observer.takeRecords());
+    }
+    const probe = {
+      sample(expire) {
+        record(observer.takeRecords());
+        const current = selected();
+        if (!current) code ||= 'MAC14_ATLAS_OWNER_CHANGED';
+        if (after && (transitions.some(change => change.from === 'atlas')
+          || (after === 'atlas' && current !== 'atlas'))) {
+          code ||= 'MAC14_ATLAS_OVERRIDDEN';
+        } else if (after && after !== 'atlas') {
+          code ||= 'MAC14_ATLAS_NOT_SELECTED';
+        }
+        if (expire && !after) code ||= captured ? 'MAC14_ATLAS_AFTER_UNAVAILABLE' : 'MAC14_ATLAS_DELIVERY_MISSING';
+        const fact = { before, delivery, after, current, count, transitions: transitions.slice(), code,
+          ready: !code && after === 'atlas' && current === 'atlas' };
+        if (code) dispose();
+        return fact;
+      },
+      dispose,
+    };
+    window[key] = probe;
+    window.addEventListener('click', capture, true);
+    window.addEventListener('click', bubble);
+    window.addEventListener('pagehide', dispose);
+    return point;
+  }
+
+  function sampleClean0Map(probe, clickMap, expire) {
+    const initial = probe?.sample(expire) ?? { code: 'MAC14_ATLAS_OWNER_CHANGED' };
+    if (!initial.ready) return { atlas: initial };
+    const result = clickMap();
+    const atlas = probe.sample(false);
+    if (!atlas.ready) return { atlas };
+    if (expire || result && !Object.hasOwn(result, 'witness')) probe.dispose();
+    return { ...result, atlas };
+  }
+
   async function click(selector, readinessRole) {
     const readinessPhase = readinessRole === 'warm' ? 'mac14-warm-map-readiness'
       : readinessRole === 'clean0' ? 'mac14-clean0-map-readiness' : null;
     const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
     const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
-    const read = timeout => evaluate(`(${clickPoint})(${JSON.stringify(selector)}, ${observer})`, timeout);
+    const clean0Atlas = readinessRole === 'clean0-atlas' && selector === '[data-right-tab="atlas"]';
+    const clean0Map = observe && readinessRole === 'clean0';
+    const pointExpression = `(${clickPoint})(${JSON.stringify(selector)}, ${observer}${clean0Atlas ? ', ' + armClean0AtlasTab : ''})`;
+    // At most one poll remains once until's ordinary 80 ms wait would consume the budget.
+    const read = timeout => evaluate(clean0Map
+      ? `(${sampleClean0Map})(window.__mac14Clean0AtlasTab, () => ${pointExpression}, ${timeout <= 80})`
+      : pointExpression, timeout);
+    function atlasRefusal(fact) {
+      receipt('mac14-clean0-atlas-handoff', { witness: fact });
+      return Object.assign(new Error(fact.code), { code: fact.code });
+    }
     let point;
     if (observe) {
-      let deadlineError, witness = null;
+      let deadlineError, witness = null, atlas = null;
       try {
         point = await until(async timeout => {
           const result = await read(timeout);
           witness = null;
+          if (clean0Map) {
+            atlas = result.atlas;
+            if (atlas.code) throw atlasRefusal(atlas);
+            if (!atlas.ready) return null;
+            if (Number.isFinite(result.x) && Number.isFinite(result.y)) {
+              receipt('mac14-clean0-atlas-handoff', { witness: atlas });
+              return { x: result.x, y: result.y };
+            }
+          }
           if (result && Object.hasOwn(result, 'witness')) {
             witness = normalizeMapWitness(result.witness);
             return null;
           }
-          return result;
+          return clean0Map ? null : result;
         }, selector, undefined, error => { deadlineError = error; });
       } catch (error) {
         if (deadlineError && error === deadlineError) {
+          if (clean0Map && atlas && !atlas.ready) {
+            throw atlasRefusal({ ...atlas, code: atlas.delivery === 'atlas'
+              ? 'MAC14_ATLAS_AFTER_UNAVAILABLE' : 'MAC14_ATLAS_DELIVERY_MISSING' });
+          }
           try {
             // This witness precedes the deadline: it belongs to the last completed failed poll.
             receipt(readinessPhase, {
               selector, sampleKind: witness ? 'last-completed-failed-poll' : 'unavailable', witness,
             });
+            if (clean0Map && atlas?.ready) receipt('mac14-clean0-atlas-handoff', { witness: atlas });
           } catch {
             // The diagnostic cannot replace the original readiness failure.
           }
@@ -832,6 +972,7 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
       }
     } else {
       point = await until(read, selector);
+      if (clean0Atlas && point.atlas?.code) throw atlasRefusal(point.atlas);
     }
     await send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
     await send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
@@ -1023,7 +1164,7 @@ async function exerciseMac14Warm(driver, root, setPhase, observe, clean0 = false
     position: { x: 52, y: 85 } });
 
   setPhase('workbench-preview');
-  await click('[data-right-tab="atlas"]');
+  await click('[data-right-tab="atlas"]', clean0 ? 'clean0-atlas' : undefined);
   await click('[data-atlas-surface-button="manualMap"]', clean0 ? 'clean0' : 'warm');
   await click(`${mac14MapHost} [data-row-kind="node"][data-item-id="${nodeId}"]`);
   await click(`${mac14MapHost} [data-manual-map-promote-scene]`);
