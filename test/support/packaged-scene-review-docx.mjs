@@ -3666,6 +3666,7 @@ const mac16Fixture = Object.freeze({
 const mac16History = '[data-right-panel-history]:not([hidden]) [data-scene-history-host]';
 const mac16Restore = mac16History + ' [data-scene-history-restore]';
 const mac16Undo = mac16History + ' [data-scene-history-restore-undo]';
+const mac16RecoveryDirectory = '.yalken/recovery';
 function mac16FocusEvaluation(focus, document, owner, expected, pinMatches) {
   let ownedRefusal;
   try {
@@ -3920,11 +3921,14 @@ function mac16AssertManifest(before, after) {
   assert.deepEqual({ ...after, proDataInvalidation: current }, { ...before, proDataInvalidation: previous });
 }
 
-function mac16AssertOwnedWrite(before, after, keyFiles, backup, documents) {
+function mac16AssertOwnedWrite(before, after, keyFiles, backup, documents, trace) {
   assert.deepEqual([after.scenePath, after.manifestPath, after.continuity],
     [before.scenePath, before.manifestPath, before.continuity]);
   const names = Object.keys(after.proof).filter(name => !Object.hasOwn(before.proof, name));
   const relativeBackup = relative(documents, backup.file);
+  assert.equal(dirname(backup.file), dirname(before.scenePath));
+  const backupParent = relative(documents, dirname(backup.file));
+  assert.ok(Object.hasOwn(before.proof, backupParent) && !Object.hasOwn(before.proof[backupParent], 'sha256'));
   assert.deepEqual(names, [relativeBackup]);
   assert.deepEqual(after.proof[relativeBackup], backup.proof);
   const allowed = new Set(keyFiles.map(file => relative(documents, file)));
@@ -3938,6 +3942,13 @@ function mac16AssertOwnedWrite(before, after, keyFiles, backup, documents) {
     } else if (parents.has(name) && !Object.hasOwn(value, 'sha256')) {
       const { mtimeNs: _beforeMtime, ctimeNs: _beforeCtime, ...prior } = value;
       const { mtimeNs: _afterMtime, ctimeNs: _afterCtime, ...current } = next;
+      if (name === backupParent) {
+        // APFS counts the new checkpoint file as one entry in this directory's nlink.
+        trace?.at('version-backup-parent-link-count');
+        prior.nlink = String(BigInt(prior.nlink) + 1n);
+        assert.equal(current.nlink, prior.nlink);
+        trace?.at('version-write-scope');
+      }
       assert.deepEqual(current, prior);
     } else {
       assert.deepEqual(next, value, 'unrelated author role changed');
@@ -4704,7 +4715,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     trace.at('version-backup');
     const backup = mac16AddedSnapshot(oldSnapshots, selected.file, backupContent);
     trace.at('version-write-scope');
-    mac16AssertOwnedWrite(oldProof, saved, related, backup, documents);
+    mac16AssertOwnedWrite(oldProof, saved, related, backup, documents, trace);
     return { saved, transaction, editorVersion: { serial: published.wire.serial, epoch: published.epoch } };
   };
 
@@ -4763,7 +4774,30 @@ async function mac16CheckRebasedAuthority(protectedBook, trace) {
   return verified;
 }
 
-async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark }, root, expected, warmPid) {
+function mac16ColdStartupQualifier(book, documents, before) {
+  assert.ok(isWithin(documents, book));
+  const role = relative(documents, join(book, mac16RecoveryDirectory));
+  let used = false;
+  return after => {
+    assert.equal(used, false, 'MAC-16 cold startup already qualified');
+    used = true;
+    for (const { proof } of [before, after]) {
+      assert.ok(Object.hasOwn(proof, role) && !Object.hasOwn(proof[role], 'sha256') && proof[role].nlink === '2',
+        'MAC-16 cold recovery must be an existing directory');
+      assert.ok(!Object.keys(proof).some(path => path.startsWith(role + '/')), 'MAC-16 cold recovery must be empty');
+    }
+    const raw = before.proof[role];
+    const { mtimeNs, ctimeNs } = after.proof[role];
+    assert.ok(BigInt(mtimeNs) >= BigInt(raw.mtimeNs) && BigInt(ctimeNs) >= BigInt(raw.ctimeNs));
+    // Both stock Review recovery routines acquire and release a lock before the window opens.
+    const qualified = { ...before, proof: { ...before.proof, [role]: { ...raw, mtimeNs, ctimeNs } } };
+    assert.deepEqual(after, qualified, 'MAC-16 cold startup changed a protected role');
+    receipt('mac16-history-cold-recovery-stamps', { role, raw, qualified: qualified.proof[role] });
+    return qualified;
+  };
+}
+
+async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark }, root, expected, warmPid, qualifyStartup) {
   mark('automatic-cold');
   trace.at('cold-pid');
   assert.notEqual(pid, warmPid);
@@ -4787,12 +4821,13 @@ async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark },
   trace.at('cold-final-frame');
   assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath, trace), frame);
   trace.at('cold-protected-read');
-  const closed = mac07ReadProtected(documents, book, projectId, first, root);
-  trace.at('cold-protected');
-  assert.deepEqual(closed, undone.saved);
+  const closed = mac07ReadProtected(documents, book, projectId, first, root, true);
   trace.at('cold-wp201');
   assert.deepEqual(await mac16CheckRebasedAuthority(closed, trace), undone.transaction);
+  trace.at('cold-protected');
+  const qualified = qualifyStartup(closed);
   receipt('mac16-history-cold', { sceneId: first, transactionId: undone.transaction.transactionId, wireObserved: false });
+  return qualified;
 }
 
 async function mainMac16History(trace) {
@@ -4863,21 +4898,24 @@ async function runMac16History(session, trace) {
     return exerciseMac16History(actor, root, prepared, startup);
   }, trace, warmDeadline);
   const { first, projectId, book, documents, undone } = warm.result;
-  const checkClosed = async () => {
+  const checkClosed = async (stage, expected) => {
     trace.at('closed-profile');
     assertProfile();
     trace.at('closed-protected-read');
-    const closed = mac07ReadProtected(documents, book, projectId, first, root);
+    const closed = mac07ReadProtected(documents, book, projectId, first, root, true);
     trace.at('closed-protected');
-    assert.deepEqual(closed, undone.saved);
+    assert.deepEqual(closed, expected);
     trace.at('closed-wp201');
     assert.deepEqual(await mac16CheckRebasedAuthority(closed, trace), undone.transaction);
     trace.at('closed-package');
     assert.deepEqual([markdownFile(asar).proof, markdownFile(executable).proof], sealed);
+    receipt('mac16-history-closed-readback', { stage, transactionId: undone.transaction.transactionId,
+      recovery: closed.proof[relative(documents, join(book, mac16RecoveryDirectory))] });
   };
-  await checkClosed();
-  await mac16HistorySession(session, 'cold', actor => mac16ColdHistory(actor, root, warm.result, warm.pid), trace);
-  await checkClosed();
+  await checkClosed('raw-warm-eof', undone.saved);
+  const qualifyCold = mac16ColdStartupQualifier(book, documents, undone.saved);
+  const cold = await mac16HistorySession(session, 'cold', actor => mac16ColdHistory(actor, root, warm.result, warm.pid, qualifyCold), trace);
+  await checkClosed('qualified-cold-eof', cold.result);
 }
 
 async function testMac16History() {
@@ -5119,15 +5157,23 @@ async function testMac16History() {
   });
 
   await test('physical oracle allows only one known backup and the same scene-bound footnote; sibling and marker drift refuse', () => {
-    const before = { scenePath: '/b/scene', manifestPath: '/b/project', continuity: { node: 'owned' },
-      proof: { scene: { sha256: 'a', mode: '0644', uid: 501, gid: 20, nlink: 1 }, sibling: { sha256: 's' },
-        marker: { sha256: 'm' } } };
-    const backup = { file: '/b/.scene.bak.1000000000000', proof: { sha256: 'backup' } };
-    const projected = { ...before, proof: { ...before.proof, scene: { ...before.proof.scene, sha256: 'b' },
-      '.scene.bak.1000000000000': backup.proof } };
-    mac16AssertOwnedWrite(before, projected, ['/b/scene'], backup, '/b');
-    for (const role of ['sibling', 'marker']) assert.throws(() => mac16AssertOwnedWrite(before,
-      { ...projected, proof: { ...projected.proof, [role]: { sha256: 'different' } } }, ['/b/scene'], backup, '/b'));
+    const root = { dev: '1', ino: '2', mode: '16832', uid: '501', gid: '20', nlink: '5', mtimeNs: '1', ctimeNs: '1' };
+    const parent = { ...root, ino: '3', nlink: '7' };
+    const before = { scenePath: '/b/chapter/scene', manifestPath: '/b/project', continuity: { node: 'owned' },
+      proof: { '': root, chapter: parent, 'chapter/scene': { sha256: 'a', mode: '0644', uid: 501, gid: 20, nlink: 1 },
+        'chapter/sibling': { sha256: 's' }, 'chapter/sibling-marker': { sha256: 'm' },
+        project: { sha256: 'ini', mode: '0644', uid: 501, gid: 20, nlink: 1 } } };
+    const backup = { file: '/b/chapter/.scene.bak.1000000000000', proof: { sha256: 'backup' } };
+    const projected = { ...before, proof: { ...before.proof, '': { ...root, mtimeNs: '2', ctimeNs: '2' },
+      chapter: { ...parent, nlink: '8', mtimeNs: '2', ctimeNs: '2' }, 'chapter/scene': { ...before.proof['chapter/scene'], sha256: 'b' },
+      'chapter/.scene.bak.1000000000000': backup.proof } };
+    const check = after => mac16AssertOwnedWrite(before, after, [before.scenePath, before.manifestPath], backup, '/b');
+    check(projected);
+    for (const [role, values] of [['chapter/sibling', { sha256: 'different' }], ['chapter/sibling-marker', { sha256: 'different' }],
+      ['chapter', { nlink: '7' }], ['chapter', { nlink: '9' }], ['chapter', { ino: '999' }], ['', { nlink: '6' }],
+      ['chapter/unrelated', { sha256: 'foreign' }]]) {
+      assert.throws(() => check({ ...projected, proof: { ...projected.proof, [role]: { ...projected.proof[role], ...values } } }));
+    }
     const note = { id: 'owned', manuscript: { kind: 'footnote', body: documentCodec.buildParagraphDocumentFromText('note'),
       reference: { sceneId: 'scene', offsetUtf16: 4, sourceTextSha256: sha256('text'), affinity: 'after' } } };
     mac16Note([note], 'owned', 'scene', 'note', 'text', 4, note);
@@ -5396,14 +5442,17 @@ async function testMac16History() {
 
   await test('History starts only after owned prep EOF and an unchanged physical readback, inside the original budget', async () => {
     const transaction = { transactionId: 'first-saved' };
-    const protectedBook = { proof: { scene: 'exact-scene', sibling: 'exact-neighbor', notes: 'exact-notes' },
+    const recovery = 'book/.yalken/recovery';
+    const stamp = { ino: '2', dev: '1', uid: '12', gid: '12', mode: '16832', nlink: '2', mtimeNs: '100', ctimeNs: '100' };
+    const protectedBook = { proof: { scene: 'exact-scene', sibling: 'exact-neighbor', notes: 'exact-notes', [recovery]: stamp },
       continuity: { projectId: own.projectId, wireId: own.nodeId, revision: 1 } };
+    const coldReadback = { ...protectedBook, proof: { ...protectedBook.proof, [recovery]: { ...stamp, mtimeNs: '102', ctimeNs: '102' } } };
     const readback = { protectedBook, transaction };
     const prepared = { readback, book: '/documents/book', documents: '/documents',
       projectId: own.projectId, first: own.nodeId, sibling: 'sibling',
       firstNote: { id: 'target-note' }, neighborNote: { id: 'sibling-note' } };
     const undone = { saved: protectedBook, transaction: { transactionId: 'undo-saved' } };
-    const warmResult = { ...prepared, book: '/book', documents: '/documents', undone };
+    const warmResult = { ...prepared, undone };
 
     const afterPrep = structuredClone(readback);
     afterPrep.protectedBook.continuity.revision++;
@@ -5413,8 +5462,10 @@ async function testMac16History() {
       ...protectedBook, continuity: { ...protectedBook.continuity, projectId: 'foreign' },
     } }));
 
-    function scenario({ prepExit = 0, samePid = false, foreignProfile = false, closed = afterPrep } = {}) {
+    function scenario({ prepExit = 0, samePid = false, foreignProfile = false, closed = afterPrep,
+      warmEof = protectedBook, coldEof = coldReadback } = {}) {
       const calls = [];
+      const afterEof = [warmEof, coldEof];
       const ownSession = { root: '/profile', executable: 'exe', asar: 'asar', sealed: ['ASAR', 'EXE'],
         assertProfile() { if (foreignProfile) assert.fail('foreign profile'); } };
       const deps = {
@@ -5437,11 +5488,13 @@ async function testMac16History() {
         },
         mac16ReadPreparedBook: async () => { calls.push(['prep-readback']); return closed; },
         mac16AssertPreparedReadback: (before, after) => mac16AssertPreparedReadback(before, after),
-        mac16FirstStartupInventory, receipt: name => calls.push([name]),
-        mac07ReadProtected: () => protectedBook, mac16CheckRebasedAuthority: async () => undone.transaction,
+        mac16FirstStartupInventory, mac16ColdStartupQualifier, mac16RecoveryDirectory, relative, join,
+        receipt: (name, fields) => calls.push([fields.stage || name]),
+        mac07ReadProtected: () => afterEof.shift(), mac16CheckRebasedAuthority: async () => undone.transaction,
         markdownFile: path => ({ proof: path.toUpperCase() }),
-        mac16ColdHistory: async (actor, root, expected, warmPid) => {
+        mac16ColdHistory: async (actor, root, expected, warmPid, qualifyStartup) => {
           assert.deepEqual([actor.pid, root, expected, warmPid], [103, '/profile', warmResult, 102]);
+          return qualifyStartup(coldReadback);
         },
       };
       const run = new Function(...Object.keys(deps), 'return (' + runMac16History + ')')(...Object.values(deps));
@@ -5450,7 +5503,7 @@ async function testMac16History() {
     const accepted = scenario();
     await accepted.run();
     assert.deepEqual(accepted.calls, [['prep', 10 + workWindowMs], ['prep-readback'], ['mac16-history-prepared'],
-      ['warm', 10 + workWindowMs], ['cold', undefined]]);
+      ['warm', 10 + workWindowMs], ['raw-warm-eof'], ['cold', undefined], ['qualified-cold-eof']]);
     const failedEof = scenario({ prepExit: 1 });
     await assert.rejects(failedEof.run, /prep EOF refused/);
     assert.deepEqual(failedEof.calls, [['prep', 10 + workWindowMs]]);
@@ -5464,6 +5517,34 @@ async function testMac16History() {
     const reusedActor = scenario({ samePid: true });
     await assert.rejects(reusedActor.run);
     assert.equal(reusedActor.calls.at(-1)[0], 'warm');
+    const earlyStamp = scenario({ warmEof: coldReadback });
+    await assert.rejects(earlyStamp.run);
+    assert.equal(earlyStamp.calls.at(-1)[0], 'warm');
+    const lateStamp = { ...coldReadback, proof: { ...coldReadback.proof, [recovery]: { ...stamp, mtimeNs: '103', ctimeNs: '103' } } };
+    const changedAfterCold = scenario({ coldEof: lateStamp });
+    await assert.rejects(changedAfterCold.run);
+    assert.equal(changedAfterCold.calls.at(-1)[0], 'cold');
+  });
+
+  await test('cold qualification accepts two stamps of the same empty recovery directory once', () => {
+    const root = '/documents', book = join(root, 'book');
+    const recovery = relative(root, join(book, mac16RecoveryDirectory));
+    const stamp = { ino: '2', dev: '1', uid: '12', gid: '12', mode: '16832', nlink: '2', mtimeNs: '100', ctimeNs: '100' };
+    const before = { proof: { [dirname(recovery)]: { ...stamp, ino: '1' }, [recovery]: stamp, scene: { sha256: 'saved' } } };
+    const current = { ...before, proof: { ...before.proof, [recovery]: { ...stamp, mtimeNs: '103', ctimeNs: '103' } } };
+    const qualify = mac16ColdStartupQualifier(book, root, before);
+    assert.deepEqual(qualify(current), current);
+    assert.throws(() => qualify(current), /already qualified/);
+    for (const [role, values] of [[recovery, { ino: '999' }], [recovery, { dev: '2' }], [recovery, { mode: '16833' }],
+      [recovery, { nlink: '3' }], [recovery, { sha256: 'file' }], [recovery, { mtimeNs: '99' }],
+      [dirname(recovery), { ctimeNs: '103' }], [join(recovery, 'rtk-formatting-return-v1.lock'), { sha256: 'file' }],
+      [join(recovery, 'rtk-structural-return-v1.lock'), { sha256: 'file' }], [join(recovery, 'other'), stamp],
+      ['new-object', { sha256: 'foreign' }], ['scene', { sha256: 'changed' }]]) {
+      const altered = { ...current, proof: { ...current.proof, [role]: { ...current.proof[role], ...values } } };
+      assert.throws(() => mac16ColdStartupQualifier(book, root, before)(altered));
+    }
+    const { [recovery]: _missing, ...proof } = current.proof;
+    assert.throws(() => mac16ColdStartupQualifier(book, root, before)({ ...current, proof }), /existing directory/);
   });
 
   await test('literal cold proof requires a distinct actor, first automatic owned scene and exact verified EOF/roles', async () => {
@@ -5494,13 +5575,14 @@ async function testMac16History() {
       readTree: async () => ({ ok: true, projectId: own.projectId }),
     } };
     const accept = cold();
-    await accept.run(actor, '/root', expected, 12);
+    const qualify = observed => { assert.deepEqual(observed, before); return observed; };
+    assert.equal(await accept.run(actor, '/root', expected, 12, qualify), before);
     assert.deepEqual(accept.calls, ['mac16-history-cold']);
-    await assert.rejects(cold().run(actor, '/root', expected, 13));
+    await assert.rejects(cold().run(actor, '/root', expected, 13, qualify));
     await assert.rejects(cold().run({ ...actor, driver: { ...actor.driver,
-      evaluate: async () => ({ ...visible, sceneId: 'foreign' }) } }, '/root', expected, 12));
+      evaluate: async () => ({ ...visible, sceneId: 'foreign' }) } }, '/root', expected, 12, qualify));
     await assert.rejects(cold({ mac16CheckRebasedAuthority: async () => ({ ...wp201, transactionId: 'foreign' }) })
-      .run(actor, '/root', expected, 12));
+      .run(actor, '/root', expected, 12, qualify));
     assert.ok(mac14EofAccepted('eof', { code: 0, signal: null }, false, true));
     assert.ok(!mac14EofAccepted('eof', { code: 0, signal: null }, true, true));
     assert.ok(!mac14EofAccepted('eof', null, false, true));
