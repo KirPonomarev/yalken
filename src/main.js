@@ -14967,6 +14967,7 @@ function buildDocxImportLocalFilePreviewCommandResult(previewResult) {
 
 async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, options = {}) {
   const nativeDialogWaitPort = options.nativeDialogWaitPort;
+  const ownedCaller = nativeDialogWaitPort?.docxOwnedCaller;
   let referenceContext = typeof captureDocxImportPreviewContext === 'function'
     ? captureDocxImportPreviewContext() : null;
   if (typeof createDocxImportLocalFilePreview !== 'function') {
@@ -14999,7 +15000,10 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
     assertCurrent();
     if (!ownedComputeJob || docxImportComputeJob !== ownedComputeJob || ownedComputeJob.window !== mainWindow
       || ownedComputeJob.window.isDestroyed() || ownedComputeJob.context !== referenceContext
-      || ownedComputeJob.requestId !== payload.requestId || ownedComputeJob.controller.signal.aborted) {
+      || ownedComputeJob.requestId !== payload.requestId || ownedComputeJob.controller.signal.aborted
+      || !ownedCaller?.frame || ownedCaller.frame.detached || ownedCaller.window !== ownedComputeJob.window
+      || ownedCaller.sender !== ownedComputeJob.window.webContents || ownedCaller.sender.isDestroyed()
+      || ownedCaller.sender.mainFrame !== ownedCaller.frame) {
       throw docxOwnedInputError();
     }
   };
@@ -15023,7 +15027,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
       if (assisted !== undefined) {
         ownedInput = createDocxOwnedInput(assisted, nativeDialogWaitPort, payload.requestId, assertOwnedCurrent);
         ownedReply = { requestId: payload.requestId, correlation: nativeDialogWaitPort.docxOwnedCorrelation,
-          job: ownedComputeJob, frame: mainWindow.webContents.mainFrame, usedCorrelations: new Set(), step: 'local' };
+          job: ownedComputeJob, frame: ownedCaller.frame, usedCorrelations: new Set(), step: 'local' };
         docxOwnedReplyProbe = ownedReply;
       }
     }
@@ -41316,7 +41320,11 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
   const ownerWindow = nativeDialogCommand ? mainWindow : null, sender = _?.sender;
   const nativeDialogWaitPort = nativeDialogCommand
     && ownerWindow?.webContents === sender ? {
-      ...(commandId === DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID ? { docxOwnedCorrelation: safeRequest.correlationId } : {}),
+      ...(commandId === DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID ? {
+        docxOwnedCorrelation: safeRequest.correlationId,
+        docxOwnedCaller: process.env.YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT !== undefined
+          ? { window: ownerWindow, sender, frame: _?.senderFrame } : null,
+      } : {}),
       async run(openDialog) {
         if (mainWindow !== ownerWindow || ownerWindow.isDestroyed() || sender.isDestroyed()) {
           throw Object.assign(new Error('MANUAL_MAP_NATIVE_DIALOG_OWNER_STALE'), { code: 'E_MANUAL_MAP_NATIVE_DIALOG_OWNER_STALE' });
