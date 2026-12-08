@@ -3666,7 +3666,9 @@ function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason
   const ownerRefusal = reason => includeOwnerReason ? { status: 'owner', reason } : 'owner';
   if (view !== focusOwner.view || editor !== focusOwner.editor || view !== pinned.view || editor !== pinned.editor
     || pm !== pinned.pm || doc !== pinned.doc) return ownerRefusal('view-editor-pm-document');
-  if (current.row !== pinned.row) return ownerRefusal('row');
+  const rowChanged = current.row !== pinned.row;
+  const rowSave = includeOwnerReason && rowChanged ? expected.rowSave : null;
+  if (rowChanged && !rowSave) return ownerRefusal('row');
   if (current.publication !== pinned.publication || current.serial !== pinned.serial
     || current.serial !== expected.serial) return ownerRefusal('publication-serial');
   if (!current.saved || !pinned.saved) return 'saved';
@@ -3686,7 +3688,24 @@ function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason
   if (!Number.isSafeInteger(position) || position < 0 || position > doc.content.size
     || doc.textBetween(0, position, '\n').length !== target) return 'native-position';
   const { selection } = pm.state;
-  return selection.empty && selection.from === position && selection.to === position ? 'ready' : 'await-pm';
+  const ready = selection.empty && selection.from === position && selection.to === position;
+  if (!rowChanged) return ready ? 'ready' : 'await-pm';
+  if (!ready) return ownerRefusal('row');
+
+  const wire = window.__mac16Authoring;
+  if (wire?.last !== pinned.publication || wire.serial !== rowSave.serial || wire.ackCount !== rowSave.ackCount
+    || wire.ack?.dirty !== false || wire.ack.saved !== rowSave.generation || wire.ack.latest !== rowSave.generation
+    || expected.projectId !== rowSave.projectId || expected.documentId !== rowSave.documentId || expected.epoch !== rowSave.epoch
+    || view.ownerDocument !== document || current.row.ownerDocument !== document || pinned.row.ownerDocument !== document) {
+    return ownerRefusal('row');
+  }
+  const trees = document.querySelectorAll('[data-tree]');
+  if (trees.length !== 1 || trees[0].matchesSavedNavigatorRowReplacement?.(pinned.row, current.row, rowSave) !== true) {
+    return ownerRefusal('row');
+  }
+  // This pin is usable by Notes only if the existing host frame and budget checks also succeed.
+  focusOwner.caret = { ...pinned, row: current.row };
+  return 'row-replacement-ready';
 }
 
 function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
@@ -4142,13 +4161,14 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
       if (line) await send('Input.insertText', { text: line });
     }
   };
-  const caret = async (id, value, at, observe) => {
+  const caret = async (id, value, at, observe, rowSave) => {
     const focused = await focusEnd(id, Boolean(observe));
     // The existing post-focus readiness window also bounds any later selection adoption.
     const caretDeadline = observe ? Math.min(deadline, performance.now() + 9000) : undefined;
     const state = await visible(id, value, 0, undefined, observe ? workTimeout(caretDeadline, 9000) : undefined);
     const siblingSample = async (target, markAfterKey) => {
-      const expected = JSON.stringify({ projectId, documentId: id, epoch: focused.epoch, serial: focused.wire.serial });
+      const expected = JSON.stringify({ projectId, documentId: id, epoch: focused.epoch, serial: focused.wire.serial,
+        ...(markAfterKey && rowSave ? { rowSave } : {}) });
       markAfterKey?.('sibling-note-caret-after-pre-frame');
       await sameFrame(caretDeadline);
       const expression = '(' + mac16SiblingCaretSample + ')(' + mac16SiblingCaretOwner
@@ -4196,8 +4216,10 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     const adopted = async () => {
       const { result, finalFrameToken } = await siblingSample(at, observe);
       observe('sibling-note-caret-after-classification');
-      notesFrame?.afterKey(frame, finalFrameToken, result === 'ready');
-      if (result === 'ready') return true;
+      const replaced = result === 'row-replacement-ready';
+      notesFrame?.afterKey(frame, finalFrameToken, result === 'ready' || replaced);
+      if (result === 'ready' || (replaced && rowSave && notesFrame?.current(frame))) return true;
+      if (replaced) observe('sibling-note-caret-after-owner-row');
       if (result === 'await-pm') {
         observe('sibling-note-caret-after-adoption');
         return false;
@@ -4207,7 +4229,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
         observe('sibling-note-caret-after-owner-' + result.reason);
       } else if (typeof result === 'string' && Object.hasOwn(afterPredicates, result)) {
         observe(afterPredicates[result]);
-      } else {
+      } else if (!replaced) {
         observe(result == null ? 'sibling-note-caret-after-result-missing' : 'sibling-note-caret-after-result-unknown');
       }
       assert.fail('MAC16_SIBLING_CARET_AFTER_NOT_READY');
@@ -4240,20 +4262,25 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     const durable = await mac07CheckSavedAuthority({ scenePath: scene.file, manifestPath: scene.manifestPath });
     observe?.('sibling-save-revision');
     assert.equal(durable.revision, after.wire.ack.saved);
-    return durable;
+    const rowSave = observe && after.wire.ackCount === before.wire.ackCount + 1
+      && before.wire.serial === after.wire.serial && before.epoch === after.epoch
+      && before.wire.last?.projectId === projectId && before.wire.last.documentId === id
+      ? { projectId, documentId: id, generation: durable.revision, epoch: after.epoch,
+        serial: after.wire.serial, ackCount: after.wire.ackCount } : null;
+    return { durable, rowSave };
   };
   const open = async id => {
     const before = (await editor())?.wire.serial || 0;
     assert.equal((await command('mac16-setup-open', 'cmd.project.document.open', { projectId, nodeId: id })).documentId, id);
     return visible(id, undefined, before);
   };
-  const addNote = async (id, value, at, body, observe) => {
+  const addNote = async (id, value, at, body, observe, rowSave) => {
     observe?.('sibling-note-owner');
     await sameFrame();
     const scene = mac16Scene(book, projectId, id);
     const known = new Set(mac16Notes(book, projectId, true).map(note => note.id));
     observe?.('sibling-note-caret');
-    await caret(id, value, at, observe);
+    await caret(id, value, at, observe, rowSave);
     observe?.('sibling-note-control');
     await click('[data-left-tab="notes"]');
     await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'),
@@ -4315,8 +4342,8 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
   await focusEnd(sibling);
   await typeText(siblingText);
   // Arm only once the sibling's ordinary Save has returned. Other scenes and phases keep the existing receipt.
-  const neighborTransaction = await save(sibling, siblingText, markPredicate);
-  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText, markPredicate);
+  const { durable: neighborTransaction, rowSave } = await save(sibling, siblingText, markPredicate);
+  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText, markPredicate, rowSave);
   await mac16VisibleReference(editor, sibling, siblingNoteText, siblingOffset, markPredicate);
   markPredicate('sibling-marker-read');
   const neighbor = mac16Scene(book, projectId, sibling);

@@ -11174,6 +11174,9 @@ function buildContextMenuItems(node) {
   return items;
 }
 
+let renderedActiveNavigatorSceneRow;
+let savedNavigatorRowObservation;
+
 function renderTreeNode(node, level, isLast, ancestorHasNext = [], parentNodeId = '', siblingIndex = 0) {
   const li = document.createElement('li');
   li.className = 'tree__node';
@@ -11206,6 +11209,9 @@ function renderTreeNode(node, level, isLast, ancestorHasNext = [], parentNodeId 
     row.classList.add('is-active-document');
     row.dataset.activeDocument = 'true';
     row.setAttribute('aria-current', 'true');
+    renderedActiveNavigatorSceneRow = renderedActiveNavigatorSceneRow === undefined
+      && activeTab === 'roman' && node.kind === 'scene' && parentNodeId
+      ? { row, li, documentId: effectiveDocumentId, parentNodeId, siblingIndex } : null;
   }
   if (effectiveDocumentId && isNavigatorSelectableNode(node)) {
     const selected = navigatorSelectionState.selectedIds.includes(effectiveDocumentId);
@@ -11493,6 +11499,8 @@ function openNavigatorRootCreateMenu(anchor = null, point = null) {
 
 function renderTree({ revealActive = false, restoreEditorFocus = false } = {}) {
   if (!treeContainer) return;
+  renderedActiveNavigatorSceneRow = undefined;
+  savedNavigatorRowObservation = undefined;
   reconcileNavigatorSelectionWithTree();
   treeContainer.innerHTML = '';
   if (!treeRoot) {
@@ -11536,15 +11544,106 @@ function refreshTreeForProjectPublication(previousProjectId, isCurrentPresentati
   void loadTreeForPresentation(isCurrentPresentation, ownsStatus);
 }
 
-async function loadTree() {
-  return loadTreeForPresentation();
+function mountedNavigatorSceneRow() {
+  const role = renderedActiveNavigatorSceneRow;
+  if (!role || !treeContainer?.isConnected || !role.row.isConnected || role.row.ownerDocument !== document) return null;
+  const { row, li, documentId, parentNodeId, siblingIndex } = role;
+  const list = li.parentElement;
+  if (row.parentElement !== li || li.firstElementChild !== row || list?.children[siblingIndex] !== li
+    || list.parentElement?.firstElementChild?.dataset.navigatorRowId !== parentNodeId
+    || row.dataset.documentId !== documentId || row.dataset.navigatorRowId !== documentId
+    || row.dataset.navigatorParentNodeId !== parentNodeId || row.dataset.navigatorSiblingIndex !== String(siblingIndex)
+    || row.dataset.activeDocument !== 'true' || row.getAttribute('aria-current') !== 'true') return null;
+  const matchingRows = [...treeContainer.querySelectorAll('.tree__row[data-document-id], .tree__row[data-navigator-row-id]')]
+    .filter(candidate => candidate.dataset.documentId === documentId || candidate.dataset.navigatorRowId === documentId);
+  return matchingRows.length === 1 && matchingRows[0] === row ? role : null;
 }
 
-async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsStatus = isCurrentPresentation) {
+function savedNavigatorRowOwnerIsCurrent(observation) {
+  return observation.queryGeneration === treeQueryGeneration && activeTab === 'roman'
+    && isOrdinarySaveViewCurrent(observation.save) && !localDirty && lastAckedGeneration === observation.save.generation
+    && statusElement.lastOrdinarySaveAttempt === observation.attempt
+    && editorTextPublicationSequence === observation.publicationSequence
+    && currentTreeContentPublicationId === observation.publicationId;
+}
+
+function beginSavedNavigatorRowObservation(ack, queryGeneration) {
+  try {
+    const save = captureOrdinarySaveView();
+    const pending = statusElement?.ordinarySavePending;
+    const outgoing = mountedNavigatorSceneRow();
+    const projection = treeMutationProjection;
+    if (!save || !pending || !outgoing || !ownsOrdinarySaveAttempt(pending)
+      || pending.attempt !== statusElement.lastOrdinarySaveAttempt || !Number.isSafeInteger(pending.attempt)
+      || pending.attempt <= 0 || !Number.isSafeInteger(save.documentEpoch) || save.documentEpoch <= 0
+      || ack.kind !== 'SAVED' || ack.savedGeneration !== save.generation || ack.latestEditGeneration !== save.generation
+      || outgoing.documentId !== save.documentId || projection?.projectId !== save.projectId
+      || !Number.isSafeInteger(projection.treeRevision) || projection.treeRevision < 0
+      || !Number.isSafeInteger(editorTextPublicationSequence) || editorTextPublicationSequence <= 0) return undefined;
+    const token = {};
+    savedNavigatorRowObservation = { token, queryGeneration, save, outgoing, projection, root: treeRoot,
+      attempt: pending.attempt, publicationSequence: editorTextPublicationSequence, publicationId: currentTreeContentPublicationId };
+    return token;
+  } catch {
+    return undefined;
+  }
+}
+
+function qualifySavedNavigatorRowReply(token, result) {
+  try {
+    const observation = savedNavigatorRowObservation;
+    return token && observation?.token === token && result.ok === true && result.root
+      && result.projectId === observation.save.projectId && result.treeRevision === observation.projection.treeRevision
+      && savedNavigatorRowOwnerIsCurrent(observation) && observation.root === treeRoot
+      && observation.projection === treeMutationProjection && mountedNavigatorSceneRow() === observation.outgoing
+      ? observation : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesSavedNavigatorRowReplacement(outgoing, incoming, expected) {
+  try {
+    const observation = savedNavigatorRowObservation;
+    if (!observation?.incoming || !expected || outgoing !== observation.outgoing.row || incoming !== observation.incoming.row
+      || outgoing.isConnected || !incoming.isConnected || mountedNavigatorSceneRow() !== observation.incoming
+      || treeRoot !== observation.root || treeMutationProjection !== observation.projection
+      || !savedNavigatorRowOwnerIsCurrent(observation)) return false;
+    const { save } = observation;
+    return expected.projectId === save.projectId && expected.documentId === save.documentId
+      && expected.generation === save.generation && expected.epoch === save.documentEpoch;
+  } catch {
+    return false;
+  }
+}
+
+function finishSavedNavigatorRowObservation(observation, result) {
+  try {
+    const incoming = mountedNavigatorSceneRow();
+    const { outgoing, save } = observation;
+    if (!incoming || incoming.row === outgoing.row || outgoing.row.isConnected
+      || incoming.documentId !== outgoing.documentId || incoming.parentNodeId !== outgoing.parentNodeId
+      || incoming.siblingIndex !== outgoing.siblingIndex || !savedNavigatorRowOwnerIsCurrent(observation)
+      || treeRoot !== result.root || treeMutationProjection?.projectId !== save.projectId
+      || treeMutationProjection.treeRevision !== result.treeRevision) return;
+    // The local reader exposes only equality against the last accepted render.
+    treeContainer.matchesSavedNavigatorRowReplacement = matchesSavedNavigatorRowReplacement;
+    savedNavigatorRowObservation = { ...observation, incoming, root: treeRoot, projection: treeMutationProjection };
+  } catch {
+    // Diagnostic refusal must leave the accepted presentation intact.
+  }
+}
+
+async function loadTree(saveAck) {
+  return loadTreeForPresentation(undefined, undefined, saveAck);
+}
+
+async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsStatus = isCurrentPresentation, saveAck) {
   if (!window.electronAPI || typeof window.electronAPI.invokeWorkspaceQueryBridge !== 'function') return;
   const generation = ++treeQueryGeneration;
   const requestedProjectId = currentProjectId;
   const requestedTab = activeTab;
+  const savedRowToken = saveAck ? beginSavedNavigatorRowObservation(saveAck, generation) : undefined;
   try {
     const result = await invokeWorkspaceQueryBridge(PROJECT_TREE_QUERY_ID, { tab: requestedTab });
     if (!isCurrentPresentation() || generation !== treeQueryGeneration || currentProjectId !== requestedProjectId
@@ -11554,6 +11653,7 @@ async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsS
       if (ownsStatus()) updateStatusText('Ошибка');
       return;
     }
+    const savedRow = savedRowToken ? qualifySavedNavigatorRowReply(savedRowToken, result) : null;
     if (typeof result.projectId === 'string' && result.projectId.trim()) {
       const nextProjectId = normalizeProjectId(result.projectId);
       if (nextProjectId !== currentProjectId) {
@@ -11607,6 +11707,7 @@ async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsS
       revealActive: revealResult.found,
       restoreEditorFocus: revealResult.found,
     });
+    if (savedRow) finishSavedNavigatorRowObservation(savedRow, result);
   } catch {
     if (!isCurrentPresentation() || generation !== treeQueryGeneration || currentProjectId !== requestedProjectId
       || activeTab !== requestedTab) return;
@@ -32618,7 +32719,7 @@ if (window.electronAPI) {
           lastAckedGeneration = ack.savedGeneration;
           localDirty = false;
           clearAcknowledgedSaveStatuses();
-          if (refreshAtlasSource) void loadTree();
+          if (refreshAtlasSource) void loadTree(message.state === false ? ack : undefined);
           if (refreshAtlasSource && currentRightTab === 'atlas') {
             if (currentAtlasSurface === 'journey' || currentAtlasSurface === 'currentScene') refreshActiveAtlasSurface();
             else if (currentAtlasSurface === 'continuity') void refreshAtlasContinuityLedgerSurface();
