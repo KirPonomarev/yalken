@@ -3728,6 +3728,62 @@ function mac16ReadEditor() {
   };
 }
 
+function mac16InsertionPoint(document, owner, expected) {
+  const { view, editor } = owner || {};
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  const status = document.querySelector('#status');
+  if (!view?.isConnected || document.activeElement !== view || editor?.isDestroyed !== false
+    || editor.view.dom !== view || !editor.isEditable || editor.view.composing || rows.length !== 1
+    || rows[0].dataset.documentId !== expected.sceneId || status?.ordinarySaveDocumentEpoch !== expected.epoch
+    || status.ordinarySavePending != null) return null;
+  const { doc, selection } = editor.view.state;
+  if (doc.firstChild?.type.name !== 'paragraph' || doc.childCount < 2 || doc.child(1).type.name !== 'paragraph'
+    || selection.anchor !== expected.anchor || selection.head !== expected.head || !selection.empty) return null;
+  const position = doc.firstChild.nodeSize + 1;
+  if (doc.textBetween(0, position, '\n').length !== expected.offset) return null;
+  const { left, top, bottom } = editor.view.coordsAtPos(position, 1);
+  const x = Math.ceil(left + 0.5), y = Math.round((top + bottom) / 2);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !view.contains(document.elementFromPoint(x, y))
+    || editor.view.posAtCoords({ left: x, top: y })?.pos !== position) return null;
+  return { x, y, position };
+}
+
+async function mac16ClickInsertionCaret({ evaluate, send }, sameFrame, before, offset, trace) {
+  const { sceneId, epoch, anchor, head } = before;
+  const owner = JSON.stringify({ sceneId, epoch, anchor, head, offset });
+  await sameFrame();
+  trace.at('caret-insertion-hit-test');
+  const point = await evaluate(`window.__mac16FocusDocument === document
+    && (${mac16InsertionPoint})(document, window.__mac16FocusOwner, ${owner})`);
+  assert.ok(point && Number.isSafeInteger(point.x) && Number.isSafeInteger(point.y) && Number.isSafeInteger(point.position),
+    'MAC-16 owned insertion point');
+  await sameFrame();
+  const mouse = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
+  trace.at('caret-click-press');
+  await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
+  // Give Chromium one frame to deliver the native selection before releasing the pointer.
+  trace.at('caret-pointer-selection-frame');
+  assert.equal(await evaluate('new Promise(resolve => requestAnimationFrame(() => resolve(true)))'), true);
+  await sameFrame();
+  trace.at('caret-click-release');
+  await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
+  await sameFrame();
+  trace.at('caret-ordinary-selection');
+  // Read once after Chromium has published the pointer selection to the editor view.
+  const after = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
+    const owner = window.__mac16FocusOwner;
+    resolve(window.__mac16FocusDocument === document && owner?.view && owner.view === document.activeElement
+      && owner.editor === owner.view.editor ? (${mac16ReadEditor})() : null);
+  }))`);
+  receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: point.position,
+    from: after?.from, to: after?.to, anchor: after?.anchor, head: after?.head,
+    sameScene: after?.sceneId === sceneId, sameEpoch: after?.epoch === epoch });
+  assert.ok(after, 'MAC-16 retained insertion view');
+  assert.deepEqual(after, { ...before, from: offset, to: offset, anchor: point.position, head: point.position },
+    'MAC-16 exact insertion selection with unchanged authoring state');
+}
+
 function mac16ObserveAuthoring() {
   const state = { serial: 0, ackCount: 0, updates: 0, last: null, ack: null };
   window.__mac16Authoring = state;
@@ -4545,11 +4601,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   const beforeCaret = await visible(first, archive);
   trace.at('caret-before-end');
   assert.equal(beforeCaret.to, archive.length);
-  for (const _ of archive.slice(intro.length)) await key('ArrowLeft', 37);
-  const afterCaret = await editor();
-  trace.at('caret-ordinary-selection');
-  assert.deepEqual([afterCaret.sceneId, afterCaret.epoch, afterCaret.from, afterCaret.to],
-    [first, beforeCaret.epoch, intro.length, intro.length]);
+  await mac16ClickInsertionCaret(driver, sameFrame, beforeCaret, intro.length, trace);
   await typeText(insertion);
   await save(first, current);
   await mac16VisibleReference(editor, first, noteText, offset(current), trace);
@@ -5231,6 +5283,41 @@ async function testMac16History() {
       /current authoring subject/);
     assert.throws(() => mac16PreparedNoteIntent(projection, { ...input, offset: text.indexOf('🧭') + 1 }),
       { code: 'NOTE_REFERENCE_BOUNDARY' });
+  });
+
+  await test('the insertion hit and selection refuse foreign or changed authoring state before typing', async () => {
+    const row = { isConnected: true, getClientRects: () => [1], dataset: { documentId: own.nodeId } };
+    const before = { sceneId: own.nodeId, epoch: 7, anchor: 80, head: 80, from: 77, to: 77,
+      doc: { type: 'doc' }, widgets: [{ offset: 49 }], wire: { ackCount: 3 }, pending: false };
+    const document = { querySelectorAll: () => [row], querySelector: () => ({ ordinarySaveDocumentEpoch: 7 }),
+      elementFromPoint: () => row };
+    const view = { isConnected: true, contains: element => element === row };
+    document.activeElement = view;
+    const paragraph = { type: { name: 'paragraph' }, nodeSize: 19 };
+    const editor = { isDestroyed: false, isEditable: true, view: { dom: view, state: {
+      doc: { firstChild: paragraph, childCount: 3, child: () => paragraph, textBetween: () => 'x'.repeat(18) },
+      selection: { anchor: 80, head: 80, empty: true },
+    }, coordsAtPos: () => ({ left: 40, top: 100, bottom: 124 }), posAtCoords: () => ({ pos: 20 }) } };
+    const owner = { view, editor };
+    assert.deepEqual(mac16InsertionPoint(document, owner, { ...before, offset: 18 }), { x: 41, y: 112, position: 20 });
+    for (const change of [{ sceneId: 'foreign' }, { epoch: 8 }, { offset: 19 }, { head: 79 }]) {
+      assert.equal(mac16InsertionPoint(document, owner, { ...before, offset: 18, ...change }), null);
+    }
+    assert.equal(mac16InsertionPoint(document, { ...owner, view: {} }, { ...before, offset: 18 }), null);
+    const makeClick = new Function('assert', 'mac16InsertionPoint', 'mac16ReadEditor', 'receipt',
+      'return (' + mac16ClickInsertionCaret + ')')(assert, mac16InsertionPoint, mac16ReadEditor, () => {});
+    const expected = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    for (const after of [null, { ...expected, sceneId: 'foreign' }, { ...expected, epoch: 8 },
+      { ...expected, to: 19 }, { ...expected, widgets: [] }, { ...expected, wire: { ackCount: 4 } }]) {
+      const inputs = [];
+      const driver = { async evaluate(expression) {
+        if (expression.includes('mac16InsertionPoint')) return { x: 41, y: 112, position: 20 };
+        if (expression.includes('resolve(true)')) return true;
+        return after;
+      }, async send(method, input) { inputs.push([method, input.type]); } };
+      await assert.rejects(() => makeClick(driver, async () => {}, before, 18, mac16FirstFailure()), /insertion (view|selection)/);
+      assert.deepEqual(inputs, [['Input.dispatchMouseEvent', 'mousePressed'], ['Input.dispatchMouseEvent', 'mouseReleased']]);
+    }
   });
 
   await test('the first startup admits empty stock directories and their exact parent stamps once', () => {
