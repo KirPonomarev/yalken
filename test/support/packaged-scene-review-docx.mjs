@@ -3837,12 +3837,21 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       if (line) await send('Input.insertText', { text: line });
     }
   };
-  const caret = async (id, value, at) => {
+  const caret = async (id, value, at, observe) => {
     await focusEnd(id);
     const state = await visible(id, value);
+    observe?.('sibling-note-caret-initial-end');
     assert.equal(state.to, value.length);
+    observe?.('sibling-note-caret');
     for (const _ of value.slice(at)) await key('ArrowLeft', 37);
     const after = await editor();
+    if (observe) {
+      let predicate = 'sibling-note-caret-after-position';
+      if (!after) predicate = 'sibling-note-caret-after-unavailable';
+      else if (after.sceneId !== id) predicate = 'sibling-note-caret-after-scene';
+      else if (after.epoch !== state.epoch) predicate = 'sibling-note-caret-after-epoch';
+      observe(predicate);
+    }
     assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
   };
   const save = async (id, text, observe) => {
@@ -3881,7 +3890,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     const scene = mac16Scene(book, projectId, id);
     const known = new Set(mac16Notes(book, projectId, true).map(note => note.id));
     observe?.('sibling-note-caret');
-    await caret(id, value, at);
+    await caret(id, value, at, observe);
     observe?.('sibling-note-control');
     await click('[data-left-tab="notes"]');
     await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'),
