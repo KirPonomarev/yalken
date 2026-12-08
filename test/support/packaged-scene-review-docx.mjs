@@ -871,15 +871,23 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
       // The delegated click runs on the rail before this window listener.
       if (event !== captured || after || code) return;
       after = selected();
-      if (after !== 'atlas') code = 'MAC14_ATLAS_OWNER_CHANGED';
+      if (!after) {
+        code = 'MAC14_ATLAS_OWNER_CHANGED';
+        return;
+      }
+      // Another listener may already have changed the same rail before this sample.
+      record(observer.takeRecords());
     }
     const probe = {
       sample(expire) {
         record(observer.takeRecords());
         const current = selected();
         if (!current) code ||= 'MAC14_ATLAS_OWNER_CHANGED';
-        if (after === 'atlas' && (current !== 'atlas' || transitions.some(change => change.from === 'atlas'))) {
+        if (after && (transitions.some(change => change.from === 'atlas')
+          || (after === 'atlas' && current !== 'atlas'))) {
           code ||= 'MAC14_ATLAS_OVERRIDDEN';
+        } else if (after && after !== 'atlas') {
+          code ||= 'MAC14_ATLAS_NOT_SELECTED';
         }
         if (expire && !after) code ||= captured ? 'MAC14_ATLAS_AFTER_UNAVAILABLE' : 'MAC14_ATLAS_DELIVERY_MISSING';
         const fact = { before, delivery, after, current, count, transitions: transitions.slice(), code,
