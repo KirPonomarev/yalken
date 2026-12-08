@@ -763,9 +763,26 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
   const send = (method, params, timeout) => cdp(method, params, sessionId, timeout);
   async function evaluate(expression, timeout, focus) {
     const params = { expression, awaitPromise: true, returnByValue: true };
-    const envelope = focus ? await cdp('Runtime.evaluate', params, sessionId, timeout, true) : null;
+    let envelope;
+    if (focus) {
+      try {
+        envelope = await cdp('Runtime.evaluate', params, sessionId, timeout, true);
+      } catch (error) {
+        focus.record('focus-refusal-unknown');
+        throw error;
+      }
+    }
     const reply = focus ? envelope.reply : await send('Runtime.evaluate', params, timeout);
-    if (focus && (!reply || typeof reply !== 'object')) focus.record('focus-refusal-unknown');
+    if (focus && !reply?.exceptionDetails) {
+      const result = reply?.result;
+      if (!envelope.qualifies() || !focus.current() || result?.type !== 'boolean'
+        || typeof result.value !== 'boolean' || !Object.hasOwn(result, 'value')
+        || Object.keys(result).length !== 2 || Object.keys(reply).length !== 1) {
+        focus.record('focus-refusal-unknown');
+        throw new Error('MAC16_FOCUS_RESULT_UNQUALIFIED');
+      }
+      return result.value;
+    }
     if (reply.exceptionDetails) {
       const refusal = focus && mac16FocusRefusal(reply.exceptionDetails, focus.site,
         envelope.qualifies() && focus.current());
@@ -3693,7 +3710,9 @@ const mac16AddNote = '[data-notes-workspace]:not([hidden]) .notes-capture__foote
 function mac16FocusEvaluation(focus, document, owner, expected, pinMatches) {
   let ownedRefusal;
   try {
-    return focus(document, owner, expected, pinMatches ? error => { ownedRefusal = error; } : undefined);
+    const ready = focus(document, owner, expected, pinMatches ? error => { ownedRefusal = error; } : undefined);
+    // An unbound document cannot supply a readiness value, even if the stock focus call returned one.
+    return pinMatches ? ready : undefined;
   } catch (error) {
     // At this site only the exact Error privately produced by the guard can arrive.
     if (error === ownedRefusal && ownedRefusal !== undefined) {
