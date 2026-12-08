@@ -3101,6 +3101,36 @@ async function mac07CheckSavedAuthority(protectedBook) {
     sceneDigest: wp201.sceneDigest, manifestDigest: wp201.manifestDigest };
 }
 
+async function clickMac07DocxImport(driver, cdp, rendererPath, frame) {
+  const dialogSelector = '[role="dialog"][aria-label="Content Import"]';
+  const formatSelector = 'button[data-import-surface-format="docx"]';
+  function contentImportState(dialogSelector, formatSelector) {
+    const modals = document.querySelectorAll('[data-import-surface-modal]');
+    const dialogs = document.querySelectorAll(dialogSelector);
+    if (modals.length !== 1 || dialogs.length !== 1) return 'unowned';
+    const [modal] = modals;
+    const [dialog] = dialogs;
+    if (!modal.isConnected || !modal.contains(dialog) || dialog.getAttribute('aria-modal') !== 'true') return 'unowned';
+    if (modal.hidden) return dialog.getClientRects().length ? 'unowned' : 'closed';
+    const buttons = dialog.querySelectorAll(formatSelector);
+    if (buttons.length !== 1) return 'unowned';
+    const [button] = buttons;
+    return dialog.getClientRects().length && button.isConnected && !button.disabled && button.getClientRects().length
+      ? 'ready' : 'opening';
+  }
+  const state = timeout => driver.evaluate(
+    `(${contentImportState})(${JSON.stringify(dialogSelector)}, ${JSON.stringify(formatSelector)})`, timeout);
+  assert.equal(await state(), 'closed', 'expected the owned Content Import closed before DOCX shortcut');
+  await markdownKey(driver.send, 'I', 'KeyI', 73, 12);
+  await until(async timeout => {
+    const current = await state(timeout);
+    assert.ok(current === 'closed' || current === 'opening' || current === 'ready', 'unowned DOCX Content Import');
+    return current === 'ready';
+  }, 'stock DOCX Content Import');
+  assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  await driver.click(`[data-import-surface-modal]:not([hidden]) ${dialogSelector}[aria-modal="true"] ${formatSelector}`);
+}
+
 async function mainMac07DocxOwned() {
   assert.equal(process.platform, 'darwin');
   assert.equal(process.arch, 'arm64');
@@ -3236,8 +3266,7 @@ async function mainMac07DocxOwned() {
       const current = await markdownTopFrame(driver, cdp, rendererPath);
       assert.deepEqual(current, frame);
       observer.arm();
-      await driver.command('mac07-stock-content-import', 'cmd.project.importDocxV1');
-      await driver.click('[data-import-surface-modal]:not([hidden]) [data-import-surface-format="docx"]');
+      await clickMac07DocxImport(driver, cdp, rendererPath, frame);
       await until(() => driver.evaluate(ordinal === 0
         ? "Boolean(document.querySelector('[data-docx-import-preview-modal]:not([hidden]) [data-docx-import-preview-confirm]:not(:disabled)')) && document.querySelector('[data-docx-import-preview-message]').textContent.startsWith('Ready to create a new project.')"
         : "Boolean(document.querySelector('[data-docx-import-preview-modal][hidden]')) && document.querySelector('#status').textContent.includes('Файл DOCX превышает 16 МиБ.')"),
