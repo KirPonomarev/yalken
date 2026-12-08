@@ -30,8 +30,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Compile editor and preload
         run: npm run build:renderer
-      - name: Run product tests
-        run: npm test
+      - name: Prepare Electron distribution
+        run: npm run pretest
       - name: Build macOS application
         run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
       - name: Verify packaged editor, licenses and native components
@@ -68,6 +68,8 @@ jobs:
       - name: Exercise packaged MAC-16 History Restore, Undo and cold reopen
         timeout-minutes: 3
         run: node test/support/packaged-scene-review-docx.mjs --mac16-history-restore-undo dist/mac*/Yalken.app
+      - name: Run product tests
+        run: npm --ignore-scripts test
       - name: Exercise packaged scene Review DOCX export
         timeout-minutes: 2
         run: node test/support/packaged-scene-review-docx.mjs dist/mac*/Yalken.app

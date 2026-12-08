@@ -929,10 +929,17 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     const readinessPhase = readinessRole === 'warm' ? 'mac14-warm-map-readiness'
       : readinessRole === 'clean0' ? 'mac14-clean0-map-readiness' : null;
     const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
-    const noteWitness = readinessRole?.kind === 'mac16-sibling-add-note' && selector === mac16AddNote
-      ? readinessRole.record : undefined;
+    const note = readinessRole?.kind === 'mac16-sibling-add-note' && selector === mac16AddNote ? readinessRole : null;
+    const noteWitness = note?.record;
+    const frame = note?.frame;
+    const noteHit = frame && frame.targetId === target.targetId && frame.sessionId === sessionId
+      && frame.frameId && frame.loaderId && frame.url
+      ? `(${mac16AddNoteHitStack})(candidate, sample, ${JSON.stringify({
+        url: frame.url, projectId: note.projectId, documentId: note.documentId,
+      })}, ${mac16SiblingCaretOwner})` : '"unavailable"';
     const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})`
-      : noteWitness ? '(_selector, { branch }) => ({ noteReadiness: branch })' : 'null';
+      : noteWitness ? `(candidate, sample) => ({ noteReadiness: sample.branch,
+        noteHit: sample.branch === 'center-miss' ? ${noteHit} : undefined })` : 'null';
     const clean0Atlas = readinessRole === 'clean0-atlas' && selector === '[data-right-tab="atlas"]';
     const clean0Map = observe && readinessRole === 'clean0';
     const pointExpression = `(${clickPoint})(${JSON.stringify(selector)}, ${observer}${clean0Atlas ? ', ' + armClean0AtlasTab : ''})`;
@@ -985,15 +992,20 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
         throw error;
       }
     } else if (noteWitness) {
-      let lastRefusal;
+      let lastRefusal, lastHit;
       point = await until(async timeout => {
         noteWitness('sibling-note-create-readiness');
         const result = await read(timeout);
         if (!['selector-absent', 'no-client-rect', 'disabled', 'center-miss'].includes(result?.noteReadiness)) return result;
         lastRefusal = result.noteReadiness;
+        lastHit = undefined;
+        if (lastRefusal === 'center-miss') {
+          lastHit = ['cover-in-notes', 'cover-outside-notes', 'target-absent', 'no-hit', 'outside-viewport']
+            .includes(result.noteHit) ? result.noteHit : 'unavailable';
+        }
         return null;
       }, selector, undefined, () => {
-        noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'));
+        noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'), lastHit);
       });
     } else {
       point = await until(read, selector);
@@ -3664,6 +3676,47 @@ function mac16SiblingCaretSample(readOwner, expected, target) {
   return selection.empty && selection.from === position && selection.to === position ? 'ready' : 'await-pm';
 }
 
+function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, readOwner) {
+  try {
+    const focus = window.__mac16FocusOwner;
+    const pinned = focus?.caret;
+    const { x, y } = geometry;
+    if (!pinned || ![x, y].every(Number.isFinite) || typeof document.elementsFromPoint !== 'function') return 'unavailable';
+    const currentNotes = () => {
+      if (window !== window.top || document.defaultView !== window || window.location.href !== expected.url
+        || window.__mac16FocusOwner !== focus || focus.caret !== pinned || pinned.view.ownerDocument !== document) return null;
+      const current = readOwner();
+      if (!current?.saved || current.view !== focus.view || current.editor !== focus.editor
+        || current.view !== pinned.view || current.editor !== pinned.editor || current.pm !== pinned.pm
+        || current.row !== pinned.row || current.doc !== pinned.doc || current.publication !== pinned.publication
+        || current.row.dataset.documentId !== expected.documentId || current.publication?.documentId !== expected.documentId
+        || current.publication.projectId !== expected.projectId || current.serial !== pinned.serial
+        || !Number.isSafeInteger(current.epoch) || current.epoch <= 0 || current.epoch !== pinned.epoch) return null;
+      const panels = document.querySelectorAll('[data-notes-workspace]:not([hidden])');
+      const buttons = document.querySelectorAll(selector);
+      const notes = panels[0];
+      return panels.length === 1 && notes.isConnected && notes.ownerDocument === document
+        && buttons.length === 1 && buttons[0] === button && button.isConnected && button.ownerDocument === document
+        && notes.contains(button) ? notes : null;
+    };
+    const notes = currentNotes();
+    const viewport = document.documentElement;
+    const width = viewport?.clientWidth, height = viewport?.clientHeight;
+    if (!notes || ![width, height].every(value => Number.isFinite(value) && value > 0)) return 'unavailable';
+    const stack = document.elementsFromPoint(x, y);
+    if (currentNotes() !== notes || document.documentElement !== viewport
+      || viewport.clientWidth !== width || viewport.clientHeight !== height || !Array.isArray(stack)
+      || (hit ? stack[0] !== hit || button.contains(hit) : stack.length !== 0)
+      || stack.some(element => !element?.isConnected || element.ownerDocument !== document)) return 'unavailable';
+    if (x < 0 || y < 0 || x >= width || y >= height) return hit ? 'unavailable' : 'outside-viewport';
+    if (!hit) return 'no-hit';
+    if (!stack.slice(1).some(element => button.contains(element))) return 'target-absent';
+    return notes.contains(hit) ? 'cover-in-notes' : 'cover-outside-notes';
+  } catch {
+    return 'unavailable';
+  }
+}
+
 function mac16ObserveAuthoring() {
   const state = { serial: 0, ackCount: 0, updates: 0, last: null, ack: null };
   window.__mac16Authoring = state;
@@ -3877,18 +3930,19 @@ async function mac16HistorySession(session, phase, exercise) {
   const pipe = connectPipe(child, confirm?.observe, confirm ? 3 : 1);
   const cdp = (method, params, sessionId, timeout = 10000) => pipe(method, params, sessionId, workTimeout(deadline, timeout));
   const rendererPath = join(asar, 'src', 'renderer', 'index.html');
-  let completed = false, checkpoint = 'startup', predicate;
+  let completed = false, checkpoint = 'startup', predicate, noteHit;
   try {
     assert.ok(Number.isSafeInteger(child.pid) && child.pid > 0);
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16');
     const result = await exercise({ driver, cdp, rendererPath, confirm, deadline, pid: child.pid,
-      mark: phase => { checkpoint = phase; }, markPredicate: check => { predicate = check; } });
+      mark: phase => { checkpoint = phase; }, markPredicate: (check, hit) => { predicate = check; noteHit = hit; } });
     confirm?.complete();
     completed = true;
     return { pid: child.pid, result };
   } catch (error) {
     receipt('mac16-history-first-failure', { phaseName: phase, checkpoint,
-      failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception', ...(predicate ? { predicate } : {}) });
+      failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
+      ...(predicate ? { predicate } : {}), ...(noteHit ? { noteHit } : {}) });
     throw error;
   } finally {
     const alreadyExited = child.exitCode !== null || child.signalCode !== null;
@@ -4057,7 +4111,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       'MAC-16 Notes add control', undefined, observe && (() => observe('sibling-note-control-deadline')));
     assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
     observe?.('sibling-note-create');
-    await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe });
+    await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe, frame, projectId, documentId: id });
     let waitingForFocus = false;
     const noteId = await until(async () => {
       observe?.('sibling-note-create-inventory');
