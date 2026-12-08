@@ -14711,7 +14711,96 @@ function docxOwnedPlanMatches(plan) {
   return crypto.createHash('sha256').update(text).digest('hex') === docxOwnedParagraphSha256;
 }
 
-function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlation, response) {
+// Ordinal 1 has no content read. Keep its narrow Main evidence window
+// independent of both descriptor custody and the stock Preview response.
+function armDocxOwnedOverLimitReceipt(probe, port, bundledPreload) {
+  if (!probe || docxOwnedReplyProbe !== probe) return;
+  const { job, frame, correlation, requestId } = probe;
+  const caller = port.docxOwnedCaller;
+  const { window, sender } = caller ?? {};
+  const signal = job.controller.signal;
+  const marker = 'YALKEN_DOCX_REARM_V1 ' + correlation;
+  const sourceUrl = pathToFileURL(bundledPreload).href;
+  // Bound once, using the existing packaged read-trace evidence window.
+  const budgetMs = 9000;
+  const expiresAt = performance.now() + budgetMs;
+  let timer;
+  let stopped = false;
+  let receiptLine = null;
+  let terminal = null;
+
+  const listeners = [
+    ['console-message', observeRearm],
+    ['did-start-navigation', stop],
+    ['render-process-gone', stop],
+    ['destroyed', stop],
+  ];
+  const observation = {
+    stop,
+    stopFor(deliveredPort) { if (deliveredPort === port) stop(); },
+    accept(deliveredPort, trace) {
+      try {
+        if (deliveredPort !== port || terminal || probe.step !== 'terminal') return stop();
+        terminal = trace;
+        join();
+      } catch { stop(); }
+    },
+  };
+  function current() {
+    return !stopped && performance.now() < expiresAt && !probe.invalid && docxOwnedReplyProbe === probe
+      && probe.overLimitReceipt === observation && docxImportComputeJob === job && !signal.aborted
+      && probe.requestId === requestId && job.requestId === requestId && probe.correlation === correlation
+      && port.docxOwnedCorrelation === correlation && port.docxOwnedCaller === caller
+      && caller?.frame === frame && caller.window === window && caller.sender === sender
+      && job.context === captureDocxImportPreviewContext() && window === job.window && window === mainWindow
+      && !window.isDestroyed() && sender === window.webContents && !sender.isDestroyed()
+      && frame && !frame.detached && sender.mainFrame === frame;
+  }
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    terminal = null;
+    clearTimeout(timer);
+    try { signal.removeEventListener('abort', stop); } catch { /* Diagnostic cleanup only. */ }
+    for (const [event, listener] of listeners) {
+      try { sender?.removeListener(event, listener); } catch { /* Diagnostic cleanup only. */ }
+    }
+    if (probe.overLimitReceipt === observation) probe.overLimitReceipt = null;
+  }
+  function join() {
+    if (!current()) return stop();
+    if (!terminal || receiptLine === null) return;
+    const record = {
+      ...terminal, receipts: 1, receiptOrdinal: 1, receiptLine,
+      phase: 'over-limit', correlations: 1, maxBytes: DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES,
+    };
+    stop();
+    emitDocxOwnedOrder(record);
+  }
+  function observeRearm(event) {
+    try {
+      if (!current()) return stop();
+      if (event?.message !== marker) return;
+      if (receiptLine !== null || event.frame !== frame || event.level !== 'info'
+        || (event.sourceId !== bundledPreload && event.sourceId !== sourceUrl)
+        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) return stop();
+      receiptLine = event.lineNumber;
+      join();
+    } catch { stop(); }
+  }
+
+  if (probe.overLimitReceipt) { probe.overLimitReceipt.stop(); return; }
+  probe.overLimitReceipt = observation;
+  try {
+    if (!current()) return stop();
+    signal.addEventListener('abort', stop, { once: true });
+    for (const [event, listener] of listeners) sender.on(event, listener);
+    timer = setTimeout(stop, Math.max(0, Math.ceil(expiresAt - performance.now())));
+    timer.unref();
+  } catch { stop(); }
+}
+
+function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlation, response, port) {
   if (!probe || probe.invalid) return;
   const local = commandId === DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID && payload.action === undefined;
   const plan = commandId === 'cmd.project.docx.previewImportPlan';
@@ -14721,6 +14810,7 @@ function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlat
   if (payload.requestId !== probe.requestId && sender !== probe.job.window.webContents) return;
   const refuse = () => {
     probe.invalid = true;
+    probe.overLimitReceipt?.stop();
     console.info('YALKEN_DOCX_OWNED_V1 {"phase":"refused"}');
   };
   try {
@@ -14739,12 +14829,11 @@ function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlat
           || value.error?.code !== 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE'
           || value.error.details?.maxBytes !== DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES
           || value.docxContentPreviewRef != null || value.docxImportPreviewPlan != null
-          || probe.trace.readCalls !== 0 || probe.trace.readOrdinal !== null) return refuse();
+          || probe.trace.receipts !== 0 || probe.trace.receiptOrdinal !== null || probe.trace.receiptLine !== null
+          || probe.trace.readCalls !== 0 || probe.trace.readOrdinal !== null || probe.trace.firstBytes !== 0) return refuse();
         probe.step = 'terminal';
         finishDocxOwnedPreviewOrder(probe);
-        console.info('YALKEN_DOCX_OWNED_V1 ' + JSON.stringify({
-          ...probe.trace, phase: 'over-limit', correlations: 1, maxBytes: DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES,
-        }));
+        probe.overLimitReceipt?.accept(port, probe.trace);
         return;
       }
       if (response.ok !== true || value?.ok !== true || value?.requestId !== probe.requestId
@@ -14883,15 +14972,20 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
     try { await heldFile?.close(); } finally { await heldDirectory?.close(); }
   }
   return {
-    async select() {
+    async select(probe) {
       verifyPaths();
-      top.on('console-message', observeRearm);
-      observed = true;
+      if (ordinal === 0) {
+        top.on('console-message', observeRearm);
+        observed = true;
+      }
       directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
       verifyPaths();
       fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
       await verifyHandles();
       selection = Object.freeze({ name, size: expectedSize, requestId });
+      if (ordinal === 1) {
+        try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
+      }
       return port.run(() => selection);
     },
     async read(selected) {
@@ -15153,7 +15247,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
       pickLocalFile: async options => {
         assertCurrent();
         if (ownedInput) {
-          const selection = await ownedInput.select();
+          const selection = await ownedInput.select(ownedReply);
           assertOwnedCurrent();
           return selection;
         }
@@ -15200,6 +15294,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
     );
   } finally {
     if (ownedInput) await ownedInput.finish().catch(() => {});
+    if (!ownedReply?.trace) ownedReply?.overLimitReceipt?.stop();
     if (ownedComputeJob && docxImportComputeJob === ownedComputeJob && !previewResult?.importPreviewOk) finishDocxImportComputeJob(payload.requestId);
   }
 
@@ -41452,13 +41547,15 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
       : makeCommandBridgeFailure(findCommandBridgeFailureReason(result) || 'COMMAND_EXECUTION_FAILED', result);
     if (docxOwnedReplyProbe) {
       try {
-        recordDocxOwnedReply(docxOwnedReplyProbe, _?.sender, _?.senderFrame, commandId, payload, safeRequest.correlationId, response);
+        recordDocxOwnedReply(docxOwnedReplyProbe, _?.sender, _?.senderFrame, commandId, payload, safeRequest.correlationId,
+          response, nativeDialogWaitPort);
       } catch {
         // A diagnostic cannot change the registered response.
       }
     }
     return response;
   } catch (error) {
+    docxOwnedReplyProbe?.overLimitReceipt?.stopFor(nativeDialogWaitPort);
     return makeCommandBridgeException(error);
   }
 });
