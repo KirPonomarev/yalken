@@ -3425,8 +3425,14 @@ async function mainMac07DocxOwned() {
   }
 }
 
-if (process.argv[2] === '--mac07-docx-owned-input') await mainMac07DocxOwned();
-else if (process.argv[2] === '--mac07-docx-owned-input-selftest=base') await testOwnedDocxBase();
+if (process.argv[2] === '--mac07-docx-owned-input') {
+  try {
+    await mainMac07DocxOwned();
+  } catch {
+    process.exitCode = 1;
+    console.error('MAC07_DOCX_OWNED_INPUT_FAILED');
+  }
+} else if (process.argv[2] === '--mac07-docx-owned-input-selftest=base') await testOwnedDocxBase();
 else if (process.argv[2] === '--mac07-docx-owned-input-selftest=qualified') await testOwnedDocxQualified();
 else if (process.argv[2] === '--mac14') await mainMac14();
 else if (process.argv[2] === '--mac05-markdown') await mainMarkdownPackaged();
