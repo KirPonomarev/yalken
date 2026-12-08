@@ -14602,6 +14602,94 @@ const docxOwnedInputSha256 = 'c6154dc6f8f5d79dc8330869e5f5cb5c15473d24aa7445b49d
 const docxOwnedParagraphSha256 = '475c1995be2873c25b38191830c5c6451dba074543ab0bf3be12349814a073d6';
 let docxOwnedReplyProbe = null;
 
+// This passive order is local to Main. It never uses the renderer rearm counter.
+let docxOwnedOrderOwner = null;
+let docxOwnedOrder = 0;
+const docxOwnedOrderLimit = 32;
+
+function nextDocxOwnedOrder(window, frame) {
+  const root = process.env.YALKEN_AUTONOMOUS_APP_PATH_ROOT;
+  if (!process.env.YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT || !root || !app.isPackaged
+    || process.platform !== 'darwin' || process.arch !== 'arm64'
+    || app.getPath('documents') !== path.join(root, 'Documents') || !window || window !== mainWindow
+    || window.isDestroyed() || window.webContents.isDestroyed() || !frame || frame.detached
+    || window.webContents.mainFrame !== frame || !currentFilePath?.startsWith(path.join(root, 'Documents', 'craftsman') + path.sep)) return null;
+  if (!docxOwnedOrderOwner) docxOwnedOrderOwner = { window, frame };
+  if (docxOwnedOrderOwner.window !== window || docxOwnedOrderOwner.frame !== frame
+    || docxOwnedOrder > docxOwnedOrderLimit) return null;
+  docxOwnedOrder += 1;
+  if (docxOwnedOrder > docxOwnedOrderLimit) {
+    emitDocxOwnedOrder({ phase: 'order-overflow' });
+    return null;
+  }
+  return docxOwnedOrder;
+}
+
+function emitDocxOwnedOrder(record) {
+  console.info('YALKEN_DOCX_OWNED_V1 ' + JSON.stringify(record));
+}
+
+function beginDocxOwnedProjectWrite(filePath, binding, operationLabel) {
+  try {
+    if (!process.env.YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT || !filePath || filePath !== currentFilePath
+      || typeof binding.projectId !== 'string' || !binding.projectId
+      || !filePath.startsWith(path.dirname(binding.manifestPath) + path.sep)) return null;
+    const window = mainWindow;
+    const frame = window?.webContents.mainFrame;
+    const start = nextDocxOwnedOrder(window, frame);
+    if (start === null) return null;
+    const kind = operationLabel === 'autosave project transaction' || operationLabel === 'autosave exact project transaction'
+      ? 'autosave' : operationLabel === 'save existing project transaction' ? 'ordinary-save' : 'unknown';
+    return { start, window, frame, filePath, kind, projectSha256: computeHash(binding.projectId) };
+  } catch { return null; }
+}
+
+function finishDocxOwnedProjectWrite(observed, result) {
+  try {
+    if (!observed || observed.filePath !== currentFilePath) return;
+    const end = nextDocxOwnedOrder(observed.window, observed.frame);
+    if (end === null) return;
+    const { transactionId, sceneDigest, manifestDigest, revision } = result ?? {};
+    const verified = result?.success === true && result.idempotent === false && result.phases?.includes('READBACK')
+      && Number.isSafeInteger(revision) && revision >= 0
+      && [transactionId, sceneDigest, manifestDigest].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value));
+    emitDocxOwnedOrder({
+      phase: 'project-write-order', start: observed.start, end, kind: observed.kind,
+      sceneSha256: computeHash(observed.filePath), projectSha256: observed.projectSha256,
+      outcome: verified ? 'verified' : result?.success === true && result.idempotent === true ? 'idempotent' : 'unverified',
+      ...(verified ? { transactionSha256: computeHash(transactionId), revision, sceneDigest, manifestDigest } : {}),
+    });
+  } catch {
+    // Diagnostic failure cannot change the transaction.
+  }
+}
+
+function beginDocxOwnedPreviewOrder(caller, requestId) {
+  try {
+    const filePath = currentFilePath;
+    if (!filePath || typeof requestId !== 'string' || !/^[A-Za-z0-9._:-]{1,120}$/u.test(requestId)) return null;
+    const { window, sender, frame } = caller;
+    if (sender !== window.webContents) return null;
+    const start = nextDocxOwnedOrder(window, frame);
+    return start === null ? null : { start, window, frame, filePath };
+  } catch { return null; }
+}
+
+function finishDocxOwnedPreviewOrder(probe) {
+  try {
+    const observed = probe.writeOrder;
+    if (!observed || observed.filePath !== currentFilePath) return;
+    const end = nextDocxOwnedOrder(observed.window, observed.frame);
+    if (end === null) return;
+    emitDocxOwnedOrder({
+      phase: 'preview-order', start: observed.start, end,
+      sceneSha256: computeHash(observed.filePath), requestSha256: probe.trace.requestSha256,
+    });
+  } catch {
+    // Diagnostic failure cannot change the bridge reply.
+  }
+}
+
 function docxOwnedDigest(value) {
   return value === docxOwnedInputSha256 || value === 'sha256:' + docxOwnedInputSha256;
 }
@@ -14653,6 +14741,7 @@ function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlat
           || value.docxContentPreviewRef != null || value.docxImportPreviewPlan != null
           || probe.trace.readCalls !== 0 || probe.trace.readOrdinal !== null) return refuse();
         probe.step = 'terminal';
+        finishDocxOwnedPreviewOrder(probe);
         console.info('YALKEN_DOCX_OWNED_V1 ' + JSON.stringify({
           ...probe.trace, phase: 'over-limit', correlations: 1, maxBytes: DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES,
         }));
@@ -14678,6 +14767,7 @@ function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlat
       probe.step = 'terminal';
       probe.contentRef = null;
       probe.planRef = null;
+      finishDocxOwnedPreviewOrder(probe);
       console.info('YALKEN_DOCX_OWNED_V1 ' + JSON.stringify({
         ...probe.trace, phase: 'preview', distinctRefs: true, correlations: probe.usedCorrelations.size + 1,
         sourceSha256: docxOwnedInputSha256,
@@ -15027,7 +15117,8 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
       if (assisted !== undefined) {
         ownedInput = createDocxOwnedInput(assisted, nativeDialogWaitPort, payload.requestId, assertOwnedCurrent);
         ownedReply = { requestId: payload.requestId, correlation: nativeDialogWaitPort.docxOwnedCorrelation,
-          job: ownedComputeJob, frame: ownedCaller.frame, usedCorrelations: new Set(), step: 'local' };
+          job: ownedComputeJob, frame: ownedCaller.frame, writeOrder: nativeDialogWaitPort.docxOwnedWriteOrder,
+          usedCorrelations: new Set(), step: 'local' };
         docxOwnedReplyProbe = ownedReply;
       }
     }
@@ -30053,27 +30144,33 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           }
           reservation.assertAvailable();
           const projectFs = notesGuard ? guardPhysicalNotesPublication(projectRoot, notesGuard) : fs;
-          const receipt = await commitProjectTransaction({
-            ...(reservation.scoped || notesGuard ? { fsAdapter: { ...projectFs,
-              rename(from, to) {
-                if (to === filePath) reservation.assertAvailable();
-                return projectFs.rename(from, to);
-              },
-            } } : {}),
-            ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
-            ...(commentState ? { commentState } : {}),
-            ...(noteState ? { noteState } : {}),
-            scenePath: filePath,
-            sceneContent: content,
-            expectedSceneContent,
-            manifestPath: prepared.manifestPath,
-            manifestContent,
-            expectedManifestContent: prepared.expectedText,
-            revision,
-            verifyManifestContinuation,
-            publishManifest,
-            ...(assertRetryCurrent ? { assertRetryCurrent } : {}),
-          });
+          const observedWrite = lease ? beginDocxOwnedProjectWrite(filePath, prepared, operationLabel) : null;
+          let receipt;
+          try {
+            receipt = await commitProjectTransaction({
+              ...(reservation.scoped || notesGuard ? { fsAdapter: { ...projectFs,
+                rename(from, to) {
+                  if (to === filePath) reservation.assertAvailable();
+                  return projectFs.rename(from, to);
+                },
+              } } : {}),
+              ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
+              ...(commentState ? { commentState } : {}),
+              ...(noteState ? { noteState } : {}),
+              scenePath: filePath,
+              sceneContent: content,
+              expectedSceneContent,
+              manifestPath: prepared.manifestPath,
+              manifestContent,
+              expectedManifestContent: prepared.expectedText,
+              revision,
+              verifyManifestContinuation,
+              publishManifest,
+              ...(assertRetryCurrent ? { assertRetryCurrent } : {}),
+            });
+          } finally {
+            if (observedWrite) finishDocxOwnedProjectWrite(observedWrite, receipt);
+          }
           if (recordingAdmission && receipt.success === true) {
             const savedComments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState(recordingAdmission.session);
             const savedNotes = await (await loadNotesStorageModule()).readNotesStorage(recordingAdmission.session);
@@ -41340,6 +41437,9 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
         try { return await openDialog(); } finally { notify('closed'); }
       },
     } : null;
+  if (payload.action === undefined && nativeDialogWaitPort?.docxOwnedCaller) {
+    nativeDialogWaitPort.docxOwnedWriteOrder = beginDocxOwnedPreviewOrder(nativeDialogWaitPort.docxOwnedCaller, payload.requestId);
+  }
   try {
     const result = PRODUCT_COMMAND_ID_SET.has(commandId)
       ? await (nativeDialogWaitPort

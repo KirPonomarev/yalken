@@ -3101,6 +3101,83 @@ async function mac07CheckSavedAuthority(protectedBook) {
     sceneDigest: wp201.sceneDigest, manifestDigest: wp201.manifestDigest };
 }
 
+function appendMac07WriteOrder(witness, record) {
+  const phase = record?.phase;
+  const keys = (...expected) => Object.keys(record).sort().join(',') === expected.sort().join(',');
+  const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+  const position = value => Number.isSafeInteger(value) && value >= 1 && value <= 32;
+  if (!['preview-order', 'project-write-order', 'order-overflow'].includes(phase)) return false;
+  if (witness.invalid) return true;
+  if (phase === 'order-overflow' || witness.records.length >= 16
+    || !position(record.start) || !position(record.end) || record.start >= record.end
+    || witness.positions.has(record.start) || witness.positions.has(record.end) || !hex(record.sceneSha256)) {
+    witness.invalid = true;
+    return true;
+  }
+  if (phase === 'preview-order') {
+    witness.invalid = !keys('phase', 'start', 'end', 'sceneSha256', 'requestSha256') || !hex(record.requestSha256)
+      || witness.records.some(previous => previous.phase === phase && previous.requestSha256 === record.requestSha256);
+  } else {
+    const verified = record.outcome === 'verified';
+    const claim = verified ? ['transactionSha256', 'revision', 'sceneDigest', 'manifestDigest'] : [];
+    witness.invalid = !keys('phase', 'start', 'end', 'kind', 'sceneSha256', 'projectSha256', 'outcome', ...claim)
+      || !hex(record.projectSha256) || !['ordinary-save', 'autosave', 'unknown'].includes(record.kind)
+      || !['verified', 'idempotent', 'unverified'].includes(record.outcome)
+      || verified && (!hex(record.transactionSha256) || !hex(record.sceneDigest) || !hex(record.manifestDigest)
+        || !Number.isSafeInteger(record.revision) || record.revision < 0);
+  }
+  if (!witness.invalid) {
+    witness.positions.add(record.start);
+    witness.positions.add(record.end);
+    witness.records.push(record);
+  }
+  return true;
+}
+
+function classifyMac07Write(witness, trace, subject, before, after) {
+  const unknown = reason => ({ producer: 'unknown', timing: 'unknown', reason });
+  if (!after || !before) return unknown('physical-unverified');
+  if (['transactionId', 'revision', 'sceneDigest', 'manifestDigest'].every(key => after[key] === before[key])) {
+    return unknown('wp201-unchanged');
+  }
+  if (witness.invalid) return unknown('order-invalid');
+  const attempt = witness.records.find(record => record.phase === 'preview-order'
+    && record.requestSha256 === trace?.requestSha256 && record.sceneSha256 === subject.sceneSha256);
+  if (!attempt) return unknown('preview-order-missing');
+  const transactionSha256 = sha256(after.transactionId);
+  const candidates = witness.records.filter(record => record.phase === 'project-write-order'
+    && record.outcome === 'verified' && record.transactionSha256 === transactionSha256);
+  if (candidates.length !== 1) return unknown(candidates.length ? 'writer-ambiguous' : 'writer-unjoined');
+  const [write] = candidates;
+  if (write.sceneSha256 !== subject.sceneSha256 || write.projectSha256 !== subject.projectSha256
+    || write.revision !== after.revision || write.sceneDigest !== after.sceneDigest || write.manifestDigest !== after.manifestDigest) {
+    return unknown('writer-mismatch');
+  }
+  if (write.kind === 'unknown') return unknown('writer-unknown');
+  const timing = write.end < attempt.start ? 'before-preview'
+    : attempt.end < write.start ? 'after-preview'
+    : attempt.start < write.start && write.end < attempt.end ? 'within-preview-bounds' : 'overlap';
+  return { producer: write.kind, timing, transactionSha256, revision: write.revision,
+    writeStart: write.start, writeEnd: write.end, previewStart: attempt.start, previewEnd: attempt.end };
+}
+
+async function mac07FailureWriteEvidence(comparison) {
+  const unknown = () => ({ producer: 'unknown', timing: 'unknown', reason: 'physical-unverified' });
+  if (!comparison) return unknown();
+  const { baseline, observed, initial, documents, projectId, witness, trace } = comparison;
+  try {
+    const { scenePath, manifestPath, proof } = observed;
+    if (scenePath !== initial.scenePath || manifestPath !== initial.manifestPath) return unknown();
+    const after = await mac07CheckSavedAuthority(observed);
+    const scene = relative(documents, scenePath);
+    const manifest = relative(documents, manifestPath);
+    const marker = markdownFile(scenePath + '.wp201-commit.json').proof;
+    if (proof[scene]?.sha256 !== after.sceneDigest || proof[manifest]?.sha256 !== after.manifestDigest) return unknown();
+    assert.deepEqual(marker, proof[scene + '.wp201-commit.json']);
+    return classifyMac07Write(witness, trace, { sceneSha256: sha256(scenePath), projectSha256: sha256(projectId) }, baseline, after);
+  } catch { return unknown(); }
+}
+
 async function clickMac07DocxImport(driver, cdp, rendererPath, frame) {
   const dialogSelector = '[role="dialog"][aria-label="Content Import"]';
   const formatSelector = 'button[data-import-surface-format="docx"]';
@@ -3187,6 +3264,7 @@ async function mainMac07DocxOwned() {
   const cdp = (method, params, sessionId, timeout = 10000) =>
     pipe(method, params, sessionId, workTimeout(workDeadline, timeout));
   const readTraces = [];
+  const writeWitness = { records: [], positions: new Set(), invalid: false };
   let diagnosticsInvalid = false;
   let pending = '';
   child.stdout.setEncoding('utf8');
@@ -3198,8 +3276,10 @@ async function mainMac07DocxOwned() {
       pending = pending.slice(split + 1);
       if (!line.startsWith(mac07ReadLabel)) continue;
       try {
-        assert.ok(line.length < 1024 && readTraces.length < 2);
+        assert.ok(line.length < 1024);
         const trace = JSON.parse(line.slice(mac07ReadLabel.length));
+        if (appendMac07WriteOrder(writeWitness, trace)) continue;
+        assert.ok(readTraces.length < 2);
         const common = ['correlationSha256', 'correlations', 'firstBytes', 'ordinal', 'phase',
           'readCalls', 'readOrdinal', 'receiptLine', 'receiptOrdinal', 'receipts', 'requestSha256'];
         const phase = trace.phase === 'preview' ? ['distinctRefs', 'paragraphCount', 'paragraphSha256', 'sourceSha256', 'writeEffects']
@@ -3217,6 +3297,7 @@ async function mainMac07DocxOwned() {
   let preserved;
   let finalDraft;
   let verified = false;
+  let checkpoint = 'setup', previewOrdinal = null, comparison = null;
   try {
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-07');
     await driver.send('Page.enable');
@@ -3252,6 +3333,7 @@ async function mainMac07DocxOwned() {
     const initialProtection = preserved();
     const initialSaved = await mac07CheckSavedAuthority(initialProtection);
     assert.equal(documentCodec.parseObservablePayload(readOwnedFile(initialProtection.scenePath).toString()).text, savedText);
+    checkpoint = 'draft-setup';
     await focus();
     assert.equal(await driver.evaluate('(' + mac07BindDraft + ')()'), true);
     await driver.send('Input.insertText', { text: ' plus isolated unsaved draft' });
@@ -3263,14 +3345,19 @@ async function mainMac07DocxOwned() {
     assert.ok(Number.isSafeInteger(draft.mounted.documentEpoch) && draft.mounted.documentEpoch > 0 && draft.changes > 0);
     assert.deepEqual(draft.publication, { projectId, documentId });
     for (const ordinal of [0, 1]) {
+      previewOrdinal = ordinal;
+      comparison = null;
+      checkpoint = 'preview-ingress';
       const current = await markdownTopFrame(driver, cdp, rendererPath);
       assert.deepEqual(current, frame);
       observer.arm();
       await clickMac07DocxImport(driver, cdp, rendererPath, frame);
+      checkpoint = 'visible-outcome';
       await until(() => driver.evaluate(ordinal === 0
         ? "Boolean(document.querySelector('[data-docx-import-preview-modal]:not([hidden]) [data-docx-import-preview-confirm]:not(:disabled)')) && document.querySelector('[data-docx-import-preview-message]').textContent.startsWith('Ready to create a new project.')"
         : "Boolean(document.querySelector('[data-docx-import-preview-modal][hidden]')) && document.querySelector('#status').textContent.includes('Файл DOCX превышает 16 МиБ.')"),
       'MAC-07 stock visible Preview outcome');
+      checkpoint = 'preview-receipt';
       const trace = await until(() => {
         assert.ok(!diagnosticsInvalid);
         return readTraces[ordinal];
@@ -3286,17 +3373,33 @@ async function mainMac07DocxOwned() {
         assert.deepEqual([trace.correlations, trace.maxBytes], [1, mac07DocxLimit]);
       }
       observer.finish(trace, ordinal);
+      checkpoint = 'preview-frame';
       assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
-      assert.deepEqual(preserved(), initialProtection);
+      checkpoint = 'protected-files';
+      const observed = preserved();
+      comparison = { observed, initial: initialProtection, documents, projectId, baseline: initialSaved, trace,
+        witness: { records: [...writeWitness.records], invalid: writeWitness.invalid || diagnosticsInvalid } };
+      assert.deepEqual(observed, initialProtection);
+      checkpoint = 'protected-wp201';
       assert.deepEqual(await mac07CheckSavedAuthority(initialProtection), initialSaved);
+      checkpoint = 'external-inputs';
       for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
+      checkpoint = 'draft-comparison';
       assert.deepEqual(await state(), draft, 'exact mounted dirty draft, no save or editor publication during Preview');
+      checkpoint = 'preview-cancel';
       if (ordinal === 0) await driver.click('[data-docx-import-preview-modal]:not([hidden]) button[data-docx-import-preview-cancel]');
     }
     finalDraft = documentCodec.deriveVisibleTextFromDocument(draft.mounted.doc);
     verified = true;
     receipt('mac07-owned-docx-preview-visible', { positive: true, over: true, noWrite: true,
       evidence: 'finalized Main bridge replies and owned Renderer outcome', traces: readTraces });
+  } catch (error) {
+    try {
+      receipt('mac07-owned-docx-first-failure', { checkpoint, ordinal: previewOrdinal,
+        failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
+        write: await mac07FailureWriteEvidence(comparison) });
+    } catch { /* Preserve the original failure. */ }
+    throw error;
   } finally {
     const alreadyExited = child.exitCode !== null || child.signalCode !== null;
     child.stdio[3].end();
