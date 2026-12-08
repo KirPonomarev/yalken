@@ -2931,34 +2931,37 @@ async function testOwnedDocxQualified() {
     late.send('Runtime.consoleAPICalled', marker);
     assert.throws(() => late.observer.finish({ ...trace, receiptOrdinal: 2 }, 0), /not independently ordered/u);
     const world = {};
-    const webContents = { mainFrame: world };
+    const webContents = Object.assign(new EventEmitter(), { mainFrame: world, isDestroyed: () => false });
     const window = { webContents, isDestroyed: () => false };
     const job = { window, context: 'saved-project-context', requestId: 'live-request', controller: new AbortController() };
     const replySource = main.slice(main.indexOf('const docxOwnedInputSha256'), main.indexOf('const docxOwnedInputRequests'));
     const projected = [];
     const realCanvas = createRequire(import.meta.url)('../../src/shared/commandBridgeResponse.cjs');
-    const project = runInNewContext(replySource + '\n({ bind(probe) { docxOwnedReplyProbe = probe; }, recordDocxOwnedReply })', {
+    const project = runInNewContext(replySource + '\n({ bind(probe) { docxOwnedReplyProbe = probe; }, recordDocxOwnedReply, armDocxOwnedOverLimitReceipt })', {
       mainWindow: window, docxImportComputeJob: job, captureDocxImportPreviewContext: () => job.context,
       DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID: 'cmd.project.docx.previewLocalFile',
       DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
       crypto: { createHash }, require: createRequire(import.meta.url.replace('/test/support/', '/src/')),
+      pathToFileURL, performance, setTimeout, clearTimeout,
       console: { info: line => projected.push(JSON.parse(line.slice(mac07ReadLabel.length))) },
     });
     const control = (change = 'none') => {
       projected.length = 0;
       const requestId = job.requestId;
+      const overLimit = change === 'over-late' || change === 'over-early';
       const probe = { correlation, requestId, job, frame: world, step: 'local', usedCorrelations: new Set(),
-        trace: { ...trace, ordinal: change === 'over' ? 1 : 0,
-          ...(change === 'over' ? { readCalls: 0, readOrdinal: null, firstBytes: 0 } : {}) } };
+        trace: { ...trace, ordinal: overLimit ? 1 : 0,
+          ...(overLimit ? { readCalls: 0, readOrdinal: null, firstBytes: 0,
+            receipts: 0, receiptOrdinal: null, receiptLine: null } : {}) } };
       project.bind(probe);
       const contentRef = '1'.repeat(64), planRef = '2'.repeat(64);
       const source = { sourceArtifactSha256: change === 'digest' ? 'c'.repeat(64) : mac07DocxSha };
       const plan = { ok: true, type: 'docx.import.preview', schemaVersion: 'revision-bridge.docx-import-preview.v1',
         writeEffects: false, source, candidateCreatePlan: { mode: 'create-only',
           entries: [{ content: change === 'paragraphs' ? mac07DocxTexts.slice(1).join('\n') : mac07DocxTexts.join('\n') }] } };
-      const send = (commandId, payload, response, corr) => {
+      const send = (commandId, payload, response, corr, port) => {
         const held = JSON.stringify(response);
-        project.recordDocxOwnedReply(probe, webContents, change === 'frame' ? {} : world, commandId, payload, corr, response);
+        project.recordDocxOwnedReply(probe, webContents, change === 'frame' ? {} : world, commandId, payload, corr, response, port);
         assert.equal(JSON.stringify(response), held);
       };
       const firstCommand = 'cmd.project.docx.previewLocalFile';
@@ -2969,10 +2972,22 @@ async function testOwnedDocxQualified() {
       const planCommand = 'cmd.project.docx.previewImportPlan';
       const rawPlan = realCanvas.makeCommandBridgeSuccess({ ok: true, requestId, importPreviewOk: true,
         docxImportPreviewPlan: plan, docxImportPreviewRef: change === 'same-ref' ? contentRef : planRef });
-      if (change === 'over') {
+      if (overLimit) {
         const error = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE',
           reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE', details: { maxBytes: mac07DocxLimit } };
-        send(firstCommand, firstPayload, realCanvas.makeCommandBridgeFailure(error.reason, { ok: false, error }), correlation);
+        const port = { docxOwnedCorrelation: correlation, docxOwnedCaller: { window, sender: webContents, frame: world } };
+        const producer = '/inert/build/preload.bundle.cjs';
+        const mark = () => webContents.emit('console-message', { frame: world, level: 'info',
+          message: mac07RearmLabel + correlation, sourceId: producer, lineNumber: 30 });
+        project.armDocxOwnedOverLimitReceipt(probe, port, producer);
+        if (change === 'over-early') mark();
+        assert.equal(projected.length, 0);
+        send(firstCommand, firstPayload, realCanvas.makeCommandBridgeFailure(error.reason, { ok: false, error }), correlation, port);
+        if (change === 'over-late') {
+          assert.equal(projected.length, 0);
+          mark();
+        }
+        assert.equal(webContents.listenerCount('console-message'), 0);
         return;
       }
       if (change === 'order') send(planCommand, { requestId, docxContentPreviewRef: contentRef }, rawPlan, 'corr-plan0001-actual');
@@ -2991,8 +3006,11 @@ async function testOwnedDocxQualified() {
       control(bad);
       assert.deepEqual(projected.map(row => row.phase), ['refused'], bad);
     }
-    control('over');
-    assert.deepEqual(projected.map(row => [row.phase, row.readCalls, row.readOrdinal]), [['over-limit', 0, null]]);
+    for (const order of ['over-early', 'over-late']) {
+      control(order);
+      assert.deepEqual(projected.map(row => [row.phase, row.readCalls, row.readOrdinal, row.receiptLine]),
+        [['over-limit', 0, null, 30]]);
+    }
 
   });
   await test('stock transfer independently checks Git bytes before four producer pins', async () => {
@@ -3427,9 +3445,11 @@ async function mainMac07DocxOwned() {
       'MAC-07 stock visible Preview outcome');
       checkpoint = 'preview-receipt';
       const trace = await until(() => {
+        if (diagnosticsInvalid) checkpoint = 'preview-main-receipt-invalid';
         assert.ok(!diagnosticsInvalid);
         return readTraces[ordinal];
-      }, 'MAC-07 same owned read trace');
+      }, 'MAC-07 same owned read trace', undefined, () => { checkpoint = 'preview-main-receipt-deadline'; });
+      checkpoint = 'preview-main-receipt-shape';
       assert.match(trace.requestSha256, /^[a-f0-9]{64}$/u);
       assert.equal(trace.phase, ordinal === 0 ? 'preview' : 'over-limit');
       if (ordinal === 0) {
@@ -3440,6 +3460,7 @@ async function mainMac07DocxOwned() {
         assert.notEqual(trace.correlationSha256, readTraces[0].correlationSha256);
         assert.deepEqual([trace.correlations, trace.maxBytes], [1, mac07DocxLimit]);
       }
+      checkpoint = 'preview-isolated-rearm';
       observer.finish(trace, ordinal);
       checkpoint = 'preview-frame';
       assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
@@ -3911,7 +3932,10 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     };
     observe?.('sibling-note-caret-initial-end');
     assert.equal(state.to, value.length);
-    if (observe) assert.ok(await siblingSample(value.length) === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
+    if (observe) {
+      observe('sibling-note-caret-initial-binding');
+      assert.ok(await siblingSample(value.length) === 'ready', 'MAC16_SIBLING_CARET_INITIAL_NOT_READY');
+    }
     observe?.('sibling-note-caret');
     for (const _ of value.slice(at)) await key('ArrowLeft', 37);
     if (!observe) {
