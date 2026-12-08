@@ -929,7 +929,10 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     const readinessPhase = readinessRole === 'warm' ? 'mac14-warm-map-readiness'
       : readinessRole === 'clean0' ? 'mac14-clean0-map-readiness' : null;
     const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
-    const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
+    const noteWitness = readinessRole?.kind === 'mac16-sibling-add-note' && selector === mac16AddNote
+      ? readinessRole.record : undefined;
+    const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})`
+      : noteWitness ? '(_selector, { branch }) => ({ noteReadiness: branch })' : 'null';
     const clean0Atlas = readinessRole === 'clean0-atlas' && selector === '[data-right-tab="atlas"]';
     const clean0Map = observe && readinessRole === 'clean0';
     const pointExpression = `(${clickPoint})(${JSON.stringify(selector)}, ${observer}${clean0Atlas ? ', ' + armClean0AtlasTab : ''})`;
@@ -981,11 +984,24 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
         }
         throw error;
       }
+    } else if (noteWitness) {
+      let lastRefusal;
+      point = await until(async timeout => {
+        noteWitness('sibling-note-create-readiness');
+        const result = await read(timeout);
+        if (!['selector-absent', 'no-client-rect', 'disabled', 'center-miss'].includes(result?.noteReadiness)) return result;
+        lastRefusal = result.noteReadiness;
+        return null;
+      }, selector, undefined, () => {
+        noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'));
+      });
     } else {
       point = await until(read, selector);
       if (clean0Atlas && point.atlas?.code) throw atlasRefusal(point.atlas);
     }
+    noteWitness?.('sibling-note-create-press');
     await send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
+    noteWitness?.('sibling-note-create-release');
     await send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
   }
   async function command(step, commandId, payload = {}) {
@@ -4041,10 +4057,10 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       'MAC-16 Notes add control', undefined, observe && (() => observe('sibling-note-control-deadline')));
     assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
     observe?.('sibling-note-create');
-    await click(mac16AddNote);
+    await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe });
     let waitingForFocus = false;
     const noteId = await until(async () => {
-      observe?.('sibling-note-create');
+      observe?.('sibling-note-create-inventory');
       const added = mac16Notes(book, projectId, true).filter(note => !known.has(note.id));
       waitingForFocus = added.length !== 0;
       if (!added.length) return null;
