@@ -21812,6 +21812,45 @@ async function handleWorkspaceAtlasTemporalLayoutQuery(payload = {}, sceneTimeAd
   }
 }
 
+function resolveAtlasCausalScenePath(binding, sceneId) {
+  const node = collectAtlasOverviewSceneNodes(binding.roots).find(item => item.nodeId === sceneId);
+  if (!node) return null;
+  const target = getResolvedTreeDocumentTarget({ projectId: binding.projectId, projectRoot: binding.projectRoot,
+    manifestPath: binding.manifestPath, manifest: binding.manifest, nodeId: sceneId,
+    nodePath: typeof node.nodePath === 'string' ? node.nodePath : node.path, kind: node.kind });
+  const result = sanitizePathFieldsWithinRoot({ file: target.filePath }, ['file'], binding.projectRoot,
+    { mode: 'any', resolveSymlinks: true });
+  return result.ok ? result.payload?.file || null : null;
+}
+
+async function readAtlasAssociationChoicesForSavedSelection(projectId, sceneId, descriptor) {
+  const unavailable = () => ({ ok: true, atlasContinuityLedgerSurface: { state: 'unavailable', projectId,
+    unavailableReason: 'ATLAS_CAUSAL_ASSOCIATION_CHOICES_UNAVAILABLE' } });
+  if (!projectId || !descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return unavailable();
+  try {
+    const commandId = 'atlas.association.record';
+    const guard = captureAtlasAssociationPreparationGuard(commandId, getProductCommandRecord(commandId));
+    guard();
+    const [codec, { isGraphemeBoundaryAligned }] = await Promise.all([
+      import(pathToFileURL(path.join(__dirname, 'core', 'atlas-authored-associations-v1.mjs')).href), loadCoreRuntimeModule(),
+    ]);
+    const request = codec.readAtlasCausalAssociationChoicesRequest(descriptor.value);
+    if (!request || request.scope.sceneId !== sceneId) return unavailable();
+    const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+    if (projectId !== binding.projectId) return unavailable();
+    await guard(binding, request.scope.manifestRevision.slice('sha256:'.length));
+    const selected = sanitizePathFieldsWithinRoot({ file: currentFilePath }, ['file'], binding.projectRoot,
+      { mode: 'any', resolveSymlinks: true });
+    if (!selected.ok || !selected.payload?.file || resolveAtlasCausalScenePath(binding, sceneId) !== selected.payload.file) return unavailable();
+    const choices = codec.projectAtlasCausalAssociationChoices(binding.coreState.data.projects[projectId], request, isGraphemeBoundaryAligned);
+    guard();
+    return choices ? { ok: true, atlasContinuityLedgerSurface: { state: 'ready', projectId, causalAssociationChoices: choices } } : unavailable();
+  } catch (error) {
+    logDevError('query.atlasContinuityLedgerSurface', error);
+    return unavailable();
+  }
+}
+
 async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null) {
   const safePayload = normalizeAtlasContinuityLedgerSurfacePayload(payload);
   if (safePayload.explicitOpen !== true) {
@@ -21820,6 +21859,16 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       atlasContinuityLedgerSurface: makeAtlasContinuityLedgerSurfaceFallback(safePayload.projectId, 'ATLAS_CONTINUITY_LEDGER_EXPLICIT_OPEN_REQUIRED'),
     };
   }
+  if (isPlainObjectValue(payload) && Object.hasOwn(payload, 'causalAssociationChoices')) {
+    return readAtlasAssociationChoicesForSavedSelection(safePayload.projectId, safePayload.selectedSceneId,
+      Object.getOwnPropertyDescriptor(payload, 'causalAssociationChoices'));
+  }
+  const requestOwner = activeStage10ApplicationBootstrap, window = requestOwner ? mainWindow : null;
+  const file = window ? currentFilePath : null, session = window ? commentAuthoringSessionId : null;
+  const generation = window ? lastSignaledEditGeneration : null;
+  const publicationCurrent = () => window && window === mainWindow && !window.isDestroyed() && !window.webContents.isDestroyed()
+    && requestOwner === activeStage10ApplicationBootstrap && file === currentFilePath
+    && session === commentAuthoringSessionId && generation === lastSignaledEditGeneration && !isDirty;
   const continuityLedgerModule = await loadAtlasContinuityLedgerSurfaceModule();
   try {
     const { projectId, coreState } = await buildProductCoreStateForCurrentProject({
@@ -21854,8 +21903,9 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       }
       previousSnapshot = { projectId, revisionId: previous.revisionId, facts: past.value.facts };
     }
-    const continuityLedger = continuityLedgerModule.deriveAtlasContinuityLedgerSurface({
+    const deriveLedger = (suppressAuthoredCausality = false) => continuityLedgerModule.deriveAtlasContinuityLedgerSurface({
       coreState,
+      suppressAuthoredCausality,
       params: {
         projectId,
         rowLimit: safePayload.rowLimit,
@@ -21875,6 +21925,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         },
       },
     });
+    let continuityLedger = deriveLedger(!publicationCurrent());
     if (!continuityLedger.ok) {
       return {
         ok: true,
@@ -21885,7 +21936,23 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         ),
       };
     }
+    const hasCausalEvidence = continuityLedger.value.wseThreadsExplanation?.denominator?.causalEdges > 0;
+    const authorityHead = hasCausalEvidence ? runtime?.getCommandReceiptAuthorityHead()?.authorityHeadDigest : '';
     const pulseClaim = pulseSnapshot || await readPulseContinuityClaim();
+    if (hasCausalEvidence) {
+      const currentOwner = () => publicationCurrent() && owner === requestOwner && runtime === owner.getRuntime()
+        && Boolean(authorityHead) && runtime.getCommandReceiptAuthorityHead().authorityHeadDigest === authorityHead;
+      let current = currentOwner();
+      if (current) {
+        try {
+          const fresh = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+          const before = coreState.data.projects[projectId], after = fresh.coreState.data.projects[projectId];
+          current = currentOwner() && fresh.projectId === projectId && after?.projectRevisionId === before.projectRevisionId
+            && after.manifestRevision === before.manifestRevision;
+        } catch { current = false; }
+      }
+      if (!current) continuityLedger = deriveLedger(true);
+    }
     return {
       ok: true,
       atlasContinuityLedgerSurface: { ...continuityLedger.value, pulseClaim },
@@ -46531,8 +46598,8 @@ function captureAtlasAssociationPreparationGuard(commandId, record) {
   return (binding, hash) => { check(); const result = base(binding, hash); return result?.then ? result.then(check) : result; };
 }
 
-async function prepareAtlasAssociationIntent(payload, binding, previousHash, guard) {
-  const { validateAtlasAssociationPayload, hashCoreState: hash } = await loadCoreRuntimeModule();
+async function prepareAtlasAssociationIntent(payload, binding, previousHash, guard, captureCausalBasis = null) {
+  const { validateAtlasAssociationPayload, hashCoreState: hash, isGraphemeBoundaryAligned } = await loadCoreRuntimeModule();
   await guard(binding, previousHash); validateAtlasAssociationPayload(payload);
   const refuse = reason => { throw Object.assign(new Error(reason), { code: 'E_ATLAS_ASSOCIATION_' + reason }); };
   if (payload.expectedManifestRevision !== `sha256:${previousHash}`) refuse('MANIFEST_STALE');
@@ -46546,11 +46613,36 @@ async function prepareAtlasAssociationIntent(payload, binding, previousHash, gua
       { mode: 'any', resolveSymlinks: true });
     if (!paths.ok || paths.payload?.target !== paths.payload?.current) refuse('SCENE_STALE');
   }
+  let assertSourceCurrent = null;
+  if (captureCausalBasis) {
+    const capture = source => captureCausalBasis(source.coreState.data.projects[binding.projectId], payload, isGraphemeBoundaryAligned);
+    const admitted = capture(binding);
+    const resolveSources = source => [admitted.source.sceneId, admitted.target.sceneId].map(sceneId => {
+      const file = resolveAtlasCausalScenePath(source, sceneId);
+      if (!file) refuse('CAUSAL_SOURCE_STALE');
+      return file;
+    });
+    const admittedPaths = resolveSources(binding);
+    assertSourceCurrent = async () => {
+      try {
+        await guard(binding, previousHash);
+        const fresh = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+        await guard(fresh, previousHash);
+        if (fresh.projectId !== binding.projectId || fresh.projectRoot !== binding.projectRoot
+          || fresh.manifestPath !== binding.manifestPath || hash(resolveSources(fresh)) !== hash(admittedPaths)) refuse('CAUSAL_SOURCE_STALE');
+        const current = capture(fresh);
+        if (hash(current) !== hash(admitted)) refuse('CAUSAL_SOURCE_STALE');
+        return current;
+      } catch {
+        refuse('CAUSAL_SOURCE_STALE');
+      }
+    };
+  }
   const before = binding.manifest.atlas;
   if (!isPlainObjectValue(before)) refuse('SCHEMA_UNSUPPORTED');
   const old = before.authoredAssociations || {}, selected = old[payload.associationId];
   const without = (value, key) => { const result = { ...value }; delete result[key]; return result; };
-  return { assertNoLoss(nextProject) {
+  return { assertSourceCurrent, assertNoLoss(nextProject) {
     const after = nextProject.atlas, records = after?.authoredAssociations, next = records?.[payload.associationId];
     if (!isPlainObjectValue(after) || !isPlainObjectValue(records) || hash(without(before, 'authoredAssociations')) !== hash(without(after, 'authoredAssociations'))
       || Object.keys(records).length !== Object.keys(old).length + (selected ? 0 : 1)
@@ -46936,6 +47028,12 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     throw error;
   }
   const bookAuthorCommand = ['atlas.authorDecision.record', 'atlas.readerDisclosure.record', 'atlas.revisionPass.record', 'atlas.authoredAlternative.record'].includes(commandId);
+  let captureCausalBasis = null;
+  if (commandId === 'atlas.association.record' && Object.hasOwn(payload, 'causalIntentV1')) {
+    const causal = await import(pathToFileURL(path.join(__dirname, 'core', 'atlas-authored-associations-v1.mjs')).href);
+    causal.validateAtlasAssociationPayload(payload);
+    captureCausalBasis = causal.captureAtlasCausalAssociationBasis;
+  }
   const guard = bookAuthorCommand ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_AUTHOR_DECISION')
     : commandId === 'atlas.association.record' ? captureAtlasAssociationPreparationGuard(commandId, record)
     : record.domain === 'manualMap' ? captureManualMapPreparationGuard(commandId, record)
@@ -46948,7 +47046,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
         : SCENE_LANGUAGE_TAG_COMMAND_IDS.includes(commandId)
           ? (Object.hasOwn(payload, 'rangeIntentVersion') ? captureRangeLanguagePreparationGuard(commandId, record)
             : captureManualMapPreparationGuard(commandId, record, 'SCENE_LANGUAGE_TAG')) : null;
-  const binding = await buildProductCoreStateForCurrentProject();
+  const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: Boolean(captureCausalBasis) });
   if (guard) await guard(binding);
   const requestedProjectId = typeof payload?.projectId === 'string' ? payload.projectId.trim() : '';
   if (requestedProjectId && requestedProjectId !== binding.projectId) {
@@ -46999,7 +47097,9 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
   await assertCurrent();
   const sceneLanguage = SCENE_LANGUAGE_TAG_COMMAND_IDS.includes(commandId)
     ? await prepareSceneLanguageIntent(commandId, payload, binding, previousHash, guard) : null;
-  const association = commandId === 'atlas.association.record' ? await prepareAtlasAssociationIntent(payload, binding, previousHash, guard) : null;
+  const association = commandId === 'atlas.association.record'
+    ? await prepareAtlasAssociationIntent(payload, binding, previousHash, guard, captureCausalBasis) : null;
+  const assertSavedSource = association?.assertSourceCurrent || assertSourceCurrent;
   const editKind = commandId === 'manualMap.node.update' ? 'node'
     : commandId === 'manualMap.edge.update' ? 'edge' : '';
   const mapEditPayload = editKind && Object.hasOwn(payload, `${editKind}EditIntent`)
@@ -47014,7 +47114,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     sourceHash: previousHash,
     sourceRevision: Number(binding.manifest?.lastCommandId || 0),
     coreState: cloneJsonSafe(binding.coreState),
-    ...(assertSourceCurrent ? { assertSourceCurrent } : {}),
+    ...(assertSavedSource ? { assertSourceCurrent: assertSavedSource } : {}),
     payload: groupCopyPayload || sceneLanguage?.payload || portability?.payload || temporalAnchorPayload || mapEditPayload || cloneJsonSafe(payload),
     publicResult,
     async prepareMutation(result = {}) {

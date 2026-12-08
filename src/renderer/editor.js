@@ -164,7 +164,7 @@ import {
   buildAtlasSurfacePresentation,
 } from './atlasSurfacePresentationModel.mjs';
 import { normalizeWseStateEvidencePresentation, wseRowEvidence } from './atlasWseStateEvidencePresentationModel.mjs';
-import { normalizeWseThreadsExplanationPresentation, wseThreadsRowEvidence } from './atlasWseThreadsExplanationPresentationModel.mjs';
+import { normalizeWseThreadsExplanationPresentation, readWseAuthoredCausalQuote, wseThreadsRowEvidence } from './atlasWseThreadsExplanationPresentationModel.mjs';
 import { normalizeWseRevisionTimeObjectPresentation, wseRevisionTimeObjectRowEvidence } from './atlasWseRevisionTimeObjectPresentationModel.mjs';
 import { normalizeWseSeriesMultiLayerPresentation } from './atlasWseSeriesMultiLayerPresentationModel.mjs';
 import { normalizeWseClaimsPresentation } from './atlasWseClaimsPresentationModel.mjs';
@@ -1048,6 +1048,7 @@ let atlasContinuitySeriesView = 'seriesCanon';
 let atlasContinuityClaimsView = 'userJobs';
 let atlasContinuityRequestEpoch = 0;
 let atlasContinuitySelectedPromisesPublication = null;
+let atlasContinuityCausalPublication = null;
 let atlasContinuityLedgerState = {
   state: 'empty',
   projectId: '',
@@ -8569,6 +8570,7 @@ async function handleFlowModeOpenUiPath() {
       dirty: false,
     };
     expectedFlow = flowModeState;
+    if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
     if (typeof atlasTemporalSceneTimeBasis !== 'undefined') invalidateAtlasTemporalSceneTime();
     syncFlowViewModeButtons();
 
@@ -15649,6 +15651,7 @@ function manualMapText(value, fallback = '') {
 function invalidateAtlasPublications() {
   atlasPublicationEpoch += 1;
   if (typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
+  if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
   if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
 }
 
@@ -20973,6 +20976,7 @@ function normalizeAtlasAuthoredAssociations(value) {
 function getAtlasAssociationDraft() {
   if (!atlasAssociationAuthorDrafts.has(currentProjectId)) atlasAssociationAuthorDrafts.set(currentProjectId, {
     projectId: currentProjectId, fields: { associationKind: '', sourceEntityId: '', targetEntityId: '', direction: 'DIRECTED', scopeKind: 'SCENE' },
+    causalFields: { causalRelation: '', sourcePropositionId: '', targetPropositionId: '' }, causalBasis: null,
     revision: 0, source: null, selectedId: '', intentId: '', offset: 0, dirty: false, pending: null, status: '', form: null, controls: {}, actions: {},
   });
   return atlasAssociationAuthorDrafts.get(currentProjectId);
@@ -21002,6 +21006,68 @@ function isAtlasAssociationSourceCurrent(entry) {
     && scene?.sceneRevision === source.sceneRevision && scene.sceneTextHash === source.sceneTextHash);
 }
 
+function getAtlasAssociationCausalOptions(entry, side, chosen) {
+  const page = entry.causalBasis?.[side];
+  if (!entry.causalFields.causalRelation || !page || !isAtlasAssociationSourceCurrent(entry)) return [];
+  return page.selected?.factId === chosen && !page.rows.some(row => row.factId === chosen)
+    ? [...page.rows, page.selected] : page.rows;
+}
+
+async function refreshAtlasAssociationCausalChoices(entry, move = null) {
+  const basis = entry.causalBasis, source = entry.source;
+  const { sourceEntityId, targetEntityId } = entry.fields;
+  if (!entry.causalFields.causalRelation || !isAtlasAssociationPresentationCurrent(entry) || entry.pending?.active
+    || !isAtlasAssociationSourceCurrent(entry) || !sourceEntityId || !targetEntityId || sourceEntityId === targetEntityId
+    || (move && !basis)) return;
+  const scope = { sceneId: source.sceneId, manifestRevision: source.manifestRevision, sceneRevision: source.sceneRevision,
+    sceneTextHash: source.sceneTextHash, startOffset: source.startOffset, endOffset: source.endOffset };
+  const pageRequest = (side, entityId, factId) => ({ entityId, factId,
+    offset: move ? basis[side].offset + (side === move.side ? move.step * basis.pageSize : 0) : 0 });
+  const request = { scope, source: pageRequest('source', sourceEntityId, entry.causalFields.sourcePropositionId),
+    target: pageRequest('target', targetEntityId, entry.causalFields.targetPropositionId),
+    expectedTimeKnowledgeDigest: move ? basis.timeKnowledgeProjectionDigest : '' };
+  const token = { active: true }, revision = entry.revision, sequence = atlasCommandPublicationSequence;
+  const current = captureAtlasPublication(() => isAtlasAssociationPresentationCurrent(entry) && isAtlasAssociationSourceCurrent(entry)
+    && entry.pending === token && revision === entry.revision && source === entry.source && sequence === atlasCommandPublicationSequence, false);
+  entry.pending = token;
+  syncAtlasAssociationForm(entry);
+  try {
+    const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
+      { projectId: entry.projectId, explicitOpen: true, selectedSceneId: scope.sceneId, causalAssociationChoices: request });
+    if (!current()) return;
+    const surface = reply?.atlasContinuityLedgerSurface, value = surface?.causalAssociationChoices;
+    const validRow = row => typeof row?.factId === 'string' && row.factId.length > 0 && typeof row.label === 'string';
+    const validPage = side => {
+      const page = value[side], asked = request[side];
+      return page?.entityId === asked.entityId && page.offset === asked.offset && Number.isSafeInteger(page.totalCount)
+        && page.totalCount >= page.offset && Array.isArray(page.rows)
+        && page.rows.length === Math.min(value.pageSize, page.totalCount - page.offset) && page.rows.every(validRow)
+        && (page.selected === null || (validRow(page.selected) && page.selected.factId === asked.factId));
+    };
+    entry.causalBasis = reply?.ok && surface?.projectId === entry.projectId && surface.state === 'ready'
+      && value?.pageSize === 16 && hashCanonicalValue(value.scope) === hashCanonicalValue(scope)
+      && /^sha256:[a-f0-9]{64}$/u.test(value.timeKnowledgeProjectionDigest || '')
+      && (!move || value.timeKnowledgeProjectionDigest === request.expectedTimeKnowledgeDigest)
+      && validPage('source') && validPage('target') ? value : null;
+    entry.status = entry.causalBasis ? '' : 'Сохранённые утверждения недоступны. Подтвердите выделение снова.';
+  } catch (error) {
+    if (current()) {
+      entry.causalBasis = null;
+      entry.status = 'Сохранённые утверждения недоступны. Подтвердите выделение снова.';
+    }
+    console.error('ATLAS_CAUSAL_ASSOCIATION_CHOICES_FAILED', error);
+  } finally {
+    token.active = false;
+    if (entry.pending === token) entry.pending = null;
+    if (isAtlasAssociationPresentationCurrent(entry)) {
+      syncAtlasAssociationForm(entry);
+      if (move?.button && move.button === document.activeElement && move.button.disabled) {
+        entry.controls[move.side + 'PropositionId'].focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
 function syncAtlasAssociationForm(entry) {
   if (!entry.form) return;
   const state = getAtlasAssociationState(entry), selected = getAtlasAssociationSelectedRow(entry, state);
@@ -21020,30 +21086,57 @@ function syncAtlasAssociationForm(entry) {
   if (state && entry.sceneCatalog !== state.sourceScenes) {
     entry.sceneCatalog = state.sourceScenes; entry.sceneById = new Map(state.sourceScenes.map(row => [row.sceneId, row]));
   }
+  const causal = Boolean(entry.causalFields.causalRelation);
+  const active = isAtlasAssociationPresentationCurrent(entry), pending = entry.pending?.active === true;
+  const sourceCurrent = isAtlasAssociationSourceCurrent(entry);
+  const propositionOptions = Object.fromEntries(['source', 'target'].map(side => {
+    const key = side + 'PropositionId', control = entry.controls[key];
+    const rows = getAtlasAssociationCausalOptions(entry, side, entry.causalFields[key]);
+    control.parentElement.hidden = !causal;
+    const page = entry.causalBasis?.[side];
+    const previous = entry.actions[key + 'Previous'], next = entry.actions[key + 'Next'];
+    previous.parentElement.hidden = !causal || !sourceCurrent || !page || page.totalCount <= entry.causalBasis.pageSize;
+    previous.disabled = !active || pending || !sourceCurrent || !page || page.offset === 0;
+    next.disabled = !active || pending || !sourceCurrent || !page || page.offset + entry.causalBasis.pageSize >= page.totalCount;
+    if (document.activeElement !== control) {
+      const empty = document.createElement('option');
+      empty.value = ''; empty.textContent = 'Выберите сохранённое утверждение';
+      control.replaceChildren(empty);
+      for (const row of rows) {
+        const option = document.createElement('option'); option.value = row.factId; option.textContent = row.label; control.append(option);
+      }
+    }
+    return [key, rows];
+  }));
   for (const [key, control] of Object.entries(entry.controls)) {
     if (['sourceEntityId', 'targetEntityId'].includes(key) && entry.fields[key] && !control.atlasAssociationOptionIds?.has(entry.fields[key])) {
       const option = document.createElement('option'); option.value = entry.fields[key]; option.textContent = 'Выбранный участник недоступен'; option.disabled = true; control.append(option);
       (control.atlasAssociationOptionIds ||= new Set()).add(entry.fields[key]);
     }
-    if (control.value !== entry.fields[key]) control.value = entry.fields[key];
+    const value = causal && key === 'direction' ? 'DIRECTED' : causal && key === 'scopeKind' ? 'FRAGMENT'
+      : entry.causalFields[key] ?? entry.fields[key];
+    if (control.value !== value) control.value = value;
   }
-  const active = isAtlasAssociationPresentationCurrent(entry), pending = entry.pending?.active === true;
   const pair = entry.entityIds?.has(entry.fields.sourceEntityId) && entry.entityIds.has(entry.fields.targetEntityId)
     && entry.fields.sourceEntityId !== entry.fields.targetEntityId;
   const kind = Boolean(entry.fields.associationKind.trim()) && entry.fields.associationKind.length <= 200;
-  entry.actions.record.disabled = !active || pending || !state || !pair || !kind || !isAtlasAssociationSourceCurrent(entry);
+  const causalReady = !causal || Object.entries(propositionOptions).every(([key, rows]) => rows.some(row => row.factId === entry.causalFields[key]));
+  entry.actions.record.disabled = !active || pending || !state || !pair || !kind || !causalReady || !sourceCurrent;
   entry.actions.record.textContent = selected ? selected.latest.status === 'retracted' ? 'Восстановить связь' : 'Сохранить изменение' : 'Сохранить связь';
   entry.actions.retract.disabled = !active || pending || entry.dirty || !state || !selected || selected.latest.status !== 'active' || localDirty || localEditGeneration !== lastAckedGeneration;
   entry.actions.source.disabled = !active || pending || localDirty || localEditGeneration !== lastAckedGeneration || !currentDocumentId;
   for (const key of ['reload', 'discard']) entry.actions[key].disabled = !active || pending;
-  for (const control of Object.values(entry.controls)) control.disabled = !active || pending;
+  for (const [key, control] of Object.entries(entry.controls)) {
+    control.disabled = !active || pending || (causal && ['direction', 'scopeKind'].includes(key));
+  }
   for (const { button, row } of entry.savedButtons || []) button.disabled = !active || entry.dirty || pending || (button.dataset.atlasAssociationSavedAction === 'open' && row.sourceState !== 'current');
   entry.form.setAttribute('aria-busy', pending ? 'true' : 'false');
   const quote = entry.source?.quote;
   entry.sourceNotice.textContent = quote ? `Источник: ${quote.slice(0, 160)}${quote.length > 160 ? '…' : ''} (${quote.length} знаков). ${isAtlasAssociationSourceCurrent(entry) ? 'Сохранённое выделение.' : 'Источник изменился: сохраните сцену и выберите фрагмент снова.'}`
     : 'Сохраните сцену, выделите источник связи и нажмите «Использовать выделение».';
   entry.notice.textContent = entry.status || (!state ? 'Данные связей недоступны. Ввод сохранён; обновите связи.'
-    : !pair ? 'Выберите двух разных участников из Atlas.' : !kind ? 'Укажите тип связи (до 200 знаков).' : 'Изменения сохраняются отдельным действием.');
+    : !pair ? 'Выберите двух разных участников из Atlas.' : !kind ? 'Укажите тип связи (до 200 знаков).'
+      : !causalReady ? 'Подтвердите выделение и выберите два сохранённых утверждения.' : 'Изменения сохраняются отдельным действием.');
 }
 
 function getAtlasAssociationAuthorForm(entry) {
@@ -21055,6 +21148,10 @@ function getAtlasAssociationAuthorForm(entry) {
     ['associationKind', 'Тип связи', null], ['sourceEntityId', 'Первый участник', []], ['targetEntityId', 'Второй участник', []],
     ['direction', 'Направление', [['DIRECTED', 'От первого ко второму'], ['UNDIRECTED', 'Взаимная связь']]],
     ['scopeKind', 'Область действия', [['BOOK', 'Во всей книге'], ['SCENE', 'В сцене источника'], ['FRAGMENT', 'В выделенном фрагменте']]],
+    ['causalRelation', 'Смысл связи', [['', 'Обычная связь'], ['CAUSES', 'Вызывает'], ['ENABLES', 'Делает возможным'],
+      ['PREVENTS', 'Предотвращает'], ['MOTIVATES', 'Мотивирует']]],
+    ['sourcePropositionId', 'Причинное основание в выделении', []],
+    ['targetPropositionId', 'Связанное утверждение', []],
   ]) {
     const label = document.createElement('label'); label.className = 'right-rail-atlas-journey-field';
     const text = document.createElement('span'); text.className = 'right-rail-atlas-journey-field__label'; text.textContent = title;
@@ -21063,16 +21160,35 @@ function getAtlasAssociationAuthorForm(entry) {
     control.setAttribute('aria-describedby', 'atlas-association-author-status');
     if (!options) { control.type = 'text'; control.autocomplete = 'off'; }
     for (const [value, name] of options || []) { const option = document.createElement('option'); option.value = value; option.textContent = name; control.append(option); }
-    control.value = entry.fields[key]; entry.controls[key] = control;
-    control.addEventListener(options ? 'change' : 'input', () => {
-      if (!isAtlasAssociationPresentationCurrent(entry) || entry.pending?.active) return;
-      entry.fields[key] = control.value; entry.dirty = true; entry.revision++; entry.status = ''; syncAtlasAssociationForm(entry);
+    const fields = Object.hasOwn(entry.causalFields, key) ? entry.causalFields : entry.fields;
+    control.value = fields[key]; entry.controls[key] = control;
+    control.addEventListener(options ? 'change' : 'input', async () => {
+      if (!isAtlasAssociationPresentationCurrent(entry) || entry.pending?.active || control.disabled) return;
+      (Object.hasOwn(entry.causalFields, key) ? entry.causalFields : entry.fields)[key] = control.value;
+      const changesScope = ['causalRelation', 'sourceEntityId', 'targetEntityId'].includes(key);
+      if (changesScope) entry.causalBasis = null;
+      entry.dirty = true; entry.revision++; entry.status = ''; syncAtlasAssociationForm(entry);
+      if (changesScope) await refreshAtlasAssociationCausalChoices(entry);
     });
     if (options) control.addEventListener('blur', () => { if (isAtlasAssociationPresentationCurrent(entry)) syncAtlasAssociationForm(entry); });
     control.addEventListener('keydown', event => {
       if (!options && event.key === 'Enter' && !event.isComposing && !entry.actions.record.disabled) { event.preventDefault(); void runAtlasAssociationCommand(entry, 'record'); }
     });
     label.append(text, control); form.append(label);
+    if (key === 'sourcePropositionId' || key === 'targetPropositionId') {
+      const side = key === 'sourcePropositionId' ? 'source' : 'target';
+      const pager = document.createElement('div'); pager.className = 'right-rail-atlas-action-bar';
+      pager.setAttribute('role', 'group'); pager.setAttribute('aria-label', title);
+      for (const [direction, caption, step] of [['Previous', 'Предыдущие', -1], ['Next', 'Следующие', 1]]) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'right-rail-atlas-action';
+        button.textContent = caption; button.setAttribute('aria-controls', control.id);
+        entry.actions[key + direction] = button; pager.append(button);
+        button.addEventListener('click', () => {
+          if (!button.disabled && button.isConnected) return refreshAtlasAssociationCausalChoices(entry, { side, step, button });
+        });
+      }
+      form.append(pager);
+    }
   }
   entry.sourceNotice = document.createElement('div'); entry.sourceNotice.className = 'right-rail-atlas-state'; form.append(entry.sourceNotice);
   const actions = document.createElement('div'); actions.className = 'right-rail-atlas-action-bar';
@@ -21088,6 +21204,7 @@ function getAtlasAssociationAuthorForm(entry) {
         else if (key === 'reload') await refreshAtlasRelationDossier();
         else {
           entry.fields = { associationKind: '', sourceEntityId: '', targetEntityId: '', direction: 'DIRECTED', scopeKind: 'SCENE' };
+          entry.causalFields = { causalRelation: '', sourcePropositionId: '', targetPropositionId: '' }; entry.causalBasis = null;
           entry.selectedId = ''; entry.intentId = ''; entry.source = null; entry.dirty = false; entry.revision++; entry.status = 'Ввод сброшен. Сохранённые связи остаются в проекте.'; syncAtlasAssociationForm(entry);
         }
       } catch (error) { console.error('ATLAS_ASSOCIATION_ACTION_FAILED', error); entry.status = 'Действие не подтверждено. Ввод сохранён; обновите связи.'; if (isAtlasAssociationPresentationCurrent(entry)) syncAtlasAssociationForm(entry); }
@@ -21112,11 +21229,14 @@ async function captureAtlasAssociationSource(entry) {
       || origin.endOffset - origin.startOffset > 4096 || scene.sceneTextHash !== origin.sourceHash) {
       entry.status = 'Нужно актуальное сохранённое выделение: от 1 до 4096 знаков.'; return;
     }
+    if (!current() || localDirty || localEditGeneration !== lastAckedGeneration) return;
+    entry.causalBasis = null;
     entry.source = { sceneId: origin.sceneId, startOffset: origin.startOffset, endOffset: origin.endOffset, sceneTextHash: origin.sourceHash,
       sceneRevision: scene.sceneRevision, manifestRevision: state.manifestRevision, quote: getPlainText().slice(origin.startOffset, origin.endOffset), current: context };
     entry.dirty = true; entry.revision++; entry.status = 'Выделение принято. Проверьте участников, тип и область действия.';
   } catch (error) { console.error('ATLAS_ASSOCIATION_SOURCE_FAILED', error); if (current()) entry.status = 'Источник не подтверждён. Ввод сохранён; повторите выбор после сохранения сцены.'; }
   finally { token.active = false; if (entry.pending === token) entry.pending = null; if (isAtlasAssociationPresentationCurrent(entry)) syncAtlasAssociationForm(entry); }
+  if (entry.revision === revision + 1) await refreshAtlasAssociationCausalChoices(entry);
 }
 
 async function runAtlasAssociationCommand(entry, operation) {
@@ -21127,8 +21247,14 @@ async function runAtlasAssociationCommand(entry, operation) {
   if (!id) { if (typeof window.crypto?.randomUUID !== 'function') { entry.status = 'Идентификатор связи недоступен. Ввод сохранён.'; syncAtlasAssociationForm(entry); return; }
     id = `atlas-association:${window.crypto.randomUUID()}`; entry.intentId = id; }
   const payload = { operation, projectId: entry.projectId, associationId: id, expectedManifestRevision: state.manifestRevision, expectedAssociationHash: selected?.recordHash || '' };
-  if (operation === 'record') Object.assign(payload, entry.fields, { expectedSceneRevision: source.sceneRevision,
-    source: { sceneId: source.sceneId, startOffset: source.startOffset, endOffset: source.endOffset, sceneTextHash: source.sceneTextHash } });
+  if (operation === 'record') {
+    Object.assign(payload, entry.fields, { expectedSceneRevision: source.sceneRevision,
+      source: { sceneId: source.sceneId, startOffset: source.startOffset, endOffset: source.endOffset, sceneTextHash: source.sceneTextHash } });
+    const { causalRelation, sourcePropositionId, targetPropositionId } = entry.causalFields;
+    if (causalRelation) Object.assign(payload, { direction: 'DIRECTED', scopeKind: 'FRAGMENT',
+      causalIntentV1: { schemaVersion: 'atlas.authoredCausalIntent.v1', relation: causalRelation,
+        sourcePropositionId, targetPropositionId, expectedTimeKnowledgeDigest: entry.causalBasis.timeKnowledgeProjectionDigest } });
+  }
   const revision = entry.revision, context = captureAtlasPublication(null, false), sequence = ++atlasCommandPublicationSequence, token = { active: true };
   entry.pending = token; syncAtlasAssociationForm(entry);
   const present = () => context() && isAtlasAssociationPresentationCurrent(entry) && sequence === atlasCommandPublicationSequence;
@@ -21142,7 +21268,7 @@ async function runAtlasAssociationCommand(entry, operation) {
   const accepted = result?.ok === true && value?.performed === true && value.commandAuthority === 'CommandKernel'
     && value.commandId === 'atlas.association.record' && value.result?.ok === true && receipt?.schemaVersion === 'command-kernel.receipt.v1'
     && receipt.commandId === 'atlas.association.record' && receipt.status === 'APPLIED' && receipt.capabilityRevalidated === true && receipt.storageWritten === true;
-  if (accepted) { entry.selectedId = id; entry.intentId = ''; entry.source = null; entry.dirty = false;
+  if (accepted) { entry.selectedId = id; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.dirty = false;
     entry.status = operation === 'retract' ? 'Связь отозвана. Вся история сохранена.' : selected ? 'Изменение связи сохранено.' : 'Авторская связь сохранена.'; }
   else entry.status = 'Сохранение не подтверждено. Ввод сохранён; обновите связи перед повтором.';
   entry.pending = null; syncAtlasAssociationForm(entry);
@@ -21191,7 +21317,9 @@ function renderAtlasAuthoredAssociations(parent, entry) {
       entry.savedButtons.push({ button, row });
       button.addEventListener('click', async () => {
         if (button.disabled || !button.isConnected || !isAtlasAssociationPresentationCurrent(entry) || entry.dirty || entry.pending?.active || getAtlasAssociationState(entry)?.projectionHash !== state.projectionHash) return;
-        if (action === 'select') { entry.selectedId = row.associationId; entry.intentId = ''; entry.source = null; entry.revision++;
+        if (action === 'select') { entry.selectedId = row.associationId; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.revision++;
+          entry.causalFields = { causalRelation: latest.causal?.relation || '', sourcePropositionId: latest.causal?.source.propositionId || '',
+            targetPropositionId: latest.causal?.target.propositionId || '' };
           for (const key of Object.keys(entry.fields)) entry.fields[key] = latest[key]; entry.status = 'Связь выбрана. Для изменения снова укажите сохранённое выделение.'; syncAtlasAssociationForm(entry); }
         else try { await openAtlasAssociationSource(entry, row); } catch (error) { console.error('ATLAS_ASSOCIATION_NAVIGATION_FAILED', error); if (isAtlasAssociationPresentationCurrent(entry)) { entry.status = 'Источник не открыт. Обновите связи и проверьте сцену.'; syncAtlasAssociationForm(entry); } }
       });
@@ -22858,6 +22986,56 @@ function appendAtlasSelectedPromises(parent, state) {
   }
 }
 
+function invalidateAtlasCausalWhy() {
+  atlasContinuityCausalPublication = null;
+  atlasContinuityLedgerHost?.querySelectorAll('[data-atlas-causal-thread-row]').forEach(row => { row.hidden = true; });
+}
+
+function isAtlasCausalWhyCurrent(presentation) {
+  return atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity') && !flowModeState.active
+    && !localDirty && localEditGeneration === lastAckedGeneration && Boolean(currentDocumentId)
+    && ['scene', 'chapter-file'].includes(currentDocumentKind) && Boolean(atlasContinuityCausalPublication?.())
+    && presentation.projectId === currentProjectId && presentation.generation === 0 && Boolean(presentation.projectionDigest)
+    && presentation.sourceRevision === atlasContinuityLedgerState.summary?.invalidationKey;
+}
+
+async function focusAtlasCausalWhyEvidence(button) {
+  const revision = atlasContinuityLedgerState.wseThreadsExplanation;
+  const presentation = normalizeWseThreadsExplanationPresentation(revision, 'whyWhyNot');
+  const id = button.dataset.atlasCausalEvidence;
+  const projectId = currentProjectId, sceneId = currentDocumentId, subjectEntityId = atlasContinuityAuthorDraft.entityId || '';
+  const row = presentation.view.rows.find(value => value.id === id);
+  const quote = readWseAuthoredCausalQuote(row, projectId, sceneId);
+  const scope = captureAtlasPublication(), active = document.activeElement;
+  const selection = getSelectionOffsets();
+  const current = () => {
+    if (!scope() || revision !== atlasContinuityLedgerState.wseThreadsExplanation || atlasContinuityThreadView !== 'whyWhyNot'
+      || !isAtlasCausalWhyCurrent(presentation) || !button.isConnected || !atlasContinuityLedgerHost.contains(button)
+      || !editor?.isConnected || document.activeElement !== active) return false;
+    const range = getSelectionOffsets();
+    return Boolean(selection && range && range.start === selection.start && range.end === selection.end);
+  };
+  if (!quote || !current()) return;
+  let reply;
+  try {
+    reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
+      { projectId, explicitOpen: true, rowLimit: 16, selectedSceneId: sceneId, subjectEntityId });
+  } catch { return; }
+  if (!current() || !reply?.ok || reply.atlasContinuityLedgerSurface?.projectId !== projectId) return;
+  const fresh = normalizeWseThreadsExplanationPresentation(reply.atlasContinuityLedgerSurface.wseThreadsExplanation, 'whyWhyNot');
+  const confirmed = readWseAuthoredCausalQuote(fresh.view.rows.find(value => value.id === id), projectId, sceneId);
+  if (!confirmed || fresh.projectId !== projectId || fresh.generation !== presentation.generation
+    || fresh.projectionDigest !== presentation.projectionDigest || fresh.sourceRevision !== presentation.sourceRevision
+    || hashCanonicalValue(confirmed) !== hashCanonicalValue(quote)) return;
+  if (button.dataset.atlasContinuityEvidenceSceneId !== sceneId
+    || button.dataset.atlasContinuityEvidenceStart !== String(quote.startOffset)
+    || button.dataset.atlasContinuityEvidenceEnd !== String(quote.endOffset)
+    || button.dataset.atlasContinuityEvidenceQuote !== quote.quote
+    || button.dataset.atlasContinuityEvidenceQuoteHash !== quote.quoteHash
+    || button.dataset.atlasContinuityEvidenceSceneHash !== quote.sceneTextHash) return;
+  focusAtlasContinuityLedgerEvidence(button);
+}
+
 function focusAtlasContinuityLedgerEvidence(button) {
   if (!(button instanceof HTMLElement)) return;
   const sceneId = button.dataset.atlasContinuityEvidenceSceneId || '';
@@ -22890,8 +23068,9 @@ function focusAtlasContinuityLedgerEvidence(button) {
     updateStatusText('Atlas continuity anchor устарел', { visible: true });
     return;
   }
-  const focus = focusEditorSurface('atlas-continuity-ledger', factId ? { immediate: true } : undefined);
-  if (factId && !focus?.performed) return;
+  const exactMountedAction = factId || button.dataset.atlasCausalEvidence;
+  const focus = focusEditorSurface('atlas-continuity-ledger', exactMountedAction ? { immediate: true } : undefined);
+  if (exactMountedAction && !focus?.performed) return;
   setSelectionRange(start, end);
   updateStatusText('Atlas continuity evidence открыт в тексте', { visible: true });
 }
@@ -22946,6 +23125,7 @@ function handleAtlasContinuityLedgerClick(event) {
   }
   const jump = event.target instanceof Element ? event.target.closest('[data-atlas-continuity-evidence-jump]') : null;
   if (jump instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(jump)) {
+    if (jump.dataset.atlasCausalEvidence) return focusAtlasCausalWhyEvidence(jump);
     focusAtlasContinuityLedgerEvidence(jump);
     return;
   }
@@ -23147,6 +23327,7 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
 
 function appendAtlasWseThreadsExplanation(parent, source) {
   const presentation = normalizeWseThreadsExplanationPresentation(source, atlasContinuityThreadView);
+  const currentCausal = presentation.hasAuthoredCausalEvidence && isAtlasCausalWhyCurrent(presentation);
   const heading = document.createElement('div');
   heading.className = 'right-rail-section__label right-rail-atlas-wse-thread-heading';
   heading.textContent = 'Story threads';
@@ -23191,8 +23372,13 @@ function appendAtlasWseThreadsExplanation(parent, source) {
     section.appendChild(empty);
   }
   for (const row of presentation.view.rows) {
+    const authored = Boolean(row.sourceQuote);
+    const authoredGraphRow = (presentation.viewId === 'dependencyDag' && authored)
+      || (presentation.viewId === 'canonCi' && presentation.hasAuthoredCausalEvidence && row.checkKind === 'CAUSAL_EDGE');
+    if (authoredGraphRow && !currentCausal) continue;
     const item = document.createElement('article');
     item.className = 'right-rail-atlas-wse-row right-rail-atlas-wse-thread-row';
+    if (authoredGraphRow) item.dataset.atlasCausalThreadRow = 'true';
     const title = document.createElement('strong');
     const detail = document.createElement('p');
     if (presentation.viewId === 'setupPayoffBoard') {
@@ -23210,16 +23396,25 @@ function appendAtlasWseThreadsExplanation(parent, source) {
       detail.textContent = (row.status || 'ABSTAIN') + ' · ' + (row.reason || 'UNKNOWN');
       item.dataset.wseThreadStatus = row.status || 'ABSTAIN';
     } else {
-      title.textContent = row.sourcePropositionId && row.targetPropositionId
-        ? row.sourcePropositionId + ' → ' + row.targetPropositionId
-        : 'Why / why not';
-      detail.textContent = row.relationState === 'EXPLICIT'
+      const quote = authored && currentCausal
+        ? readWseAuthoredCausalQuote(row, currentProjectId, currentDocumentId) : null;
+      const relationState = authored && !quote ? 'UNKNOWN' : row.relationState || 'UNKNOWN';
+      title.textContent = quote ? quote.sourceLabel + ' → ' + quote.targetLabel
+        : relationState === 'EXPLICIT' ? row.sourcePropositionId + ' → ' + row.targetPropositionId : 'Why / why not';
+      detail.textContent = relationState === 'EXPLICIT'
         ? (row.relation || 'EXPLICIT') + ' · ' + (row.epistemicState || 'UNKNOWN')
-        : (row.relationState || 'UNKNOWN') + ' · ' + (row.unknownReason || 'NO_EXPLICIT_DIRECT_CAUSAL_EDGE');
-      item.dataset.wseThreadStatus = row.relationState || 'UNKNOWN';
+        : 'UNKNOWN · ' + (row.unknownReason || 'NO_EXPLICIT_DIRECT_CAUSAL_EDGE');
+      item.dataset.wseThreadStatus = relationState;
+      if (quote) {
+        item.dataset.atlasCausalThreadRow = 'true';
+        item.append(title, detail);
+        appendAtlasWseEvidenceButton(item, quote).dataset.atlasCausalEvidence = row.id;
+        section.appendChild(item);
+        continue;
+      }
     }
     item.append(title, detail);
-    appendAtlasWseEvidenceButton(item, wseThreadsRowEvidence(row));
+    if (!authored) appendAtlasWseEvidenceButton(item, wseThreadsRowEvidence(row));
     section.appendChild(item);
   }
   if (presentation.view.omittedCount > 0) {
@@ -24574,6 +24769,7 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   const alternativeFactOffset = atlasContinuityLedgerState.projectId === requestProject ? atlasContinuityLedgerState.alternativeFactOffset : 0;
   const requestSubject = atlasContinuityAuthorDraft.entityId || '', requestKind = currentDocumentKind;
   const requestedSavedScene = !localDirty && localEditGeneration === lastAckedGeneration;
+  atlasContinuityCausalPublication = null;
   atlasContinuitySelectedPromisesPublication = null;
   atlasContinuityLedgerState = {
     ...atlasContinuityLedgerState,
@@ -24616,6 +24812,10 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
       unavailableReason: 'ATLAS_CONTINUITY_LEDGER_PROJECT_MISMATCH',
       projectId: requestProjectId,
     });
+  if (requestScene && requestedSavedScene && !localDirty && localEditGeneration === lastAckedGeneration) {
+    atlasContinuityCausalPublication = () => current() && requestEpoch === atlasContinuityRequestEpoch
+      && requestKind === currentDocumentKind && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
+  }
   if (requestScene && requestedSavedScene && !localDirty && localEditGeneration === lastAckedGeneration
     && atlasContinuityLedgerState.selectedPromises) {
     atlasContinuitySelectedPromisesPublication = () => current() && requestEpoch === atlasContinuityRequestEpoch
@@ -28667,6 +28867,7 @@ function markAsModified() {
   localEditGeneration += 1;
   clearPeriodicBackupStatus();
   localDirty = true;
+  if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
   if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
   const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
   if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
@@ -32431,6 +32632,7 @@ if (window.electronAPI) {
       localDirty = Boolean(message);
     }
     if (localDirty && typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
+    if (localDirty && typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
     if (localDirty && typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
     const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
     if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);

@@ -1,8 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
+const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -13,6 +15,30 @@ const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry
 const editor = fs.readFileSync(require.resolve('../../src/renderer/editor.js'), 'utf8');
 const ledgerQuery = 'query.atlasContinuityLedgerSurface';
 const addedRow = 'ADDED · ∅ → the key is under the mat';
+
+function openHeadlessMain(t, options, inspectCausalAuthority = false) {
+  // The host transport is outside this test. Stage10 still takes and fences
+  // its physical project lease and writes through its production adapter.
+  t.mock.method(net, 'createServer', () => Object.assign(new EventEmitter(), {
+    listen(endpoint) {
+      assert.match(endpoint, /^\/tmp\/ypl-[0-9a-f]{32}\.sock$/);
+      this.emit('listening');
+    },
+    unref() {},
+    close(callback) { callback(); },
+  }));
+  if (!inspectCausalAuthority) return openMain(t, options);
+  // Expose the private stock bindings only in this test's already isolated
+  // Main module, so the real route can receive a deliberately wrong authority.
+  const read = fs.readFileSync, mainPath = require.resolve('../../src/main.js');
+  const expose = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const bytes = read(file, ...args);
+    return file === mainPath && typeof bytes === 'string' ? bytes + '\nmodule.exports.causalTestBindings = () => ({' +
+      'getBootstrap: () => activeStage10ApplicationBootstrap, prepare: prepareCanonicalProjectTruthCommand });\n' : bytes;
+  });
+  try { return openMain(t, options); }
+  finally { expose.mock.restore(); }
+}
 
 function rendererFunction(name, source = editor) {
   const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(source);
@@ -36,7 +62,11 @@ class Element {
     this.dataset = {};
     this.children = [];
     this.parentElement = null;
+    this.listeners = new Map();
   }
+  addEventListener(name, callback) { this.listeners.set(name, callback); }
+  send(name) { return this.listeners.get(name)?.({ target: this }); }
+  replaceChildren(...nodes) { this.innerHTML = ''; this.append(...nodes); }
   setAttribute(key, value) { this.attributes[key] = value; }
   append(...nodes) {
     for (const node of nodes) node.parentElement = this;
@@ -57,7 +87,8 @@ class Element {
     return Object.hasOwn(this.dataset, key) && (match[2] === undefined || this.dataset[key] === match[2]);
   }
   closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector); }
-  querySelector(selector) { return this.children.flatMap(walk).find(node => node.matches(selector)) || null; }
+  querySelectorAll(selector) { return this.children.flatMap(walk).filter(node => node.matches(selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
 const walk = node => [node, ...node.children.flatMap(walk)];
@@ -77,6 +108,7 @@ function ledgerRenderer(initial, source, model) {
     document: { createElement: tag => new Element(tag) },
     editor: editorSurface,
     getPlainText: () => text,
+    getSelectionOffsets: () => ({ start: selection[0], end: selection[1] }),
     focusEditorSurface(route, options) {
       assert.equal(options?.immediate, true);
       navigation.push(route);
@@ -87,9 +119,11 @@ function ledgerRenderer(initial, source, model) {
     atlasContinuityLedgerShell: shell,
     atlasContinuityLedgerState: initial.atlasContinuityLedgerSurface,
     atlasContinuitySelectedPromisesPublication: null,
+    atlasContinuityCausalPublication: null,
     atlasSelectedKnowledgeRows: null, atlasSelectedKnowledgeStatus: null,
     atlasAuthoredStoryClockRows: null, atlasAuthoredStoryClockStatus: null,
     atlasContinuityRevisionView: 'semanticDiff',
+    atlasContinuityThreadView: 'setupPayoffBoard',
     atlasContinuityLedgerExplicitOpen: true,
     atlasContinuityAuthorDraft: { entityId: 'anna' },
     statusElement: { textContent: 'Готово', style: { visibility: '' } },
@@ -137,8 +171,10 @@ function ledgerRenderer(initial, source, model) {
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
     'renderAtlasContinuityLedgerState', 'refreshAtlasContinuityLedgerSurface',
   ];
+  if (model.normalizeWseThreadsExplanationPresentation) functions.push('appendAtlasWseThreadsExplanation');
   for (const name of ['invalidateAtlasSemanticDiffForProjectChange', 'invalidateAtlasSelectedPromises',
-    'getAtlasSelectedPromises', 'appendAtlasSelectedPromises']) {
+    'getAtlasSelectedPromises', 'appendAtlasSelectedPromises', 'invalidateAtlasCausalWhy',
+    'isAtlasCausalWhyCurrent', 'focusAtlasCausalWhyEvidence']) {
     if (editor.includes('function ' + name + '(')) functions.push(name);
   }
   const run = code => vm.runInContext(code, env);
@@ -169,7 +205,13 @@ function ledgerRenderer(initial, source, model) {
         payload = structuredClone(args);
         return new Promise(resolve => { finish = resolve; });
       };
-      const pending = trigger ? trigger(acknowledge) : run('refreshAtlasContinuityLedgerSurface()');
+      let pending;
+      if (trigger) {
+        const refresh = env.refreshAtlasContinuityLedgerSurface;
+        env.refreshAtlasContinuityLedgerSurface = (...args) => { pending = refresh(...args); return pending; };
+        try { trigger(acknowledge); }
+        finally { env.refreshAtlasContinuityLedgerSurface = refresh; }
+      } else pending = run('refreshAtlasContinuityLedgerSurface()');
       assert.equal(typeof finish, 'function');
       return async reply => {
         finish(typeof reply === 'function' ? await reply(payload) : reply);
@@ -187,7 +229,10 @@ function ledgerRenderer(initial, source, model) {
     acknowledge(generation) { acknowledge({ ack: { kind: 'SAVED', savedGeneration: generation } }); },
     previewText(nextText) { text = nextText; },
     setEditorMounted(mounted) { editorSurface.isConnected = mounted; },
-    click(target) { env.target = target; run('handleAtlasContinuityLedgerClick({ target })'); },
+    useLiveLedger(read) { env.invokeWorkspaceQueryBridge = (id, args) => { assert.equal(id, ledgerQuery); return read(args); }; },
+    click(target) { env.target = target; return run('handleAtlasContinuityLedgerClick({ target })'); },
+    find(selector) { return host.querySelector(selector); },
+    why() { return walk(host).find(node => node.id === 'atlas-wse-thread-panel-whyWhyNot'); },
     authoring() { return { text, selection: [...selection], navigation: [...navigation], dirty: env.localDirty }; },
     section(heading) {
       return host.children.find(node => node.tagName === 'details' && node.children[0].textContent === heading);
@@ -211,7 +256,7 @@ function ledgerRenderer(initial, source, model) {
 }
 
 test('Semantic Diff keeps only the active book’s confirmed comparison', async t => {
-  const host = await openMain(t);
+  const host = await openHeadlessMain(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   const { hashCoreState } = await import('../../src/core/runtime.mjs');
   const model = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
@@ -313,6 +358,425 @@ test('Semantic Diff keeps only the active book’s confirmed comparison', async 
       assert.deepEqual(ui.visible().quotes, []);
     });
   }
+});
+
+async function causalBook(t, inspectCausalAuthority = false) {
+  const host = await openHeadlessMain(t, { completeStartup: true }, inspectCausalAuthority);
+  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const command = (id, payload = {}) => host.invoke('ui:command-bridge', id, payload);
+  const ok = reply => { assert.equal(reply?.ok, true, JSON.stringify(reply)); return reply; };
+  const hashBytes = bytes => createHash('sha256').update(bytes).digest('hex');
+
+  async function create(projectName, { pagedChoices = false } = {}) {
+    const { projectId, documentId } = ok(await command('cmd.project.lifecycle.create', { projectName })).value;
+    t.diagnostic('CAUSAL_FIXTURE_CREATED');
+    const book = path.join(host.documents, 'craftsman', projectName);
+    const manifest = path.join(book, 'project.craftsman.json');
+    const tree = ok(await host.invoke('ui:workspace-query-bridge', WORKSPACE_QUERY_IDS.PROJECT_TREE, {
+      projectId, tab: 'roman',
+    }));
+    const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
+    const sibling = ok(ok(await command('cmd.project.tree.createNode', {
+      projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Causal consequence',
+    })).value);
+    const locate = async (sceneId, text) => ({
+      projectId, sceneId, text, file: (await host.main.resolveProjectTreeNodeIdentity(sceneId, projectId)).nodePath,
+    });
+    const source = await locate(documentId, '🧭 Anna reads the warning.');
+    const target = await locate(sibling.nodeId, 'Ben closes the gate.');
+    t.diagnostic('CAUSAL_FIXTURE_SEPARATE_SCENES');
+    const authorityRoot = path.join(host.root, 'userData', 'stage10-integrity-anchors');
+    const { canonicalKey, legacyKey } = stage10ProjectPathIdentity(projectId);
+    const anchorHome = path.join(authorityRoot, canonicalKey), legacyAnchorHome = path.join(authorityRoot, legacyKey);
+    const openScene = async scene => ok(await command('cmd.project.document.open', { projectId, nodeId: scene.sceneId }));
+    async function save(scene, text = scene.text) {
+      await openScene(scene);
+      const next = ok(composeDocumentContentFromBase({ baseContent: host.editor.content, nextVisibleText: text }));
+      const generation = host.editor.generation + 1;
+      host.editor = { ...host.editor, projectId, documentId: scene.sceneId, plainText: text, content: next.content, generation };
+      ok(await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation }));
+      ok(await command('cmd.project.save'));
+    }
+    const author = (id, payload) => command(id, { projectId, editorMode: 'tiptap', ...payload });
+    const record = (scene, factId, entityId, quote, factValue, ordinal) => {
+      const startOffset = scene.text.indexOf(quote);
+      return author('atlas.continuityFact.record', {
+        factId, ledgerKind: 'knowledge', subjectEntityId: entityId, sceneId: scene.sceneId,
+        factLabel: factValue, factValue,
+        evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: factId + '-anchor', projectId,
+          sceneId: scene.sceneId, entityId, startOffset, endOffset: startOffset + quote.length, quote,
+          quoteHash: hashCanonicalValue(quote), sceneTextHash: hashCanonicalValue(scene.text) },
+        timeKnowledge: { schemaVersion: 'atlas.authoredTimeKnowledgeIntent.v1', epistemicState: 'KNOWN', modality: 'ASSERTED',
+          storyTime: { certainty: 'EXACT', ordinal }, knowledgeTime: { certainty: 'EXACT', ordinal } },
+      });
+    };
+    for (const [entityId, name] of [['anna', 'Anna'], ['ben', 'Ben']]) ok(await author('atlas.entity.create', { entityId, name, entityKind: 'character' }));
+    async function addEarlierChoices(scene, entityId, quote) {
+      if (!pagedChoices) return;
+      for (let index = 0; index < 16; index++) {
+        const name = `early-${entityId}-${String(index).padStart(2, '0')}`;
+        ok(await record(scene, name, entityId, quote, `Earlier assertion ${index + 1}`, 0));
+      }
+    }
+    await save(source);
+    await addEarlierChoices(source, 'anna', 'Anna reads');
+    ok(await record(source, 'warning', 'anna', 'Anna reads', 'The warning is read', 1));
+    await save(target);
+    await addEarlierChoices(target, 'ben', 'Ben closes');
+    ok(await record(target, 'closing', 'ben', 'Ben closes', 'The gate closes', 2));
+    await openScene(source);
+    const promiseQuote = 'Anna reads';
+    ok(await author('atlas.continuityFact.record', {
+      factId: 'return-promise', ledgerKind: 'promise', subjectEntityId: 'anna', sceneId: source.sceneId,
+      factLabel: 'The return', factValue: 'Bring the key', promiseState: 'open',
+      evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: 'return-promise-anchor', projectId,
+        sceneId: source.sceneId, entityId: 'anna', startOffset: 3, endOffset: 13, quote: promiseQuote,
+        quoteHash: hashCanonicalValue(promiseQuote), sceneTextHash: hashCanonicalValue(source.text) },
+    }));
+    t.diagnostic('CAUSAL_FIXTURE_SAVED_BASES');
+
+    const query = async () => ok(await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
+      projectId, selectedSceneId: source.sceneId, subjectEntityId: 'anna', explicitOpen: true, rowLimit: 16,
+    }));
+    const recordAssociation = async (associationId, causal = true) => {
+      const projection = (await query()).atlasContinuityLedgerSurface;
+      const clock = projection.wseRevisionTimeObject.views.storyClock;
+      assert.equal(clock.state, 'ready');
+      if (causal) assert.ok(clock.rows.some(row => row.propositionId === 'warning') && clock.rows.some(row => row.propositionId === 'closing'));
+      assert.match(clock.projectionDigest, /^sha256:[0-9a-f]{64}$/);
+      return {
+        operation: 'record', associationId, associationKind: causal ? 'CAUSES' : 'ordinary', direction: 'DIRECTED',
+        sourceEntityId: 'anna', targetEntityId: 'ben', scopeKind: 'FRAGMENT', expectedAssociationHash: '',
+        expectedManifestRevision: 'sha256:' + hashBytes(fs.readFileSync(manifest)),
+        expectedSceneRevision: 'sha256:' + hashBytes(fs.readFileSync(source.file)),
+        source: { sceneId: source.sceneId, startOffset: 3, endOffset: 13, sceneTextHash: hashCanonicalValue(source.text) },
+        ...(causal ? { causalIntentV1: { schemaVersion: 'atlas.authoredCausalIntent.v1', relation: 'CAUSES',
+          sourcePropositionId: 'warning', targetPropositionId: 'closing', expectedTimeKnowledgeDigest: clock.projectionDigest } } : {}),
+      };
+    };
+    const snapshot = () => {
+      const stable = rel => !/^(?:fencing-generation\.v1\.json|project-transaction\.lease|lease-heartbeat\.)/.test(rel.split('/').at(-1));
+      const records = folders => Object.fromEntries(folders.flatMap(folder => fs.readdirSync(folder, { recursive: true, withFileTypes: true })
+        .filter(d => d.isFile()).map(d => path.join(d.parentPath, d.name))
+        .filter(file => file !== target.file && stable(file))
+        .sort().map(file => [file.slice(host.root.length), hashBytes(fs.readFileSync(file))])));
+      return records([book, anchorHome]);
+    };
+    return { projectId, source, target, manifest, book, anchorHome, legacyAnchorHome, save, openScene, query, author, recordAssociation, snapshot };
+  }
+  return { host, create, command, ok, hashCanonicalValue };
+}
+
+async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue, expectedDigest) {
+  const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
+  const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
+  const { registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { COMMAND_BUS_ROUTE, runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const registry = createCommandRegistry(), root = new Element('root'), reads = [];
+  let wire;
+  const electronAPI = { async invokeUiCommandBridge({ commandId, payload }) {
+    assert.equal(commandId, 'atlas.association.record');
+    assert.equal(payload.direction, 'DIRECTED');
+    assert.equal(payload.scopeKind, 'FRAGMENT');
+    assert.deepEqual([payload.source.startOffset, payload.source.endOffset], [3, 13]);
+    assert.deepEqual([payload.causalIntentV1.relation, payload.causalIntentV1.sourcePropositionId, payload.causalIntentV1.targetPropositionId],
+      ['CAUSES', 'warning', 'closing']);
+    wire = await host.invoke('ui:command-bridge', commandId, structuredClone(payload));
+    return wire;
+  } };
+  registerProjectCommands(registry, { electronAPI });
+  const env = vm.createContext({
+    root, document: { createElement: tag => new Element(tag), activeElement: null }, console,
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', electronAPI, crypto: { randomUUID } },
+    ATLAS_CURRENT_SCENE_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE,
+    ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
+    ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID: ledgerQuery,
+    atlasCurrentSceneState: {}, atlasRelationDossierState: {}, atlasSelectedRelation: {},
+    atlasAssociationAuthorDrafts: new Map(), atlasPublicationEpoch: 0, atlasQueryPublicationSequences: new Map(),
+    atlasCommandPublicationSequence: 0, manualMapDraftOwnership: null, manualMapDraftRevision: 0, atlasJourneyDraftRevision: 0,
+    currentProjectId: scene.projectId, currentDocumentId: scene.sceneId, currentDocumentTitle: '', currentRightTab: 'atlas',
+    currentAtlasSurface: 'relation', currentTreeContentPublicationId: 1, localEditGeneration: 1, lastAckedGeneration: 1, localDirty: false,
+    isTiptapMode: true, hashCanonicalValue, COMMAND_BUS_ROUTE, runCommandThroughBus,
+    runCommand: createCommandRunner(registry, { capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' } }),
+    getSelectionOffsets: () => ({ start: 3, end: 13 }), getPlainText: () => scene.text,
+    composeDocumentContent: () => host.editor.content,
+    parseDocumentContent: content => require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload(content),
+    async invokeWorkspaceQueryBridge(id, payload) {
+      const request = structuredClone(payload);
+      const response = await host.invoke('ui:workspace-query-bridge', id, request);
+      if (request.causalAssociationChoices) {
+        assert.equal(id, ledgerQuery);
+        reads.push({ request, choices: response.atlasContinuityLedgerSurface?.causalAssociationChoices });
+      }
+      return response;
+    },
+    normalizeAtlasRelationDossier: value => value, normalizeAtlasCurrentSceneDossier: value => value,
+    reviewSurfaceIsPlainObject: value => !!value && typeof value === 'object' && !Array.isArray(value),
+    renderAtlasCurrentSceneState() {}, renderAtlasRelationDossierState() {}, renderAtlasWorkspaceState() {}, updateStatusText() {},
+    getRangeLanguageAuthorDraft: () => ({ page: {} }), isAtlasWorkspaceAuthoredVisible: () => false,
+  });
+  const names = ['captureAtlasPublication', 'beginAtlasQueryPublication', 'readAtlasQueryProjection',
+    'refreshAtlasCurrentScene', 'refreshAtlasRelationDossier', 'isIdeaMeaningSceneSourceCurrent', 'getIdeaMeaningSceneOrigin',
+    'normalizeAtlasAuthoredAssociations', 'getAtlasAssociationDraft', 'getAtlasAssociationState', 'getAtlasAssociationSelectedRow',
+    'isAtlasAssociationPresentationCurrent', 'isAtlasAssociationSourceCurrent', 'getAtlasAssociationCausalOptions',
+    'refreshAtlasAssociationCausalChoices', 'syncAtlasAssociationForm', 'getAtlasAssociationAuthorForm', 'captureAtlasAssociationSource', 'runAtlasAssociationCommand',
+    'withEditorModeCommandPayload', 'dispatchUiCommand'];
+  vm.runInContext(names.map(name => rendererFunction(name)).join('\n'), env);
+  await vm.runInContext('refreshAtlasRelationDossier()', env);
+  const entry = vm.runInContext('getAtlasAssociationDraft()', env);
+  root.append(vm.runInContext('getAtlasAssociationAuthorForm(getAtlasAssociationDraft())', env));
+  vm.runInContext('syncAtlasAssociationForm(getAtlasAssociationDraft())', env);
+  const choose = (key, value, event = 'change') => {
+    const control = entry.controls[key];
+    assert.equal(control.disabled, false, key);
+    control.value = value;
+    control.send(event);
+  };
+  choose('associationKind', 'warning and consequence', 'input');
+  choose('sourceEntityId', 'anna');
+  choose('targetEntityId', 'ben');
+  choose('causalRelation', 'CAUSES');
+  assert.equal(entry.actions.record.disabled, true);
+  await entry.actions.source.send('click');
+  const options = key => Array.from(entry.controls[key].children, option => option.value);
+  for (const [key, owner, wanted] of [['sourcePropositionId', 'anna', 'warning'], ['targetPropositionId', 'ben', 'closing']]) {
+    const next = entry.actions[key + 'Next'];
+    assert.equal(next?.disabled, false, `the eligible ${owner} proposition beyond the initial page must be reachable through the form`);
+    assert.deepEqual(options(key).filter(Boolean).map(id => id.split('-').slice(0, 2).join('-')), Array(16).fill(`early-${owner}`));
+    await next.send('click');
+    assert.ok(options(key).includes(wanted), 'the next page comes from the eligible set for this participant');
+    choose(key, wanted);
+  }
+  await entry.actions.sourcePropositionIdPrevious.send('click');
+  assert.equal(entry.controls.sourcePropositionId.value, 'warning', 'paging back keeps the qualified off-page selection visible');
+  assert.deepEqual(reads.map(({ choices }) => [choices.source.offset, choices.target.offset]), [[0, 0], [16, 0], [16, 16], [0, 16]]);
+  for (const { choices } of reads) {
+    assert.equal(choices.timeKnowledgeProjectionDigest, expectedDigest);
+    assert.deepEqual([choices.source.totalCount, choices.target.totalCount], [17, 17]);
+    assert.ok(choices.source.rows.length <= 16 && choices.target.rows.length <= 16);
+  }
+  const last = structuredClone(reads.at(-1).request);
+  assert.equal(last.causalAssociationChoices.expectedTimeKnowledgeDigest, expectedDigest);
+  last.causalAssociationChoices.expectedTimeKnowledgeDigest = 'sha256:' + '0'.repeat(64);
+  const stale = await host.invoke('ui:workspace-query-bridge', ledgerQuery, last);
+  assert.equal(stale.atlasContinuityLedgerSurface.state, 'unavailable');
+  assert.equal(stale.atlasContinuityLedgerSurface.causalAssociationChoices, undefined);
+  const badRange = structuredClone(reads[0].request);
+  badRange.causalAssociationChoices.scope.startOffset = 1; // Inside the opening non-BMP character.
+  const refusedRange = await host.invoke('ui:workspace-query-bridge', ledgerQuery, badRange);
+  assert.equal(refusedRange.atlasContinuityLedgerSurface.state, 'unavailable');
+  assert.equal(refusedRange.atlasContinuityLedgerSurface.causalAssociationChoices, undefined);
+  assert.equal(entry.actions.record.disabled, false);
+  await entry.actions.record.send('click');
+  assert.equal(entry.dirty, false, entry.notice.textContent);
+  assert.match(entry.notice.textContent, /Авторская связь сохранена/);
+  assert.equal(entry.source, null);
+  return { wire, associationId: entry.selectedId };
+}
+
+test('MAC15 saves an authored causal link and selects its current quote in Why', async t => {
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t);
+  const timeModel = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
+  const whyModel = await import('../../src/renderer/atlasWseThreadsExplanationPresentationModel.mjs');
+  const a = await create('Causal own book', { pagedChoices: true });
+  const global = (await a.query()).atlasContinuityLedgerSurface.wseRevisionTimeObject.views.storyClock;
+  assert.equal(global.totalCount, 34);
+  assert.equal(global.rows.length, 32);
+  assert.equal(global.rows.some(row => ['warning', 'closing'].includes(row.propositionId)), false);
+  ok(await a.author('atlas.association.record', await a.recordAssociation('legacy-a', false)));
+  const memory = (await a.query()).atlasContinuityLedgerSurface.authorDecisionMemory;
+  const decision = memory.rows.find(row => row.factId === 'early-anna-00');
+  assert.equal(decision.decisionEligible, true);
+  const { projectRevisionId, snapshotId, generation, memoryDigest } = memory.context;
+  ok(await a.author('atlas.authorDecision.record', { ledgerKind: 'knowledge', factId: decision.factId, candidateId: decision.candidateId,
+    projectRevisionId, snapshotId, generation, memoryDigest, disposition: 'DEFER', reason: 'Existing independent author decision' }));
+  const sceneBytes = [a.source, a.target].map(scene => fs.readFileSync(scene.file));
+  const readAtlas = () => JSON.parse(fs.readFileSync(a.manifest, 'utf8')).atlas;
+  const before = readAtlas();
+  const currentClock = (await a.query()).atlasContinuityLedgerSurface.wseRevisionTimeObject.views.storyClock;
+  const { wire: result, associationId } = await recordCausalFromAssociationForm(host, a.source, hashCanonicalValue, currentClock.projectionDigest);
+  const projection = await a.query();
+  const ui = ledgerRenderer(projection, a.source, { ...timeModel, ...whyModel, hashCanonicalValue });
+  await ui.start(a.source)(projection);
+  ui.click(ui.find('[data-atlas-wse-thread-view="whyWhyNot"]'));
+  const state = () => walk(ui.why()).find(node => node.dataset.wseThreadStatus)?.dataset.wseThreadStatus;
+  assert.equal(state(), 'EXPLICIT', JSON.stringify({
+    expectation: 'registered causal input must reach the real Why DOM as an explicit relation',
+    error: result.error || result.value?.result?.error, authority: result.value?.commandAuthority,
+    projection: projection.atlasContinuityLedgerSurface.wseThreadsExplanation.availability,
+  }));
+  const receipt = ok(result).value.receipt;
+  assert.equal(receipt.status, 'APPLIED');
+  const saved = () => readAtlas().authoredAssociations[associationId];
+  const stored = saved();
+  assert.equal(stored.revisions.at(-1).causal.target.propositionId, 'closing');
+  assert.equal(receipt.storageWritten, true);
+  assert.deepEqual(readAtlas(), { ...before, authoredAssociations: { ...before.authoredAssociations, [associationId]: stored } });
+  const { rebindAtlasContinuityFactsForProjectCopy } = await import('../../src/core/runtime.mjs');
+  const copy = rebindAtlasContinuityFactsForProjectCopy(readAtlas(), a.projectId, 'synthetic-archive-copy');
+  assert.deepEqual(copy.authoredAssociations[associationId], { ...stored, projectId: 'synthetic-archive-copy' });
+  assert.equal(copy.authoredAssociations[associationId].revisions.at(-1).causal.originProjectId, a.projectId);
+  const jump = () => ui.why() && walk(ui.why()).find(node => node.dataset.atlasCausalEvidence && !node.parentElement.hidden);
+  assert.equal(jump().dataset.atlasContinuityEvidenceQuote, 'Anna reads');
+  assert.equal(jump().dataset.atlasContinuityEvidenceQuoteHash, hashCanonicalValue('Anna reads'));
+  assert.equal(jump().dataset.atlasContinuityEvidenceSceneHash, hashCanonicalValue(a.source.text));
+  ui.useLiveLedger(() => a.query());
+  await ui.click(jump());
+  assert.deepEqual(ui.authoring(), { text: a.source.text, selection: [3, 13], navigation: ['atlas-continuity-ledger'], dirty: false });
+  const liveButton = jump();
+  ui.setEditorMounted(false);
+  await ui.click(liveButton);
+  ui.setEditorMounted(true);
+  ui.previewText(a.source.text + '!');
+  await ui.click(liveButton);
+  ui.previewText(a.source.text);
+  assert.equal(ui.authoring().navigation.length, 1, 'a detached editor or different full scene hash cannot focus');
+  const pendingClick = (() => {
+    let finish;
+    ui.useLiveLedger(() => new Promise(resolve => { finish = resolve; }));
+    const done = ui.click(liveButton);
+    return async () => { finish(projection); await done; };
+  })();
+  ui.edit(a.source.text + ' Draft.');
+  assert.equal(jump(), undefined, 'dirty presentation invalidates the previously mounted action synchronously');
+  await pendingClick();
+  await ui.start(a.source)(projection);
+  assert.equal(state(), 'UNKNOWN', 'a response while dirty cannot publish an exact quote');
+  assert.deepEqual(ui.authoring(), { text: a.source.text + ' Draft.', selection: [3, 13], navigation: ['atlas-continuity-ledger'], dirty: true });
+  assert.deepEqual(readAtlas().authoredDecisionMemory, before.authoredDecisionMemory);
+  assert.deepEqual([a.source, a.target].map(scene => fs.readFileSync(scene.file)), sceneBytes);
+  ui.acknowledge(1);
+  assert.equal(ui.authoring().dirty, true);
+  ui.previewText(a.source.text);
+  await ui.start(a.source, ack => ack({ ack: { kind: 'SAVED', savedGeneration: 2 } }))(projection);
+  assert.equal(state(), 'EXPLICIT');
+  await a.save(a.source);
+  ok(await command('cmd.project.lifecycle.open', { projectId: a.projectId }));
+  const settledA = await a.query();
+  await ui.start(a.source)(settledA);
+  assert.equal(state(), 'EXPLICIT', 'ordinary Save and reopen retain the same source basis');
+  assert.deepEqual([a.source, a.target].map(scene => fs.readFileSync(scene.file)), sceneBytes);
+
+  const heldA = ui.start(a.source);
+  const b = await create('Identical manuscript without a causal edge');
+  ok(await b.author('atlas.association.record', { ...await b.recordAssociation('legacy-b', false), associationKind: 'CAUSES' }));
+  const fromB = await b.query();
+  assert.equal(b.source.text, a.source.text);
+  ui.adopt('window.electronAPI.onEditorSetText(', b.source);
+  await ui.start(b.source)(fromB);
+  assert.equal(state(), 'UNKNOWN', 'a free association label cannot publish a causal edge');
+  assert.equal(jump(), undefined);
+  const bBefore = ui.authoring();
+  await heldA(settledA);
+  assert.equal(state(), 'UNKNOWN', 'late A cannot overwrite actual B');
+  assert.deepEqual(fromB.atlasContinuityLedgerSurface.wseThreadsExplanation.views.setupPayoffBoard.rows.map(row => row.label),
+    settledA.atlasContinuityLedgerSurface.wseThreadsExplanation.views.setupPayoffBoard.rows.map(row => row.label));
+  await ui.start(b.source)(settledA);
+  assert.equal(jump(), undefined, 'same-text foreign evidence cannot place an action');
+  assert.deepEqual(ui.authoring(), bBefore);
+
+  ui.adopt('window.electronAPI.onEditorSetText(', a.source);
+  const a1 = ui.start(a.source);
+  ui.adopt('window.electronAPI.onEditorSetText(', b.source);
+  const heldB = ui.start(b.source);
+  ok(await command('cmd.project.lifecycle.open', { projectId: a.projectId }));
+  ui.adopt('window.electronAPI.onEditorSetText(', a.source);
+  const afterReopen = await a.query();
+  await ui.start(a.source)(afterReopen);
+  assert.equal(state(), 'EXPLICIT', 'switching away and reopening replays the typed journal');
+  await a1(settledA);
+  await heldB(fromB);
+  assert.equal(state(), 'EXPLICIT', 'A1 → B → A2 ignores both superseded generations');
+  assert.equal(jump().dataset.atlasContinuityEvidenceQuote, 'Anna reads');
+  const staleButton = jump(), beforeStaleClick = ui.authoring();
+  const changed = ok(composeDocumentContentFromBase({ baseContent: fs.readFileSync(a.target.file, 'utf8'),
+    nextVisibleText: a.target.text + ' Changed.' }));
+  fs.writeFileSync(a.target.file, changed.content);
+  ui.useLiveLedger(() => a.query());
+  await ui.click(staleButton);
+  assert.deepEqual(ui.authoring(), beforeStaleClick, 'stale target evidence cannot change focus or the selection');
+  await ui.start(a.source)(await a.query());
+  assert.equal(state(), 'UNKNOWN');
+  assert.equal(jump(), undefined);
+  const currentManifestRevision = 'sha256:' + createHash('sha256').update(fs.readFileSync(a.manifest)).digest('hex');
+  const retracted = ok(await a.author('atlas.association.record', { operation: 'retract', associationId,
+    expectedManifestRevision: currentManifestRevision, expectedAssociationHash: hashCanonicalValue(stored) }));
+  assert.equal(retracted.value.receipt.status, 'APPLIED');
+  const history = saved().revisions;
+  assert.equal(history.length, 2);
+  assert.deepEqual(history[0], stored.revisions[0]);
+  assert.deepEqual(history[1].causal, history[0].causal, 'withdrawal preserves typed evidence and the earlier journal');
+  assert.equal(history[1].status, 'retracted');
+  assert.deepEqual(readAtlas().authoredDecisionMemory, before.authoredDecisionMemory);
+  assert.equal(fs.readFileSync(a.source.file).equals(sceneBytes[0]), true);
+});
+
+test('MAC15 refuses changed causal sources inside the Save lease before any write', async t => {
+  const { host, create, ok } = await causalBook(t, true);
+  const a = await create('Causal drift before commit');
+  const next = ok(composeDocumentContentFromBase({ baseContent: fs.readFileSync(a.target.file, 'utf8'),
+    nextVisibleText: a.target.text + ' Changed.' }));
+  const payload = await a.recordAssociation('must-not-commit');
+  const exactLease = path.join(a.anchorHome, 'project-transaction.lease');
+  const before = a.snapshot();
+  function refused(result, code) {
+    const refusal = result.error || result.value?.result?.error || result.value?.error;
+    assert.equal(result.ok, false);
+    assert.equal(refusal?.code, code, JSON.stringify(refusal));
+    assert.equal(refusal.details?.storageWritten ?? result.storageWritten ?? result.value?.storageWritten, false);
+    assert.notEqual(result.receipt?.status ?? result.value?.result?.receipt?.status, 'APPLIED');
+    assert.deepEqual(a.snapshot(), before, 'causal refusal leaves all current project and recovery files byte-identical');
+  }
+
+  const { createStage10ApplicationCommandRoute } = await import('../../src/product/stage10ApplicationCommandRoute.mjs');
+  const { getBootstrap, prepare } = host.main.causalTestBindings();
+  let wrongCallbackReached = false;
+  for (const check of [undefined, async () => {
+    wrongCallbackReached = fs.existsSync(path.join(exactLease, 'owner.v3.json'));
+    return null;
+  }]) {
+    const route = createStage10ApplicationCommandRoute({ getBootstrap, canonicalProjectTruthPort: {
+      async prepare(commandId, payload) { return { ...await prepare(commandId, payload), assertSourceCurrent: check }; },
+    } });
+    refused(await route.dispatch('atlas.association.record', { ...payload, projectId: a.projectId }), 'E_ATLAS_ASSOCIATION_CAUSAL_SOURCE_STALE');
+  }
+  assert.equal(wrongCallbackReached, true, 'the real persistence guard distinguishes a wrong callback result from absence');
+
+  const pending = path.join(a.anchorHome, 'pending-transaction.v1.json');
+  const importCopy = path.join(a.anchorHome, 'import-copy-intent.v1.json');
+  for (const blocked of [pending, importCopy, a.legacyAnchorHome]) {
+    if (blocked === a.legacyAnchorHome) fs.mkdirSync(blocked);
+    else fs.writeFileSync(blocked, 'unconsumed recovery fixture', { flag: 'wx' });
+    const guardedBefore = a.snapshot();
+    const failure = await a.author('atlas.association.record', payload);
+    assert.deepEqual(a.snapshot(), guardedBefore, 'the recovery carrier stays byte-identical before fixture removal');
+    assert.equal(fs.existsSync(blocked), true);
+    if (blocked === a.legacyAnchorHome) fs.rmdirSync(blocked);
+    else fs.unlinkSync(blocked);
+    refused(failure, 'E_ATLAS_ASSOCIATION_CAUSAL_RECOVERY_REQUIRED');
+  }
+
+  const mkdir = fs.promises.mkdir, read = fs.promises.readFile;
+  let drifted = false, leaseRead = false;
+  const barrier = t.mock.method(fs.promises, 'mkdir', async (file, ...args) => {
+    const result = await mkdir(file, ...args);
+    if (file === exactLease && !drifted) {
+      drifted = true;
+      fs.writeFileSync(a.target.file, next.content);
+    }
+    return result;
+  });
+  const observer = t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+    if (file === a.target.file && drifted && fs.existsSync(path.join(exactLease, 'owner.v3.json'))) leaseRead = true;
+    return read(file, ...args);
+  });
+  const failed = await a.author('atlas.association.record', payload);
+  barrier.mock.restore();
+  observer.mock.restore();
+  refused(failed, 'E_ATLAS_ASSOCIATION_CAUSAL_SOURCE_STALE');
+  assert.ok(drifted && leaseRead, 'the physical target changed after prepare and was reread under the real Save lease');
 });
 
 async function selectedPromiseFixture() {

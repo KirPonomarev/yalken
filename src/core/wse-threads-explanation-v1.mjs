@@ -216,17 +216,40 @@ function setupPayoffRows(groups) {
 
 function verifyCausalContext(context, projectId) {
   if (context === null) return null;
-  assertExactObject(context, CAUSAL_CONTEXT_KEYS, 'E_WSE_THREADS_CAUSAL_CONTEXT');
+  const hasQuotes = Object.hasOwn(context, 'quoteByEdgeId');
+  assertExactObject(context, hasQuotes ? [...CAUSAL_CONTEXT_KEYS, 'quoteByEdgeId'] : CAUSAL_CONTEXT_KEYS, 'E_WSE_THREADS_CAUSAL_CONTEXT');
   const snapshot = assertAtlasBookSnapshotCurrent(context.snapshot, context.currentSnapshotIdentity);
   if (snapshot.projectId !== projectId) fail('E_WSE_THREADS_CAUSAL_PROJECT');
   const timeKnowledge = verifyAtlasTimeKnowledgeProjection(context.timeKnowledgeProjection, snapshot);
   const threads = verifyAtlasThreadsCausalityProjection(context.threadsCausalityProjection, snapshot, timeKnowledge);
-  return { snapshot, timeKnowledge, threads };
-}
-
-function causalEvidence(edge, timeKnowledge) {
   const cellsById = new Map(timeKnowledge.cells.map((cell) => [cell.cellId, cell]));
   const anchorsById = new Map(timeKnowledge.evidenceAnchors.map((anchor) => [anchor.anchorId, anchor]));
+  const quotes = new Map();
+  if (hasQuotes) {
+    assertExactObject(context.quoteByEdgeId, threads.causalEdges.map(edge => edge.edgeId), 'E_WSE_THREADS_CAUSAL_QUOTES');
+    for (const edge of threads.causalEdges) {
+      const row = context.quoteByEdgeId[edge.edgeId];
+      assertExactObject(row, ['projectId', 'propositionId', 'entityId', 'cellId', 'sceneId', 'sceneRevision', 'anchorId',
+        'startOffset', 'endOffset', 'factSourceHash', 'timeRecordHash', 'quoteHash', 'sceneTextHash', 'quote',
+        'sourceLabel', 'targetLabel', 'evidenceState'], 'E_WSE_THREADS_CAUSAL_QUOTE');
+      const cell = cellsById.get(row.cellId), anchor = anchorsById.get(row.anchorId);
+      const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+      if (row.projectId !== projectId || row.evidenceState !== 'current' || row.propositionId !== edge.sourcePropositionId
+        || !edge.evidenceCellIds.includes(row.cellId) || cell?.propositionId !== row.propositionId
+        || !cell.evidenceAnchorIds.includes(row.anchorId) || !anchor || cell.perspectiveEntityId !== row.entityId
+        || !['sceneId', 'sceneRevision', 'startOffset', 'endOffset'].every(key => anchor[key] === row[key])
+        || typeof row.quote !== 'string' || row.quote.length !== row.endOffset - row.startOffset
+        || row.quoteHash !== hashCanonicalValue(row.quote) || !hex(row.sceneTextHash)
+        || !hex(row.factSourceHash) || !hex(row.timeRecordHash) || !text(row.sourceLabel) || !text(row.targetLabel)) {
+        fail('E_WSE_THREADS_CAUSAL_QUOTE');
+      }
+      quotes.set(edge.edgeId, { ...row });
+    }
+  }
+  return { threads, cellsById, anchorsById, quotes };
+}
+
+function causalEvidence(edge, { cellsById, anchorsById }) {
   return edge.evidenceCellIds.map((cellId) => {
     const cell = cellsById.get(cellId);
     const anchors = (cell?.evidenceAnchorIds || []).map((anchorId) => anchorsById.get(anchorId)).filter(Boolean);
@@ -279,7 +302,8 @@ function dependencyModel(causal) {
     targetLayer: layerById.get(edge.targetPropositionId) || 0,
     relation: edge.relation,
     epistemicState: edge.epistemicState,
-    evidence: causalEvidence(edge, causal.timeKnowledge),
+    evidence: causalEvidence(edge, causal),
+    ...(causal.quotes.has(edge.edgeId) ? { sourceQuote: causal.quotes.get(edge.edgeId) } : {}),
   }));
   return { availability: 'EXPLICIT_VERIFIED_CAUSAL_PROJECTION', rows, nodes, layers };
 }
@@ -327,6 +351,7 @@ function whyRows(dependency) {
     targetPropositionId: row.targetPropositionId,
     relationState: 'EXPLICIT', relation: row.relation, epistemicState: row.epistemicState,
     unknownReason: '', evidence: row.evidence,
+    ...(row.sourceQuote ? { sourceQuote: row.sourceQuote } : {}),
   }));
 }
 

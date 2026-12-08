@@ -1,6 +1,6 @@
 import { AUTHORED_ALTERNATIVE_ERROR } from '../core/atlas-authored-alternative-v1.mjs';
 import { REVISION_PASS_ERROR } from '../core/writer-revision-pass-v1.mjs';
-import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy, READER_DISCLOSURE_ERROR } from '../core/atlas-reader-disclosure-v1.mjs';
+import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy, ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED, READER_DISCLOSURE_ERROR } from '../core/atlas-reader-disclosure-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState, ATLAS_AUTHORED_DECISION_ERROR } from '../core/atlas-authored-decision-memory-v1.mjs';
 import { readAtlasAuthoredTimeKnowledgeIntent, readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../core/atlas-authored-time-knowledge-v1.mjs';
 import {
@@ -468,9 +468,11 @@ async function commitCommandState({ session, authorityState, persistencePort, re
       expectedPreviousAuthorityHeadDigest: authorityState.store.currentHead.authorityHeadDigest,
       expectedPreviousRevision: authorityState.revision,
       projectTruthMutation,
-      ...(atlasBookCommandPolicy(reason) ? { assertSourceCurrent } : {}),
+      ...(atlasBookCommandPolicy(reason, session.eventLog.events.at(-1)?.operationEnvelope?.payload) ? { assertSourceCurrent } : {}),
     },
   ));
+  if (reason === 'atlas.association.record' && committed?.ok === false && committed.storageWritten === false
+    && [ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED].includes(committed.error?.code)) return committed;
   if (committed?.ok !== true || committed.storageWritten !== true || committed.readbackVerified !== true) {
     throw typedError('E_STAGE10_TRANSACTION_COMMIT_FAILED', 'stage10.productWiring.commit', 'STAGE10_TRANSACTION_COMMIT_NOT_ACKNOWLEDGED');
   }
@@ -820,7 +822,7 @@ async function dispatchCoreCommand({
     if (!origin) return { ok: false, error: typedError('E_MAP_GROUP_COPY_UNDO_STALE', commandId, 'E_MAP_GROUP_COPY_UNDO_STALE') };
     payload = { projectId: session.projectId, mapId: payload.mapId, ...origin };
   }
-  const assertSourceCurrent = atlasBookCommandPolicy(commandId)
+  const assertSourceCurrent = atlasBookCommandPolicy(commandId, payload)
     ? readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'assertSourceCurrent') : null;
   assertAtlasAuthoredTimeKnowledgeCoreState(canonicalCoreState);
   assertAtlasAuthoredDecisionCoreState(canonicalCoreState);
@@ -938,7 +940,7 @@ async function dispatchCoreCommand({
       recoveryProvenanceDigest: canonicalRecoveryProvenance?.provenanceDigest || '',
     },
   });
-  await commitCommandState({
+  const committed = await commitCommandState({
     session,
     authorityState,
     persistencePort,
@@ -947,6 +949,7 @@ async function dispatchCoreCommand({
     projectTruthMutation,
     assertSourceCurrent,
   });
+  if (committed?.ok === false) return committed;
   return {
     ok: true,
     receipt,
@@ -1764,7 +1767,7 @@ export async function createStage10ProductRuntime(input = {}) {
       };
     }
 
-    const sourcePolicy = atlasBookCommandPolicy(commandId);
+    const sourcePolicy = atlasBookCommandPolicy(commandId, payloadInput);
     if (sourcePolicy) {
       try { sourcePolicy.validate(payloadInput); }
       catch (error) { return { ok: false, error: typedError(error.code, commandId, error.message) }; }
@@ -1794,8 +1797,8 @@ export async function createStage10ProductRuntime(input = {}) {
         throw Object.assign(new Error('TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED'), { code: sourcePolicy.errorCode });
       }
     } catch (error) {
-      if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR].includes(error?.code)) throw error;
-      return { ok: false, error: typedError(error.code, commandId, error.message) };
+      if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, ATLAS_CAUSAL_SOURCE_STALE].includes(error?.code)) throw error;
+      return { ok: false, error: typedError(error.code, commandId, error.message, sourcePolicy?.causalAssociation ? { storageWritten: false } : undefined) };
     }
     const payload = isPlainObject(payloadInput) ? cloneJson(payloadInput) : {};
     const opId = normalizeString(payload.opId) || nextOpId(authorityState.store, commandId);
