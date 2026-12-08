@@ -4151,6 +4151,64 @@ function mac16AssertPreparedReadback(before, after) {
   assert.deepEqual(protectedRoles(after), protectedRoles(before));
 }
 
+async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, trace) {
+  const { evaluate, send, readTree } = driver;
+  const name = 'Соседняя сцена MAC16';
+  const parentId = JSON.stringify(parent.nodeId);
+  const title = JSON.stringify(name);
+  await sameFrame();
+  trace.at('sibling-parent-focus');
+  assert.equal(await evaluate(`(() => {
+    const rows = [...document.querySelectorAll('#left-panel-project .tree__row')]
+      .filter(row => row.dataset.navigatorRowId === ${parentId} && row.isConnected && row.getClientRects().length);
+    if (rows.length !== 1) return false;
+    rows[0].focus();
+    return document.activeElement === rows[0];
+  })()`), true);
+  trace.at('sibling-context-menu');
+  await markdownKey(send, 'F10', 'F10', 121, 8);
+  await until(() => evaluate(`Boolean(document.activeElement?.matches(
+    '[data-context-menu]:not([hidden]) button[data-command-id="cmd.project.tree.createNode"]:not(:disabled)')
+    && document.activeElement.textContent === 'Новая сцена')`), 'MAC-16 stock scene creation command');
+  await sameFrame();
+  await markdownKey(send, 'Enter', 'Enter', 13);
+  trace.at('sibling-name-dialog');
+  await until(() => evaluate(`(() => {
+    const dialog = document.querySelector('dialog[open][aria-labelledby="link-dialog-title"]');
+    const input = dialog?.querySelector('#link-dialog-address');
+    return dialog?.querySelector('#link-dialog-title')?.textContent === 'Название сцены'
+      && input === document.activeElement && input.value === '';
+  })()`), 'MAC-16 owned scene name dialog');
+  await sameFrame();
+  await send('Input.insertText', { text: name });
+  assert.equal(await evaluate(`document.querySelector('dialog[open] #link-dialog-address') === document.activeElement
+    && document.activeElement.value === ${title}`), true);
+  trace.at('sibling-create-submit');
+  await markdownKey(send, 'Enter', 'Enter', 13);
+
+  // The renderer's Create handler reloads the navigator. The read-only tree query
+  // can confirm ownership, but it cannot publish the new row consumed by Open.
+  trace.at('sibling-visible-publication');
+  const sibling = await until(() => evaluate(`(() => {
+    const rows = [...document.querySelectorAll('#left-panel-project .tree__row')]
+      .filter(row => row.dataset.navigatorParentNodeId === ${parentId} && row.isConnected && row.getClientRects().length
+        && row.querySelector('.tree__label')?.textContent === ${title});
+    return rows.length === 1 ? rows[0].dataset.navigatorRowId : null;
+  })()`), 'MAC-16 visible published sibling row');
+  await sameFrame();
+  trace.at('sibling-tree-identity');
+  assert.match(sibling, /^tree-node-[a-f0-9]{32}$/u);
+  const tree = await readFreshTree(readTree, 'MAC-16 published fixture tree');
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
+  const newRoman = requireTreeChild(tree.root, roman.nodeId, 'roman-root');
+  const newParent = requireTreeChild(newRoman, parent.nodeId, 'chapter-folder');
+  const published = requireTreeChild(newParent, sibling, 'scene');
+  assert.equal(published.label, name);
+  const priorIds = newParent.children.filter(child => child.nodeId !== sibling).map(child => child.nodeId);
+  assert.deepEqual(priorIds, parent.children.map(child => child.nodeId));
+  return sibling;
+}
+
 async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark }, root, prepared) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
@@ -4320,11 +4378,8 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     const parent = roman?.children.find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === first));
     trace.at('tree-parent');
     assert.ok(parent?.nodeId);
-    trace.at('sibling-create-reply');
-    const { nodeId: sibling } = await command('mac16-own-sibling', 'cmd.project.tree.createNode',
-      { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Соседняя сцена MAC16' });
-    trace.at('sibling-create-identity');
-    assert.ok(trace.test('sibling-result-missing', sibling) && trace.test('sibling-result-aliased', sibling !== first));
+    const sibling = await mac16CreateSibling(driver, projectId, roman, parent, sameFrame, trace);
+    assert.notEqual(sibling, first);
     const { note: neighborNote, transaction: neighborTransaction } = await saveWithNote(sibling, siblingText, siblingOffset, siblingNoteText);
     mark('selected-setup');
     const { note: firstNote, transaction } = await saveWithNote(first, archive, offset(archive), noteText);
@@ -4908,6 +4963,93 @@ async function testMac16History() {
     assert.throws(() => mac16Note([note], 'owned', 'scene', 'note', 'text', 3, note));
     assert.throws(() => mac16Note([{ ...note, manuscript: { ...note.manuscript,
       reference: { ...note.manuscript.reference, affinity: 'foreign' } } }], 'owned', 'scene', 'note', 'text', 4, note));
+  });
+
+  await test('stock renderer Create publishes the owned sibling row before Open; a retained tree stops preparation', async () => {
+    const source = cut('async function handleCreateNode(', 'async function handleRenameNode(');
+    const parent = { nodeId: 'chapter', kind: 'chapter-folder', children: [{ nodeId: own.nodeId, kind: 'scene' }] };
+    const roman = { nodeId: 'roman', kind: 'roman-root', children: [parent] };
+    const siblingId = 'tree-node-' + 'a'.repeat(32);
+    const name = 'Соседняя сцена MAC16';
+    const newScene = { nodeId: siblingId, kind: 'scene', label: name };
+    const target = { projectId: own.projectId, nodeId: parent.nodeId };
+    function scenario({ refresh = true, wrongRow = false } = {}) {
+      const calls = [];
+      let stage = 'focus', typed, creation, bookTree = roman, navigatorTree = roman;
+      const stockCreate = new Function('captureNodeNameTarget', 'openNodeNameDialog', 'normalizeNodeName',
+        'isNodeNameTargetCurrent', 'dispatchUiCommand', 'EXTRA_COMMAND_IDS', 'loadTree', 'return (' + source + ')')(
+        node => { assert.equal(node, parent); return target; },
+        async ({ title }) => { assert.equal(title, 'Название сцены'); return typed; },
+        value => ({ ok: value === name }), seen => seen === target,
+        async (commandId, payload) => {
+          assert.equal(commandId, 'cmd.project.tree.createNode');
+          assert.deepEqual(payload, { projectId: own.projectId, parentNodeId: parent.nodeId, kind: 'scene', name });
+          calls.push('create');
+          bookTree = { ...roman, children: [{ ...parent, children: [...parent.children, newScene] }] };
+          return { ok: true };
+        }, { TREE_CREATE_NODE: 'cmd.project.tree.createNode' },
+        async () => {
+          calls.push('renderer-load-tree');
+          await Promise.resolve();
+          if (refresh) navigatorTree = bookTree;
+        });
+      const driver = {
+        evaluate: async expression => {
+          if (expression.includes('rows[0].focus()')) {
+            assert.equal(stage, 'focus');
+            stage = 'focused';
+            return true;
+          }
+          if (expression.includes('Новая сцена')) return stage === 'menu';
+          if (expression.includes("textContent === 'Название сцены'")) return stage === 'dialog';
+          if (expression.includes('document.activeElement.value ===')) return stage === 'dialog' && typed === name;
+          assert.match(expression, /navigatorParentNodeId/);
+          await creation;
+          calls.push('visible-row');
+          return navigatorTree.children[0].children.some(node => node.nodeId === siblingId)
+            ? wrongRow ? 'tree-node-' + 'b'.repeat(32) : siblingId : null;
+        },
+        send: async (method, input) => {
+          if (method === 'Input.insertText') {
+            assert.equal(stage, 'dialog');
+            typed = input.text;
+            return;
+          }
+          assert.equal(method, 'Input.dispatchKeyEvent');
+          if (input.type !== 'rawKeyDown') return;
+          if (input.key === 'F10') {
+            assert.deepEqual([stage, input.modifiers], ['focused', 8]);
+            stage = 'menu';
+          } else {
+            assert.equal(input.key, 'Enter');
+            if (stage === 'menu') stage = 'dialog';
+            else {
+              assert.equal(stage, 'dialog');
+              creation = stockCreate(parent, 'scene', 'Название сцены');
+            }
+          }
+        },
+        readTree: async () => { calls.push('canonical-tree'); return { ok: true, projectId: own.projectId, root: { children: [bookTree] } }; },
+      };
+      const deps = { assert, markdownKey, requireTreeChild, readFreshTree: read => read(),
+        until: async (check, label) => { const result = await check(); assert.ok(result, label); return result; } };
+      const create = new Function(...Object.keys(deps), 'return (' + mac16CreateSibling + ')')(...Object.values(deps));
+      const run = async () => {
+        const sibling = await create(driver, own.projectId, roman, parent, async () => {}, mac16FirstFailure());
+        calls.push('open:' + sibling);
+        return sibling;
+      };
+      return { run, calls };
+    }
+    const retained = scenario({ refresh: false });
+    await assert.rejects(retained.run, /visible published sibling row/);
+    assert.deepEqual(retained.calls, ['create', 'renderer-load-tree', 'visible-row']);
+    const published = scenario();
+    assert.equal(await published.run(), siblingId);
+    assert.deepEqual(published.calls, ['create', 'renderer-load-tree', 'visible-row', 'canonical-tree', 'open:' + siblingId]);
+    const foreign = scenario({ wrongRow: true });
+    await assert.rejects(foreign.run, /expected one direct scene/);
+    assert.deepEqual(foreign.calls, ['create', 'renderer-load-tree', 'visible-row', 'canonical-tree']);
   });
 
   await test('prepared Notes intent requires its saved source, a fresh Notes hash and a valid UTF-16 anchor', () => {
