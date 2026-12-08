@@ -1039,6 +1039,7 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
       const refuseHostFrame = () => {
         lastHit.reason = 'host-frame';
         delete lastHit.owner;
+        delete lastHit.coverRole;
       };
       point = await until(async timeout => {
         noteWitness('sibling-note-create-readiness');
@@ -3880,7 +3881,9 @@ function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
     || !['rect', 'primary', 'viewport', 'reason'].every(key => Object.hasOwn(value, key))) return unknown;
   const { rect, primary, viewport, reason: observed } = value;
   const hasOwner = observed === 'renderer-owner';
-  if (Object.keys(value).length !== (hasOwner ? 5 : 4) || (hasOwner && !Object.hasOwn(value, 'owner'))) return unknown;
+  const hasCoverRole = observed === 'cover-outside-notes';
+  if (Object.keys(value).length !== (hasOwner || hasCoverRole ? 5 : 4)
+    || (hasOwner && !Object.hasOwn(value, 'owner')) || (hasCoverRole && !Object.hasOwn(value, 'coverRole'))) return unknown;
   if (!['finite', 'non-positive', 'non-finite'].includes(rect)
     || !['outside-button', 'no-hit'].includes(primary)
     || !['inside', 'outside', 'unmeasured'].includes(viewport)) return unknown;
@@ -3891,6 +3894,11 @@ function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
       || viewport !== (observed === 'outside-viewport' ? 'outside' : 'inside')) return unknown;
   } else if (!['host-frame', 'renderer-document', 'renderer-owner', 'notes-button', 'viewport',
     'stack-unsupported', 'stack-incoherent', 'read-exception'].includes(observed)) return unknown;
+  if (hasCoverRole) {
+    const { coverRole } = value;
+    if (!['project-tree', 'editor-shell', 'other-explicitly-qualified-known-surface', 'UNKNOWN'].includes(coverRole)) return unknown;
+    return { rect, primary, viewport, reason: observed, coverRole };
+  }
   if (!hasOwner) return { rect, primary, viewport, reason: observed };
   const owner = value.owner;
   if (!owner || typeof owner !== 'object' || Array.isArray(owner) || Object.keys(owner).length !== 2
@@ -3998,6 +4006,40 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
     if (facts.viewport === 'unmeasured' || (hit && facts.viewport === 'outside')) return report('viewport');
     if (typeof document.elementsFromPoint !== 'function') return report('stack-unsupported');
 
+    const outsideCover = () => {
+      try {
+        if (!hit || notes.contains(hit)) return null;
+        const unique = selector => {
+          const nodes = document.querySelectorAll(selector);
+          const root = nodes[0];
+          return nodes.length === 1 && root.isConnected && root.ownerDocument === document ? root : null;
+        };
+        const layout = unique('.app-layout');
+        const sidebar = unique('aside.sidebar--left');
+        const main = unique('main.main-content');
+        const tree = unique('#left-panel-project[data-tree]');
+        const editor = unique('.editor-panel-wrapper');
+        const backdrop = unique('button[data-left-rail-overlay-backdrop]');
+        if (!layout || !sidebar || !main || !tree || !editor || !backdrop
+          || sidebar.parentElement !== layout || main.parentElement !== layout || tree.parentElement !== sidebar
+          || notes.parentElement !== main || editor.parentElement !== main || backdrop.parentElement !== layout
+          || !tree.contains(sampledRow) || !editor.contains(pinned.view)) return null;
+        const surfaces = [tree, editor, backdrop];
+        if (surfaces.some((surface, index) => surfaces.some((other, otherIndex) =>
+          index !== otherIndex && surface.contains(other)))) return null;
+        const matches = [
+          [tree.contains(hit), !tree.hidden && !sidebar.hidden, 'project-tree'],
+          [editor.contains(hit), !editor.hidden && !main.hidden, 'editor-shell'],
+          [hit === backdrop, !backdrop.hidden && backdrop.getAttribute('aria-hidden') === 'false',
+            'other-explicitly-qualified-known-surface'],
+        ].filter(([containsHit]) => containsHit);
+        const role = matches.length === 1 && matches[0][1] ? matches[0][2] : 'UNKNOWN';
+        return { roots: [layout, sidebar, main, ...surfaces], role };
+      } catch {
+        return null;
+      }
+    };
+    const coverBefore = outsideCover();
     const stack = document.elementsFromPoint(x, y);
     if (!sameDocument()) return report('renderer-document');
     const afterStack = ownerRefusal(true);
@@ -4012,7 +4054,11 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
     if (facts.viewport === 'outside') return report('outside-viewport');
     if (!hit) return report('no-hit');
     if (!stack.slice(1).some(element => button.contains(element))) return report('target-absent');
-    return report(notes.contains(hit) ? 'cover-in-notes' : 'cover-outside-notes');
+    if (notes.contains(hit)) return report('cover-in-notes');
+    const coverAfter = coverBefore && outsideCover();
+    const stableCover = coverAfter && coverBefore.role === coverAfter.role
+      && coverBefore.roots.every((root, index) => root === coverAfter.roots[index]);
+    return { ...report('cover-outside-notes'), coverRole: stableCover ? coverAfter.role : 'UNKNOWN' };
   } catch {
     return report(hostCurrent ? 'read-exception' : 'host-frame');
   }
