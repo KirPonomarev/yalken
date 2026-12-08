@@ -3107,6 +3107,47 @@ function mac07EditorState(readScene) {
     savePending: document.querySelector('#status')?.ordinarySavePending != null };
 }
 
+function mac07SetupEditor(expected, stage, run) {
+  const evidence = window.__mac07Authoring;
+  const publication = evidence?.lastPublication;
+  const publications = evidence?.publications;
+  const pinned = evidence?.setupOwner;
+  const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const [view] = views;
+  const editor = view?.editor;
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  const [row] = rows;
+  const status = document.querySelector('#status');
+  const epoch = status?.ordinarySaveDocumentEpoch;
+  const ready = publication?.projectId === expected.projectId && publication.documentId === expected.documentId
+    && Number.isSafeInteger(publications) && publications > 0
+    && Number.isSafeInteger(epoch) && epoch > 0 && status.ordinarySavePending == null
+    && document.querySelector('[data-save-state]')?.textContent === 'Save: saved'
+    && rows.length === 1 && row.dataset.documentId === expected.documentId
+    && views.length === 1 && view.isConnected && view.getClientRects().length
+    && view.matches('[contenteditable="true"]') && editor?.isDestroyed === false
+    && editor.isEditable === true && editor.view.dom === view;
+
+  if (stage === 'mount') {
+    if (!ready) return false;
+    if (pinned || evidence.view) throw new Error('MAC07_SETUP_ALREADY_BOUND');
+    evidence.setupOwner = { publication, publications, row, view, editor, epoch, focus: {} };
+    return true;
+  }
+  if (!ready || !pinned || pinned.publication !== publication || pinned.publications !== publications
+    || pinned.row !== row || pinned.view !== view || pinned.editor !== editor || pinned.epoch !== epoch) {
+    throw new Error('MAC07_SETUP_OWNER_CHANGED');
+  }
+  if (stage === 'focus') {
+    return run(document, pinned.focus, { documentId: expected.documentId, documentEpoch: epoch });
+  }
+  if (document.activeElement !== view) throw new Error('MAC07_SETUP_FOCUS_LOST');
+  if (stage === 'bind' && !evidence.view) return run();
+  if (stage === 'read' && evidence.view === editor.view) return run();
+  throw new Error('MAC07_SETUP_BINDING_INVALID');
+}
+
 async function mac07CheckSavedAuthority(protectedBook) {
   const { scenePath, manifestPath } = protectedBook;
   const wp201 = await projectTransaction.readVerifiedProjectTransaction({ scenePath, manifestPath });
@@ -3334,10 +3375,10 @@ async function mainMac07DocxOwned() {
     const { projectId, documentId, created, stage10Bootstrap } = await driver.command(
       'mac07-own-book', 'cmd.project.lifecycle.create', { projectName: 'MAC07 protected DOCX preview' });
     assert.ok(created && stage10Bootstrap?.ok && projectId && documentId);
-    await until(async () => {
-      const current = await driver.evaluate('window.__mac07Authoring.lastPublication');
-      return current?.projectId === projectId && current.documentId === documentId;
-    }, 'owned MAC-07 scene publication');
+    const expectedSetup = JSON.stringify({ projectId, documentId });
+    const setup = (stage, run = 'undefined', timeout) => driver.evaluate(
+      '(' + mac07SetupEditor + ')(' + expectedSetup + ', ' + JSON.stringify(stage) + ', ' + run + ')', timeout);
+    await until(timeout => setup('mount', undefined, timeout), 'owned MAC-07 mounted scene');
     const focus = async () => {
       await driver.evaluate("document.querySelector('#editor .tiptap.ProseMirror').editor.commands.focus('end')");
       await until(() => driver.evaluate("document.activeElement === document.querySelector('#editor .tiptap.ProseMirror')"),
@@ -3345,10 +3386,11 @@ async function mainMac07DocxOwned() {
     };
     const savedText = 'Saved MAC07 protected scene';
     const savedDocument = expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(savedText).content);
-    await focus();
-    assert.equal(await driver.evaluate('(' + mac07BindEditor + ')()'), true);
-    const state = () => driver.evaluate('(' + mac07EditorState + ')(' + markdownVisibleScene + ')');
-    const beforeSetupEdit = await state();
+    await until(timeout => setup('focus', markdownEditFocused, timeout), 'owned MAC-07 editable view focus');
+    assert.equal(await setup('bind', mac07BindEditor), true);
+    const readState = '(' + mac07EditorState + ')(' + markdownVisibleScene + ')';
+    const state = () => driver.evaluate(readState);
+    const beforeSetupEdit = await setup('read', '() => ' + readState);
     const documentEpoch = beforeSetupEdit?.mounted.documentEpoch;
     assert.deepEqual(beforeSetupEdit?.publication, { projectId, documentId });
     await driver.send('Input.insertText', { text: savedText });
