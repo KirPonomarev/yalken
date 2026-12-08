@@ -92,6 +92,9 @@ function withManualMapNativeDialogBudget(invokeFactory, { timeoutMs, correlation
       } else if (packet.phase === 'closed' && paused) {
         paused = false;
         arm();
+        if (commandId === 'cmd.project.docx.previewLocalFile' && process.env?.YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT !== undefined) {
+          console.info('YALKEN_DOCX_REARM_V1 ' + correlationId);
+        }
       }
     };
     try {
