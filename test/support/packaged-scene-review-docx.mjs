@@ -99,13 +99,16 @@ function stopFileEvidence(file) {
 
 // Chromium's inherited debugging pipe uses FD 3 for requests and FD 4 for
 // replies. The runner has no debugger listener and the app gets no Main inspector.
-function connectPipe(child, observe) {
+function connectPipe(child, observe, confirmationLimit = 1) {
   const [send, receive] = child.stdio.slice(3);
   const awaiting = new Map();
   let serial = 0;
   let remaining = Buffer.alloc(0);
   let failure;
   let confirmReplyId;
+  const confirmIds = new Set();
+  let confirmFailure;
+  assert.ok(confirmationLimit === 1 || confirmationLimit === 3);
 
   function close(error) {
     failure ||= error;
@@ -122,17 +125,22 @@ function connectPipe(child, observe) {
         const reply = JSON.parse(remaining.subarray(0, end).toString('utf8'));
         remaining = remaining.subarray(end + 1);
         const waiter = awaiting.get(reply.id);
-        if (confirmReplyId !== undefined && reply.id === confirmReplyId) {
-          assert.ok(waiter && !waiter.received, 'duplicate or stale confirm reply');
-          assert.equal(reply.sessionId, waiter.sessionId, 'confirm reply belongs to a different renderer');
-          waiter.received = true;
+        if (confirmIds.has(reply.id)) {
+          try {
+            assert.ok(waiter && !waiter.received, 'duplicate or stale confirm reply');
+            assert.equal(reply.sessionId, waiter.sessionId, 'confirm reply belongs to a different renderer');
+            waiter.received = true;
+          } catch (error) {
+            confirmFailure = error;
+            throw error;
+          }
         }
         if (!waiter) {
           if (!Object.hasOwn(reply, 'id')) observe?.(reply);
           continue;
         }
         if (reply.error) waiter.reject(new Error(`${waiter.method}: ${reply.error.message}`));
-        else if (reply.id === confirmReplyId) waiter.resolve({ id: reply.id, sessionId: reply.sessionId, result: reply.result });
+        else if (confirmIds.has(reply.id)) waiter.resolve({ id: reply.id, sessionId: reply.sessionId, result: reply.result });
         else waiter.resolve(reply.result);
       }
     } catch (error) {
@@ -145,12 +153,13 @@ function connectPipe(child, observe) {
   child.on('error', close);
   child.on('exit', (code, signal) => close(new Error(`packaged process exited: ${code ?? signal}`)));
 
-  return (method, params = {}, sessionId, timeout = 10000) => {
+  const request = (method, params = {}, sessionId, timeout = 10000) => {
     if (failure) throw failure;
     const id = ++serial;
     if (observe && method === 'Page.handleJavaScriptDialog') {
-      assert.equal(confirmReplyId, undefined, 'only one confirm acceptance may be sent');
+      assert.ok(confirmIds.size < confirmationLimit && !awaiting.has(confirmReplyId), 'confirm answer is outside its sequence');
       confirmReplyId = id;
+      confirmIds.add(id);
     }
     let timer;
     return new Promise((resolveReply, reject) => {
@@ -162,6 +171,8 @@ function connectPipe(child, observe) {
       awaiting.delete(id);
     });
   };
+  request.assertConfirmReplies = () => { if (confirmFailure) throw confirmFailure; };
+  return request;
 }
 
 function inspectDocx(file, forbiddenText, timeout = 5000, fullSha256 = '') {
@@ -1512,7 +1523,7 @@ const markdownConfirmMessage = 'Markdown: ' + markdownFixture.sourceName
   + '. Bytes: 45. Scenes ready: 1. Losses: 0.\n\nCreate a new project from this Markdown file?';
 const markdownFormat = '[data-import-surface-modal]:not([hidden]) [data-import-surface-format="markdown"]';
 
-function observeMarkdownConfirm(now = () => performance.now()) {
+function observeMarkdownConfirm(now = () => performance.now(), { message = markdownConfirmMessage, accept = true } = {}) {
   let owner, deadline, opening, closed, failure;
   let requested = false;
   let finished = false;
@@ -1560,10 +1571,10 @@ function observeMarkdownConfirm(now = () => performance.now()) {
         if (method === 'Page.javascriptDialogOpening') {
           assert.equal(opening, undefined, 'duplicate Markdown confirm opening');
           assert.deepEqual([params.type, params.hasBrowserHandler, params.url, params.message],
-            ['confirm', true, owner.url, markdownConfirmMessage], 'unexpected Markdown confirm');
+            ['confirm', true, owner.url, message], 'unexpected Markdown confirm');
           opening = params;
         } else {
-          assert.ok(opening && requested && !closed && params.result === true, 'unexpected Markdown confirm close');
+          assert.ok(opening && requested && !closed && params.result === accept, 'unexpected Markdown confirm close');
           closed = params;
         }
       } catch (error) {
@@ -1577,7 +1588,7 @@ function observeMarkdownConfirm(now = () => performance.now()) {
       checkTime();
       assert.ok(opening && !requested && !closed, 'Markdown confirm cannot be accepted again or before opening');
       requested = true;
-      return { accept: true };
+      return { accept };
     },
     finish(reply) {
       checkTime();
@@ -1586,7 +1597,7 @@ function observeMarkdownConfirm(now = () => performance.now()) {
         'Markdown confirm acceptance reply missing or malformed');
       assert.deepEqual(reply.result, {}, 'Markdown confirm acceptance result missing or malformed');
       finished = true;
-      return { ...owner, opening, closed, acceptance: { method: 'Page.handleJavaScriptDialog', accept: true, reply } };
+      return { ...owner, opening, closed, acceptance: { method: 'Page.handleJavaScriptDialog', accept, reply } };
     },
   };
 }
@@ -3461,7 +3472,894 @@ async function mainMac07DocxOwned() {
   }
 }
 
-if (process.argv[2] === '--mac07-docx-owned-input') {
+const mac16Fixture = Object.freeze({
+  projectName: 'MAC16 History Restore Undo',
+  intro: 'Cafe\u0301 🧭 у моста.\n',
+  insertion: 'Другой маршрут 🪶. Новая строка.\n',
+  passage: 'Всё так же над водой горит маяк.\nПереправа остаётся дальше.',
+  siblingText: 'Соседняя глава: берёзовый подъём 🌿.',
+  noteText: 'Сноска автора о маяке ⚑ и cafe\u0301.',
+  siblingNoteText: 'Независимая сноска соседней сцены.',
+});
+const mac16History = '[data-right-panel-history]:not([hidden]) [data-scene-history-host]';
+const mac16Restore = mac16History + ' [data-scene-history-restore]';
+const mac16Undo = mac16History + ' [data-scene-history-restore-undo]';
+const mac16AddNote = '[data-notes-workspace]:not([hidden]) .notes-capture__footer > button[type="button"]:not([data-document-stories-open])';
+
+function mac16Document(text) {
+  return expectedMarkdownVisibleDocument(documentCodec.buildParagraphDocumentFromText(text).content);
+}
+
+function mac16ReadEditor() {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  if (!view?.isConnected || !view.getClientRects().length || view.editor?.view.dom !== view || rows.length !== 1) return null;
+  const { doc, selection } = view.editor.view.state;
+  const offset = position => doc.textBetween(0, position, '\n').length;
+  return { sceneId: rows[0].dataset.documentId, doc: view.editor.getJSON(),
+    epoch: document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0,
+    pending: document.querySelector('#status')?.ordinarySavePending != null,
+    save: document.querySelector('[data-save-state]')?.textContent,
+    from: offset(selection.from), to: offset(selection.to), anchor: selection.anchor, head: selection.head,
+    sameView: !window.__mac16OwnedHistoryView || window.__mac16OwnedHistoryView === view.editor.view,
+    widgets: [...view.querySelectorAll('button.manuscript-note-reference')].map(button => ({
+      label: button.getAttribute('aria-label'), ordinal: button.dataset.noteNumber,
+      offset: offset(view.editor.view.posAtDOM(button.parentNode, Array.from(button.parentNode.childNodes).indexOf(button))),
+    })),
+    wire: window.__mac16Authoring ?? null,
+  };
+}
+
+function mac16ObserveAuthoring() {
+  const state = { serial: 0, ackCount: 0, updates: 0, last: null, ack: null };
+  window.__mac16Authoring = state;
+  window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
+    state.serial += 1;
+    state.last = { projectId, documentId, content };
+  });
+  window.electronAPI.onSetDirty(({ state: dirty, ack }) => {
+    if (ack?.kind === 'SAVED') {
+      state.ackCount += 1;
+      state.ack = { dirty, saved: ack.savedGeneration, latest: ack.latestEditGeneration };
+    }
+  });
+  return true;
+}
+
+function mac16BindHistoryView() {
+  const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  if (!view?.editor || window.__mac16OwnedHistoryView || !window.__mac16Authoring) return false;
+  window.__mac16OwnedHistoryView = view.editor.view;
+  view.editor.on('update', () => { window.__mac16Authoring.updates += 1; });
+  return true;
+}
+
+function mac16ReadHistory() {
+  const rail = document.querySelector('[data-right-panel-history]:not([hidden]) [data-scene-history-host]');
+  if (!rail?.getClientRects().length || document.querySelector('[data-right-tab="history"]')?.getAttribute('aria-selected') !== 'true') return null;
+  return { state: rail.dataset.sceneHistoryState,
+    selected: [...rail.querySelectorAll('[data-scene-history-snapshot][aria-pressed="true"]')].map(button => button.dataset.sceneHistorySnapshot),
+    removed: rail.querySelector('.right-rail-history-diff-block--removed')?.textContent,
+    inserted: rail.querySelector('.right-rail-history-diff-block--inserted')?.textContent,
+    delta: rail.querySelector('.right-rail-history-delta')?.textContent,
+    undo: Boolean(rail.querySelector('[data-scene-history-restore-undo]')?.getClientRects().length),
+  };
+}
+
+function mac16KnownScene(bytes, text) {
+  const actual = bytes.toString('utf8');
+  const doc = mac16Document(text);
+  const known = [false, true].map(metaEnabled => documentCodec.composeObservablePayload({ doc, metaEnabled }));
+  assert.ok(known.includes(actual), 'expected exact stock V2 bytes of the synthetic scene');
+  return actual;
+}
+
+function mac16Diff(archive, current, picked) {
+  assert.ok(/^recovery-snapshot-\d{13}$/u.test(picked));
+  // This fixture changes the V2 length header inside the first 160 characters.
+  // Both changed previews in the stock archive-to-current view span the full envelope.
+  assert.equal(archive.startsWith('[meta]'), current.startsWith('[meta]'));
+  return { state: 'ready', selected: [picked], removed: archive, inserted: current, delta: '+22 слов', undo: false };
+}
+
+function mac16Note(notes, id, leaf, body, text, offset, expected) {
+  const entries = notes.filter(note => note.id === id);
+  assert.equal(entries.length, 1);
+  const [note] = entries;
+  const { manuscript } = note;
+  const reference = manuscript?.reference;
+  assert.ok(!note.deleted && manuscript?.kind === 'footnote');
+  assert.equal(documentCodec.deriveVisibleTextFromDocument(manuscript.body), body);
+  assert.deepEqual([reference?.sceneId, reference?.offsetUtf16, reference?.sourceTextSha256],
+    [leaf, offset, sha256(text)]);
+  if (expected) assert.deepEqual(note, { ...expected, manuscript: { ...expected.manuscript,
+    reference: { ...expected.manuscript.reference, offsetUtf16: offset, sourceTextSha256: sha256(text) } } });
+  return note;
+}
+
+function mac16Notes(book, projectId, allowMissing = false) {
+  try {
+    const file = markdownFile(join(book, 'notes.craftsman.json'));
+    const document = JSON.parse(file.bytes);
+    assert.ok(document.projectId === projectId && Array.isArray(document.notes));
+    return document.notes;
+  } catch (error) {
+    if (allowMissing && error?.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function mac16Scene(book, projectId, nodeId) {
+  const { nodes, manifestPath } = mac14Book(book, projectId);
+  const binding = nodes[nodeId];
+  assert.deepEqual([binding?.kind, binding?.present], ['scene', true]);
+  assert.match(binding.bindingKey, /^file:roman\/[^\r\n]+\.txt$/u);
+  const leaf = binding.bindingKey.slice(5);
+  const file = resolve(book, leaf);
+  assert.equal(relative(book, file), leaf);
+  assert.ok(isWithin(book, file));
+  return { file, leaf, manifestPath };
+}
+
+function mac16SnapshotPaths(scenePath) {
+  const start = '.' + basename(scenePath) + '.bak.';
+  return readdirSync(dirname(scenePath)).filter(name => name.startsWith(start)).sort().map(name => {
+    assert.match(name.slice(start.length), /^\d{13}$/u);
+    const file = join(dirname(scenePath), name);
+    return { file, id: 'recovery-snapshot-' + name.slice(start.length), ...markdownFile(file) };
+  });
+}
+
+function mac16AddedSnapshot(before, scenePath, content) {
+  const prior = new Map(before.map(snapshot => [snapshot.id, snapshot]));
+  const after = mac16SnapshotPaths(scenePath);
+  const extra = after.filter(snapshot => !prior.has(snapshot.id));
+  assert.equal(extra.length, 1, 'expected exactly one newly owned History snapshot');
+  assert.deepEqual(after.filter(snapshot => prior.has(snapshot.id)).map(snapshot => snapshot.proof),
+    before.map(snapshot => snapshot.proof), 'existing History snapshot changed');
+  assert.deepEqual(extra[0].bytes, content);
+  return extra[0];
+}
+
+function mac16AssertManifest(before, after) {
+  // The text change refreshes the timestamp of this fixture's existing free-edit
+  // invalidation. The author manifest must otherwise match.
+  const { updatedAtUtc: beforeTime, ...previous } = before.proDataInvalidation;
+  const { updatedAtUtc: afterTime, ...current } = after.proDataInvalidation;
+  for (const time of [beforeTime, afterTime]) {
+    assert.ok(typeof time === 'string' && new Date(time).toISOString() === time);
+  }
+  assert.ok(afterTime >= beforeTime);
+  assert.deepEqual({ ...after, proDataInvalidation: current }, { ...before, proDataInvalidation: previous });
+}
+
+function mac16AssertOwnedWrite(before, after, keyFiles, backup, documents) {
+  assert.deepEqual([after.scenePath, after.manifestPath, after.continuity],
+    [before.scenePath, before.manifestPath, before.continuity]);
+  const names = Object.keys(after.proof).filter(name => !Object.hasOwn(before.proof, name));
+  const relativeBackup = relative(documents, backup.file);
+  assert.deepEqual(names, [relativeBackup]);
+  assert.deepEqual(after.proof[relativeBackup], backup.proof);
+  const allowed = new Set(keyFiles.map(file => relative(documents, file)));
+  const parents = new Set([...keyFiles, backup.file].map(file => relative(documents, dirname(file))));
+  for (const [name, value] of Object.entries(before.proof)) {
+    const next = after.proof[name];
+    assert.ok(next, 'protected role disappeared');
+    if (allowed.has(name)) {
+      assert.ok(typeof next.sha256 === 'string');
+      assert.deepEqual([next.mode, next.uid, next.gid, next.nlink], [value.mode, value.uid, value.gid, value.nlink]);
+    } else if (parents.has(name) && !Object.hasOwn(value, 'sha256')) {
+      const { mtimeNs: _beforeMtime, ctimeNs: _beforeCtime, ...prior } = value;
+      const { mtimeNs: _afterMtime, ctimeNs: _afterCtime, ...current } = next;
+      assert.deepEqual(current, prior);
+    } else {
+      assert.deepEqual(next, value, 'unrelated author role changed');
+    }
+  }
+}
+
+function mac16Confirmations() {
+  const messages = [
+    { accept: false, message: 'Восстановить выбранный снимок? Изменение: -22 слов. Перед восстановлением будет создан новый checkpoint.' },
+    { accept: true, message: 'Восстановить выбранный снимок? Изменение: -22 слов. Перед восстановлением будет создан новый checkpoint.' },
+    { accept: true, message: 'Отменить последнее восстановление и вернуть текст, который был перед ним?' },
+  ];
+  let index = 0, active, protocolFailure;
+  const finishedIds = new Set();
+  return {
+    observe(event) {
+      try {
+        if (active) return active.observe(event);
+        assert.ok(!['Page.javascriptDialogOpening', 'Page.javascriptDialogClosed'].includes(event.method), 'unarmed History confirm');
+      } catch (error) {
+        protocolFailure ||= error;
+        throw error;
+      }
+    },
+    async answer(driver, cdp, rendererPath, frame, selected, deadline, checkOpening) {
+      assert.ok(!active && messages[index], 'History confirm sequence exhausted');
+      assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+      const end = performance.now() + workTimeout(deadline, 10000);
+      active = observeMarkdownConfirm(undefined, messages[index]);
+      active.bind(frame);
+      active.arm(end);
+      const opening = until(() => active.opening(), 'History confirm opening', workTimeout(end, 10000));
+      const clicked = driver.click(selected);
+      await Promise.race([opening, clicked.then(() => opening)]);
+      await checkOpening?.();
+      const answered = driver.send('Page.handleJavaScriptDialog', active.request(), workTimeout(end, 10000));
+      const [reply] = await Promise.all([
+        answered, until(() => active.closed(), 'History confirm close', workTimeout(end, 10000)), clicked,
+      ]);
+      active.finish(reply);
+      assert.ok(!finishedIds.has(reply.id), 'History confirm reply reused');
+      finishedIds.add(reply.id);
+      index += 1;
+      active = undefined;
+      assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+    },
+    complete() {
+      if (protocolFailure) throw protocolFailure;
+      assert.ok(index === messages.length && !active && finishedIds.size === messages.length);
+    },
+  };
+}
+
+async function mac16HistorySession(session, phase, exercise) {
+  const { root, asar, executable, tmp, sealed, assertProfile } = session;
+  assertProfile();
+  assert.deepEqual([markdownFile(asar).proof, markdownFile(executable).proof], sealed);
+  const deadline = performance.now() + workWindowMs;
+  const child = spawn(executable, ['--remote-debugging-pipe'], {
+    cwd: root,
+    env: { HOME: process.env.HOME, USER: process.env.USER, LOGNAME: process.env.LOGNAME,
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmp, YALKEN_AUTONOMOUS_APP_PATH_ROOT: root },
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  const exited = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
+  child.stdout.resume();
+  child.stderr.resume();
+  const confirm = phase === 'warm' ? mac16Confirmations() : null;
+  const pipe = connectPipe(child, confirm?.observe, confirm ? 3 : 1);
+  const cdp = (method, params, sessionId, timeout = 10000) => pipe(method, params, sessionId, workTimeout(deadline, timeout));
+  const rendererPath = join(asar, 'src', 'renderer', 'index.html');
+  let completed = false, checkpoint = 'startup';
+  try {
+    assert.ok(Number.isSafeInteger(child.pid) && child.pid > 0);
+    const driver = await mac14Editor(cdp, rendererPath, 'MAC-16');
+    const result = await exercise({ driver, cdp, rendererPath, confirm, deadline, pid: child.pid, mark: phase => { checkpoint = phase; } });
+    confirm?.complete();
+    completed = true;
+    return { pid: child.pid, result };
+  } catch (error) {
+    receipt('mac16-history-first-failure', { phaseName: phase, checkpoint,
+      failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception' });
+    throw error;
+  } finally {
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+    child.stdio[3].end();
+    const inBudget = Math.max(0, Math.min(quitWindowMs, deadline - performance.now()));
+    const outcome = await Promise.race([exited, delay(inBudget, null, { ref: false })]);
+    if (!outcome) {
+      child.stdio.forEach(stream => stream?.destroy());
+      child.unref();
+    }
+    receipt('mac16-history-eof', { phaseName: phase, outcome, alreadyExited });
+    if (completed) {
+      confirm?.complete();
+      pipe.assertConfirmReplies();
+      assert.ok(mac14EofAccepted('eof', outcome, alreadyExited, performance.now() <= deadline));
+    }
+  }
+}
+
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadline, mark }, root) {
+  const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
+  const archive = intro + passage;
+  const current = intro + insertion + passage;
+  const offset = text => text.indexOf('маяк') + 'маяк'.length;
+  const siblingOffset = siblingText.indexOf(' подъём');
+  assert.deepEqual([offset(current), offset(archive)], [82, 49]);
+  const documents = join(root, 'Documents');
+  const book = join(documents, 'craftsman', projectName);
+  const { send, evaluate, click, command, readTree, waitSave } = driver;
+  await send('Page.enable');
+  const frame = await markdownTopFrame(driver, cdp, rendererPath);
+  const sameFrame = async () => assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  assert.equal(await evaluate('(' + mac16ObserveAuthoring + ')()'), true);
+  const { projectId, documentId: first, created, stage10Bootstrap } = await command(
+    'mac16-own-book', 'cmd.project.lifecycle.create', { projectName });
+  assert.ok(created && stage10Bootstrap?.ok && projectId && first);
+  const editor = () => evaluate('(' + mac16ReadEditor + ')()');
+  const history = () => evaluate('(' + mac16ReadHistory + ')()');
+  const visible = (id, value, after = 0) => until(async () => {
+    const state = await editor();
+    return state?.sceneId === id && state.epoch > 0 && state.save === 'Save: saved' && state.wire?.serial > after
+      && state.wire.last?.projectId === projectId && state.wire.last.documentId === id
+      && (value === undefined || documentCodec.deriveVisibleTextFromDocument(state.doc) === value) && state;
+  }, 'MAC-16 current published scene');
+  const focusEnd = async id => {
+    const state = await visible(id);
+    const owner = JSON.stringify({ documentId: id, documentEpoch: state.epoch });
+    await sameFrame();
+    await evaluate('window.__mac16FocusOwner = {}; true');
+    await until(timeout => evaluate('(' + markdownEditFocused + ')(document, window.__mac16FocusOwner, ' + owner + ')', timeout),
+      'MAC-16 owned editor focus');
+  };
+  const key = (name, code) => markdownKey(send, name, name, code);
+  const typeText = async value => {
+    for (const [index, line] of value.split('\n').entries()) {
+      if (index) await key('Enter', 13);
+      if (line) await send('Input.insertText', { text: line });
+    }
+  };
+  const caret = async (id, value, at) => {
+    await focusEnd(id);
+    const state = await visible(id, value);
+    assert.equal(state.to, value.length);
+    for (const _ of value.slice(at)) await key('ArrowLeft', 37);
+    const after = await editor();
+    assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
+  };
+  const save = async (id, text) => {
+    await waitSave('Save: unsaved', 'MAC-16 scoped author input');
+    const before = await editor();
+    await command('mac16-setup-save', 'cmd.project.save');
+    await waitSave('Save: saved', 'MAC-16 ordinary setup Save');
+    const after = await visible(id, text);
+    assert.equal(after.pending, false);
+    assert.ok(after.wire.ackCount > before.wire.ackCount);
+    assert.deepEqual([after.wire.ack.dirty, after.wire.ack.saved], [false, after.wire.ack.latest]);
+    assert.deepEqual(after.doc, mac16Document(text));
+    const scene = mac16Scene(book, projectId, id);
+    mac16KnownScene(readOwnedFile(scene.file), text);
+    const durable = await mac07CheckSavedAuthority({ scenePath: scene.file, manifestPath: scene.manifestPath });
+    assert.equal(durable.revision, after.wire.ack.saved);
+    return durable;
+  };
+  const open = async id => {
+    const before = (await editor())?.wire.serial || 0;
+    assert.equal((await command('mac16-setup-open', 'cmd.project.document.open', { projectId, nodeId: id })).documentId, id);
+    return visible(id, undefined, before);
+  };
+  const addNote = async (id, value, at, body) => {
+    await sameFrame();
+    const scene = mac16Scene(book, projectId, id);
+    const known = new Set(mac16Notes(book, projectId, true).map(note => note.id));
+    await caret(id, value, at);
+    await click('[data-left-tab="notes"]');
+    await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'), 'MAC-16 Notes add control');
+    assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
+    await click(mac16AddNote);
+    const noteId = await until(async () => {
+      const added = mac16Notes(book, projectId, true).filter(note => !known.has(note.id));
+      if (!added.length) return null;
+      assert.equal(added.length, 1);
+      const [note] = added;
+      assert.deepEqual([note.manuscript?.reference.sceneId, note.manuscript?.reference.offsetUtf16], [scene.leaf, at]);
+      const focused = await evaluate('document.activeElement?.closest(".manuscript-note-editor")?.getAttribute("aria-label")');
+      return focused === 'Сноска рукописи' && note.id;
+    }, 'MAC-16 new scoped footnote editor');
+    await send('Input.insertText', { text: body });
+    await click('[data-notes-workspace]:not([hidden]) [data-notes-save]:not(:disabled)');
+    await until(async () => {
+      const durable = mac16Notes(book, projectId).find(note => note.id === noteId);
+      const status = await evaluate('document.querySelector("[data-notes-status]")?.textContent');
+      return durable && documentCodec.deriveVisibleTextFromDocument(durable.manuscript.body) === body
+        && /^\d+ входящих$/u.test(status);
+    }, 'MAC-16 saved footnote body and refreshed Notes');
+    const physically = mac16Note(mac16Notes(book, projectId), noteId, scene.leaf, body, value, at);
+    await click('[data-left-tab="project"]');
+    return physically;
+  };
+  mark('sibling-setup');
+  await visible(first);
+  const tree = await readFreshTree(readTree, 'MAC-16 owned fixture tree');
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
+  const roman = tree.root.children.find(node => node.kind === 'roman-root');
+  const parent = roman?.children.find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === first));
+  assert.ok(parent?.nodeId);
+  const { nodeId: sibling } = await command('mac16-own-sibling', 'cmd.project.tree.createNode',
+    { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Соседняя сцена MAC16' });
+  assert.ok(sibling && sibling !== first);
+  await open(sibling);
+  await focusEnd(sibling);
+  await typeText(siblingText);
+  const neighborTransaction = await save(sibling, siblingText);
+  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText);
+  await mac16VisibleReference(editor, sibling, siblingNoteText, siblingOffset);
+  const neighbor = mac16Scene(book, projectId, sibling);
+  const neighborBefore = [markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')];
+  const neighborMarker = JSON.parse(neighborBefore[1].bytes);
+  assert.deepEqual([neighborMarker.transactionId, neighborMarker.sceneDigest],
+    [neighborTransaction.transactionId, sha256(neighborBefore[0].bytes)]);
+
+  mark('checkpoint-setup');
+  await open(first);
+  await focusEnd(first);
+  await typeText(archive);
+  await save(first, archive);
+  const firstNote = await addNote(first, archive, offset(archive), noteText);
+  await mac16VisibleReference(editor, first, noteText, offset(archive));
+  const selected = mac16Scene(book, projectId, first);
+  const archived = readOwnedFile(selected.file);
+  mac16KnownScene(archived, archive);
+  await click('[data-right-tab="history"]');
+  await until(async () => (await history())?.state === 'ready', 'MAC-16 owned History');
+  const snapshots = mac16SnapshotPaths(selected.file);
+  await sameFrame();
+  await click(mac16History + ' [data-scene-history-checkpoint]:not(:disabled)');
+  await until(() => evaluate('document.querySelector("#status")?.textContent === "Снимок истории создан"'), 'MAC-16 new checkpoint status');
+  const chosen = mac16AddedSnapshot(snapshots, selected.file, archived);
+  mark('current-setup');
+  await caret(first, archive, intro.length);
+  await typeText(insertion);
+  await save(first, current);
+  await mac16VisibleReference(editor, first, noteText, offset(current));
+  const fresh = readOwnedFile(selected.file);
+  const expectedDiff = mac16Diff(mac16KnownScene(archived, archive), mac16KnownScene(fresh, current), chosen.id);
+  const protection = () => mac07ReadProtected(documents, book, projectId, first, root);
+  const before = protection();
+  const baseline = await mac07CheckSavedAuthority(before);
+  const manifest = JSON.parse(markdownFile(selected.manifestPath).bytes);
+  assert.equal(await evaluate('(' + mac16BindHistoryView + ')()'), true);
+  const beforeEditor = await editor();
+  assert.ok(beforeEditor.sameView && !beforeEditor.pending && beforeEditor.wire.ack.saved === baseline.revision);
+  mark('diff-and-cancel');
+  await sameFrame();
+  await click(mac16History + ' [data-scene-history-snapshot="' + chosen.id + '"]');
+  await until(async () => {
+    const observed = await history();
+    return observed?.state === 'ready' && observed.selected.length === 1 && observed.selected[0] === chosen.id;
+  }, 'MAC-16 selected own checkpoint');
+  assert.deepEqual(await history(), expectedDiff);
+  const unchanged = async () => {
+    assert.deepEqual(protection(), before);
+    assert.deepEqual(await mac07CheckSavedAuthority(before), baseline);
+    assert.deepEqual(await editor(), beforeEditor);
+  };
+  await unchanged();
+  await confirm.answer(driver, cdp, rendererPath, frame, mac16Restore, deadline,
+    () => assert.deepEqual(protection(), before));
+  await unchanged();
+  assert.deepEqual(await history(), expectedDiff);
+  receipt('mac16-history-cancel', { sceneId: first, snapshotId: chosen.id, transactionId: baseline.transactionId });
+
+  const related = [selected.file, selected.file + '.wp201-commit.json', selected.manifestPath, join(book, 'notes.craftsman.json')];
+  const checkVersion = async (text, bytes, anchor, oldTx, oldProof, oldSnapshots, backupContent, previousEditor, undo) => {
+    const published = await visible(first, text, previousEditor.serial);
+    assert.equal(published.wire.serial, previousEditor.serial + 1);
+    assert.ok(published.sameView && !published.pending);
+    // The stock editor advances this epoch on every admitted set-text publication.
+    assert.equal(published.epoch, previousEditor.epoch + 1);
+    assert.equal(published.wire.last.content, bytes.toString('utf8'));
+    assert.equal(published.wire.ackCount, beforeEditor.wire.ackCount);
+    assert.deepEqual(await mac16VisibleReference(editor, first, noteText, anchor), [{
+      label: 'Сноска 1: ' + noteText, ordinal: '1', offset: anchor,
+    }]);
+    await until(async () => (await history())?.undo === undo, 'MAC-16 receipt-bound Undo presentation');
+    const saved = protection();
+    const transaction = await mac07CheckSavedAuthority(saved);
+    assert.notEqual(transaction.transactionId, oldTx.transactionId);
+    assert.equal(transaction.sceneDigest, sha256(bytes));
+    assert.deepEqual(markdownFile(selected.file).bytes, bytes);
+    mac16AssertManifest(manifest, JSON.parse(markdownFile(selected.manifestPath).bytes));
+    const notes = mac16Notes(book, projectId);
+    assert.equal(notes.length, 2);
+    mac16Note(notes, firstNote.id, selected.leaf, noteText, text, anchor, firstNote);
+    mac16Note(notes, neighborNote.id, neighbor.leaf, siblingNoteText, siblingText, siblingOffset, neighborNote);
+    assert.deepEqual([markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')], neighborBefore);
+    const backup = mac16AddedSnapshot(oldSnapshots, selected.file, backupContent);
+    mac16AssertOwnedWrite(oldProof, saved, related, backup, documents);
+    return { saved, transaction, editorVersion: { serial: published.wire.serial, epoch: published.epoch } };
+  };
+
+  mark('restore');
+  let previousSnapshots = mac16SnapshotPaths(selected.file);
+  await confirm.answer(driver, cdp, rendererPath, frame, mac16Restore, deadline,
+    () => assert.deepEqual(protection(), before));
+  const restored = await checkVersion(archive, archived, 49, baseline, before, previousSnapshots, fresh,
+    { serial: beforeEditor.wire.serial, epoch: beforeEditor.epoch }, true);
+  receipt('mac16-history-restored', { sceneId: first, snapshotId: chosen.id, revision: restored.transaction.revision,
+    transactionId: restored.transaction.transactionId, noteOffsetUtf16: 49 });
+  mark('undo');
+  previousSnapshots = mac16SnapshotPaths(selected.file);
+  await confirm.answer(driver, cdp, rendererPath, frame, mac16Undo, deadline,
+    () => assert.deepEqual(protection(), restored.saved));
+  const undone = await checkVersion(current, fresh, 82, restored.transaction, restored.saved, previousSnapshots, archived, restored.editorVersion, false);
+  assert.notEqual(undone.transaction.transactionId, baseline.transactionId);
+  receipt('mac16-history-undone', { sceneId: first, revision: undone.transaction.revision,
+    transactionId: undone.transaction.transactionId, noteOffsetUtf16: 82 });
+  return { projectId, first, current, book, documents, selected, undone };
+}
+
+async function mac16VisibleReference(editor, sceneId, noteText, offset) {
+  const expected = [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset }];
+  return until(async () => {
+    const state = await editor();
+    if (state?.sceneId !== sceneId || state.widgets.length === 0) return null;
+    assert.ok(state.sameView !== false);
+    assert.equal(state.widgets.length, 1);
+    assert.deepEqual([state.widgets[0].label, state.widgets[0].ordinal], [expected[0].label, expected[0].ordinal]);
+    // During normal remapping the same existing widget can still show its old offset.
+    return state.widgets[0].offset === offset ? state.widgets : null;
+  }, 'MAC-16 owned footnote widget at exact UTF-16 offset');
+}
+
+async function mac16ColdHistory({ driver, cdp, rendererPath, pid, mark }, root, expected, warmPid) {
+  mark('automatic-cold');
+  assert.notEqual(pid, warmPid);
+  const frame = await markdownTopFrame(driver, cdp, rendererPath);
+  const { projectId, first, current, book, documents, undone } = expected;
+  const read = () => driver.evaluate('(' + mac16ReadEditor + ')()');
+  const firstVisible = await until(read, 'MAC-16 first automatic owned saved scene');
+  assert.deepEqual([firstVisible.sceneId, firstVisible.save, firstVisible.doc],
+    [first, 'Save: saved', mac16Document(current)]);
+  assert.ok(firstVisible.epoch > 0 && !firstVisible.pending);
+  await mac16VisibleReference(read, first, mac16Fixture.noteText, 82);
+  const tree = await readFreshTree(driver.readTree, 'MAC-16 cold owned tree');
+  assert.deepEqual([tree?.ok, tree?.projectId], [true, projectId]);
+  assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
+  const closed = mac07ReadProtected(documents, book, projectId, first, root);
+  assert.deepEqual(closed, undone.saved);
+  assert.deepEqual(await mac07CheckSavedAuthority(closed), undone.transaction);
+  receipt('mac16-history-cold', { sceneId: first, transactionId: undone.transaction.transactionId, wireObserved: false });
+}
+
+async function mainMac16History() {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.arch, 'arm64');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true');
+  assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+  assert.equal(process.argv.length, 4);
+  const app = realpathSync(process.argv[3]);
+  assert.ok(basename(app) === 'Yalken.app' && isWithin(realpathSync('dist'), app));
+  const executable = join(app, 'Contents', 'MacOS', 'Yalken');
+  const asar = join(app, 'Contents', 'Resources', 'app.asar');
+  const head = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.equal(head, process.env.GITHUB_SHA);
+  const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+  const { extractFile } = createRequire(import.meta.url)('@electron/asar');
+  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
+    const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
+      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 });
+    assert.ok(extractFile(asar, path).equals(expected), 'MAC-16 packaged source role mismatch');
+  }
+  const sealed = [markdownFile(asar).proof, markdownFile(executable).proof];
+  const tmp = realpathSync(tmpdir());
+  const root = mkdtempSync(join(tmp, 'yalken-mac16-history-'));
+  const parent = lstatSync(tmp, { bigint: true });
+  const role = { device: parent.dev, owner: BigInt(process.geteuid()) };
+  const profileIdentity = markdownDirectoryIdentity(root, role, 'MAC-16 profile');
+  const assertProfile = () => assert.equal(markdownDirectoryIdentity(root, role, 'MAC-16 profile'), profileIdentity);
+  const session = { root, executable, asar, sealed, tmp, assertProfile };
+  receipt('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256 });
+  const warm = await mac16HistorySession(session, 'warm', actor => exerciseMac16History(actor, root));
+  const { first, projectId, book, documents, undone } = warm.result;
+  const checkClosed = async () => {
+    assertProfile();
+    const closed = mac07ReadProtected(documents, book, projectId, first, root);
+    assert.deepEqual(closed, undone.saved);
+    assert.deepEqual(await mac07CheckSavedAuthority(closed), undone.transaction);
+    assert.deepEqual([markdownFile(asar).proof, markdownFile(executable).proof], sealed);
+  };
+  await checkClosed();
+  await mac16HistorySession(session, 'cold', actor => mac16ColdHistory(actor, root, warm.result, warm.pid));
+  await checkClosed();
+}
+
+async function testMac16History() {
+  const { test } = await import('node:test');
+  const { PassThrough } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const { buildSimpleTextDiff } = await import('../../src/derived/sceneHistoryReadModel.mjs');
+  const identity = await import('../../src/renderer/historyRecoveryIdentity.mjs');
+  const renderer = readFileSync(new URL('../../src/renderer/editor.js', import.meta.url), 'utf8');
+  const cut = (first, last) => {
+    const start = renderer.indexOf(first);
+    const end = renderer.indexOf(last, start);
+    assert.ok(start >= 0 && end > start);
+    return renderer.slice(start, end);
+  };
+  const handlers = cut('async function restoreSelectedSceneHistorySnapshot()', 'function beginTxtImportPreviewStatus(');
+  const registration = cut("sceneHistoryHost?.addEventListener('click',", '\nif (leftSearchInput)');
+  const own = { projectId: 'owned-project', nodeId: 'owned-scene', snapshotId: 'recovery-snapshot-1000000000000' };
+  const port = { HISTORY_RESTORE_PREVIEW: 'preview', HISTORY_RESTORE_APPLY: 'apply', HISTORY_RESTORE_UNDO: 'undo' };
+
+  function fixture({ accept = false, change = () => {}, dirty = false, foreignReceipt = false } = {}) {
+    const calls = [], prompts = [];
+    let click;
+    class HostElement {
+      constructor(selector, snapshotId) { this.selector = selector; this.dataset = { sceneHistorySnapshot: snapshotId }; }
+      closest(selector) { return selector === this.selector ? this : null; }
+    }
+    const callbacks = {
+      ...identity, EXTRA_COMMAND_IDS: port, Element: HostElement, HTMLElement: HostElement,
+      sceneHistoryHost: { addEventListener(name, fn) { assert.equal(name, 'click'); click = fn; } },
+      updateStatusText: () => {}, renderSceneHistoryState: () => {}, refreshSceneHistory: () => {},
+    };
+    const script = [
+      'let currentProjectId = "owned-project", currentDocumentId = "owned-scene";',
+      'let sceneHistoryState = { sequence: 4, selectedSnapshotId: "recovery-snapshot-1000000000000" };',
+      'let sceneHistoryRestoreReceiptBinding = null;',
+      'const window = { confirm: prompt };',
+      handlers, registration,
+      'return { status: () => sceneHistoryState.restoreState, receipt: () => sceneHistoryRestoreReceiptBinding,',
+      'drift(field) { if (field === "project") currentProjectId = "foreign-project";',
+      'if (field === "node") currentDocumentId = "foreign-node";',
+      'if (field === "snapshot") sceneHistoryState.selectedSnapshotId = "recovery-snapshot-1000000000001";',
+      'if (field === "sequence") sceneHistoryState.sequence += 1; } };',
+    ].join('\n');
+    let exposed, mutations = 0;
+    callbacks.prompt = message => {
+      prompts.push(message);
+      change(exposed, 'confirm');
+      return accept;
+    };
+    callbacks.invokePreloadUiCommandBridge = async (command, payload) => {
+      calls.push({ command, payload });
+      if (command === 'preview') {
+        change(exposed, 'preview');
+        return { ok: true, value: { previewPlan: { diff: { deltaWords: -22 } } } };
+      }
+      if (dirty) assert.fail('dirty cancellation attempted an author effect');
+      mutations += 1;
+      if (command === 'undo') return { ok: true };
+      return { ok: true, value: { receipt: { projectId: own.projectId, nodeId: foreignReceipt ? 'foreign' : own.nodeId, receiptId: 'own-receipt' } } };
+    };
+    exposed = new Function(...Object.keys(callbacks), script)(...Object.values(callbacks));
+    return { calls, prompts, exposed, mutations: () => mutations,
+      async click(selector) {
+        click({ target: new HostElement(selector) });
+        await new Promise(resolveTick => setImmediate(resolveTick));
+      },
+    };
+  }
+  const restore = '[data-scene-history-restore]';
+  const undo = '[data-scene-history-restore-undo]';
+  const browserFrame = { targetId: 't', sessionId: 's', frameId: 'f', url: 'file:///inert/index.html', loaderId: 'l' };
+  const restorePrompt = 'Восстановить выбранный снимок? Изменение: -22 слов. Перед восстановлением будет создан новый checkpoint.';
+  const undoPrompt = 'Отменить последнее восстановление и вернуть текст, который был перед ним?';
+  const opening = (message = restorePrompt, params = {}, sessionId = browserFrame.sessionId) => ({
+    method: 'Page.javascriptDialogOpening', sessionId,
+    params: { frameId: browserFrame.frameId, url: browserFrame.url, type: 'confirm', hasBrowserHandler: true, message, ...params },
+  });
+  const closed = result => ({ method: 'Page.javascriptDialogClosed', sessionId: browserFrame.sessionId,
+    params: { frameId: browserFrame.frameId, result } });
+  function inertPipe(observe, limit) {
+    const send = new PassThrough();
+    const receive = new PassThrough();
+    const requests = [];
+    send.on('data', bytes => requests.push(JSON.parse(bytes.toString('utf8').replace(/\0$/u, ''))));
+    const child = new EventEmitter();
+    child.stdio = [null, null, null, send, receive];
+    const request = connectPipe(child, observe, limit);
+    return { requests, request, emit: event => receive.write(JSON.stringify(event) + '\0') };
+  }
+  const expectDecline = () => {
+    const guard = observeMarkdownConfirm(() => 0, { message: restorePrompt, accept: false });
+    guard.bind(browserFrame);
+    guard.arm(10);
+    return guard;
+  };
+
+  await test('registered History click rejects actual prompt without applying even when a dirty draft exists in the model', async () => {
+    const f = fixture({ dirty: true });
+    await f.click(restore);
+    assert.deepEqual(f.calls, [{ command: 'preview', payload: own }]);
+    assert.deepEqual(f.prompts, [restorePrompt]);
+    assert.equal(f.exposed.status(), 'idle');
+    assert.equal(f.mutations(), 0);
+  });
+
+  await test('registered Restore refuses stale project after its preview reply', async () => {
+    const f = fixture({ accept: true, change: (view, phase) => { if (phase === 'preview') view.drift('project'); } });
+    await f.click(restore);
+    assert.deepEqual([f.calls.length, f.prompts.length, f.mutations(), f.exposed.status()], [1, 0, 0, 'stale']);
+  });
+
+  await test('registered Restore refuses stale node after its preview reply', async () => {
+    const f = fixture({ accept: true, change: (view, phase) => { if (phase === 'preview') view.drift('node'); } });
+    await f.click(restore);
+    assert.deepEqual([f.calls.length, f.prompts.length, f.mutations(), f.exposed.status()], [1, 0, 0, 'stale']);
+  });
+
+  await test('registered Restore refuses a changed selected snapshot or sequence across confirmation', async () => {
+    for (const field of ['snapshot', 'sequence']) {
+      const f = fixture({ accept: true, change: (view, phase) => { if (phase === 'confirm') view.drift(field); } });
+      await f.click(restore);
+      assert.deepEqual([f.calls.length, f.prompts.length, f.mutations(), f.exposed.status()], [1, 1, 0, 'stale']);
+    }
+  });
+
+  await test('registered accepted Restore and Undo use exactly the receipt for the same project and node', async () => {
+    const f = fixture({ accept: true });
+    await f.click(restore);
+    await f.click(undo);
+    await f.click(undo);
+    assert.deepEqual(f.prompts, [restorePrompt, undoPrompt]);
+    assert.deepEqual(f.calls, [
+      { command: 'preview', payload: own },
+      { command: 'apply', payload: { ...own, previewPlan: { diff: { deltaWords: -22 } }, confirmed: true } },
+      { command: 'undo', payload: { receiptId: 'own-receipt' } },
+    ]);
+    assert.equal(f.exposed.status(), 'undone');
+    const foreign = fixture({ accept: true, foreignReceipt: true });
+    await foreign.click(restore);
+    await foreign.click(undo);
+    assert.equal(foreign.calls.length, 2);
+    assert.equal(foreign.exposed.status(), 'failed');
+  });
+
+  await test('authentic decline binds false Closed and one correlated reply', async () => {
+    const guard = expectDecline();
+    const pipe = inertPipe(guard.observe);
+    pipe.emit(opening());
+    const answer = guard.request();
+    assert.deepEqual(answer, { accept: false });
+    const waiting = pipe.request('Page.handleJavaScriptDialog', answer, browserFrame.sessionId);
+    pipe.emit({ id: 1, sessionId: browserFrame.sessionId, result: {} });
+    pipe.emit(closed(false));
+    const facts = guard.finish(await waiting);
+    assert.deepEqual([facts.closed.result, facts.acceptance.reply.id], [false, 1]);
+    assert.throws(() => guard.request());
+  });
+
+  await test('literal History controller consumes exactly three fresh browser replies and two different prompts', async () => {
+    const guard = mac16Confirmations();
+    const pipe = inertPipe(guard.observe, 3);
+    const page = { type: 'page', targetId: browserFrame.targetId, url: 'file:///inert/index.html?PRODUCT_PROFILE=' + profile + '&USE_TIPTAP=1' };
+    const owner = { ...browserFrame, url: page.url };
+    let number = 0;
+    const cdp = async () => ({ targetInfo: page });
+    const driver = { ...owner,
+      async click() { pipe.emit(opening(number === 2 ? undoPrompt : restorePrompt, { url: owner.url })); },
+      send(method, params) {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: owner.frameId, url: owner.url, loaderId: owner.loaderId } } };
+        const waiting = pipe.request(method, params, owner.sessionId);
+        pipe.emit({ id: ++number, sessionId: owner.sessionId, result: {} });
+        pipe.emit(closed(params.accept));
+        return waiting;
+      },
+    };
+    for (const selector of [mac16Restore, mac16Restore, mac16Undo]) {
+      await guard.answer(driver, cdp, '/inert/index.html', owner, selector, performance.now() + 2000);
+    }
+    guard.complete();
+    assert.deepEqual(pipe.requests.map(item => [item.id, item.params.accept]), [[1, false], [2, true], [3, true]]);
+    assert.throws(() => guard.observe(opening()), /unarmed/);
+    assert.throws(() => guard.complete(), /unarmed/);
+  });
+
+  await test('foreign frame, loader, session, URL, handler and prompt fail before approval', () => {
+    for (const event of [opening(restorePrompt, { frameId: 'foreign' }), opening(restorePrompt, {}, 'foreign'),
+      opening(restorePrompt, { url: 'file:///foreign' }), opening(restorePrompt, { hasBrowserHandler: false }),
+      opening(undoPrompt), { method: 'Page.frameNavigated', sessionId: 's',
+        params: { frame: { id: 'f', loaderId: 'different', url: browserFrame.url } } }]) {
+      const guard = expectDecline();
+      assert.throws(() => guard.observe(event));
+      assert.throws(() => guard.request());
+    }
+  });
+
+  await test('missing, reused and wrong-session replies fail closed and the default still permits one answer', async () => {
+    const missing = expectDecline();
+    missing.observe(opening());
+    assert.throws(() => missing.finish({ id: 1, sessionId: 's', result: {} }));
+    const wrong = inertPipe(() => {}, 3);
+    const waiting = wrong.request('Page.handleJavaScriptDialog', { accept: true }, 's');
+    wrong.emit({ id: 1, sessionId: 'foreign', result: {} });
+    await assert.rejects(waiting, /different renderer/);
+    const duplicate = inertPipe(() => {});
+    const first = duplicate.request('Page.handleJavaScriptDialog', { accept: true }, 's');
+    duplicate.emit({ id: 1, sessionId: 's', result: {} });
+    await first;
+    assert.throws(() => duplicate.request('Page.handleJavaScriptDialog', { accept: true }, 's'), /sequence/);
+    duplicate.emit({ id: 1, sessionId: 's', result: {} });
+    assert.throws(() => duplicate.request.assertConfirmReplies(), /duplicate/);
+    const badClose = expectDecline();
+    badClose.observe(opening());
+    badClose.request();
+    assert.throws(() => badClose.observe(closed(true)), /unexpected/);
+  });
+
+  await test('new checkpoint is an exact single own leaf and visible raw Diff has the opposite signed restore delta', async () => {
+    const archive = mac16Fixture.intro + mac16Fixture.passage;
+    const fresh = mac16Fixture.intro + mac16Fixture.insertion + mac16Fixture.passage;
+    for (const metaEnabled of [false, true]) {
+      const wires = [archive, fresh].map(text => documentCodec.composeObservablePayload({ doc: mac16Document(text), metaEnabled }));
+      assert.equal(mac16KnownScene(Buffer.from(wires[0]), archive), wires[0]);
+      assert.throws(() => mac16KnownScene(Buffer.from(wires[1]), archive));
+      const expected = mac16Diff(...wires, own.snapshotId);
+      const actual = buildSimpleTextDiff(...wires);
+      assert.deepEqual([actual.removedPreview, actual.insertedPreview, actual.deltaWords],
+        [expected.removed, expected.inserted, 22]);
+      assert.equal(buildSimpleTextDiff(wires[1], wires[0]).deltaWords, -22);
+    }
+    const source = mac16AddedSnapshot.toString();
+    const bytes = Buffer.from('archive');
+    const old = { id: 'old', proof: { sha256: 'old' } };
+    const next = { id: own.snapshotId, bytes, proof: { sha256: 'new' } };
+    const withRoster = roster => new Function('assert', 'mac16SnapshotPaths', 'return (' + source + ')')(assert, () => roster);
+    assert.equal(withRoster([old, next])([old], 'scene', bytes), next);
+    assert.throws(() => withRoster([next])([old], 'scene', bytes));
+    assert.throws(() => withRoster([old, next, { ...next, id: 'wrong-producer' }])([old], 'scene', bytes));
+  });
+
+  await test('physical oracle allows only one known backup and the same scene-bound footnote; sibling and marker drift refuse', () => {
+    const before = { scenePath: '/b/scene', manifestPath: '/b/project', continuity: { node: 'owned' },
+      proof: { scene: { sha256: 'a', mode: '0644', uid: 501, gid: 20, nlink: 1 }, sibling: { sha256: 's' },
+        marker: { sha256: 'm' } } };
+    const backup = { file: '/b/.scene.bak.1000000000000', proof: { sha256: 'backup' } };
+    const projected = { ...before, proof: { ...before.proof, scene: { ...before.proof.scene, sha256: 'b' },
+      '.scene.bak.1000000000000': backup.proof } };
+    mac16AssertOwnedWrite(before, projected, ['/b/scene'], backup, '/b');
+    for (const role of ['sibling', 'marker']) assert.throws(() => mac16AssertOwnedWrite(before,
+      { ...projected, proof: { ...projected.proof, [role]: { sha256: 'different' } } }, ['/b/scene'], backup, '/b'));
+    const note = { id: 'owned', manuscript: { kind: 'footnote', body: documentCodec.buildParagraphDocumentFromText('note'),
+      reference: { sceneId: 'scene', offsetUtf16: 4, sourceTextSha256: sha256('text'), affinity: 'after' } } };
+    mac16Note([note], 'owned', 'scene', 'note', 'text', 4, note);
+    const manifest = { treeIdentity: { owned: true }, proDataInvalidation: { changedSceneIds: ['scene'],
+      updatedAtUtc: '2026-12-07T04:05:06.000Z' } };
+    const refreshed = { ...manifest, proDataInvalidation: { ...manifest.proDataInvalidation,
+      updatedAtUtc: '2026-12-07T04:06:06.000Z' } };
+    mac16AssertManifest(manifest, refreshed);
+    assert.throws(() => mac16AssertManifest(manifest, { ...refreshed, treeIdentity: { foreign: true } }));
+    assert.throws(() => mac16AssertManifest(manifest, { ...refreshed, proDataInvalidation: {
+      ...refreshed.proDataInvalidation, changedSceneIds: ['foreign'],
+    } }));
+    assert.throws(() => mac16Note([note], 'owned', 'foreign', 'note', 'text', 4, note));
+    assert.throws(() => mac16Note([note], 'owned', 'scene', 'note', 'text', 3, note));
+    assert.throws(() => mac16Note([{ ...note, manuscript: { ...note.manuscript,
+      reference: { ...note.manuscript.reference, affinity: 'foreign' } } }], 'owned', 'scene', 'note', 'text', 4, note));
+  });
+
+  await test('literal cold proof requires a distinct actor, first automatic owned scene and exact verified EOF/roles', async () => {
+    const text = mac16Fixture.intro + mac16Fixture.insertion + mac16Fixture.passage;
+    const visible = { sceneId: own.nodeId, doc: mac16Document(text), save: 'Save: saved', epoch: 1, pending: false };
+    const before = { scenePath: '/s', manifestPath: '/m', proof: { neighbor: 'same' } };
+    const wp201 = { transactionId: 'verified', sceneDigest: 'bound' };
+    const expected = { projectId: own.projectId, first: own.nodeId, current: text, book: '/b', documents: '/d',
+      undone: { saved: before, transaction: wp201 } };
+    function cold(changed = {}) {
+      const calls = [];
+      const defaults = {
+        assert, receipt: name => calls.push(name), mac16Fixture, mac16Document, mac16ReadEditor,
+        until: async check => check(), mac16VisibleReference: async () => {},
+        readFreshTree: async read => read(), markdownTopFrame: async () => browserFrame,
+        mac07ReadProtected: () => before, mac07CheckSavedAuthority: async () => wp201,
+      };
+      const deps = { ...defaults, ...changed };
+      const run = new Function(...Object.keys(deps), 'return (' + mac16ColdHistory + ')')(...Object.values(deps));
+      return { run, calls };
+    }
+    const actor = { pid: 13, mark: () => {}, driver: {
+      evaluate: async () => visible, readTree: async () => ({ ok: true, projectId: own.projectId }),
+    } };
+    const accept = cold();
+    await accept.run(actor, '/root', expected, 12);
+    assert.deepEqual(accept.calls, ['mac16-history-cold']);
+    await assert.rejects(cold().run(actor, '/root', expected, 13));
+    await assert.rejects(cold().run({ ...actor, driver: { ...actor.driver,
+      evaluate: async () => ({ ...visible, sceneId: 'foreign' }) } }, '/root', expected, 12));
+    await assert.rejects(cold({ mac07CheckSavedAuthority: async () => ({ ...wp201, transactionId: 'foreign' }) })
+      .run(actor, '/root', expected, 12));
+    assert.ok(mac14EofAccepted('eof', { code: 0, signal: null }, false, true));
+    assert.ok(!mac14EofAccepted('eof', { code: 0, signal: null }, true, true));
+    assert.ok(!mac14EofAccepted('eof', null, false, true));
+  });
+}
+
+if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
+else if (process.argv[2] === '--mac16-history-restore-undo') {
+  try {
+    await mainMac16History();
+  } catch {
+    process.exitCode = 1;
+    console.error('MAC16_HISTORY_RESTORE_UNDO_FAILED');
+  }
+} else if (process.argv[2] === '--mac07-docx-owned-input') {
   try {
     await mainMac07DocxOwned();
   } catch {

@@ -85,3 +85,6 @@ jobs:
       - name: Exercise packaged MAC-07 DOCX Preview byte boundary
         timeout-minutes: 3
         run: node test/support/packaged-scene-review-docx.mjs --mac07-docx-owned-input dist/mac*/Yalken.app
+      - name: Exercise packaged MAC-16 History Restore, Undo and cold reopen
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac16-history-restore-undo dist/mac*/Yalken.app
