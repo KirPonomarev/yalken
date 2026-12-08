@@ -3724,17 +3724,18 @@ async function mac16HistorySession(session, phase, exercise) {
   const pipe = connectPipe(child, confirm?.observe, confirm ? 3 : 1);
   const cdp = (method, params, sessionId, timeout = 10000) => pipe(method, params, sessionId, workTimeout(deadline, timeout));
   const rendererPath = join(asar, 'src', 'renderer', 'index.html');
-  let completed = false, checkpoint = 'startup';
+  let completed = false, checkpoint = 'startup', predicate;
   try {
     assert.ok(Number.isSafeInteger(child.pid) && child.pid > 0);
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16');
-    const result = await exercise({ driver, cdp, rendererPath, confirm, deadline, pid: child.pid, mark: phase => { checkpoint = phase; } });
+    const result = await exercise({ driver, cdp, rendererPath, confirm, deadline, pid: child.pid,
+      mark: phase => { checkpoint = phase; }, markPredicate: check => { predicate = check; } });
     confirm?.complete();
     completed = true;
     return { pid: child.pid, result };
   } catch (error) {
     receipt('mac16-history-first-failure', { phaseName: phase, checkpoint,
-      failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception' });
+      failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception', ...(predicate ? { predicate } : {}) });
     throw error;
   } finally {
     const alreadyExited = child.exitCode !== null || child.signalCode !== null;
@@ -3754,7 +3755,7 @@ async function mac16HistorySession(session, phase, exercise) {
   }
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadline, mark }, root) {
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadline, mark, markPredicate }, root) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
@@ -3773,12 +3774,12 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   assert.ok(created && stage10Bootstrap?.ok && projectId && first);
   const editor = () => evaluate('(' + mac16ReadEditor + ')()');
   const history = () => evaluate('(' + mac16ReadHistory + ')()');
-  const visible = (id, value, after = 0) => until(async () => {
+  const visible = (id, value, after = 0, onDeadline) => until(async () => {
     const state = await editor();
     return state?.sceneId === id && state.epoch > 0 && state.save === 'Save: saved' && state.wire?.serial > after
       && state.wire.last?.projectId === projectId && state.wire.last.documentId === id
       && (value === undefined || documentCodec.deriveVisibleTextFromDocument(state.doc) === value) && state;
-  }, 'MAC-16 current published scene');
+  }, 'MAC-16 current published scene', undefined, onDeadline);
   const focusEnd = async id => {
     const state = await visible(id);
     const owner = JSON.stringify({ documentId: id, documentEpoch: state.epoch });
@@ -3802,19 +3803,28 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     const after = await editor();
     assert.deepEqual([after.sceneId, after.epoch, after.from, after.to], [id, state.epoch, at, at]);
   };
-  const save = async (id, text) => {
+  const save = async (id, text, observe) => {
     await waitSave('Save: unsaved', 'MAC-16 scoped author input');
     const before = await editor();
     await command('mac16-setup-save', 'cmd.project.save');
+    observe?.('sibling-save-status');
     await waitSave('Save: saved', 'MAC-16 ordinary setup Save');
-    const after = await visible(id, text);
+    observe?.('sibling-save-scene');
+    const after = await visible(id, text, 0, observe && (() => observe('sibling-save-scene-deadline')));
+    observe?.('sibling-save-pending');
     assert.equal(after.pending, false);
+    observe?.('sibling-save-fresh-ack');
     assert.ok(after.wire.ackCount > before.wire.ackCount);
+    observe?.('sibling-save-ack-agreement');
     assert.deepEqual([after.wire.ack.dirty, after.wire.ack.saved], [false, after.wire.ack.latest]);
+    observe?.('sibling-save-document');
     assert.deepEqual(after.doc, mac16Document(text));
+    observe?.('sibling-save-v2');
     const scene = mac16Scene(book, projectId, id);
     mac16KnownScene(readOwnedFile(scene.file), text);
+    observe?.('sibling-save-wp201');
     const durable = await mac07CheckSavedAuthority({ scenePath: scene.file, manifestPath: scene.manifestPath });
+    observe?.('sibling-save-revision');
     assert.equal(durable.revision, after.wire.ack.saved);
     return durable;
   };
@@ -3823,24 +3833,37 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     assert.equal((await command('mac16-setup-open', 'cmd.project.document.open', { projectId, nodeId: id })).documentId, id);
     return visible(id, undefined, before);
   };
-  const addNote = async (id, value, at, body) => {
+  const addNote = async (id, value, at, body, observe) => {
+    observe?.('sibling-note-owner');
     await sameFrame();
     const scene = mac16Scene(book, projectId, id);
     const known = new Set(mac16Notes(book, projectId, true).map(note => note.id));
+    observe?.('sibling-note-caret');
     await caret(id, value, at);
+    observe?.('sibling-note-control');
     await click('[data-left-tab="notes"]');
-    await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'), 'MAC-16 Notes add control');
+    await until(() => evaluate('Boolean(document.querySelector(' + JSON.stringify(mac16AddNote) + ')?.getClientRects().length)'),
+      'MAC-16 Notes add control', undefined, observe && (() => observe('sibling-note-control-deadline')));
     assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
+    observe?.('sibling-note-create');
     await click(mac16AddNote);
+    let waitingForFocus = false;
     const noteId = await until(async () => {
+      observe?.('sibling-note-create');
       const added = mac16Notes(book, projectId, true).filter(note => !known.has(note.id));
+      waitingForFocus = added.length !== 0;
       if (!added.length) return null;
       assert.equal(added.length, 1);
       const [note] = added;
+      observe?.('sibling-note-anchor');
       assert.deepEqual([note.manuscript?.reference.sceneId, note.manuscript?.reference.offsetUtf16], [scene.leaf, at]);
+      observe?.('sibling-note-focus');
       const focused = await evaluate('document.activeElement?.closest(".manuscript-note-editor")?.getAttribute("aria-label")');
       return focused === 'Сноска рукописи' && note.id;
-    }, 'MAC-16 new scoped footnote editor');
+    }, 'MAC-16 new scoped footnote editor', undefined, observe && (() => {
+      observe(waitingForFocus ? 'sibling-note-focus-deadline' : 'sibling-note-create-deadline');
+    }));
+    observe?.('sibling-note-body');
     await send('Input.insertText', { text: body });
     await click('[data-notes-workspace]:not([hidden]) [data-notes-save]:not(:disabled)');
     await until(async () => {
@@ -3848,8 +3871,11 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       const status = await evaluate('document.querySelector("[data-notes-status]")?.textContent');
       return durable && documentCodec.deriveVisibleTextFromDocument(durable.manuscript.body) === body
         && /^\d+ входящих$/u.test(status);
-    }, 'MAC-16 saved footnote body and refreshed Notes');
+    }, 'MAC-16 saved footnote body and refreshed Notes', undefined,
+      observe && (() => observe('sibling-note-body-deadline')));
+    observe?.('sibling-note-reference');
     const physically = mac16Note(mac16Notes(book, projectId), noteId, scene.leaf, body, value, at);
+    observe?.('sibling-note-return');
     await click('[data-left-tab="project"]');
     return physically;
   };
@@ -3869,14 +3895,19 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   await open(sibling);
   await focusEnd(sibling);
   await typeText(siblingText);
-  const neighborTransaction = await save(sibling, siblingText);
-  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText);
-  await mac16VisibleReference(editor, sibling, siblingNoteText, siblingOffset);
+  // Arm only once the sibling's ordinary Save has returned. Other scenes and phases keep the existing receipt.
+  const neighborTransaction = await save(sibling, siblingText, markPredicate);
+  const neighborNote = await addNote(sibling, siblingText, siblingOffset, siblingNoteText, markPredicate);
+  await mac16VisibleReference(editor, sibling, siblingNoteText, siblingOffset, markPredicate);
+  markPredicate('sibling-marker-read');
   const neighbor = mac16Scene(book, projectId, sibling);
   const neighborBefore = [markdownFile(neighbor.file), markdownFile(neighbor.file + '.wp201-commit.json')];
+  markPredicate('sibling-marker-decode');
   const neighborMarker = JSON.parse(neighborBefore[1].bytes);
+  markPredicate('sibling-marker-match');
   assert.deepEqual([neighborMarker.transactionId, neighborMarker.sceneDigest],
     [neighborTransaction.transactionId, sha256(neighborBefore[0].bytes)]);
+  markPredicate(undefined);
 
   mark('checkpoint-setup');
   await open(first);
@@ -3974,17 +4005,20 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   return { projectId, first, current, book, documents, selected, undone };
 }
 
-async function mac16VisibleReference(editor, sceneId, noteText, offset) {
+async function mac16VisibleReference(editor, sceneId, noteText, offset, observe) {
   const expected = [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset }];
   return until(async () => {
+    observe?.('sibling-widget-read');
     const state = await editor();
     if (state?.sceneId !== sceneId || state.widgets.length === 0) return null;
+    observe?.('sibling-widget-binding');
     assert.ok(state.sameView !== false);
     assert.equal(state.widgets.length, 1);
     assert.deepEqual([state.widgets[0].label, state.widgets[0].ordinal], [expected[0].label, expected[0].ordinal]);
     // During normal remapping the same existing widget can still show its old offset.
     return state.widgets[0].offset === offset ? state.widgets : null;
-  }, 'MAC-16 owned footnote widget at exact UTF-16 offset');
+  }, 'MAC-16 owned footnote widget at exact UTF-16 offset', undefined,
+    observe && (() => observe('sibling-widget-deadline')));
 }
 
 async function mac16ColdHistory({ driver, cdp, rendererPath, pid, mark }, root, expected, warmPid) {
