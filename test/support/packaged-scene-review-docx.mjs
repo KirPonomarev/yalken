@@ -1033,7 +1033,8 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14', trace) {
       const { frame, frameWitness } = note;
       const hostCurrent = () => frame?.targetId === target.targetId && frame.sessionId === sessionId
         && frameWitness?.current(frame) === true;
-      const expected = JSON.stringify({ url: frame?.url, projectId: note.projectId, documentId: note.documentId });
+      const expected = JSON.stringify({ url: frame?.url, projectId: note.projectId, documentId: note.documentId,
+        rowSave: note.rowSave });
       let lastRefusal, lastHit;
       const refuseHostFrame = () => {
         lastHit.reason = 'host-frame';
@@ -3930,7 +3931,8 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
     const pinned = focus?.caret;
     const sameDocument = () => ownTopDocument() && window.location.href === expected.url
       && (!pinned || pinned.view.ownerDocument === document);
-    const ownerRefusal = () => {
+    let sampledRow;
+    const ownerRefusal = (afterStack = false) => {
       const pinnedSaved = pinned?.saved;
       if (!pinnedSaved) {
         if (!focus) return 'focus-missing';
@@ -3949,7 +3951,23 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
       if (current.view !== pinned.view) return 'pin-view';
       if (current.editor !== pinned.editor) return 'pin-editor';
       if (current.pm !== pinned.pm) return 'pin-pm';
-      if (current.row !== pinned.row) return 'row-object';
+      if (afterStack && current.row !== sampledRow) return 'row-object';
+      if (current.row !== pinned.row) {
+        const { rowSave } = expected;
+        if (!rowSave || rowSave.projectId !== expected.projectId || rowSave.documentId !== expected.documentId
+          || rowSave.epoch !== pinned.epoch || rowSave.epoch !== current.epoch || rowSave.serial !== pinned.serial
+          || rowSave.serial !== current.serial || current.view.ownerDocument !== document
+          || pinned.row.ownerDocument !== document || current.row.ownerDocument !== document) return 'row-object';
+        const wire = window.__mac16Authoring;
+        if (!wire || wire.last !== pinned.publication || wire.serial !== rowSave.serial || wire.ackCount !== rowSave.ackCount
+          || wire.ack?.dirty !== false || wire.ack.saved !== rowSave.generation || wire.ack.latest !== rowSave.generation) {
+          return 'row-object';
+        }
+        const trees = document.querySelectorAll('[data-tree]');
+        if (trees.length !== 1 || trees[0].matchesSavedNavigatorRowReplacement?.(pinned.row, current.row, rowSave) !== true) {
+          return 'row-object';
+        }
+      }
       if (current.row.ownerDocument !== document) return 'row-document';
       if (current.doc !== pinned.doc) return 'pm-document';
       if (current.publication !== pinned.publication) return 'publication-object';
@@ -3960,6 +3978,7 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
       if (!Number.isSafeInteger(current.epoch)) return 'epoch-integer';
       if (!(current.epoch > 0)) return 'epoch-positive';
       if (current.epoch !== pinned.epoch) return 'epoch-value';
+      if (!afterStack) sampledRow = current.row;
       return null;
     };
     const reportOwner = (stage, operand) => ({ ...report('renderer-owner'), owner: { stage, operand } });
@@ -3981,7 +4000,7 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
 
     const stack = document.elementsFromPoint(x, y);
     if (!sameDocument()) return report('renderer-document');
-    const afterStack = ownerRefusal();
+    const afterStack = ownerRefusal(true);
     if (afterStack) return reportOwner('after-stack', afterStack);
     if (currentNotes() !== notes) return report('notes-button');
     if (document.documentElement !== viewport || viewport.clientWidth !== width || viewport.clientHeight !== height) {
@@ -4673,7 +4692,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
     try {
       trace.at('note-create-input');
       await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe,
-        frame, frameWitness: notesFrame, projectId, documentId: id });
+        frame, frameWitness: notesFrame, projectId, documentId: id, rowSave });
     } finally {
       if (observe) notesFrame?.close();
     }
