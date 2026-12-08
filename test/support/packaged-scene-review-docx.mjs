@@ -931,15 +931,7 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
     const observe = readinessPhase !== null && selector === '[data-atlas-surface-button="manualMap"]';
     const note = readinessRole?.kind === 'mac16-sibling-add-note' && selector === mac16AddNote ? readinessRole : null;
     const noteWitness = note?.record;
-    const frame = note?.frame;
-    const noteHit = frame && frame.targetId === target.targetId && frame.sessionId === sessionId
-      && frame.frameId && frame.loaderId && frame.url
-      ? `(${mac16AddNoteHitStack})(candidate, sample, ${JSON.stringify({
-        url: frame.url, projectId: note.projectId, documentId: note.documentId,
-      })}, ${mac16SiblingCaretOwner})` : '"unavailable"';
-    const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})`
-      : noteWitness ? `(candidate, sample) => ({ noteReadiness: sample.branch,
-        noteHit: sample.branch === 'center-miss' ? ${noteHit} : undefined })` : 'null';
+    const observer = observe ? `(...args) => (${observeMapFailure})(...args, ${normalizeMapWitness})` : 'null';
     const clean0Atlas = readinessRole === 'clean0-atlas' && selector === '[data-right-tab="atlas"]';
     const clean0Map = observe && readinessRole === 'clean0';
     const pointExpression = `(${clickPoint})(${JSON.stringify(selector)}, ${observer}${clean0Atlas ? ', ' + armClean0AtlasTab : ''})`;
@@ -992,19 +984,38 @@ async function mac14Editor(cdp, rendererPath, label = 'MAC-14') {
         throw error;
       }
     } else if (noteWitness) {
+      const { frame, frameWitness } = note;
+      const hostCurrent = () => frame?.targetId === target.targetId && frame.sessionId === sessionId
+        && frameWitness?.current(frame) === true;
+      const expected = JSON.stringify({ url: frame?.url, projectId: note.projectId, documentId: note.documentId });
       let lastRefusal, lastHit;
       point = await until(async timeout => {
         noteWitness('sibling-note-create-readiness');
-        const result = await read(timeout);
-        if (!['selector-absent', 'no-client-rect', 'disabled', 'center-miss'].includes(result?.noteReadiness)) return result;
-        lastRefusal = result.noteReadiness;
-        lastHit = undefined;
-        if (lastRefusal === 'center-miss') {
-          lastHit = ['cover-in-notes', 'cover-outside-notes', 'target-absent', 'no-hit', 'outside-viewport']
-            .includes(result.noteHit) ? result.noteHit : 'unavailable';
+        const hostAtStart = hostCurrent();
+        const noteObserver = `(candidate, sample) => ({ noteReadiness: sample.branch,
+          noteHit: sample.branch === 'center-miss'
+            ? (${mac16AddNoteHitStack})(candidate, sample, ${expected}, ${mac16SiblingCaretOwner}, ${hostAtStart})
+            : undefined })`;
+        let result;
+        try {
+          result = await evaluate(`(${clickPoint})(${JSON.stringify(selector)}, ${noteObserver})`, timeout);
+        } catch (error) {
+          noteWitness('sibling-note-create-readiness-evaluate', mac16NoteHitReceipt(undefined, 'evaluate-failed'));
+          throw error;
         }
+        if (!['selector-absent', 'no-client-rect', 'disabled', 'center-miss'].includes(result?.noteReadiness)) {
+          if (!result) {
+            lastRefusal = undefined;
+            lastHit = mac16NoteHitReceipt();
+          }
+          return result;
+        }
+        lastRefusal = result.noteReadiness;
+        lastHit = lastRefusal === 'center-miss' ? mac16NoteHitReceipt(result.noteHit) : undefined;
+        if (lastHit && lastHit.reason !== 'invalid-transport' && (!hostAtStart || !hostCurrent())) lastHit.reason = 'host-frame';
         return null;
       }, selector, undefined, () => {
+        if (lastHit && lastHit.reason !== 'invalid-transport' && !hostCurrent()) lastHit.reason = 'host-frame';
         noteWitness('sibling-note-create-readiness-' + (lastRefusal ?? 'deadline'), lastHit);
       });
     } else {
@@ -3678,24 +3689,56 @@ function mac16SiblingCaretSample(readOwner, expected, target, includeOwnerReason
   return selection.empty && selection.from === position && selection.to === position ? 'ready' : 'await-pm';
 }
 
-function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, readOwner) {
+function mac16NoteHitReceipt(value, reason = 'invalid-transport') {
+  const unknown = { rect: 'unmeasured', primary: 'unmeasured', viewport: 'unmeasured', reason };
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 4
+    || !['rect', 'primary', 'viewport', 'reason'].every(key => Object.hasOwn(value, key))) return unknown;
+  const { rect, primary, viewport, reason: observed } = value;
+  if (!['finite', 'non-positive', 'non-finite'].includes(rect)
+    || !['outside-button', 'no-hit'].includes(primary)
+    || !['inside', 'outside', 'unmeasured'].includes(viewport)) return unknown;
+  const placement = ['cover-in-notes', 'cover-outside-notes', 'target-absent'].includes(observed);
+  const empty = ['no-hit', 'outside-viewport'].includes(observed);
+  if (placement || empty) {
+    if (rect !== 'finite' || primary !== (empty ? 'no-hit' : 'outside-button')
+      || viewport !== (observed === 'outside-viewport' ? 'outside' : 'inside')) return unknown;
+  } else if (!['host-frame', 'renderer-document', 'renderer-owner', 'notes-button', 'viewport',
+    'stack-unsupported', 'stack-incoherent', 'read-exception'].includes(observed)) return unknown;
+  return { rect, primary, viewport, reason: observed };
+}
+
+function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, readOwner, hostCurrent) {
+  const { left, top, width: rectWidth, height: rectHeight, x, y } = geometry;
+  const rect = ![left, top, rectWidth, rectHeight, x, y].every(Number.isFinite) ? 'non-finite'
+    : rectWidth <= 0 || rectHeight <= 0 ? 'non-positive' : 'finite';
+  const facts = { rect, primary: hit ? 'outside-button' : 'no-hit', viewport: 'unmeasured' };
+  const report = reason => ({ ...facts, reason });
   try {
+    const viewport = document.documentElement;
+    const width = viewport?.clientWidth, height = viewport?.clientHeight;
+    const ownTopDocument = () => window === window.top && document.defaultView === window;
+    if (ownTopDocument() && rect === 'finite' && [width, height].every(value => Number.isFinite(value) && value > 0)) {
+      facts.viewport = x < 0 || y < 0 || x >= width || y >= height ? 'outside' : 'inside';
+    }
+    if (!hostCurrent) return report('host-frame');
+
     const focus = window.__mac16FocusOwner;
     const pinned = focus?.caret;
-    const { x, y } = geometry;
-    if (!pinned?.saved || ![x, y].every(Number.isFinite) || typeof document.elementsFromPoint !== 'function') return 'unavailable';
-    const currentNotes = () => {
-      if (window !== window.top || document.defaultView !== window || window.location.href !== expected.url
-        || window.__mac16FocusOwner !== focus || focus.caret !== pinned || pinned.view.ownerDocument !== document) return null;
+    const sameDocument = () => ownTopDocument() && window.location.href === expected.url
+      && (!pinned || pinned.view.ownerDocument === document);
+    const sameOwner = () => {
+      if (!pinned?.saved || window.__mac16FocusOwner !== focus || focus.caret !== pinned) return false;
       // Notes hides the Project tree and may hide the editor without replacing the scene.
       const current = readOwner(false);
-      if (!current?.saved || current.view !== focus.view || current.editor !== focus.editor
-        || current.view !== pinned.view || current.editor !== pinned.editor || current.pm !== pinned.pm
-        || current.row !== pinned.row || current.row.ownerDocument !== document
-        || current.doc !== pinned.doc || current.publication !== pinned.publication
-        || current.row.dataset.documentId !== expected.documentId || current.publication?.documentId !== expected.documentId
-        || current.publication.projectId !== expected.projectId || current.serial !== pinned.serial
-        || !Number.isSafeInteger(current.epoch) || current.epoch <= 0 || current.epoch !== pinned.epoch) return null;
+      return current?.saved && current.view === focus.view && current.editor === focus.editor
+        && current.view === pinned.view && current.editor === pinned.editor && current.pm === pinned.pm
+        && current.row === pinned.row && current.row.ownerDocument === document
+        && current.doc === pinned.doc && current.publication === pinned.publication
+        && current.row.dataset.documentId === expected.documentId && current.publication?.documentId === expected.documentId
+        && current.publication.projectId === expected.projectId && current.serial === pinned.serial
+        && Number.isSafeInteger(current.epoch) && current.epoch > 0 && current.epoch === pinned.epoch;
+    };
+    const currentNotes = () => {
       const panels = document.querySelectorAll('[data-notes-workspace]:not([hidden])');
       const buttons = document.querySelectorAll(selector);
       const notes = panels[0];
@@ -3703,21 +3746,29 @@ function mac16AddNoteHitStack(selector, { button, hit, geometry }, expected, rea
         && buttons.length === 1 && buttons[0] === button && button.isConnected && button.ownerDocument === document
         && button.getClientRects().length && notes.contains(button) ? notes : null;
     };
+    if (!sameDocument()) return report('renderer-document');
+    if (!sameOwner()) return report('renderer-owner');
     const notes = currentNotes();
-    const viewport = document.documentElement;
-    const width = viewport?.clientWidth, height = viewport?.clientHeight;
-    if (!notes || ![width, height].every(value => Number.isFinite(value) && value > 0)) return 'unavailable';
+    if (!notes) return report('notes-button');
+    if (facts.viewport === 'unmeasured' || (hit && facts.viewport === 'outside')) return report('viewport');
+    if (typeof document.elementsFromPoint !== 'function') return report('stack-unsupported');
+
     const stack = document.elementsFromPoint(x, y);
-    if (currentNotes() !== notes || document.documentElement !== viewport
-      || viewport.clientWidth !== width || viewport.clientHeight !== height || !Array.isArray(stack)
-      || (hit ? stack[0] !== hit || button.contains(hit) : stack.length !== 0)
-      || stack.some(element => !element?.isConnected || element.ownerDocument !== document)) return 'unavailable';
-    if (x < 0 || y < 0 || x >= width || y >= height) return hit ? 'unavailable' : 'outside-viewport';
-    if (!hit) return 'no-hit';
-    if (!stack.slice(1).some(element => button.contains(element))) return 'target-absent';
-    return notes.contains(hit) ? 'cover-in-notes' : 'cover-outside-notes';
+    if (!sameDocument()) return report('renderer-document');
+    if (!sameOwner()) return report('renderer-owner');
+    if (currentNotes() !== notes) return report('notes-button');
+    if (document.documentElement !== viewport || viewport.clientWidth !== width || viewport.clientHeight !== height) {
+      facts.viewport = 'unmeasured';
+      return report('viewport');
+    }
+    if (!Array.isArray(stack) || (hit ? stack[0] !== hit || button.contains(hit) : stack.length !== 0)
+      || stack.some(element => !element?.isConnected || element.ownerDocument !== document)) return report('stack-incoherent');
+    if (facts.viewport === 'outside') return report('outside-viewport');
+    if (!hit) return report('no-hit');
+    if (!stack.slice(1).some(element => button.contains(element))) return report('target-absent');
+    return report(notes.contains(hit) ? 'cover-in-notes' : 'cover-outside-notes');
   } catch {
-    return 'unavailable';
+    return report(hostCurrent ? 'read-exception' : 'host-frame');
   }
 }
 
@@ -3916,6 +3967,72 @@ function mac16Confirmations() {
   };
 }
 
+function mac16NotesFrameWitness() {
+  let owner, frame, frameGeneration, qualified = false, blocked = false;
+  let generation = {};
+  const loading = new Set();
+  return {
+    begin(driver) {
+      owner = { targetId: driver.targetId, sessionId: driver.sessionId };
+    },
+    observe({ method, sessionId, params }) {
+      if (!owner || blocked) return;
+      if (method === 'Target.detachedFromTarget' && (params?.sessionId === owner.sessionId || params?.targetId === owner.targetId)
+        || ['Target.targetDestroyed', 'Target.targetCrashed'].includes(method) && params?.targetId === owner.targetId
+        || method === 'Target.attachedToTarget' && params?.targetInfo?.targetId === owner.targetId
+          && params.sessionId !== owner.sessionId) {
+        blocked = true;
+        return;
+      }
+      if (method === 'Target.targetInfoChanged' && params?.targetInfo?.targetId === owner.targetId) {
+        const info = params.targetInfo;
+        if (info.type !== 'page' || info.attached !== true || (frame && info.url !== frame.url)) blocked = true;
+        return;
+      }
+      if (!['Page.frameStartedLoading', 'Page.frameStoppedLoading', 'Page.frameNavigated',
+        'Page.navigatedWithinDocument', 'Page.frameDetached'].includes(method)
+        || (sessionId != null && sessionId !== owner.sessionId)) return;
+      const id = params?.frame?.id ?? params?.frameId;
+      if (sessionId !== owner.sessionId || typeof id !== 'string' || !id) {
+        blocked = true;
+        return;
+      }
+      if (method === 'Page.frameNavigated' && params.frame?.parentId && id !== frame?.frameId) return;
+      generation = {};
+      if (method === 'Page.frameStartedLoading') {
+        loading.add(id);
+        if (loading.size > 16) blocked = true;
+      } else if (method === 'Page.frameStoppedLoading' || method === 'Page.frameDetached') {
+        loading.delete(id);
+      }
+    },
+    snapshotToken() {
+      return generation;
+    },
+    bind(candidate, token) {
+      if (!blocked && token === generation && candidate.targetId === owner?.targetId
+        && candidate.sessionId === owner.sessionId && candidate.frameId && candidate.loaderId && candidate.url
+        && !loading.has(candidate.frameId)) {
+        frame = candidate;
+        frameGeneration = generation;
+      }
+    },
+    afterKey(candidate) {
+      qualified = !blocked && frame === candidate && frameGeneration === generation;
+    },
+    current(candidate) {
+      return qualified && !blocked && frame === candidate && frameGeneration === generation;
+    },
+    close() {
+      owner = undefined;
+      frame = undefined;
+      frameGeneration = undefined;
+      qualified = false;
+      loading.clear();
+    },
+  };
+}
+
 async function mac16HistorySession(session, phase, exercise) {
   const { root, asar, executable, tmp, sealed, assertProfile } = session;
   assertProfile();
@@ -3931,14 +4048,18 @@ async function mac16HistorySession(session, phase, exercise) {
   child.stdout.resume();
   child.stderr.resume();
   const confirm = phase === 'warm' ? mac16Confirmations() : null;
-  const pipe = connectPipe(child, confirm?.observe, confirm ? 3 : 1);
+  const notesFrame = confirm ? mac16NotesFrameWitness() : null;
+  const pipe = connectPipe(child, confirm ? event => {
+    notesFrame.observe(event);
+    confirm.observe(event);
+  } : undefined, confirm ? 3 : 1);
   const cdp = (method, params, sessionId, timeout = 10000) => pipe(method, params, sessionId, workTimeout(deadline, timeout));
   const rendererPath = join(asar, 'src', 'renderer', 'index.html');
   let completed = false, checkpoint = 'startup', predicate, noteHit;
   try {
     assert.ok(Number.isSafeInteger(child.pid) && child.pid > 0);
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16');
-    const result = await exercise({ driver, cdp, rendererPath, confirm, deadline, pid: child.pid,
+    const result = await exercise({ driver, cdp, rendererPath, confirm, notesFrame, deadline, pid: child.pid,
       mark: phase => { checkpoint = phase; }, markPredicate: (check, hit) => { predicate = check; noteHit = hit; } });
     confirm?.complete();
     completed = true;
@@ -3966,7 +4087,7 @@ async function mac16HistorySession(session, phase, exercise) {
   }
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadline, mark, markPredicate }, root) {
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesFrame, deadline, mark, markPredicate }, root) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
@@ -3976,8 +4097,11 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
   const documents = join(root, 'Documents');
   const book = join(documents, 'craftsman', projectName);
   const { send, evaluate, click, command, readTree, waitSave } = driver;
+  notesFrame?.begin(driver);
   await send('Page.enable');
+  const notesSnapshot = notesFrame?.snapshotToken();
   const frame = await markdownTopFrame(driver, cdp, rendererPath);
+  notesFrame?.bind(frame, notesSnapshot);
   const sameFrame = async bound => {
     const boundSend = (method, params) => send(method, params, workTimeout(bound, 10000));
     const boundCdp = (method, params, sessionId) => cdp(method, params, sessionId, workTimeout(bound, 10000));
@@ -4066,7 +4190,10 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
     const adopted = async () => {
       const result = await siblingSample(at, observe);
       observe('sibling-note-caret-after-classification');
-      if (result === 'ready') return true;
+      if (result === 'ready') {
+        notesFrame?.afterKey(frame);
+        return true;
+      }
       if (result === 'await-pm') {
         observe('sibling-note-caret-after-adoption');
         return false;
@@ -4129,7 +4256,12 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, deadli
       'MAC-16 Notes add control', undefined, observe && (() => observe('sibling-note-control-deadline')));
     assert.equal(await evaluate('document.querySelector(' + JSON.stringify(mac16AddNote) + ').textContent'), 'Добавить сноску');
     observe?.('sibling-note-create');
-    await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe, frame, projectId, documentId: id });
+    try {
+      await click(mac16AddNote, observe && { kind: 'mac16-sibling-add-note', record: observe,
+        frame, frameWitness: notesFrame, projectId, documentId: id });
+    } finally {
+      if (observe) notesFrame?.close();
+    }
     let waitingForFocus = false;
     const noteId = await until(async () => {
       observe?.('sibling-note-create-inventory');
