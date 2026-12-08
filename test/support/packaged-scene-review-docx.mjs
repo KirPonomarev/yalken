@@ -3968,7 +3968,7 @@ function mac16Confirmations() {
 }
 
 function mac16NotesFrameWitness() {
-  let owner, frame, frameGeneration, qualified = false, blocked = false;
+  let owner, frame, qualifiedGeneration, blocked = false;
   let generation = {};
   const loading = new Set();
   return {
@@ -3998,6 +3998,11 @@ function mac16NotesFrameWitness() {
         return;
       }
       if (method === 'Page.frameNavigated' && params.frame?.parentId && id !== frame?.frameId) return;
+      if (frame && (method === 'Page.frameNavigated' || id === frame.frameId
+        && ['Page.navigatedWithinDocument', 'Page.frameDetached'].includes(method))) {
+        blocked = true;
+        return;
+      }
       generation = {};
       if (method === 'Page.frameStartedLoading') {
         loading.add(id);
@@ -4014,20 +4019,20 @@ function mac16NotesFrameWitness() {
         && candidate.sessionId === owner.sessionId && candidate.frameId && candidate.loaderId && candidate.url
         && !loading.has(candidate.frameId)) {
         frame = candidate;
-        frameGeneration = generation;
       }
     },
-    afterKey(candidate) {
-      qualified = !blocked && frame === candidate && frameGeneration === generation;
+    afterKey(candidate, token, ready) {
+      // Traffic during a bracket cannot be erased by a later caret adoption poll.
+      if (token !== generation) blocked = true;
+      qualifiedGeneration = ready && !blocked && frame === candidate && !loading.has(candidate.frameId) ? token : undefined;
     },
     current(candidate) {
-      return qualified && !blocked && frame === candidate && frameGeneration === generation;
+      return !blocked && frame === candidate && qualifiedGeneration === generation;
     },
     close() {
       owner = undefined;
       frame = undefined;
-      frameGeneration = undefined;
-      qualified = false;
+      qualifiedGeneration = undefined;
       loading.clear();
     },
   };
@@ -4153,16 +4158,17 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
       markAfterKey?.('sibling-note-caret-after-runtime');
       const result = await evaluate(expression, timeout);
       markAfterKey?.('sibling-note-caret-after-post-frame');
+      const finalFrameToken = markAfterKey ? notesFrame?.snapshotToken() : undefined;
       await sameFrame(caretDeadline);
       markAfterKey?.('sibling-note-caret-after-final-budget');
       workTimeout(caretDeadline, 9000);
-      return result;
+      return { result, finalFrameToken };
     };
     observe?.('sibling-note-caret-initial-end');
     assert.equal(state.to, value.length);
     if (observe) {
       observe('sibling-note-caret-initial-binding');
-      const initial = await siblingSample(value.length);
+      const { result: initial } = await siblingSample(value.length);
       if (['unavailable', 'scene', 'epoch', 'owner', 'saved', 'focus', 'native-unavailable', 'native-range',
         'native-owner', 'native-position', 'await-pm'].includes(initial)) {
         observe('sibling-note-caret-initial-' + initial);
@@ -4188,12 +4194,10 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, notesF
       'native-position': 'sibling-note-caret-after-native-position',
     };
     const adopted = async () => {
-      const result = await siblingSample(at, observe);
+      const { result, finalFrameToken } = await siblingSample(at, observe);
       observe('sibling-note-caret-after-classification');
-      if (result === 'ready') {
-        notesFrame?.afterKey(frame);
-        return true;
-      }
+      notesFrame?.afterKey(frame, finalFrameToken, result === 'ready');
+      if (result === 'ready') return true;
       if (result === 'await-pm') {
         observe('sibling-note-caret-after-adoption');
         return false;
