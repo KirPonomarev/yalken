@@ -4369,7 +4369,7 @@ function mac16ReadEditor() {
   };
 }
 
-function mac16InsertionPoint(document, owner, expected) {
+function mac16InsertionPoint(document, owner, expected, observe) {
   const { view, editor } = owner || {};
   const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
     .filter(row => row.isConnected && row.getClientRects().length);
@@ -4385,44 +4385,214 @@ function mac16InsertionPoint(document, owner, expected) {
   if (doc.textBetween(0, position, '\n').length !== expected.offset) return null;
   const { left, top, bottom } = editor.view.coordsAtPos(position, 1);
   const x = Math.ceil(left + 0.5), y = Math.round((top + bottom) / 2);
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !view.contains(document.elementFromPoint(x, y))
-    || editor.view.posAtCoords({ left: x, top: y })?.pos !== position) return null;
-  return { x, y, position };
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const target = document.elementFromPoint(x, y);
+  if (!view.contains(target) || editor.view.posAtCoords({ left: x, top: y })?.pos !== position) return null;
+  const point = { x, y, position };
+  observe?.(target, point, rows[0], status);
+  return point;
 }
 
-async function mac16ClickInsertionCaret({ evaluate, send }, sameFrame, before, offset, trace) {
+function mac16ObservePointerPath(document, owner, expected, target, point, row, status) {
+  const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup'];
+  const { view, editor } = owner;
+  const browser = document.defaultView;
+  const pm = editor.view, revision = pm.state.doc;
+  const controller = new AbortController();
+  const options = { capture: true, passive: true, signal: controller.signal };
+  let phase = 'PRE', pointerId = null, count = 0, retained = [];
+  const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+  function bound() {
+    const wire = browser?.__mac16Authoring;
+    return browser?.document === document && browser.__mac16FocusDocument === document
+      && browser.__mac16FocusOwner === owner && browser.__mac16OwnedHistoryView === pm
+      && view.isConnected && view.ownerDocument === document && view.editor === editor
+      && !editor.isDestroyed && editor.view === pm && pm.dom === view && pm.state.doc === revision
+      && target.isConnected && view.contains(target) && row.isConnected && row.dataset.activeDocument === 'true'
+      && row.getAttribute('aria-current') === 'true' && row.dataset.documentId === expected.sceneId
+      && status?.isConnected && status.ordinarySaveDocumentEpoch === expected.epoch && status.ordinarySavePending == null
+      && Number.isSafeInteger(expected.serial) && wire?.serial === expected.serial && wire?.last?.documentId === expected.sceneId
+      && Number.isSafeInteger(expected.updates) && wire?.updates === expected.updates;
+  }
+
+  function observe(event) {
+    count = Math.min(Number.MAX_SAFE_INTEGER, count + 1);
+    if (retained.length >= 8) return;
+    try {
+      const owned = bound();
+      const type = events.includes(event.type) ? event.type : 'UNKNOWN';
+      const trusted = event.isTrusted === true;
+      const hit = owned ? event.target === target : null;
+      const coordinates = owned ? event.clientX === point.x && event.clientY === point.y && event.button === 0 : null;
+      const atTarget = hit && coordinates;
+      const isPointer = type === 'pointerdown' || type === 'pointerup';
+      if (type === 'pointerdown' && phase === 'PRESS' && trusted && atTarget
+        && event.pointerType === 'mouse' && event.isPrimary && Number.isSafeInteger(event.pointerId)) pointerId = event.pointerId;
+      retained.push({ type, trusted, hit, coordinates, qualified: Boolean(type !== 'UNKNOWN' && trusted && atTarget
+        && (!isPointer || (pointerId !== null && event.pointerId === pointerId && event.pointerType === 'mouse' && event.isPrimary))) });
+    } catch { retained.push({ type: 'UNKNOWN', qualified: false }); }
+  }
+
+  function sample() {
+    try {
+      const owned = bound();
+      const focus = document.hasFocus();
+      const observed = { owner: owned, count, events: [...retained], focused: typeof focus === 'boolean' ? focus : null,
+        active: document.activeElement === view, dom: null, pm: null };
+      if (!owned) return observed;
+      const pos = value => number(value) !== null && value <= revision.content.size ? value : null;
+      const positions = (anchor, head) => {
+        anchor = pos(anchor);
+        head = pos(head);
+        return anchor === null || head === null ? null : { anchor, head,
+          from: revision.textBetween(0, Math.min(anchor, head), '\n').length,
+          to: revision.textBetween(0, Math.max(anchor, head), '\n').length };
+      };
+      const selection = pm.state.selection;
+      observed.pm = positions(selection.anchor, selection.head);
+      try {
+        const native = document.getSelection();
+        if (native?.anchorNode && native.focusNode && view.contains(native.anchorNode) && view.contains(native.focusNode)
+          && number(native.anchorOffset) !== null && number(native.focusOffset) !== null) {
+          observed.dom = positions(pm.posAtDOM(native.anchorNode, native.anchorOffset), pm.posAtDOM(native.focusNode, native.focusOffset));
+        }
+      } catch { /* Native mapping is unavailable. */ }
+      return observed;
+    } catch { return null; }
+  }
+
+  try {
+    const first = sample();
+    if (!first?.owner) return first;
+    for (const type of events) document.addEventListener(type, observe, options);
+    browser.addEventListener('pagehide', () => controller.abort(), { once: true, signal: controller.signal });
+    browser.__mac16PointerWitness = final => {
+      const result = sample();
+      count = 0;
+      retained = [];
+      if (final) {
+        controller.abort();
+        delete browser.__mac16PointerWitness;
+      } else phase = 'RELEASE';
+      return result;
+    };
+    phase = 'PRESS';
+    return first;
+  } catch {
+    controller.abort();
+    return null;
+  }
+}
+
+function mac16PointerFailureWitness(stages, frameOwned, offset, position) {
+  const scalar = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const flag = value => typeof value === 'boolean' ? value : null;
+  const selection = value => {
+    const parts = [value?.anchor, value?.head, value?.from, value?.to].map(scalar);
+    return parts.includes(null) ? null : { anchor: parts[0], head: parts[1], from: parts[2], to: parts[3] };
+  };
+  const phases = frameOwned ? ['PRE', 'PRESS', 'FINAL'].flatMap((phase, index) => {
+    const sample = stages[index];
+    if (!sample || sample.owner !== true) return [];
+    const count = scalar(sample.count);
+    const events = Array.isArray(sample.events) ? sample.events.slice(0, 8).map(event => ({
+      type: ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].includes(event?.type) ? event.type : 'UNKNOWN',
+      trusted: flag(event?.trusted), hit: flag(event?.hit), coordinates: flag(event?.coordinates),
+      qualified: event?.qualified === true && event.trusted === true && event.hit === true && event.coordinates === true,
+    })) : [];
+    return [{ phase, count, retained: events.length, capped: (count !== null && count > events.length)
+      || (Array.isArray(sample.events) && sample.events.length > events.length),
+      focused: flag(sample.focused), active: flag(sample.active), dom: selection(sample.dom), pm: selection(sample.pm), events }];
+  }) : [];
+  const delivered = (sample, first, second) => sample.count === 2 && sample.events.length === 2
+    && sample.events[0].type === first && sample.events[1].type === second && sample.events.every(event => event.qualified);
+  const target = sample => sample.anchor === position && sample.head === position && sample.from === offset && sample.to === offset;
+  let observation = 'UNKNOWN';
+  if (phases.length === 3 && phases.every(sample => sample.dom && sample.pm)
+    && phases[0].count === 0 && phases[0].events.length === 0 && delivered(phases[1], 'pointerdown', 'mousedown') && delivered(phases[2], 'pointerup', 'mouseup')) {
+    const [before, press, final] = phases;
+    if (target(press.dom) && !target(press.pm)) observation = 'DOM_AT_TARGET_PM_ELSEWHERE_AT_PRESS';
+    else if (target(press.pm) && !target(before.pm) && Object.keys(before.pm).every(key => final.pm[key] === before.pm[key])) {
+      observation = 'PM_RETURNED_TO_PRE_BY_FINAL';
+    } else observation = target(final.dom) && target(final.pm) ? 'TARGET_AT_FINAL' : 'OTHER_OBSERVED_PATH';
+  }
+  return { frame: frameOwned ? 'BOUND' : 'UNKNOWN', expectedOffset: scalar(offset), expectedPosition: scalar(position),
+    observedPhases: stages.filter(sample => sample != null).length, retainedPhases: phases.length, observation, phases };
+}
+
+async function mac16ClickInsertionCaret({ evaluate, send }, sameFrame, before, offset, trace, frameCurrent = () => false) {
   const { sceneId, epoch, anchor, head } = before;
-  const owner = JSON.stringify({ sceneId, epoch, anchor, head, offset });
-  await sameFrame();
-  trace.at('caret-insertion-hit-test');
-  const point = await evaluate(`window.__mac16FocusDocument === document
-    && (${mac16InsertionPoint})(document, window.__mac16FocusOwner, ${owner})`);
-  assert.ok(point && Number.isSafeInteger(point.x) && Number.isSafeInteger(point.y) && Number.isSafeInteger(point.position),
-    'MAC-16 owned insertion point');
-  await sameFrame();
-  const mouse = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
-  trace.at('caret-click-press');
-  await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
-  // Give Chromium one frame to deliver the native selection before releasing the pointer.
-  trace.at('caret-pointer-selection-frame');
-  assert.equal(await evaluate('new Promise(resolve => requestAnimationFrame(() => resolve(true)))'), true);
-  await sameFrame();
-  trace.at('caret-click-release');
-  await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
-  await sameFrame();
-  trace.at('caret-ordinary-selection');
-  // Read once after Chromium has published the pointer selection to the editor view.
-  const after = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
-    const owner = window.__mac16FocusOwner;
-    resolve(window.__mac16FocusDocument === document && owner?.view && owner.view === document.activeElement
-      && owner.editor === owner.view.editor ? (${mac16ReadEditor})() : null);
-  }))`);
-  receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: point.position,
-    from: after?.from, to: after?.to, anchor: after?.anchor, head: after?.head,
-    sameScene: after?.sceneId === sceneId, sameEpoch: after?.epoch === epoch });
-  assert.ok(after, 'MAC-16 retained insertion view');
-  assert.deepEqual(after, { ...before, from: offset, to: offset, anchor: point.position, head: point.position },
-    'MAC-16 exact insertion selection with unchanged authoring state');
+  const owner = JSON.stringify({ sceneId, epoch, anchor, head, offset, serial: before.wire?.serial, updates: before.wire?.updates });
+  const samples = [];
+  let point, frameMatched = false;
+  try {
+    await sameFrame();
+    frameMatched = true;
+    trace.at('caret-insertion-hit-test');
+    const pre = await evaluate(`(() => {
+      if (window.__mac16FocusDocument !== document) return null;
+      const owner = window.__mac16FocusOwner, expected = ${owner};
+      let sample;
+      const point = (${mac16InsertionPoint})(document, owner, expected, (target, hit, row, status) => {
+        try { sample = (${mac16ObservePointerPath})(document, owner, expected, target, hit, row, status); }
+        catch { /* A diagnostic cannot change the hit-test. */ }
+      });
+      return { point, sample };
+    })()`);
+    point = pre?.point;
+    samples[0] = pre?.sample;
+    assert.ok(point && Number.isSafeInteger(point.x) && Number.isSafeInteger(point.y) && Number.isSafeInteger(point.position),
+      'MAC-16 owned insertion point');
+    frameMatched = false;
+    await sameFrame();
+    frameMatched = true;
+    const mouse = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
+    trace.at('caret-click-press');
+    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
+    // Give Chromium one frame to deliver the native selection before releasing the pointer.
+    trace.at('caret-pointer-selection-frame');
+    const press = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
+      let sample;
+      try { sample = window.__mac16PointerWitness?.(false); } catch { /* Observe only. */ }
+      resolve({ ready: true, sample });
+    }))`);
+    samples[1] = press?.sample;
+    assert.equal(press?.ready, true);
+    frameMatched = false;
+    await sameFrame();
+    frameMatched = true;
+    trace.at('caret-click-release');
+    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
+    frameMatched = false;
+    await sameFrame();
+    frameMatched = true;
+    trace.at('caret-ordinary-selection');
+    // Read once after Chromium has published the pointer selection to the editor view.
+    const final = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
+      const owner = window.__mac16FocusOwner;
+      const after = window.__mac16FocusDocument === document && owner?.view && owner.view === document.activeElement
+        && owner.editor === owner.view.editor ? (${mac16ReadEditor})() : null;
+      let sample;
+      try { sample = window.__mac16PointerWitness?.(true); } catch { /* Observe only. */ }
+      resolve({ after, sample });
+    }))`);
+    const after = final?.after;
+    samples[2] = final?.sample;
+    receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: point.position,
+      from: after?.from, to: after?.to, anchor: after?.anchor, head: after?.head,
+      sameScene: after?.sceneId === sceneId, sameEpoch: after?.epoch === epoch });
+    assert.ok(after, 'MAC-16 retained insertion view');
+    assert.deepEqual(after, { ...before, from: offset, to: offset, anchor: point.position, head: point.position },
+      'MAC-16 exact insertion selection with unchanged authoring state');
+  } catch (error) {
+    let ownedFrame = false;
+    try { ownedFrame = frameMatched && frameCurrent() === true; } catch { /* The frame is unqualified. */ }
+    try {
+      receipt('mac16-history-pointer-path', mac16PointerFailureWitness(samples, ownedFrame, offset, point?.position));
+    } catch { /* Preserve the original failure. */ }
+    throw error;
+  }
 }
 
 function mac16ObserveAuthoring() {
@@ -5252,7 +5422,9 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   const beforeCaret = await visible(first, archive);
   trace.at('caret-before-end');
   assert.equal(beforeCaret.to, archive.length);
-  await mac16ClickInsertionCaret(driver, sameFrame, beforeCaret, intro.length, trace);
+  const caretFrame = focusFrame.focusToken(frame);
+  await mac16ClickInsertionCaret(driver, sameFrame, beforeCaret, intro.length, trace,
+    () => focusFrame.focusCurrent(frame, caretFrame));
   await typeText(insertion);
   await save(first, current);
   await mac16VisibleReference(editor, first, noteText, offset(current), trace);
@@ -5990,20 +6162,153 @@ async function testMac16History() {
       assert.equal(mac16InsertionPoint(document, owner, { ...before, offset: 18, ...change }), null);
     }
     assert.equal(mac16InsertionPoint(document, { ...owner, view: {} }, { ...before, offset: 18 }), null);
-    const makeClick = new Function('assert', 'mac16InsertionPoint', 'mac16ReadEditor', 'receipt',
-      'return (' + mac16ClickInsertionCaret + ')')(assert, mac16InsertionPoint, mac16ReadEditor, () => {});
+    const makeClick = new Function('assert', 'mac16InsertionPoint', 'mac16ObservePointerPath', 'mac16ReadEditor',
+      'mac16PointerFailureWitness', 'receipt', 'return (' + mac16ClickInsertionCaret + ')')(
+      assert, mac16InsertionPoint, mac16ObservePointerPath, mac16ReadEditor, mac16PointerFailureWitness, () => {});
     const expected = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
     for (const after of [null, { ...expected, sceneId: 'foreign' }, { ...expected, epoch: 8 },
       { ...expected, to: 19 }, { ...expected, widgets: [] }, { ...expected, wire: { ackCount: 4 } }]) {
       const inputs = [];
       const driver = { async evaluate(expression) {
-        if (expression.includes('mac16InsertionPoint')) return { x: 41, y: 112, position: 20 };
-        if (expression.includes('resolve(true)')) return true;
-        return after;
+        if (expression.includes('mac16InsertionPoint')) return { point: { x: 41, y: 112, position: 20 } };
+        if (expression.includes('ready: true')) return { ready: true };
+        return { after };
       }, async send(method, input) { inputs.push([method, input.type]); } };
       await assert.rejects(() => makeClick(driver, async () => {}, before, 18, mac16FirstFailure()), /insertion (view|selection)/);
       assert.deepEqual(inputs, [['Input.dispatchMouseEvent', 'mousePressed'], ['Input.dispatchMouseEvent', 'mouseReleased']]);
     }
+  });
+
+  await test('MAC-16 observes trusted pointer and selection paths without changing the gesture', async t => {
+    const { runInNewContext } = await import('node:vm');
+    const before = { sceneId: 'virtual-scene', epoch: 5, from: 77, to: 77, anchor: 80, head: 80,
+      doc: { type: 'doc' }, pending: false, save: 'Save: saved', sameView: true, widgets: [],
+      wire: { serial: 2, updates: 3, last: { documentId: 'virtual-scene' } } };
+    const afterTarget = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    async function model(kind) {
+      const receipts = [], effects = [], samples = [], handlers = new Map(), frames = [];
+      const row = { isConnected: true, dataset: { documentId: before.sceneId, activeDocument: 'true' },
+        getClientRects: () => [1], getAttribute: attribute => attribute === 'aria-current' ? 'true' : null };
+      const target = { isConnected: true }, foreign = { isConnected: true };
+      const status = { isConnected: true, ordinarySaveDocumentEpoch: before.epoch };
+      const view = { isConnected: true, contains: value => value === target, getClientRects: () => [1], querySelectorAll: () => [] };
+      const paragraph = { type: { name: 'paragraph' }, nodeSize: 19 };
+      const doc = { firstChild: paragraph, childCount: 2, child: () => paragraph, content: { size: 80 },
+        textBetween: (_, position) => 'x'.repeat(position === 20 ? 18 : 77) };
+      const pm = { dom: view, state: { doc, selection: {} }, coordsAtPos: () => ({ left: 40, top: 100, bottom: 124 }),
+        posAtCoords: () => ({ pos: 20 }), posAtDOM: (_, offset) => offset };
+      const editor = { view: pm, isDestroyed: false, isEditable: true, getJSON: () => before.doc };
+      view.editor = editor;
+      let native = 80;
+      function pmAt(position) { pm.state.selection = { anchor: position, head: position, from: position, to: position, empty: true }; }
+      pmAt(80);
+      const document = { activeElement: view, elementFromPoint: () => target,
+        querySelectorAll: () => [row], querySelector: key => key === '#status' ? status
+          : key === '[data-save-state]' ? { textContent: before.save } : view, hasFocus: () => kind !== 'blur',
+        getSelection: () => kind === 'missing' ? null : { anchorNode: target, focusNode: target,
+          anchorOffset: native, focusOffset: native },
+        addEventListener(type, fn, options) {
+          assert.deepEqual([options.capture, options.passive, options.signal.aborted], [true, true, false]);
+          handlers.set(type, { fn, signal: options.signal });
+        } };
+      view.ownerDocument = document;
+      const window = { document, __mac16FocusDocument: document, __mac16FocusOwner: { view, editor },
+        __mac16OwnedHistoryView: pm, __mac16Authoring: before.wire, addEventListener() {} };
+      document.defaultView = window;
+      const driver = {
+        evaluate: async expression => {
+          effects.push('evaluate');
+          const snap = structuredClone(await runInNewContext(expression, { document, window, AbortController,
+            requestAnimationFrame: fn => { frames.push('frame'); fn(); } }));
+          if (kind === 'missing-phase' && snap?.ready) delete snap.sample;
+          samples.push(snap?.sample);
+          return snap;
+        },
+        send: async (method, input) => {
+          effects.push([method, structuredClone(input)]);
+          const press = input.type === 'mousePressed', direction = press ? 'down' : 'up';
+          const events = ['pointer' + direction, 'mouse' + direction];
+          if (kind === 'revision' && !press) pm.state.doc = { ...doc };
+          if (kind === 'foreign-doc' && !press) window.__mac16FocusDocument = {};
+          if (kind === 'epoch' && !press) status.ordinarySaveDocumentEpoch += 1;
+          if (kind !== 'no-delivery') {
+            for (const type of events) handlers.get(type).fn({ type, isTrusted: kind !== 'untrusted',
+              target: kind === 'foreign-target' ? foreign : target, clientX: input.x, clientY: input.y,
+              button: 0, pointerType: 'mouse', isPrimary: true, pointerId: 1 });
+          }
+          if (kind === 'capped' && press) {
+            for (let index = 0; index < 7; index++) handlers.get('mousedown').fn({ type: 'mousedown' });
+          }
+          if (kind === 'invalid' && press) native = 81;
+          if (kind === 'lag' && press) native = 20;
+          if (['revert', 'positive', 'blur'].includes(kind)) {
+            native = press || kind === 'positive' ? 20 : 80;
+            pmAt(native);
+          }
+        },
+      };
+      const click = new Function('assert', 'mac16InsertionPoint', 'mac16ObservePointerPath', 'mac16ReadEditor',
+        'mac16PointerFailureWitness', 'receipt', 'return (' + mac16ClickInsertionCaret + ')')(
+        assert, mac16InsertionPoint, mac16ObservePointerPath, mac16ReadEditor, mac16PointerFailureWitness,
+        (name, value) => receipts.push([name, value]));
+      const run = () => click(driver, async () => { effects.push('frame-check'); },
+        before, 18, mac16FirstFailure(), () => kind !== 'foreign-frame');
+      if (kind === 'positive') await run();
+      else await assert.rejects(run, /MAC-16 (?:exact insertion selection|retained insertion view)/u);
+      const mouse = { x: 41, y: 112, button: 'left', clickCount: 1 };
+      assert.deepEqual(effects, ['frame-check', 'evaluate', 'frame-check',
+        ['Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' }], 'evaluate', 'frame-check',
+        ['Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' }], 'frame-check', 'evaluate']);
+      assert.deepEqual(frames, ['frame', 'frame']);
+      assert.ok([...handlers.values()].every(handler => handler.signal.aborted));
+      assert.equal(window.__mac16PointerWitness, undefined);
+      return { receipts, samples };
+    }
+    const checks = new Map([['no-delivery', 'UNKNOWN'], ['lag', 'DOM_AT_TARGET_PM_ELSEWHERE_AT_PRESS'],
+      ['revert', 'PM_RETURNED_TO_PRE_BY_FINAL'], ['blur', 'PM_RETURNED_TO_PRE_BY_FINAL'], ['foreign-frame', 'UNKNOWN'],
+      ['foreign-target', 'UNKNOWN'], ['untrusted', 'UNKNOWN'], ['revision', 'UNKNOWN'], ['foreign-doc', 'UNKNOWN'],
+      ['epoch', 'UNKNOWN'], ['missing', 'UNKNOWN'], ['missing-phase', 'UNKNOWN'], ['invalid', 'UNKNOWN'], ['capped', 'UNKNOWN']]);
+    for (const [kind, classification] of checks) {
+      const { receipts } = await model(kind);
+      assert.deepEqual(receipts.map(([name]) => name), ['mac16-history-caret', 'mac16-history-pointer-path'], kind);
+      const [[, legacy], [, witness]] = receipts;
+      if (['no-delivery', 'lag', 'revert'].includes(kind)) assert.deepEqual([legacy.from, legacy.anchor], [77, 80]);
+      assert.equal(witness.observation, classification, kind);
+      if (kind === 'no-delivery') assert.equal(witness.phases[1].count, 0);
+      if (kind === 'blur') assert.ok(witness.phases.every(phase => phase.focused === false));
+      if (kind === 'foreign-frame') assert.deepEqual([witness.observedPhases, witness.retainedPhases], [3, 0]);
+      if (['revision', 'foreign-doc', 'epoch'].includes(kind)) assert.deepEqual([witness.observedPhases, witness.retainedPhases], [3, 2]);
+      if (kind === 'missing-phase') assert.deepEqual([witness.observedPhases, witness.retainedPhases], [2, 2]);
+      if (kind === 'capped') assert.deepEqual([witness.phases[1].count, witness.phases[1].retained, witness.phases[1].capped], [9, 8, true]);
+      if (['no-delivery', 'lag', 'revert'].includes(kind)) t.diagnostic(JSON.stringify({ kind, legacy, witness }));
+    }
+    const positive = await model('positive');
+    assert.deepEqual(positive.receipts.map(([name]) => name), ['mac16-history-caret']);
+    assert.deepEqual(positive.receipts[0][1].from, afterTarget.from);
+    assert.deepEqual(positive.receipts[0][1].anchor, afterTarget.anchor);
+    assert.equal(mac16PointerFailureWitness(positive.samples, true, 18, 20).observation, 'TARGET_AT_FINAL');
+  });
+
+  await test('MAC-16 publishes only bounded scalars from segmented or oversized diagnostic data', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const child = new EventEmitter();
+    child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
+    const secret = 'RAW_PRIVATE_SENTINEL'.repeat(800);
+    const pose = { anchor: 20, head: 20, from: 18, to: 18, raw: secret };
+    const sample = { owner: true, focused: secret, active: true, dom: pose, pm: pose, count: 11,
+      events: Array.from({ length: 11 }, () => ({ type: secret, qualified: true, raw: secret })), raw: secret };
+    const pipe = connectPipe(child);
+    const replay = pipe('Runtime.evaluate', {}, 'mac16-owned-session');
+    const packet = Buffer.from(JSON.stringify({ id: 1, sessionId: 'mac16-owned-session', result: { result: { value: sample } } }) + '\0');
+    for (let index = 0; index < packet.length; index += 113) child.stdio[4].write(packet.subarray(index, index + 113));
+    const reply = await replay;
+    const witness = mac16PointerFailureWitness([reply.result.value], true, 18, 20);
+    assert.equal(witness.observation, 'UNKNOWN');
+    assert.deepEqual([witness.phases[0].count, witness.phases[0].retained, witness.phases[0].focused], [11, 8, null]);
+    assert.ok(witness.phases[0].events.every(event => event.type === 'UNKNOWN' && !event.qualified));
+    assert.doesNotMatch(JSON.stringify(witness), /RAW_PRIVATE_SENTINEL/u);
+    child.stdio[4].end();
   });
 
   await test('the first startup admits empty stock directories and their exact parent stamps once', () => {
