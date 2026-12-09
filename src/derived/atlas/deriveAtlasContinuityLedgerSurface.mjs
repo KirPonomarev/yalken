@@ -443,6 +443,22 @@ function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, a
   return result;
 }
 
+export function deriveAtlasBookKnowledgeSubset({ coreState, params }) {
+  return deriveView({ viewId: VIEW_ID, coreState, params, capabilitySnapshot: {},
+    derive: ({ coreState, params, meta }) => {
+      const { projectId, rowLimit, registeredSceneCount } = params;
+      const project = getProject(coreState, projectId);
+      const verified = project.sceneOrder.length;
+      const selectedKnowledge = buildSelectedKnowledge(project, projectId, params, rowLimit, meta, { cellsById: new Map() });
+      selectedKnowledge.sceneCoverage = { registered: registeredSceneCount, verified, unavailable: registeredSceneCount - verified };
+      if (selectedKnowledge.state !== 'unknown' || selectedKnowledge.reason !== 'UNKNOWN_SELECTION') {
+        selectedKnowledge.state = selectedKnowledge.totalCount > 0 ? 'partial' : 'unknown';
+        selectedKnowledge.reason = 'PARTIAL_SCENE_SOURCE_UNAVAILABLE';
+      }
+      return { projectId, state: 'degraded', summary: { invalidationKey: meta.invalidationKey }, selectedKnowledge };
+    } });
+}
+
 function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
   const sceneId = isContinuityId(selection.selectedSceneId) ? selection.selectedSceneId : '';
   const subjectEntityId = selection.subjectEntityId ?? '';

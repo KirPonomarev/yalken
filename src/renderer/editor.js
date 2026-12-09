@@ -1054,6 +1054,7 @@ let atlasPromiseFragmentPanel = null;
 let atlasPromiseFragmentScope = null;
 let atlasBookKnowledgeProject = '';
 let atlasBookLocateIntent = null;
+let atlasBookLocateEpoch = 0;
 let atlasContinuityCausalPublication = null;
 let atlasContinuityLedgerState = {
   state: 'empty',
@@ -23413,12 +23414,27 @@ function publishAtlasBookLocateOutcome(intent, outcome) {
       && localEditGeneration === intent.request.generation && !localDirty
       && atlasBookLocateQuoteCurrent(outcome.evidence, getPlainText())
       && hashCanonicalValue(outcome.evidence) === intent.request.anchorHash;
-    if (!mounted) { intent.status = 'RECOVERY_REQUIRED'; return; }
-    const eligible = !intent.revoked && currentRightTab === 'atlas' && atlasContinuityWseView === 'knowledgeMatrix'
+    if (!mounted && outcome.phase !== 'RELEASED') {
+      intent.releaseReady = false;
+      intent.status = 'RECOVERY_REQUIRED';
+      return;
+    }
+    if (outcome.phase === 'COMMITTED') {
+      intent.status = 'RECONCILING';
+      if (intent.releaseReady) return;
+      // Stop suppressing a later ordinary publication before acknowledging
+      // the outcome. Main retains the command fence until it verifies RELEASE.
+      intent.releaseReady = true;
+      return sendAtlasBookLocatePhase(intent, 'RELEASE', {
+        offer: intent.adoption.offer, contentDigest: intent.adoption.contentDigest,
+      });
+    }
+    if (outcome.phase !== 'RELEASED' || !intent.releaseReady) return;
+    const eligible = mounted && !intent.revoked && currentRightTab === 'atlas' && atlasContinuityWseView === 'knowledgeMatrix'
       && atlasBookKnowledgeProject === intent.projectId && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
       && atlasContinuityAuthorDraft.entityId === intent.request.subjectEntityId;
     atlasBookLocateIntent = null;
-    primaryTiptapEditor.setEditable(intent.adoption.editable, false);
+    if (primaryTiptapEditor === intent.adoption.editor) primaryTiptapEditor.setEditable(intent.adoption.editable, false);
     if (eligible && focusEditorSurface('atlas-continuity-ledger', { immediate: true })?.performed) {
       setSelectionRange(outcome.evidence.startOffset, outcome.evidence.endOffset);
     }
@@ -23430,6 +23446,7 @@ function publishAtlasBookLocateOutcome(intent, outcome) {
     atlasBookLocateIntent = null;
     renderAtlasContinuityLedgerState();
   } else if (outcome.status !== 'RECONCILING') {
+    intent.releaseReady = false;
     updateStatusText('Atlas Locate: ' + outcome.status, { visible: true });
     renderAtlasContinuityLedgerState();
   }
@@ -23445,7 +23462,7 @@ async function reconcileAtlasBookLocate(intent) {
     });
     if (intent !== atlasBookLocateIntent) return;
     const result = reply?.atlasContinuityLedgerSurface?.knowledgeLocateOutcome;
-    if (result?.nonce === nonce) publishAtlasBookLocateOutcome(intent, result);
+    if (result?.nonce === nonce) await publishAtlasBookLocateOutcome(intent, result);
     else {
       intent.status = 'OUTCOME_UNKNOWN';
       updateStatusText('Atlas Locate: OUTCOME_UNKNOWN', { visible: true });
@@ -23467,7 +23484,7 @@ async function sendAtlasBookLocatePhase(intent, action, receipt = {}) {
     if (intent !== atlasBookLocateIntent) return;
     if (reply?.ok === true) {
       const outcome = reply.value?.bookKnowledgeLocate;
-      if (action !== 'PREPARE' || !intent.adoption || outcome?.status !== 'RECONCILING') publishAtlasBookLocateOutcome(intent, outcome);
+      if (action !== 'PREPARE' || !intent.adoption || outcome?.status !== 'RECONCILING') await publishAtlasBookLocateOutcome(intent, outcome);
     } else if (action === 'PREPARE' && !intent.adoption) {
       atlasBookLocateIntent = null;
       updateStatusText('Atlas Locate: ' + (reply?.reason || 'OUTCOME_UNKNOWN'), { visible: true });
@@ -23506,7 +23523,7 @@ async function locateAtlasBookKnowledge(button) {
     }
     return;
   }
-  const request = { nonce: globalThis.crypto.randomUUID(), epoch: atlasContinuityRequestEpoch,
+  const request = { nonce: globalThis.crypto.randomUUID(), epoch: ++atlasBookLocateEpoch,
     generation: origin.generation, originId: origin.documentId, subjectEntityId: view.projection.subjectEntityId,
     factId: row.id, factSourceHash: row.factSourceHash, manifestRevision: row.manifestRevision,
     sceneRevision: row.sceneRevision, anchorHash: hashCanonicalValue(anchor), contentDigest: sha256Hex(origin.content) };
@@ -23551,7 +23568,17 @@ function finishAtlasBookLocateAdoption(intent) {
     updateStatusText('Atlas Locate: RECOVERY_REQUIRED', { visible: true });
     return;
   }
-  return sendAtlasBookLocatePhase(intent, 'ADOPTED', { offer: intent.adoption.offer, contentDigest: sha256Hex(composeDocumentContent()) });
+  intent.adoption.contentDigest = sha256Hex(composeDocumentContent());
+  return sendAtlasBookLocatePhase(intent, 'ADOPTED', { offer: intent.adoption.offer, contentDigest: intent.adoption.contentDigest });
+}
+
+function allowAtlasBookOrdinaryPublication(payload) {
+  const intent = atlasBookLocateIntent;
+  if (!intent?.adoption) return true;
+  if (!intent.releaseReady || !payload?.documentId || !payload.projectId || typeof payload.content !== 'string') return false;
+  atlasBookLocateIntent = null;
+  if (primaryTiptapEditor === intent.adoption.editor) intent.adoption.editor.setEditable(intent.adoption.editable, false);
+  return true;
 }
 
 function handleAtlasContinuityLedgerClick(event) {
@@ -23781,8 +23808,10 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
       + (selected?.temporalState === 'READY' || selected?.temporalState === 'PARTIAL'
         ? ' · authored temporal knowledge ' + selected.temporalState + ' · ' + selected.temporalUnknownCount + ' UNKNOWN'
         : ' · temporal knowledge UNKNOWN');
-    const reason = selected?.reason === 'UNKNOWN_INVALID_OR_STALE_EVIDENCE'
-      ? 'Source evidence could not be confirmed for the current scene. Check the source.'
+    const reason = selected?.reason === 'PARTIAL_SCENE_SOURCE_UNAVAILABLE'
+      ? `${selected.sceneCoverage.verified} of ${selected.sceneCoverage.registered} saved scenes verified. Some scene sources are unavailable.`
+      : selected?.reason === 'UNKNOWN_INVALID_OR_STALE_EVIDENCE'
+      ? (book ? 'Some book evidence could not be confirmed.' : 'Source evidence could not be confirmed for the current scene. Check the source.')
       : selected?.reason === 'UNKNOWN_NOT_RECORDED' ? 'No author statement recorded for this scene and Subject.' : '';
     if (reason) status.textContent += ' · ' + reason;
     if (book && selected?.state === 'partial') status.textContent += ' · PARTIAL';
@@ -32608,7 +32637,8 @@ if (window.electronAPI) {
     if (payload?.bookKnowledgeLocate) {
       bookLocateAdoption = acceptAtlasBookLocateOffer(payload);
       if (!bookLocateAdoption) return;
-    } else if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent?.adoption) return;
+    } else if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent?.adoption
+      && !allowAtlasBookOrdinaryPublication(payload)) return;
     if (payload?.treeTrashClear) {
       const target = payload.treeTrashClear;
       if (target.projectId !== currentProjectId || target.documentId !== currentDocumentId) return;

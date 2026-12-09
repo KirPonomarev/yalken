@@ -195,7 +195,7 @@ function ledgerRenderer(initial, source, model) {
   const pendingBookCommands = [];
   if (bookPort) {
     Object.assign(env, {
-      atlasBookKnowledgeProject: '', atlasBookLocateIntent: null,
+      atlasBookKnowledgeProject: '', atlasBookLocateIntent: null, atlasBookLocateEpoch: bookPort.initialEpoch || 0,
       atlasContinuityWseView: 'knowledgeMatrix', atlasContinuityAuthorityPending: false,
       currentDocumentTitle: 'Opening', isTiptapMode: true,
       currentTreeContentPublicationId: '', lastAckedGeneration: bookPort.generation, localEditGeneration: bookPort.generation,
@@ -213,7 +213,7 @@ function ledgerRenderer(initial, source, model) {
     });
     functions.push('appendAtlasWseView', 'atlasBookLocateQuoteCurrent', 'publishAtlasBookLocateOutcome',
       'reconcileAtlasBookLocate', 'sendAtlasBookLocatePhase', 'locateAtlasBookKnowledge',
-      'acceptAtlasBookLocateOffer', 'finishAtlasBookLocateAdoption');
+      'acceptAtlasBookLocateOffer', 'finishAtlasBookLocateAdoption', 'allowAtlasBookOrdinaryPublication');
   }
   for (const name of ['invalidateAtlasSemanticDiffForProjectChange', 'invalidateAtlasSelectedPromises',
     'getAtlasSelectedPromises', 'appendAtlasSelectedPromises', 'invalidateAtlasCausalWhy',
@@ -296,6 +296,14 @@ function ledgerRenderer(initial, source, model) {
       text = bookPort.adopt(payload);
       env.bookAdoption = intent;
       return run('finishAtlasBookLocateAdoption(bookAdoption)');
+    },
+    receiveOrdinaryPublication(payload) {
+      env.ordinaryPublication = payload;
+      if (!run('allowAtlasBookOrdinaryPublication(ordinaryPublication)')) return false;
+      env.currentProjectId = payload.projectId;
+      env.currentDocumentId = payload.documentId;
+      text = bookPort.readText(payload);
+      return true;
     },
     bookOutcome() { return run('atlasBookLocateIntent?.status'); },
     reconcileBook() { return run('reconcileAtlasBookLocate(atlasBookLocateIntent)'); },
@@ -1819,6 +1827,22 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   }
   assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
 
+  const missing = path.join(host.root, 'temporarily-unavailable-scene.txt');
+  fs.renameSync(book.target.file, missing);
+  try {
+    const subset = (await read({ knowledgeScope: 'BOOK' })).selectedKnowledge;
+    assert.deepEqual([subset.state, subset.reason, ids(subset)], ['partial', 'PARTIAL_SCENE_SOURCE_UNAVAILABLE', ['warning']]);
+    assert.deepEqual(subset.sceneCoverage, { registered: 2, verified: 1, unavailable: 1 });
+    assert.equal(subset.temporalState, 'UNKNOWN', 'no complete narrative coordinates are inferred from the subset');
+    const manifest = fs.readFileSync(book.manifest);
+    try {
+      fs.writeFileSync(book.manifest, Buffer.concat([manifest, Buffer.from('\n ')]));
+      const badAuthority = (await read({ knowledgeScope: 'BOOK' })).selectedKnowledge;
+      assert.deepEqual([badAuthority.state, ids(badAuthority)], ['unknown', []]);
+    } finally { fs.writeFileSync(book.manifest, manifest); }
+  } finally { fs.renameSync(missing, book.target.file); }
+  assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
+
   const command = async (payload, senderFrame = frame) => host.handlers.get('ui:command-bridge')(
     { sender: host.window.webContents, senderFrame }, createEnvelope('ui:command-bridge', 'cmd.project.document.open', payload));
   const row = knowledge.rows[0];
@@ -1832,11 +1856,15 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   const issue = (action, changes = {}, senderFrame = frame) => command({ projectId: book.projectId, nodeId: book.target.sceneId,
     bookKnowledgeLocate: { ...request, action, ...changes } }, senderFrame);
   const sent = [];
+  let ordinaryPublication;
   const contents = host.window.webContents;
   const send = contents.send;
   contents.send = (channel, payload) => {
     if (channel === 'editor:set-text' && payload?.bookKnowledgeLocate) sent.push(payload);
-    else return send.call(contents, channel, payload);
+    else {
+      if (channel === 'editor:set-text') ordinaryPublication = payload;
+      return send.call(contents, channel, payload);
+    }
   };
   const normalOpenStarted = Promise.withResolvers(), normalOpenRelease = Promise.withResolvers();
   const normalRead = fs.promises.readFile;
@@ -1857,10 +1885,12 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   ok(await ordinaryPending);
   normalBarrier.mock.restore();
   assert.equal((await issue('PREPARE', {}, { ...frame })).ok, false);
-  const staleSource = ok(await issue('PREPARE', { nonce: randomUUID(), anchorHash: '0'.repeat(64) })).value.bookKnowledgeLocate;
+  const staleNonce = randomUUID();
+  const staleSource = ok(await issue('PREPARE', { nonce: staleNonce, anchorHash: '0'.repeat(64) })).value.bookKnowledgeLocate;
   assert.equal(staleSource.status, 'PRECOMMIT_ABORT');
   assert.equal(staleSource.opened, false);
   assert.equal(sent.length, 0);
+  request.epoch++;
   const preparing = ok(await issue('PREPARE')).value.bookKnowledgeLocate;
   assert.equal(preparing.phase, 'OFFERED', preparing.reason);
   assert.equal(sent.length, 1);
@@ -1870,6 +1900,35 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   const beforeAdoption = ok(await issue('DECLINE', { offer })).value.bookKnowledgeLocate;
   assert.equal(beforeAdoption.status, 'PRECOMMIT_ABORT', beforeAdoption.reason);
   assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
+
+  assert.equal((await issue('PREPARE', { nonce: staleNonce, epoch: 1 })).reason, 'E_ATLAS_BOOK_LOCATE_REPLAY');
+  assert.equal((await issue('PREPARE', { nonce: staleNonce, epoch: 3 })).reason, 'E_ATLAS_BOOK_LOCATE_REPLAY');
+  assert.equal(sent.length, 1, 'a consumed intent cannot send a second offer');
+  const expiryClock = performance.now.bind(performance);
+  let timeOffset = 0;
+  const clock = t.mock.method(performance, 'now', () => expiryClock() + timeOffset);
+  for (const observeByOpen of [false, true]) {
+    timeOffset = 0;
+    request.nonce = randomUUID();
+    request.epoch++;
+    host.editor.treeContentPublicationId = '';
+    const physicalSettings = path.join(host.root, 'userData', 'settings.json');
+    const beforeExpiry = fs.readFileSync(physicalSettings);
+    const offered = ok(await issue('PREPARE')).value.bookKnowledgeLocate;
+    assert.equal(offered.phase, 'OFFERED', offered.reason);
+    assert.equal((await command({ projectId: book.projectId, nodeId: book.source.sceneId })).reason, 'E_ATLAS_BOOK_LOCATE_HELD');
+    timeOffset = 120001;
+    if (observeByOpen) {
+      ok(await command({ projectId: book.projectId, nodeId: book.source.sceneId }));
+      assert.equal(host.editor.documentId, book.source.sceneId);
+    } else {
+      const expired = (await read({ knowledgeLocateOutcome: request })).knowledgeLocateOutcome;
+      assert.deepEqual([expired.status, expired.reason, expired.opened], ['PRECOMMIT_ABORT', 'E_ATLAS_BOOK_LOCATE_EXPIRED', false]);
+      assert.deepEqual(fs.readFileSync(physicalSettings), beforeExpiry);
+    }
+    assert.equal((await issue('PREPARE')).reason, 'E_ATLAS_BOOK_LOCATE_REPLAY');
+  }
+  clock.mock.restore();
 
   const { normalizeWseStateEvidencePresentation, wseRowEvidence } = await import('../../src/renderer/atlasWseStateEvidencePresentationModel.mjs');
   const revisionModel = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
@@ -1887,7 +1946,8 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
     ...revisionModel, normalizeWseStateEvidencePresentation, wseRowEvidence, hashCanonicalValue, sha256Hex, parseDocumentContent,
     composeDocumentContent: () => host.editor.content,
     window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
-    bookPort: { generation: host.editor.generation, snapshot: () => host.editor,
+    bookPort: { generation: host.editor.generation, initialEpoch: request.epoch, snapshot: () => host.editor,
+      readText: payload => parseDocumentContent(payload.content).text,
       command: (...args) => bookCommand(...args), adopt(payload) {
         adoptionCount++;
         host.editor = { ...host.editor, documentId: payload.documentId, content: payload.content, plainText: targetText };
@@ -2013,12 +2073,34 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   const late = ok(await lateAdoption).value.bookKnowledgeLocate;
   heldRename.mock.restore();
   assert.equal(late.status, 'COMMITTED', late.reason);
-  await ui.reconcileBook();
-  assert.equal(ui.bookOutcome(), undefined);
-  assert.deepEqual(ui.authoring().selection, mountedCaret);
-  assert.equal(ui.authoring().navigation.length, navigationCount, 'a reconciliation only releases a stale intent without selecting its quote');
+  assert.equal(late.phase, 'COMMITTED');
+  const durable = fs.readFileSync(settings);
+  assert.equal((await command({ projectId: book.projectId, nodeId: book.source.sceneId })).reason, 'E_ATLAS_BOOK_LOCATE_HELD');
+  assert.deepEqual(fs.readFileSync(settings), durable, 'a competing Open cannot move Main or last-file before renderer agreement');
   assert.equal(settingsRenames, 1);
   assert.deepEqual(fs.readFileSync(library), libraryBeforePublish);
+  const releaseProcessed = Promise.withResolvers(), returnRelease = Promise.withResolvers();
+  bookCommand = (id, payload) => {
+    const pending = command(payload);
+    if (payload.bookKnowledgeLocate.action !== 'RELEASE') return pending;
+    return pending.then(async reply => {
+      releaseProcessed.resolve(ok(reply).value.bookKnowledgeLocate);
+      await returnRelease.promise;
+      return reply;
+    });
+  };
+  const reconciling = ui.reconcileBook();
+  const released = await Promise.race([releaseProcessed.promise, reconciling.then(() => assert.fail('renderer did not acknowledge the committed outcome'))]);
+  assert.equal(released.phase, 'RELEASED');
+  assert.deepEqual(ui.authoring().selection, mountedCaret);
+  ok(await command({ projectId: book.projectId, nodeId: book.source.sceneId }));
+  assert.equal(ordinaryPublication.documentId, book.source.sceneId);
+  assert.equal(ui.receiveOrdinaryPublication(ordinaryPublication), true, 'the agreed release lets renderer adopt a competing ordinary Open before the release reply');
+  returnRelease.resolve();
+  await reconciling;
+  assert.equal(ui.bookOutcome(), undefined);
+  assert.equal(ui.authoring().text, book.source.text);
+  assert.equal(ui.authoring().navigation.length, navigationCount, 'a late release cannot select a superseded quote');
   assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
 
   bookCommand = (id, payload) => command(payload);

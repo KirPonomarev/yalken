@@ -22763,9 +22763,78 @@ async function readAtlasBookKnowledge(safe, request, caller) {
     if (!result.ok || result.value.selectedKnowledge?.scope !== 'BOOK') return unavailable('UNKNOWN_SOURCE_UNAVAILABLE');
     const { projectId, state, summary, selectedKnowledge } = result.value;
     return { ok: true, atlasContinuityLedgerSurface: { projectId, state, summary, selectedKnowledge } };
-  } catch {
+  } catch (error) {
+    if (['E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_PAYLOAD_INVALID',
+      'ENOENT', 'E_RECOVERY_SOURCE_CHANGED'].includes(error?.code)) {
+      try {
+        return await readAtlasBookKnowledgeSubset(safe, current, file);
+      } catch {
+        return unavailable('UNKNOWN_SOURCE_UNAVAILABLE');
+      }
+    }
     return unavailable('UNKNOWN_SOURCE_UNAVAILABLE');
   }
+}
+
+async function readAtlasBookKnowledgeSubset(safe, current, originFile) {
+  current();
+  const { projectId, selectedSceneId, subjectEntityId, rowLimit } = safe;
+  const tree = await buildProjectTreeRootsWithIdentitiesReadOnly();
+  const binding = { ...tree, projectRoot: path.dirname(tree.manifestPath) };
+  const manifest = await readRecoverySnapshot(binding.manifestPath, current);
+  const raw = JSON.parse(recoveryText(manifest.raw));
+  const identity = await loadProjectTreeIdentityModule();
+  const registry = identity.normalizeProjectTreeIdentity(raw.treeIdentity);
+  if (binding.projectId !== projectId || raw.projectId !== projectId || binding.manifestRaw !== recoveryText(manifest.raw)
+    || raw.treeIdentity?.schemaVersion !== identity.PROJECT_TREE_IDENTITY_SCHEMA_VERSION || !registry.ok) {
+    throw recoveryFailure('E_ATLAS_BOOK_KNOWLEDGE_MANIFEST');
+  }
+  const registered = new Map(Object.entries(registry.value.nodes).filter(([id, record]) => raw.treeIdentity.nodes[id]?.present === true
+    && ['scene', 'chapter-file'].includes(record.kind) && /^file:roman\/.+\.txt$/iu.test(record.bindingKey)));
+  const atlas = getAtlasAuthorDataForCommandBinding(raw);
+  const trusted = activeStage10ApplicationBootstrap?.getRuntime()?.getSession()?.coreState?.data?.projects?.[projectId]?.atlas;
+  const { hashCanonicalValue } = require('./core/browser-safe-hash.cjs');
+  if (!registered.has(selectedSceneId) || !trusted || !atlas || !isPlainObjectValue(atlas.continuityFactLedgers?.knowledge)
+    || hashCanonicalValue(atlas.entities ?? {}) !== hashCanonicalValue(trusted.entities ?? {})
+    || hashCanonicalValue(atlas.continuityFactLedgers.knowledge) !== hashCanonicalValue(trusted.continuityFactLedgers?.knowledge ?? {})) {
+    throw recoveryFailure('E_ATLAS_BOOK_KNOWLEDGE_AUTHORITY');
+  }
+  const savedOrigin = await readSessionSceneVersion(originFile, binding);
+  if (!savedOrigin || savedOrigin.documentId !== selectedSceneId) throw recoveryFailure('E_ATLAS_BOOK_KNOWLEDGE_ORIGIN');
+  const envelope = await loadDocumentContentEnvelopeModule();
+  const scenes = {}, sceneOrder = [], sources = [];
+  for (const node of collectAtlasOverviewSceneNodes(binding.roots)) {
+    const record = registered.get(node.nodeId);
+    if (!record) continue;
+    const file = resolveAtlasCausalScenePath(binding, node.nodeId);
+    if (!file || toProjectTreeBindingKey(binding.projectRoot, file) !== record.bindingKey
+      || (node.nodeId === selectedSceneId && file !== originFile)) continue;
+    let source, parsed;
+    try {
+      source = await readRecoverySnapshot(file, current);
+      parsed = envelope.parseObservablePayload(recoveryText(source.raw));
+      if (parsed.issue) continue;
+    } catch (error) {
+      current(); assertRecoverySnapshot(manifest);
+      if (node.nodeId === selectedSceneId) throw error;
+      continue;
+    }
+    sceneOrder.push(node.nodeId);
+    sources.push(source);
+    scenes[node.nodeId] = { id: node.nodeId, title: node.label || getDocumentContextFromPath(file).title,
+      text: parsed.text || '', sceneRevision: `sha256:${computeHash(source.raw)}` };
+  }
+  const module = await loadAtlasContinuityLedgerSurfaceModule();
+  current(); assertRecoverySnapshot(manifest);
+  if (!Object.hasOwn(scenes, selectedSceneId) || sceneOrder.length >= registered.size || !savedOrigin.isCurrent()) {
+    throw recoveryFailure('E_ATLAS_BOOK_KNOWLEDGE_COVERAGE');
+  }
+  for (const source of sources) assertRecoverySnapshot(source);
+  const project = { id: projectId, atlas, manifestRevision: `sha256:${computeHash(manifest.raw)}`, sceneOrder, scenes };
+  const result = module.deriveAtlasBookKnowledgeSubset({ coreState: { version: 1, data: { projects: { [projectId]: project } } },
+    params: { projectId, selectedSceneId, subjectEntityId, knowledgeScope: 'BOOK', rowLimit, registeredSceneCount: registered.size } });
+  if (!result.ok) throw recoveryFailure(result.error?.code || 'E_ATLAS_BOOK_KNOWLEDGE_COVERAGE');
+  return { ok: true, atlasContinuityLedgerSurface: result.value };
 }
 
 async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null, caller = null) {
@@ -43190,11 +43259,12 @@ async function assertExpectedAtlasAssociationSourceCurrent(expected, projectId, 
 }
 
 let atlasBookLocate = null;
+let atlasBookLocateReplay = null;
 let atlasBookCommandsInFlight = 0;
 const atlasBookLocateBudgetMs = 120000;
 
 function atlasBookLocateIsHeld() {
-  return ['PREPARING', 'OFFERED', 'DECLINING', 'ADOPTED', 'PUBLISHING', 'OUTCOME_UNKNOWN', 'RECOVERY_REQUIRED'].includes(atlasBookLocate?.phase);
+  return ['PREPARING', 'OFFERED', 'DECLINING', 'ADOPTED', 'PUBLISHING', 'COMMITTED', 'OUTCOME_UNKNOWN', 'RECOVERY_REQUIRED'].includes(atlasBookLocate?.phase);
 }
 
 function trackCommandDuringAtlasBookLocate(operation) {
@@ -43214,9 +43284,10 @@ function trackCommandDuringAtlasBookLocate(operation) {
 
 function atlasBookLocateOutcome(transition) {
   const { phase, nonce, epoch, projectId, subjectEntityId, nodeId, evidence } = transition;
-  const status = ['PRECOMMIT_ABORT', 'COMMITTED', 'OUTCOME_UNKNOWN', 'RECOVERY_REQUIRED'].includes(phase) ? phase : 'RECONCILING';
-  return { status, phase, nonce, epoch, projectId, subjectEntityId, documentId: nodeId, opened: phase === 'COMMITTED',
-    ...(phase === 'COMMITTED' ? { evidence } : {}), ...(transition.reason ? { reason: transition.reason } : {}) };
+  const opened = phase === 'COMMITTED' || phase === 'RELEASED';
+  const status = opened ? 'COMMITTED' : ['PRECOMMIT_ABORT', 'OUTCOME_UNKNOWN', 'RECOVERY_REQUIRED'].includes(phase) ? phase : 'RECONCILING';
+  return { status, phase, nonce, epoch, projectId, subjectEntityId, documentId: nodeId, opened,
+    ...(opened ? { evidence } : {}), ...(transition.reason ? { reason: transition.reason } : {}) };
 }
 
 function matchAtlasBookLocate(request, projectId, caller) {
@@ -43231,14 +43302,23 @@ async function readAtlasBookLocateOutcome(payload, caller) {
   const transition = payload.explicitOpen === true && matchAtlasBookLocate(payload.knowledgeLocateOutcome, payload.projectId, caller);
   const unknown = reason => ({ status: 'OUTCOME_UNKNOWN', reason });
   if (!transition) return { ok: true, atlasContinuityLedgerSurface: { knowledgeLocateOutcome: unknown('ATLAS_BOOK_LOCATE_OWNER') } };
+  await observeAtlasBookLocateExpiry(transition);
+  if (atlasBookLocate !== transition || !transition.ownsHost()) {
+    return { ok: true, atlasContinuityLedgerSurface: { knowledgeLocateOutcome: unknown('ATLAS_BOOK_LOCATE_OWNER') } };
+  }
   let outcome = atlasBookLocateOutcome(transition);
-  if (transition.phase === 'COMMITTED') {
+  if (outcome.opened) {
     try {
-      assertRecoverySnapshot(transition.publishedSettings);
-      assertRecoverySnapshot(transition.target);
-      assertRecoverySnapshot(transition.manifest);
-      if (currentFilePath !== transition.target.filePath) throw recoveryFailure('E_ATLAS_BOOK_LOCATE_CONTEXT_CHANGED');
-    } catch { outcome = { ...outcome, evidence: undefined, opened: false, status: 'OUTCOME_UNKNOWN', reason: 'E_ATLAS_BOOK_LOCATE_READBACK' }; }
+      assertAtlasBookLocateDestination(transition);
+    } catch {
+      if (transition.phase === 'COMMITTED') {
+        transition.phase = 'RECOVERY_REQUIRED';
+        transition.reason = 'E_ATLAS_BOOK_LOCATE_READBACK';
+        outcome = atlasBookLocateOutcome(transition);
+      } else {
+        outcome = { ...outcome, evidence: undefined, opened: false, status: 'OUTCOME_UNKNOWN', reason: 'E_ATLAS_BOOK_LOCATE_READBACK' };
+      }
+    }
   } else if (['OUTCOME_UNKNOWN', 'RECOVERY_REQUIRED'].includes(transition.phase) && transition.settings) {
     const guard = () => {
       if (atlasBookLocate !== transition || !transition.ownsHost()) throw recoveryFailure('E_ATLAS_BOOK_LOCATE_OWNER');
@@ -43251,6 +43331,25 @@ async function readAtlasBookLocateOutcome(payload, caller) {
     } catch { outcome.settingsImage = 'UNAVAILABLE'; }
   }
   return { ok: true, atlasContinuityLedgerSurface: { knowledgeLocateOutcome: outcome } };
+}
+
+function assertAtlasBookLocateDestination(transition) {
+  userBookmarkCapability('cmd.project.document.open');
+  if (atlasBookLocate !== transition || !transition.ownsHost() || currentFilePath !== transition.target.filePath
+    || isDirty || lastSignaledEditGeneration !== transition.generation || lastAcknowledgedEditGeneration !== transition.generation
+    || getSettingsPath() !== transition.publishedSettings.filePath) throw recoveryFailure('E_ATLAS_BOOK_LOCATE_CONTEXT_CHANGED');
+  for (const source of [transition.publishedSettings, transition.target, transition.manifest]) assertRecoverySnapshot(source);
+}
+
+function releaseAtlasBookLocate(transition) {
+  if (transition.phase !== 'COMMITTED') return;
+  try {
+    assertAtlasBookLocateDestination(transition);
+    transition.phase = 'RELEASED';
+  } catch (error) {
+    transition.phase = 'RECOVERY_REQUIRED';
+    transition.reason = error?.code || 'E_ATLAS_BOOK_LOCATE_READBACK';
+  }
 }
 
 async function assertAtlasBookLocateEditor(transition, documentId, content, expectedDigest) {
@@ -43363,6 +43462,7 @@ async function commitAtlasBookLocate(transition, receipt) {
       currentReviewSurfacePayloadContentHash = '';
       lastAutosaveHash = computeHash(editorPayload.content);
       backupHashes.set(currentFilePath, lastAutosaveHash);
+      transition.adoptedDigest = receipt.contentDigest;
       transition.phase = 'COMMITTED';
     }, 'open book knowledge source');
   } catch (error) {
@@ -43378,17 +43478,26 @@ async function declineAtlasBookLocate(transition, offer) {
     transition.phase = 'DECLINING';
     try {
       const snapshot = await requestEditorSnapshot(2500, null, null, false, true);
-      if (!transition.ownsHost() || currentFilePath !== transition.file || snapshot.projectId !== transition.projectId
+      if (atlasBookLocate !== transition || !transition.ownsHost() || currentFilePath !== transition.file || snapshot.projectId !== transition.projectId
         || snapshot.documentId !== transition.originId || snapshot.treeContentPublicationId !== transition.originSnapshot.treeContentPublicationId) {
         throw recoveryFailure('E_ATLAS_BOOK_LOCATE_DECLINE_UNCONFIRMED');
       }
-      assertRecoverySnapshot(transition.settings);
+      if (getSettingsPath() !== transition.settings.filePath) throw recoveryFailure('E_ATLAS_BOOK_LOCATE_SETTINGS_CHANGED');
+      for (const source of [transition.settings, transition.origin, transition.manifest]) assertRecoverySnapshot(source);
       transition.phase = 'PRECOMMIT_ABORT';
     } catch (error) {
       transition.phase = 'OUTCOME_UNKNOWN';
       transition.reason = error?.code || 'E_ATLAS_BOOK_LOCATE_DECLINE_UNCONFIRMED';
     }
   }
+}
+
+async function observeAtlasBookLocateExpiry(transition) {
+  if (!transition || performance.now() < transition.deadline || !['PREPARING', 'OFFERED'].includes(transition.phase)) return;
+  // The renderer starts its window before sending PREPARE. By this point an
+  // offer which has yet to reach it can only be refused. A mounted B holds the fence.
+  await declineAtlasBookLocate(transition, transition.offer);
+  if (transition.phase === 'PRECOMMIT_ABORT') transition.reason = 'E_ATLAS_BOOK_LOCATE_EXPIRED';
 }
 
 async function handleAtlasBookLocateCommand(payload, caller) {
@@ -43403,7 +43512,7 @@ async function handleAtlasBookLocateCommand(payload, caller) {
   }
   const { projectId, nodeId } = payload;
   const prior = matchAtlasBookLocate(request, projectId, caller);
-  if (request.action === 'DECLINE' || request.action === 'ADOPTED') {
+  if (['DECLINE', 'ADOPTED', 'RELEASE'].includes(request.action)) {
     if (!prior || prior.nodeId !== nodeId) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_OWNER' };
     if (request.action === 'DECLINE' && prior.phase === 'OFFERED' && request.offer !== prior.offer) {
       return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_RECEIPT' };
@@ -43413,13 +43522,16 @@ async function handleAtlasBookLocateCommand(payload, caller) {
       if (!digest(request.contentDigest) || request.generation !== prior.generation || request.offer !== prior.offer) {
         return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_RECEIPT' };
       }
-      await commitAtlasBookLocate(prior, request);
+      if (request.action === 'RELEASE') {
+        if (request.contentDigest !== prior.adoptedDigest) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_RECEIPT' };
+        releaseAtlasBookLocate(prior);
+      } else {
+        await observeAtlasBookLocateExpiry(prior);
+        await commitAtlasBookLocate(prior, request);
+      }
     }
     return { ok: true, bookKnowledgeLocate: atlasBookLocateOutcome(prior) };
   }
-  if (prior) return { ok: true, bookKnowledgeLocate: atlasBookLocateOutcome(prior) };
-  if (atlasBookLocateIsHeld() || atlasBookCommandsInFlight || autoSaveInProgress || activeAutoSavePromise
-    || isWindowClosing || isQuitting) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_HELD' };
   if (request.action !== 'PREPARE' || !stable(nodeId) || !stable(request.originId) || nodeId === request.originId
     || !id(request.factId) || !digest(request.anchorHash) || !digest(request.factSourceHash) || !digest(request.contentDigest)
     || typeof request.manifestRevision !== 'string' || typeof request.sceneRevision !== 'string'
@@ -43428,9 +43540,17 @@ async function handleAtlasBookLocateCommand(payload, caller) {
   }
   const owner = captureAtlasBookKnowledgeOwner(projectId, caller);
   if (!owner.ownsHost() || owner.generation !== request.generation) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_OWNER' };
+  const replay = atlasBookLocateReplay?.frame === owner.frame && atlasBookLocateReplay.sender === owner.sender
+    ? atlasBookLocateReplay : { frame: owner.frame, sender: owner.sender, epoch: -1, nonces: new Set() };
+  if (request.epoch <= replay.epoch || replay.nonces.has(request.nonce)) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_REPLAY' };
+  if (atlasBookLocateIsHeld() || atlasBookCommandsInFlight || autoSaveInProgress || activeAutoSavePromise
+    || isWindowClosing || isQuitting) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_HELD' };
+  replay.epoch = request.epoch;
+  replay.nonces.add(request.nonce);
+  atlasBookLocateReplay = replay;
   const deadline = performance.now() + atlasBookLocateBudgetMs;
   const transition = { ...owner, projectId, nodeId, originId: request.originId, expected: request, nonce: request.nonce,
-    epoch: request.epoch, subjectEntityId: request.subjectEntityId, phase: 'PREPARING', offer: crypto.randomUUID(),
+    epoch: request.epoch, deadline, subjectEntityId: request.subjectEntityId, phase: 'PREPARING', offer: crypto.randomUUID(),
     current() {
       owner.current();
       userBookmarkCapability('cmd.project.document.open');
@@ -43452,14 +43572,17 @@ async function handleAtlasBookLocateCommand(payload, caller) {
       sceneRevision: request.sceneRevision,
     } });
   } catch (error) {
-    transition.phase = transition.phase === 'OFFERED' ? 'OUTCOME_UNKNOWN' : 'PRECOMMIT_ABORT';
-    transition.reason = error?.code || 'E_ATLAS_BOOK_LOCATE_PREPARE';
+    if (transition.phase !== 'PRECOMMIT_ABORT') {
+      transition.phase = transition.phase === 'OFFERED' ? 'OUTCOME_UNKNOWN' : 'PRECOMMIT_ABORT';
+      transition.reason = error?.code || 'E_ATLAS_BOOK_LOCATE_PREPARE';
+    }
   }
   return { ok: true, bookKnowledgeLocate: atlasBookLocateOutcome(transition) };
 }
 
 async function handleUiOpenDocumentCommand(payload, invocationContext) {
   if (payload && Object.hasOwn(payload, 'bookKnowledgeLocate')) return handleAtlasBookLocateCommand(payload, invocationContext?.bookKnowledgeCaller);
+  if (atlasBookLocateIsHeld()) await observeAtlasBookLocateExpiry(atlasBookLocate);
   if (atlasBookLocateIsHeld()) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_HELD' };
   await editorStartupReadyPromise;
   if (!mainWindow) {
@@ -47558,8 +47681,7 @@ function dispatchMenuCommand(commandId, payload = {}, options = {}) {
   if (route !== COMMAND_BUS_ROUTE) {
     throw new Error(`Unsupported menu command route: ${route}`);
   }
-  if (typeof atlasBookLocateIsHeld === 'function' && atlasBookLocateIsHeld()
-    && !(commandId === 'cmd.project.document.open' && options.bookKnowledgeCaller)) {
+  if (typeof atlasBookLocateIsHeld === 'function' && atlasBookLocateIsHeld() && commandId !== 'cmd.project.document.open') {
     return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_HELD' };
   }
 
