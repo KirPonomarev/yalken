@@ -614,22 +614,97 @@ async function archiveCommand(args, source, target, deadline) {
   }
 }
 
+const archiveVerificationReceipts = new WeakMap();
+const ARCHIVE_READ_CODES = new Set(['EACCES', 'EBADF', 'EINTR', 'EINVAL', 'EIO', 'EISDIR', 'ENOENT', 'ENXIO', 'EPERM', 'ESPIPE', 'ESTALE']);
+const ARCHIVE_INFLATE_CODES = new Set(['Z_BUF_ERROR', 'Z_DATA_ERROR', 'Z_MEM_ERROR', 'Z_NEED_DICT', 'Z_STREAM_ERROR', 'Z_VERSION_ERROR']);
+const ARCHIVE_PIPELINE_CODES = new Set(['ABORT_ERR', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_PREMATURE_CLOSE']);
+const ARCHIVE_TAR_CODES = new Set([
+  'ARCHIVE_APPLEDOUBLE', 'ARCHIVE_CHECKSUM', 'ARCHIVE_COMPANION', 'ARCHIVE_EXPANDED_LIMIT', 'ARCHIVE_FILE_BYTES',
+  'ARCHIVE_FORMAT', 'ARCHIVE_LINK', 'ARCHIVE_METADATA', 'ARCHIVE_METADATA_LIMIT', 'ARCHIVE_MISSING_ROLE',
+  'ARCHIVE_NUMBER', 'ARCHIVE_PADDING', 'ARCHIVE_PATH', 'ARCHIVE_PAX', 'ARCHIVE_PAX_PATH',
+  'ARCHIVE_ROLE', 'ARCHIVE_ROLE_LIMIT', 'ARCHIVE_SIZE', 'ARCHIVE_TRAILER', 'ARCHIVE_TRUNCATED',
+]);
+
+function archiveErrorField(error, field) {
+  if (!error || typeof error !== 'object') return undefined;
+  try { return Object.getOwnPropertyDescriptor(error, field)?.value; }
+  catch { return undefined; }
+}
+
+function archiveNativeCode(error) {
+  const code = archiveErrorField(error, 'code');
+  return ARCHIVE_READ_CODES.has(code) || ARCHIVE_INFLATE_CODES.has(code) || ARCHIVE_PIPELINE_CODES.has(code) ? code : 'UNKNOWN';
+}
+
+function archiveFailureOrigin(error, branch, role, nativeCode, aborted) {
+  if (role === 'INPUT' && ARCHIVE_READ_CODES.has(nativeCode) && archiveErrorField(error, 'syscall') === 'read') return 'INPUT_READ';
+  if (role === 'GUNZIP' && ARCHIVE_INFLATE_CODES.has(nativeCode) && Number.isInteger(archiveErrorField(error, 'errno'))) return 'INFLATE';
+  if (aborted && nativeCode === 'ABORT_ERR') return 'DEADLINE';
+  try { if (!(error instanceof TransferError)) return 'UNKNOWN'; }
+  catch { return 'UNKNOWN'; }
+  const typedCode = archiveErrorField(error, 'code');
+  if (role === 'COMPRESSED_BOUND' && typedCode === 'ARCHIVE_COMPRESSED_LIMIT') return 'COMPRESSED_BOUND';
+  if (branch === 'TAR_READER' && ARCHIVE_TAR_CODES.has(typedCode)) return 'TAR_INSPECTION';
+  if (branch === 'VERIFY_DIGEST' && typedCode === 'ARCHIVE_DRIFT') return 'DIGEST_CHECK';
+  return 'UNKNOWN';
+}
+
 async function verifyArchive(file, size, expectedDigest, rows, deadline) {
   const signal = deadlineSignal(deadline);
   const digest = createHash('sha256');
   const input = createReadStream(null, { fd: file.fd, autoClose: false, start: 0, end: size - 1 });
   const gzip = createGunzip();
+  const bounded = boundedStream(LIMIT.compressed, 'ARCHIVE_COMPRESSED_LIMIT', digest);
+  const streamErrors = [], rejections = [];
+  let afterDestroy = false, upstreamClosedEarly = false, localGunzipClose = false, deliveryComplete = false;
+  for (const [stream, role] of [[input, 'INPUT'], [bounded, 'COMPRESSED_BOUND'], [gzip, 'GUNZIP']]) {
+    stream.once('error', error => { streamErrors.push({ role, error }); });
+  }
+  input.once('close', () => { upstreamClosedEarly ||= !input.readableEnded; });
+  bounded.once('close', () => { upstreamClosedEarly ||= !bounded.readableEnded || !bounded.writableFinished; });
+  gzip.once('close', () => {
+    // An upstream destroy can already be in progress while its close is still pending.
+    localGunzipClose = afterDestroy && !signal.aborted && !upstreamClosedEarly && streamErrors.length === 0
+      && (!input.destroyed || input.readableEnded)
+      && (!bounded.destroyed || (bounded.readableEnded && bounded.writableFinished))
+      && (!gzip.writableFinished || !bounded.readableEnded);
+  });
   const reading = inspectTar(gzip, rows);
-  const delivery = pipeline(input, boundedStream(LIMIT.compressed, 'ARCHIVE_COMPRESSED_LIMIT', digest), gzip, { signal });
+  const delivery = pipeline(input, bounded, gzip, { signal });
+  void reading.catch(error => { rejections.push({ branch: 'TAR_READER', error, afterDestroy, aborted: signal.aborted }); });
+  void delivery.catch(error => {
+    rejections.push({ branch: 'DELIVERY_PIPELINE', error, afterDestroy, aborted: signal.aborted, localGunzipClose });
+  });
   try {
     const [result] = await Promise.all([reading, delivery]);
+    deliveryComplete = true;
     requireThat(digest.digest('hex') === expectedDigest, 'ARCHIVE_DRIFT');
     return result;
   } catch (error) {
+    const observed = rejections.find(rejection => Object.is(rejection.error, error));
+    const branch = observed?.branch ?? (deliveryComplete ? 'VERIFY_DIGEST' : 'UNKNOWN');
+    const role = streamErrors.find(item => Object.is(item.error, error))?.role ?? 'UNKNOWN';
+    const nativeCode = archiveNativeCode(error);
+    const origin = archiveFailureOrigin(error, branch, role, nativeCode, observed?.aborted === true);
+    const initiatedClose = !gzip.destroyed;
+    afterDestroy = true;
     gzip.destroy();
     await Promise.allSettled([reading, delivery]);
-    if (error instanceof TransferError) throw error;
-    throw new TransferError(signal.aborted ? 'TIME_LIMIT' : 'ARCHIVE_GZIP');
+    const selected = error instanceof TransferError ? error : new TransferError(signal.aborted ? 'TIME_LIMIT' : 'ARCHIVE_GZIP');
+    const other = observed && rejections.find(rejection => rejection !== observed);
+    let secondary = { relation: rejections.length && !observed ? 'UNKNOWN' : 'NONE', branch: 'UNKNOWN', timing: 'UNKNOWN', nativeCode: 'UNKNOWN' };
+    if (other) {
+      const code = archiveNativeCode(other.error);
+      const same = error && typeof error === 'object' && other.error === error;
+      const teardown = other.afterDestroy && initiatedClose && other.localGunzipClose && !other.aborted
+        && other.branch === 'DELIVERY_PIPELINE' && code === 'ERR_STREAM_PREMATURE_CLOSE';
+      const distinct = !other.afterDestroy && error && other.error
+        && typeof error === 'object' && typeof other.error === 'object';
+      secondary = { relation: same ? 'SAME' : teardown ? 'TEARDOWN' : distinct ? 'DISTINCT' : 'UNKNOWN',
+        branch: other.branch, timing: other.afterDestroy ? 'AFTER_DESTROY' : 'BEFORE_DESTROY', nativeCode: code };
+    }
+    archiveVerificationReceipts.set(selected, { first: { branch, role, origin, nativeCode }, secondary });
+    throw selected;
   }
 }
 
@@ -1440,6 +1515,8 @@ try {
     receipt.stage = PLIST_STAGES.has(stage) ? stage : 'UNKNOWN';
     receipt.check = PLIST_CHECKS.has(check) ? check : 'UNKNOWN';
   }
+  const archiveVerification = archiveVerificationReceipts.get(error);
+  if (archiveVerification) receipt.archiveVerification = archiveVerification;
   process.stdout.write(JSON.stringify(receipt) + '\n');
   process.exitCode = 1;
 }
