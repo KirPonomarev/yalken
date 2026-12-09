@@ -2795,7 +2795,7 @@ async function testOwnedDocxBase() {
 async function testOwnedDocxQualified() {
   const { test } = await import('node:test');
   const { runInNewContext } = await import('node:vm');
-  const { EventEmitter } = await import('node:events');
+  const { EventEmitter, getEventListeners } = await import('node:events');
   const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
   const preload = readFileSync(new URL('../../src/preload.js', import.meta.url), 'utf8');
   const repoRequire = createRequire(import.meta.url);
@@ -2826,23 +2826,35 @@ async function testOwnedDocxQualified() {
   const correlation = 'corr-old00001-actual';
   const source = main.slice(main.indexOf('const docxOwnedInputNames'), main.indexOf('async function pickDocxImportLocalFilePreviewFile('));
   function fixture({ bytes = exact, ancestors = () => {}, paths = fixtures, descriptors = fixtures,
-    afterOpen, afterRead, failedOpen = false, budget, flags = constants } = {}) {
+    afterOpen, afterRead, afterStat, failedOpen = false, budget, manualReceipt = false, flags = constants } = {}) {
     const calls = [];
     const window = new EventEmitter();
-    window.mainFrame = {};
+    const frame = { detached: false };
+    window.mainFrame = frame;
+    window.isDestroyed = () => false;
+    const ownerWindow = { webContents: window, isDestroyed: () => false };
+    const timers = new Map();
+    let clock = 0;
+    let context = 'fixture-project';
     let active = true;
     const current = () => { if (!active) throw Error('fixture stale'); };
     const fakePath = { join, sep: '/' };
     const realpath = file => file;
     realpath.native = realpath;
-    const realm = runInNewContext(source + '\ncreateDocxOwnedInput', {
+    const realm = runInNewContext(source + `\n({
+      createDocxOwnedInput,
+      bind(job, probe) { docxImportComputeJob = job; docxOwnedReplyProbe = probe; },
+    })`, {
       fsSync: { constants: flags, realpathSync: realpath, lstatSync: file => paths.get(file) },
       fs: { async open(file, flags) {
         calls.push(['open', file, flags]);
         if (failedOpen && file !== picker) throw Error('fixture open refused');
         afterOpen?.(file);
         return {
-          stat: async () => descriptors.get(file),
+          async stat() {
+            await afterStat?.(file);
+            return descriptors.get(file);
+          },
           async close() { calls.push(['close', file]); },
           async read(buffer, offset, length, position) {
             calls.push(['read', file]);
@@ -2859,25 +2871,63 @@ async function testOwnedDocxQualified() {
       getAutonomousAppPathRoot: () => fixtureRoot,
       isPlainObjectValue: value => value !== null && typeof value === 'object' && !Array.isArray(value),
       require: () => ({ assertNoFollowComponents: ancestors }), DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
-      mainWindow: { webContents: window }, pathToFileURL: path => ({ href: 'file://' + path }),
+      mainWindow: ownerWindow, pathToFileURL: path => ({ href: 'file://' + path }),
+      docxImportComputeJob: null, docxOwnedReplyProbe: null, captureDocxImportPreviewContext: () => context,
+      performance: { now: () => clock },
+      setTimeout: (callback, ms) => {
+        const timer = { unref() {} };
+        timers.set(timer, { callback, ms });
+        return timer;
+      },
+      clearTimeout: timer => timers.delete(timer),
       Buffer, crypto: { createHash }, console: { info: line => calls.push(['info', line]) },
     });
-    const notify = () => window.emit('console-message', {
-      frame: window.mainFrame, level: 'info', message: mac07RearmLabel + correlation,
-      sourceId: '/inert/build/preload.bundle.cjs', lineNumber: 92,
+    const notify = overrides => window.emit('console-message', {
+      frame, level: 'info', message: mac07RearmLabel + correlation,
+      sourceId: '/inert/build/preload.bundle.cjs', lineNumber: 92, ...overrides,
     });
     const wait = budget ? callback => budget(callback, notify) : async callback => {
       calls.push(['port']);
       const selected = callback();
-      notify();
+      if (!manualReceipt) notify();
       return selected;
     };
-    const attach = (requestId = 'owned', config = configuration, port = { run: wait, docxOwnedCorrelation: correlation }) =>
-      realm(config, port, requestId, current);
-    return { calls, attach, stale: () => { active = false; } };
+    let attempts = 0;
+    let job;
+    const attach = (requestId = 'owned', config = configuration, port = {
+      run: wait, docxOwnedCorrelation: correlation, docxOwnedCaller: { window: ownerWindow, sender: window, frame },
+    }) => {
+      const input = realm.createDocxOwnedInput(config, port, requestId, current);
+      job = { requestId, context, window: ownerWindow, controller: new AbortController() };
+      const probe = { requestId, correlation, job, frame, step: 'local' };
+      realm.bind(job, probe);
+      const isExact = attempts++ === 0;
+      return { ...input, select: () => input.select(isExact ? probe : undefined) };
+    };
+    return {
+      calls, attach, notify, window, timers,
+      stale: () => { active = false; },
+      replaceContext: () => { context = 'different-project'; },
+      replaceJob: () => realm.bind({ ...job }, null),
+      abort: () => job.controller.abort(),
+      abortListeners: () => getEventListeners(job.controller.signal, 'abort').length,
+      advance: ms => { clock += ms; },
+      expire: () => {
+        assert.deepEqual([...timers.values()].map(({ ms }) => ms), [9000]);
+        clock += 9000;
+        [...timers.values()][0].callback();
+      },
+    };
   }
   const readCount = ({ calls }) => calls.filter(([op]) => op === 'read').length;
   const closeCount = ({ calls }) => calls.filter(([op]) => op === 'close').length;
+  const assertTornDown = probe => {
+    assert.equal(closeCount(probe), 2);
+    assert.deepEqual(probe.window.eventNames(), []);
+    assert.equal(probe.timers.size, 0);
+    assert.equal(probe.abortListeners(), 0);
+  };
+  const ownedRefusal = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_OWNED_INPUT_REFUSED' };
   const negative = async (probe, expected) => {
     const input = probe.attach();
     try { await assert.rejects(input.select(), expected); } finally { await input.finish(); }
@@ -2916,6 +2966,115 @@ async function testOwnedDocxQualified() {
     assert.deepEqual(times, ['rearmed']);
     assert.ok(trace.receiptOrdinal < trace.readOrdinal && trace.firstBytes > 0);
     assert.equal(closeCount(probe), 2);
+  });
+  await test('a late Main rearm delivery precedes the first physical read', async () => {
+    const probe = fixture({ manualReceipt: true });
+    const input = probe.attach();
+    let trace, before;
+    try {
+      const reading = input.read(await input.select());
+      await new Promise(resolve => setImmediate(resolve));
+      before = readCount(probe);
+      probe.notify();
+      assert.equal(sha256(await reading), mac07DocxSha);
+    } finally { trace = await input.finish(); }
+    assert.deepEqual([before, trace.receipts, trace.receiptOrdinal, trace.readOrdinal, trace.readCalls, trace.firstBytes],
+      [0, 1, 1, 2, 2, mac07DocxLimit]);
+    assertTornDown(probe);
+  });
+  const noFirstRead = async (probe, interrupt) => {
+    const input = probe.attach();
+    const selected = await input.select();
+    const rejected = assert.rejects(input.read(selected), ownedRefusal);
+    try {
+      interrupt(probe);
+      await rejected;
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+    assertTornDown(probe);
+  };
+  await test('missing or foreign Main receipts refuse without reading and tear down the owned input', async () => {
+    for (const interrupt of [
+      probe => probe.expire(),
+      probe => { probe.notify({ message: mac07RearmLabel + 'corr-unrelated' }); probe.expire(); },
+      probe => probe.notify({ frame: {} }),
+      probe => probe.notify({ sourceId: '/inert/foreign.js' }),
+      probe => probe.notify({ level: 'debug' }),
+      probe => probe.notify({ lineNumber: 0 }),
+    ]) await noFirstRead(fixture({ manualReceipt: true }), interrupt);
+  });
+  await test('an unclosed dialog cannot supply the receipt even from the expected frame and preload', async () => {
+    let probe;
+    probe = fixture({ manualReceipt: true, afterStat: () => probe.notify() });
+    const input = probe.attach();
+    try {
+      await assert.rejects(input.select(), ownedRefusal);
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+  });
+  await test('the stock Preview carries the typed receipt timeout and never hands off to the worker', async () => {
+    const probe = fixture({ manualReceipt: true });
+    const input = probe.attach();
+    let workers = 0;
+    const preview = createDocxImportLocalFilePreview({ requestId: 'owned' }, {
+      pickLocalFile: input.select, readLocalFileBytes: input.read, oneWayManuscript: true,
+      computePreview: () => { workers += 1; },
+    });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      probe.expire();
+      assert.deepEqual(await preview, { ok: false, error: {
+        ...ownedRefusal, reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_OWNED_INPUT_REFUSED',
+      } });
+      assert.equal(workers, 0);
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+  });
+  await test('a cancelled, stale or expired attempt, and a duplicate before reading, refuse with zero reads', async () => {
+    for (const interrupt of [
+      probe => probe.abort(),
+      probe => { probe.replaceJob(); probe.notify(); },
+      probe => { probe.replaceContext(); probe.notify(); },
+      probe => { probe.window.mainFrame = {}; probe.notify(); },
+      probe => probe.window.emit('did-start-navigation'),
+      probe => { probe.advance(9000); probe.notify(); },
+      probe => { probe.notify(); probe.notify(); },
+    ]) await noFirstRead(fixture({ manualReceipt: true }), interrupt);
+    await noFirstRead(fixture(), probe => probe.advance(9000));
+  });
+  await test('matching rearm is followed by fresh path and descriptor checks before bytes', async () => {
+    const file = join(picker, mac07DocxNames[0]);
+    for (const source of ['paths', 'descriptors']) {
+      const stamps = new Map(fixtures);
+      const probe = fixture({ [source]: stamps, manualReceipt: true });
+      await noFirstRead(probe, () => {
+        probe.notify();
+        stamps.set(file, stamp(220, false, exact.length));
+      });
+    }
+    for (const interrupt of [probe => probe.notify(), probe => probe.replaceJob(), probe => probe.abort()]) {
+      let duringVerification;
+      const probe = fixture({ manualReceipt: true, afterStat: file => {
+        if (file === picker && duringVerification) interrupt(probe);
+      } });
+      await noFirstRead(probe, () => {
+        duringVerification = true;
+        probe.notify();
+      });
+    }
+  });
+  await test('a matching duplicate after read stays visible to the strict independent observer', async () => {
+    let probe;
+    probe = fixture({ afterRead: () => { if (readCount(probe) === 1) probe.notify(); } });
+    const input = probe.attach();
+    assert.equal(sha256(await input.read(await input.select())), mac07DocxSha);
+    const trace = await input.finish();
+    assert.deepEqual([trace.receipts, trace.receiptOrdinal, trace.readOrdinal, trace.readCalls],
+      [2, 1, 2, 2]);
+    assertTornDown(probe);
   });
   await test('the accepted exact fixture reaches stock parser, plan and same content preview without a write', async () => {
     const probe = fixture();
@@ -2980,7 +3139,7 @@ async function testOwnedDocxQualified() {
     try {
       const selected = await input.select();
       probe.stale();
-      await assert.rejects(input.read(selected), /fixture stale/u);
+      await assert.rejects(input.read(selected), ownedRefusal);
       assert.equal(readCount(probe), 0);
     } finally { await input.finish(); }
     assert.equal(closeCount(probe), 2);

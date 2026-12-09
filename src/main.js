@@ -14931,18 +14931,85 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
   let readCalls = 0;
   let firstBytes = 0;
   let observed = false;
+  let rearm;
+  let dialogSelected = false;
+  let readRequested = false;
+  const lifecycleEvents = ['did-start-navigation', 'render-process-gone', 'destroyed'];
 
+  function assertRearmCurrent() {
+    const { probe, job, caller, signal, expiresAt, refused } = rearm;
+    if (refused || performance.now() >= expiresAt || signal.aborted
+      || probe.invalid || docxOwnedReplyProbe !== probe || docxImportComputeJob !== job
+      || probe.step !== 'local' || probe.job !== job || job.requestId !== requestId
+      || probe.requestId !== requestId || probe.correlation !== correlation || probe.frame !== frame
+      || port.docxOwnedCorrelation !== correlation || port.docxOwnedCaller !== caller
+      || caller.frame !== frame || frame.detached || top.mainFrame !== frame
+      || caller.sender !== top || top.isDestroyed() || caller.window !== job.window || mainWindow !== job.window
+      || mainWindow.isDestroyed() || top !== mainWindow.webContents
+      || job.context !== captureDocxImportPreviewContext()) throw docxOwnedInputError();
+    assertCurrent();
+  }
+  function stopRearmWait() {
+    if (!rearm?.waiting) return;
+    rearm.waiting = false;
+    clearTimeout(rearm.timer);
+    rearm.signal.removeEventListener('abort', refuseRearm);
+    for (const event of lifecycleEvents) top.removeListener(event, refuseRearm);
+    rearm.wake?.();
+    rearm.wake = null;
+  }
+  function stopRearmObservation() {
+    if (observed) {
+      observed = false;
+      try { top.removeListener('console-message', observeRearm); } catch { receipts = 2; }
+    }
+  }
+  function refuseRearm() {
+    rearm.refused = true;
+    stopRearmObservation();
+    stopRearmWait();
+  }
+  function startRearmWait(probe) {
+    const caller = port.docxOwnedCaller;
+    const job = docxImportComputeJob;
+    const signal = job?.controller.signal;
+    if (rearm || !probe || !caller || !frame || !signal) throw docxOwnedInputError();
+    // Use the existing packaged evidence window without resetting the dialog or command budget.
+    const budgetMs = 9000;
+    rearm = { probe, job, caller, signal, expiresAt: performance.now() + budgetMs, waiting: true, refused: false };
+    assertRearmCurrent();
+    top.on('console-message', observeRearm);
+    observed = true;
+    for (const event of lifecycleEvents) top.on(event, refuseRearm);
+    signal.addEventListener('abort', refuseRearm, { once: true });
+    rearm.timer = setTimeout(refuseRearm, Math.max(0, Math.ceil(rearm.expiresAt - performance.now())));
+    rearm.timer.unref();
+  }
   function observeRearm(event) {
+    if (event?.message !== marker) return;
     try {
-      if (event?.frame !== frame || event.level !== 'info' || event.message !== marker
+      if (event.frame !== frame || event.level !== 'info'
         || (event.sourceId !== bundledPreload && event.sourceId !== pathToFileURL(bundledPreload).href)
-        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) return;
+        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) {
+        if (!readCalls) refuseRearm();
+        return;
+      }
+      if (!readCalls) {
+        assertRearmCurrent();
+        if (!dialogSelected) return refuseRearm();
+      }
       receipts = Math.min(2, receipts + 1);
       if (receipts === 1) {
         receiptOrdinal = ++sequence;
         receiptLine = event.lineNumber;
+        rearm.wake?.();
+      } else if (!readCalls) {
+        refuseRearm();
       }
-    } catch { receipts = 2; }
+    } catch {
+      if (!readCalls) refuseRearm();
+      else receipts = 2;
+    }
   }
   function verifyPaths() {
     assertCurrent();
@@ -14973,25 +15040,53 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
   }
   return {
     async select(probe) {
-      verifyPaths();
-      if (ordinal === 0) {
-        top.on('console-message', observeRearm);
-        observed = true;
+      try {
+        verifyPaths();
+        if (ordinal === 0) startRearmWait(probe);
+        directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        verifyPaths();
+        fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        await verifyHandles();
+        selection = Object.freeze({ name, size: expectedSize, requestId });
+        if (ordinal === 1) {
+          try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
+          return port.run(() => selection);
+        }
+        assertRearmCurrent();
+        return await port.run(() => {
+          dialogSelected = true;
+          return selection;
+        });
+      } catch (error) {
+        if (rearm) {
+          const refused = rearm.refused;
+          refuseRearm();
+          await close();
+          if (refused) throw docxOwnedInputError();
+        }
+        throw error;
       }
-      directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-      verifyPaths();
-      fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-      await verifyHandles();
-      selection = Object.freeze({ name, size: expectedSize, requestId });
-      if (ordinal === 1) {
-        try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
-      }
-      return port.run(() => selection);
     },
     async read(selected) {
-      if (selected !== selection || ordinal !== 0 || !fileHandle || readCalls) throw docxOwnedInputError();
-      await verifyHandles();
-      const buffer = Buffer.alloc(expectedSize + 1);
+      if (selected !== selection || ordinal !== 0 || !fileHandle || readRequested) throw docxOwnedInputError();
+      readRequested = true;
+      let buffer;
+      try {
+        assertRearmCurrent();
+        if (receipts === 0) await new Promise(resolve => { rearm.wake = resolve; });
+        assertRearmCurrent();
+        if (receipts !== 1) throw docxOwnedInputError();
+        // The console receipt proves order only. Revalidate custody after it arrives.
+        await verifyHandles();
+        buffer = Buffer.alloc(expectedSize + 1);
+        verifyPaths();
+        assertRearmCurrent();
+        stopRearmWait();
+      } catch {
+        refuseRearm();
+        await close();
+        throw docxOwnedInputError();
+      }
       let offset = 0;
       while (offset < buffer.length) {
         assertCurrent();
@@ -15013,10 +15108,9 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
       return bytes;
     },
     async finish() {
+      if (rearm?.waiting) refuseRearm();
       try { await close(); } finally {
-        if (observed) {
-          try { top.removeListener('console-message', observeRearm); } catch { receipts = 2; }
-        }
+        stopRearmObservation();
       }
       return {
         correlationSha256: crypto.createHash('sha256').update(correlation).digest('hex'),
