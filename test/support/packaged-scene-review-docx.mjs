@@ -4610,7 +4610,8 @@ function mac16ObserveFinishReply({ details, type, value }, part, link) {
   if (status === 'ACCEPTED' ? !observed.update || reason !== (part === 1 ? 'complete' : undefined)
     : !mac16InsertionReasons.includes(reason)) return;
   if ((status === 'REFUSED' && (reason !== 'stale-caret' || !observed.event || observed.transaction))
-    || (reason === 'missing-event' && observed.event)) return;
+    || (reason === 'missing-event' && observed.event)
+    || (reason === 'edit-result' && !observed.update)) return;
   link.reply = 'RENDERER_RESULT';
   link.rendererStatus = status;
   link.rendererReason = reason ?? null;
@@ -6593,9 +6594,14 @@ async function testMac16History() {
         legacy: 'REFUSED at finish: stale-caret', witness: { reply: 'RENDERER_RESULT', rendererStatus: 'REFUSED',
           rendererReason: 'stale-caret', eventLinked: true, transactionLinked: false, updateLinked: false,
           lastProven: 'RENDERER_EVENT' } },
-      { name: 'effect without accepted finish', response: reply('UNKNOWN', 'edit-result', observed(true, true, false)),
+      { name: 'edit result after linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, true)),
         legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
+          eventLinked: true, transactionLinked: true, updateLinked: true, lastProven: 'RENDERER_UPDATE' } },
+      { name: 'unbound update after linked transaction', response: reply('UNKNOWN', 'unbound-update', observed(true, true, false)),
+        legacy: 'UNKNOWN at finish: unbound-update', witness: { reply: 'RENDERER_RESULT', rendererReason: 'unbound-update',
           eventLinked: true, transactionLinked: true, updateLinked: false, lastProven: 'RENDERER_TRANSACTION' } },
+      { name: 'edit result without linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, false)),
+        legacy: 'UNKNOWN at finish: edit-result' },
       { name: 'effect with lost host frame', response: accepted, loseFrame: true,
         witness: { reply: 'RENDERER_RESULT', rendererStatus: 'ACCEPTED', eventLinked: true,
           transactionLinked: true, updateLinked: true, hostFrame: 'INVALID', lastProven: 'RENDERER_UPDATE' } },
