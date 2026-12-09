@@ -4406,7 +4406,7 @@ function mac16ObservePointerPath(document, owner, expected, target, point, row, 
   function bound() {
     const wire = browser?.__mac16Authoring;
     return browser?.document === document && browser.__mac16FocusDocument === document
-      && browser.__mac16FocusOwner === owner && browser.__mac16OwnedHistoryView === pm
+      && browser.__mac16FocusOwner === owner
       && view.isConnected && view.ownerDocument === document && view.editor === editor
       && !editor.isDestroyed && editor.view === pm && pm.dom === view && pm.state.doc === revision
       && target.isConnected && view.contains(target) && row.isConnected && row.dataset.activeDocument === 'true'
@@ -6213,7 +6213,7 @@ async function testMac16History() {
         } };
       view.ownerDocument = document;
       const window = { document, __mac16FocusDocument: document, __mac16FocusOwner: { view, editor },
-        __mac16OwnedHistoryView: pm, __mac16Authoring: before.wire, addEventListener() {} };
+        __mac16Authoring: before.wire, addEventListener() {} };
       document.defaultView = window;
       const driver = {
         evaluate: async expression => {
@@ -6251,6 +6251,7 @@ async function testMac16History() {
         'mac16PointerFailureWitness', 'receipt', 'return (' + mac16ClickInsertionCaret + ')')(
         assert, mac16InsertionPoint, mac16ObservePointerPath, mac16ReadEditor, mac16PointerFailureWitness,
         (name, value) => receipts.push([name, value]));
+      assert.equal(Object.hasOwn(window, '__mac16OwnedHistoryView'), false, 'ordinary PRE has no History pin');
       const run = () => click(driver, async () => { effects.push('frame-check'); },
         before, 18, mac16FirstFailure(), () => kind !== 'foreign-frame');
       if (kind === 'positive') await run();
@@ -6262,6 +6263,7 @@ async function testMac16History() {
       assert.deepEqual(frames, ['frame', 'frame']);
       assert.ok([...handlers.values()].every(handler => handler.signal.aborted));
       assert.equal(window.__mac16PointerWitness, undefined);
+      assert.equal(Object.hasOwn(window, '__mac16OwnedHistoryView'), false, 'the caret probe does not set the History pin');
       return { receipts, samples };
     }
     const checks = new Map([['no-delivery', 'UNKNOWN'], ['lag', 'DOM_AT_TARGET_PM_ELSEWHERE_AT_PRESS'],
