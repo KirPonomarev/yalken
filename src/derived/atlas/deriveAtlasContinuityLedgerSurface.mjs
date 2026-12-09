@@ -1,6 +1,6 @@
 import { captureAtlasStoryEventSource, projectAtlasStoryEvents, validateAtlasStoryEventFragment } from '../../core/atlas-story-events-v1.mjs';
 import { buildAuthoredTimeKnowledgeInput, isContinuityId, isCurrentAuthoredContinuityFact, readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../../core/atlas-authored-time-knowledge-v1.mjs';
-import { buildAtlasAuthoredCausalContext } from '../../core/atlas-authored-associations-v1.mjs';
+import { buildAtlasAuthoredCausalContext, readAtlasAuthoredAssociationRecords } from '../../core/atlas-authored-associations-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState, buildAtlasAuthorDecisionProjection, ATLAS_AUTHORED_DECISION_ERROR } from '../../core/atlas-authored-decision-memory-v1.mjs';
 import { assertReaderDisclosureCoreState, projectReaderState, projectReaderDisclosureAuthoring, READER_DISCLOSURE_ERROR } from '../../core/atlas-reader-disclosure-v1.mjs';
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
@@ -578,6 +578,74 @@ function buildSelectedStoryClock(project, projectId, params, meta) {
   return surface;
 }
 
+function buildSelectedCausality(project, projectId, params, meta) {
+  const fragment = params.causalFragment;
+  const selected = {
+    scope: 'FRAGMENT', projectId, sceneId: params.selectedSceneId, sourceRevision: meta.invalidationKey, generation: 0,
+    projectRevisionId: project.projectRevisionId, state: 'unavailable', reason: 'UNKNOWN_SELECTION', fragment: null,
+    rows: [], totalCount: null, visibleCount: 0, omittedCount: 0,
+  };
+  const surface = { projectId, state: 'unavailable', summary: { invalidationKey: meta.invalidationKey }, selectedCausality: selected };
+  try {
+    validateAtlasStoryEventFragment(fragment);
+    if (fragment.sceneId !== params.selectedSceneId || project.revisionScope !== 'WHOLE_PROJECT') return surface;
+    captureAtlasStoryEventSource(project, fragment, isGraphemeBoundaryAligned);
+  } catch { return surface; }
+
+  const empty = () => {
+    Object.assign(selected, { fragment, state: 'unknown', reason: 'UNKNOWN_NOT_RECORDED', totalCount: 0 });
+    surface.state = 'empty';
+    return surface;
+  };
+  if (!project.atlas?.authoredAssociations) return empty();
+  try {
+    const records = readAtlasAuthoredAssociationRecords(project.atlas, projectId);
+    const authoredTime = buildAuthoredTimeKnowledgeInput(project, projectId, isGraphemeBoundaryAligned);
+    // Validate the entire current graph before considering containment. A scoped subset cannot clear a global rejection.
+    const whole = buildAtlasAuthoredCausalContext(project, authoredTime, records);
+    if (!whole) return empty();
+    const contains = basis => basis.sceneId === fragment.sceneId && basis.sceneRevision === fragment.sceneRevision
+      && basis.sceneTextHash === fragment.sceneTextHash
+      && fragment.startOffset <= basis.startOffset && basis.endOffset <= fragment.endOffset;
+    const matches = new Map(), scopedRecords = {};
+    for (const edge of whole.threadsCausalityProjection.causalEdges) {
+      const { source, target } = records[edge.edgeId].revisions.at(-1).causal;
+      if (edge.sourcePropositionId !== source.propositionId || edge.targetPropositionId !== target.propositionId) return surface;
+      const selectedEvidenceSide = contains(source) ? 'SOURCE' : contains(target) ? 'TARGET' : null;
+      if (!selectedEvidenceSide) continue;
+      const basis = selectedEvidenceSide === 'SOURCE' ? source : target;
+      const fact = authoredTime.factsById.get(basis.propositionId);
+      matches.set(edge.edgeId, {
+        edgeId: edge.edgeId, edgeDigest: edge.edgeDigest, sourcePropositionId: source.propositionId,
+        targetPropositionId: target.propositionId, selectedEvidenceSide,
+        locateEvidence: { ...basis, projectId, factId: fact.id, quote: fact.evidenceAnchor.quote, evidenceState: 'current' },
+      });
+      scopedRecords[edge.edgeId] = records[edge.edgeId];
+    }
+    if (!matches.size) return empty();
+    const causalContext = buildAtlasAuthoredCausalContext(project, authoredTime, scopedRecords);
+    const edges = causalContext.threadsCausalityProjection.causalEdges;
+    if (edges.length !== matches.size || edges.some(edge => matches.get(edge.edgeId)?.edgeDigest !== edge.edgeDigest)) return surface;
+    const wse = buildWseThreadsExplanation({ projectId, sourceRevision: meta.invalidationKey, currentSourceRevision: meta.invalidationKey,
+      generation: 0, currentGeneration: 0, facts: [], causalContext, rowLimit: params.rowLimit });
+    const { dependencyDag, whyWhyNot } = wse.views;
+    const rows = dependencyDag.rows.map(row => matches.get(row.id));
+    if (rows.some(row => !row) || whyWhyNot.rows.length !== rows.length
+      || whyWhyNot.rows.some((row, i) => row.id !== 'why:' + rows[i].edgeId)) return surface;
+    Object.assign(selected, {
+      state: 'ready', reason: '', fragment, rows, totalCount: dependencyDag.totalCount, visibleCount: rows.length,
+      omittedCount: dependencyDag.omittedCount, views: { dependencyDag, whyWhyNot },
+      snapshotId: whole.snapshot.snapshotId, manifestRevision: whole.snapshot.manifestRevision,
+      graphDigest: whole.threadsCausalityProjection.projectionDigest, wseProjectionDigest: wse.projectionDigest,
+    });
+    surface.state = 'ready';
+  } catch (error) {
+    if (!error?.code?.startsWith('E_ATLAS_') && !error?.code?.startsWith('E_WSE_')) throw error;
+    selected.reason = 'UNKNOWN_CAUSAL_PROJECTION';
+  }
+  return surface;
+}
+
 function buildState({ coreState, project, projectId, findingsResult, factLedgersResult, seriesPackageResult, rowLimit, selection, previousSnapshot = null, meta }) {
   const authoredTime = buildAuthoredTimeKnowledgeInput(project, projectId, isGraphemeBoundaryAligned);
   let causalContext = null;
@@ -839,6 +907,7 @@ export function deriveAtlasContinuityLedgerSurface(input = {}) {
       }
       const project = getProject(coreState, params.projectId);
       if (!project) throw createDerivedError('E_ATLAS_PROJECT_NOT_FOUND', VIEW_ID, 'PROJECT_NOT_FOUND', { projectId: params.projectId });
+      if (Object.hasOwn(params, 'causalFragment')) return buildSelectedCausality(project, params.projectId, params, meta);
       if (Object.hasOwn(params, 'timeFragment')) return buildSelectedStoryClock(project, params.projectId, params, meta);
       const factLedgers = deriveAtlasContinuityFactLedgers({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
       if (!factLedgers.ok) throw createDerivedError(factLedgers.error?.code, VIEW_ID, factLedgers.error?.reason, factLedgers.error?.details);

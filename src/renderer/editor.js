@@ -1055,6 +1055,7 @@ let atlasPromiseFragmentScope = null;
 let atlasBookKnowledgeProject = '';
 let atlasKnowledgeFragmentScope = null;
 let atlasStoryClockFragmentScope = null;
+let atlasCausalFragmentScope = null;
 let atlasBookLocateIntent = null;
 let atlasBookLocateEpoch = 0;
 let atlasContinuityCausalPublication = null;
@@ -14944,6 +14945,7 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
     atlasStoryClockFragmentScope = null;
+    atlasCausalFragmentScope = null;
   }
   if (ATLAS_DEFERRED_SURFACE_IDS.includes(currentAtlasSurface)) {
     if (currentAtlasSurface === 'heatmap') atlasHeatmapExplicitOpen = true;
@@ -15037,6 +15039,7 @@ function applyRightTab(tab) {
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
     atlasStoryClockFragmentScope = null;
+    atlasCausalFragmentScope = null;
   }
   if (hideAuthoredWorkspace) {
     atlasWorkspaceAssociationPublication = null;
@@ -15778,6 +15781,10 @@ function invalidateAtlasPublications(contextChanged = false) {
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
+  if (typeof atlasCausalFragmentScope !== 'undefined') {
+    invalidateAtlasCausalFragmentView();
+    if (contextChanged) atlasCausalFragmentScope = null;
+  }
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
@@ -19388,6 +19395,7 @@ function setAtlasContinuityDraftField(fieldName, value) {
     atlasPromiseFragmentScope = null;
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
     if (typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
+    if (typeof atlasCausalFragmentScope !== 'undefined') atlasCausalFragmentScope = null;
     invalidateAtlasSelectedKnowledge();
   }
   atlasContinuityAuthorDraft = {
@@ -23667,6 +23675,7 @@ function handleAtlasContinuityLedgerClick(event) {
     if (jump.dataset.atlasBookKnowledgeFact) return locateAtlasBookKnowledge(jump);
     if (jump.dataset.atlasFragmentKnowledgeFact) return locateAtlasFragmentKnowledge(jump);
     if (jump.dataset.atlasFragmentStoryClockFact) return locateAtlasFragmentStoryClock(jump);
+    if (jump.dataset.atlasFragmentCausalEdge) return locateAtlasFragmentCausality(jump);
     focusAtlasContinuityLedgerEvidence(jump);
     return;
   }
@@ -24016,6 +24025,80 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   parent.appendChild(section);
 }
 
+function currentAtlasCausalFragmentScope() {
+  const scope = atlasCausalFragmentScope;
+  if (scope && (scope.projectId !== currentProjectId || scope.sceneId !== currentDocumentId
+    || scope.documentKind !== currentDocumentKind || scope.subject !== (atlasContinuityAuthorDraft.entityId || ''))) {
+    atlasCausalFragmentScope = null;
+    return null;
+  }
+  return scope;
+}
+
+function invalidateAtlasCausalFragmentView(message = 'Causal links unavailable for the current saved selection.') {
+  if (atlasCausalFragmentScope) atlasCausalFragmentScope.view = null;
+  atlasContinuityLedgerHost?.querySelectorAll('[data-atlas-fragment-causal-row]').forEach(row => row.remove());
+  atlasContinuityLedgerHost?.querySelector('[data-atlas-fragment-causal-omitted]')?.remove();
+  const status = atlasContinuityLedgerHost?.querySelector('[data-atlas-fragment-causal-status]');
+  if (status) status.textContent = message;
+}
+
+function updateAtlasCausalFragmentSelection() {
+  const scope = currentAtlasCausalFragmentScope();
+  if (!scope) return '';
+  const eligible = editor?.isConnected && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
+    && currentRightTab === 'atlas' && !localDirty && !flowModeState.active && lastAckedGeneration === localEditGeneration;
+  const { start, end } = eligible ? getSelectionOffsets() : {};
+  const range = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0
+    && end > start && end - start <= 4096 ? start + ':' + end : '';
+  if (range !== scope.range) {
+    scope.range = range;
+    scope.selectionEpoch += 1;
+    invalidateAtlasCausalFragmentView('Select saved text and read its causal links.');
+  }
+  return range;
+}
+
+async function readAtlasCausalFragment(scope, fragment, projectRevisionId) {
+  const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+    projectId: scope.projectId, selectedSceneId: scope.sceneId, explicitOpen: true, rowLimit: 16, causalFragment: fragment,
+  }).catch(() => null);
+  const surface = reply?.ok === true && reply.atlasContinuityLedgerSurface;
+  const projection = surface?.selectedCausality;
+  if (surface?.projectId !== scope.projectId || projection?.projectId !== scope.projectId
+    || projection.sceneId !== scope.sceneId || projection.scope !== 'FRAGMENT'
+    || projection.projectRevisionId !== projectRevisionId || projection.generation !== 0
+    || !projection.sourceRevision || projection.sourceRevision !== surface.summary?.invalidationKey
+    || !projection.fragment || hashCanonicalValue(projection.fragment) !== hashCanonicalValue(fragment)
+    || !Array.isArray(projection.rows)) return null;
+  if (projection.state === 'unknown') return projection;
+  if (projection.state !== 'ready' || !projection.wseProjectionDigest || !projection.graphDigest || !projection.snapshotId
+    || projection.manifestRevision !== fragment.manifestRevision
+    || !['whyWhyNot', 'dependencyDag'].every(view => Array.isArray(projection.views?.[view]?.rows))) return null;
+  return projection;
+}
+
+async function locateAtlasFragmentCausality(button) {
+  if (atlasBookLocateIntent) return;
+  const scope = currentAtlasCausalFragmentScope(), view = scope?.view;
+  if (!view?.current() || !button.isConnected || !atlasContinuityLedgerHost.contains(button)) return;
+  const row = view.projection.rows.find(item => item.edgeId === button.dataset.atlasFragmentCausalEdge);
+  const evidence = row?.locateEvidence;
+  if (!evidence || evidence.sceneId !== scope.sceneId || evidence.sceneRevision !== view.fragment.sceneRevision
+    || evidence.sceneTextHash !== view.fragment.sceneTextHash || evidence.startOffset < view.fragment.startOffset
+    || evidence.endOffset > view.fragment.endOffset) return;
+  const attempt = ++view.locateEpoch, active = document.activeElement;
+  const fresh = await readAtlasCausalFragment(scope, view.fragment, view.projection.projectRevisionId);
+  if (atlasBookLocateIntent || scope.view !== view || attempt !== view.locateEpoch || !button.isConnected
+    || document.activeElement !== active || !view.current()) return;
+  if (!fresh || hashCanonicalValue(fresh) !== hashCanonicalValue(view.projection)) {
+    scope.view = null;
+    renderAtlasContinuityLedgerState();
+    return;
+  }
+  focusAtlasContinuityLedgerEvidence(button, view.text, evidence);
+}
+
 function appendAtlasWseThreadsExplanation(parent, source) {
   const presentation = normalizeWseThreadsExplanationPresentation(source, atlasContinuityThreadView);
   const currentCausal = presentation.hasAuthoredCausalEvidence && isAtlasCausalWhyCurrent(presentation);
@@ -24048,12 +24131,87 @@ function appendAtlasWseThreadsExplanation(parent, source) {
   section.id = 'atlas-wse-thread-panel-' + presentation.viewId;
   section.setAttribute('role', 'tabpanel');
   section.setAttribute('aria-labelledby', 'atlas-wse-thread-tab-' + presentation.viewId);
+  const causalView = ['dependencyDag', 'whyWhyNot'].includes(presentation.viewId);
+  const scope = causalView ? currentAtlasCausalFragmentScope() : null;
+  const projection = scope?.view?.current() ? scope.view.projection : null;
+  if (causalView && typeof window !== 'undefined' && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'
+    && currentDocumentId && ['scene', 'chapter-file'].includes(currentDocumentKind)) {
+    const read = document.createElement('button');
+    read.type = 'button';
+    read.className = 'right-rail-atlas-action';
+    read.dataset.atlasCausalFragmentRead = 'true';
+    read.textContent = 'Causal links in selection';
+    read.setAttribute('aria-pressed', scope ? 'true' : 'false');
+    read.addEventListener('mousedown', event => event.preventDefault());
+    read.addEventListener('click', () => {
+      if (!read.isConnected || atlasBookLocateIntent?.adoption) return;
+      revokePendingAtlasBookLocateForSelection();
+      atlasCausalFragmentScope = { projectId: currentProjectId, sceneId: currentDocumentId, documentKind: currentDocumentKind,
+        subject: atlasContinuityAuthorDraft.entityId || '', range: '', selectionEpoch: 0, view: null };
+      return refreshAtlasContinuityLedgerSurface();
+    });
+    section.appendChild(read);
+    if (scope) {
+      const scene = document.createElement('button');
+      scene.type = 'button';
+      scene.className = 'right-rail-atlas-action';
+      scene.dataset.atlasCausalFragmentScene = 'true';
+      scene.textContent = 'Scene causal links';
+      scene.addEventListener('click', () => {
+        if (!scene.isConnected) return;
+        atlasCausalFragmentScope = null;
+        return refreshAtlasContinuityLedgerSurface();
+      });
+      section.appendChild(scene);
+    }
+  }
   const status = document.createElement('div');
   status.className = 'right-rail-atlas-wse-status';
   status.textContent = presentation.view.visibleCount + ' of ' + presentation.view.totalCount
     + ' · missing = ' + presentation.absenceLabel;
+  if (scope) {
+    status.dataset.atlasFragmentCausalStatus = 'true';
+    status.setAttribute('role', 'status');
+    status.textContent = !projection ? 'Causal links unavailable for the current saved selection.'
+      : projection.state === 'unknown' ? 'No authored causal link recorded in this selection.'
+        : projection.visibleCount + ' of ' + projection.totalCount + ' authored causal links in selection';
+  }
   section.appendChild(status);
 
+  if (scope) {
+    const rows = projection?.views?.[presentation.viewId]?.rows || [];
+    for (const [index, row] of rows.entries()) {
+      const admission = projection.rows[index];
+      if (!admission || row.id !== (presentation.viewId === 'whyWhyNot' ? 'why:' : '') + admission.edgeId
+        || row.sourcePropositionId !== admission.sourcePropositionId || row.targetPropositionId !== admission.targetPropositionId
+        || !['SOURCE', 'TARGET'].includes(admission.selectedEvidenceSide)) continue;
+      const item = document.createElement('article');
+      item.className = 'right-rail-atlas-wse-row right-rail-atlas-wse-thread-row';
+      item.dataset.atlasFragmentCausalRow = admission.edgeId;
+      item.dataset.wseThreadStatus = 'EXPLICIT';
+      const title = document.createElement('strong');
+      title.textContent = (row.sourceQuote?.sourceLabel || row.sourcePropositionId) + ' → '
+        + (row.sourceQuote?.targetLabel || row.targetPropositionId);
+      const detail = document.createElement('p');
+      detail.textContent = row.relation + ' · ' + row.epistemicState + ' · ' + admission.selectedEvidenceSide;
+      item.append(title, detail);
+      const button = appendAtlasWseEvidenceButton(item, admission.locateEvidence);
+      if (button) {
+        button.dataset.atlasFragmentCausalEdge = admission.edgeId;
+        button.setAttribute('aria-label', 'Locate ' + admission.selectedEvidenceSide.toLowerCase() + ' evidence');
+      }
+      section.appendChild(item);
+    }
+    if (projection?.omittedCount > 0) {
+      const omitted = document.createElement('div');
+      omitted.className = 'right-rail-atlas-state';
+      omitted.dataset.atlasFragmentCausalOmitted = 'true';
+      omitted.textContent = projection.omittedCount + ' thread rows omitted by the bounded view.';
+      section.appendChild(omitted);
+    }
+    parent.appendChild(section);
+    return;
+  }
   if (presentation.view.rows.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
@@ -25662,6 +25820,8 @@ function renderAtlasContinuityLedgerState() {
     && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToClockScope = (activeKnowledgeScope?.atlasStoryClockFragmentRead || activeKnowledgeScope?.atlasStoryClockProject)
     && atlasContinuityLedgerHost.contains(document.activeElement);
+  const returnToCausalScope = (activeKnowledgeScope?.atlasCausalFragmentRead || activeKnowledgeScope?.atlasCausalFragmentScene)
+    && atlasContinuityLedgerHost.contains(document.activeElement);
   const alternativeField = document.activeElement?.dataset?.alternativeField && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
   const alternativeSelection = alternativeField ? [alternativeField.selectionStart, alternativeField.selectionEnd, alternativeField.selectionDirection] : null;
   const goalField = document.activeElement?.dataset?.revisionPassGoal && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
@@ -25730,6 +25890,9 @@ function renderAtlasContinuityLedgerState() {
     atlasContinuityLedgerHost.querySelector('[data-atlas-knowledge-fragment-read]')?.focus({ preventScroll: true });
   }
   appendAtlasWseThreadsExplanation(atlasContinuityLedgerHost, state.wseThreadsExplanation);
+  if (returnToCausalScope) {
+    atlasContinuityLedgerHost.querySelector('[data-atlas-causal-fragment-read]')?.focus({ preventScroll: true });
+  }
   appendAtlasWseRevisionTimeObject(atlasContinuityLedgerHost, state.wseRevisionTimeObject);
   if (returnToClockScope) {
     atlasContinuityLedgerHost.querySelector('[data-atlas-story-clock-fragment-read]')?.focus({ preventScroll: true });
@@ -25790,6 +25953,7 @@ function closeAtlasContinuityLedgerSurface() {
   if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   atlasKnowledgeFragmentScope = null;
   atlasStoryClockFragmentScope = null;
+  atlasCausalFragmentScope = null;
   atlasPromiseFragmentPanel = null;
   atlasStoryEventPanel = null;
   setCurrentAtlasSurface('matrices', { refresh: true });
@@ -25822,6 +25986,11 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   const clockEpoch = clockScope?.selectionEpoch;
   const clockSelection = clockRange && readAtlasStoryEventSelection();
   if (clockScope) clockScope.view = null;
+  const causalScope = currentAtlasCausalFragmentScope();
+  const causalRange = causalScope && updateAtlasCausalFragmentSelection();
+  const causalEpoch = causalScope?.selectionEpoch;
+  const causalSelection = causalRange && readAtlasStoryEventSelection();
+  if (causalScope) causalScope.view = null;
   const bookRequested = typeof atlasBookKnowledgeProject !== 'undefined' && Boolean(requestScene && requestSubject)
     && requestedSavedScene && atlasBookKnowledgeProject === requestProject && atlasContinuityWseView === 'knowledgeMatrix';
   atlasContinuityCausalPublication = null;
@@ -25883,12 +26052,29 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     const projection = await readAtlasStoryClockFragment(clockScope, fragment, basis.projectRevisionId);
     return projection ? { text, fragment, projection, current: clockCurrent, locateEpoch: 0 } : null;
   })().catch(() => null);
+  const causalCurrent = () => {
+    if (!causalSelection || !current() || requestEpoch !== atlasContinuityRequestEpoch
+      || causalScope !== currentAtlasCausalFragmentScope() || updateAtlasCausalFragmentSelection() !== causalRange
+      || causalScope.selectionEpoch !== causalEpoch || atlasBookLocateIntent?.adoption) return false;
+    const selection = readAtlasStoryEventSelection();
+    return selection?.start === causalSelection.start && selection.end === causalSelection.end && selection.text === causalSelection.text;
+  };
+  const causalRead = causalSelection && (async () => {
+    const basis = await readAtlasTemporalSceneTimeBasis(requestProject, requestScene, causalCurrent);
+    if (!basis || !causalCurrent()) return null;
+    const { start, end, text } = causalSelection;
+    const fragment = { ...basis.selection, startOffset: start, endOffset: end, sceneTextHash: hashCanonicalValue(text),
+      quoteHash: hashCanonicalValue(text.slice(start, end)) };
+    const projection = await readAtlasCausalFragment(causalScope, fragment, basis.projectRevisionId);
+    return projection ? { text, fragment, projection, current: causalCurrent, locateEpoch: 0 } : null;
+  })().catch(() => null);
   const bookRead = bookRequested ? invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
     { ...request, knowledgeScope: 'BOOK' }).catch(() => null) : null;
   const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
   const bookReply = bookRead ? await bookRead : null;
   const fragmentReply = fragmentRead ? await fragmentRead : null;
   const clockReply = clockRead ? await clockRead : null;
+  const causalReply = causalRead ? await causalRead : null;
   if (!current()) return;
   if (requestEpoch !== atlasContinuityRequestEpoch || atlasContinuityLedgerExplicitOpen !== true
     || currentRightTab !== 'atlas' || currentProjectId !== requestProjectId) return;
@@ -25919,6 +26105,7 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   }
   if (fragmentReply?.current()) atlasContinuityLedgerState.fragmentKnowledge = fragmentReply;
   if (clockReply?.current()) clockScope.view = clockReply;
+  if (causalReply?.current()) causalScope.view = causalReply;
   const bookValue = bookReply?.ok === true && bookReply.atlasContinuityLedgerSurface;
   const bookProjection = bookValue?.selectedKnowledge;
   if (bookValue?.projectId === requestProjectId && bookProjection?.scope === 'BOOK' && Array.isArray(bookProjection.rows)
@@ -29976,6 +30163,7 @@ function markAsModified() {
   localEditGeneration += 1;
   clearPeriodicBackupStatus();
   localDirty = true;
+  if (typeof atlasCausalFragmentScope !== 'undefined' && atlasCausalFragmentScope) updateAtlasCausalFragmentSelection();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
   if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
   const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
@@ -31101,6 +31289,7 @@ function syncToolbarFormattingState(nextState = null) {
   atlasPromiseFragmentPanel?.updateSelection();
   if (typeof atlasKnowledgeFragmentScope !== 'undefined' && atlasKnowledgeFragmentScope) updateAtlasKnowledgeFragmentSelection();
   if (atlasStoryClockFragmentScope) updateAtlasStoryClockFragmentSelection();
+  if (atlasCausalFragmentScope) updateAtlasCausalFragmentSelection();
   const state = isTiptapMode
     ? normalizeToolbarFormattingState(nextState || getTiptapFormattingState())
     : normalizeToolbarFormattingState();
@@ -33778,6 +33967,9 @@ if (window.electronAPI) {
     }
     if (localDirty && typeof atlasStoryClockFragmentScope !== 'undefined' && atlasStoryClockFragmentScope) {
       updateAtlasStoryClockFragmentSelection();
+    }
+    if (localDirty && typeof atlasCausalFragmentScope !== 'undefined' && atlasCausalFragmentScope) {
+      updateAtlasCausalFragmentSelection();
     }
     if (localDirty && typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
     if (localDirty && typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
