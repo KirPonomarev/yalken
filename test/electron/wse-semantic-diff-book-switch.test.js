@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -378,9 +379,12 @@ test('Semantic Diff keeps only the active book’s confirmed comparison', async 
   }
 });
 
-async function causalBook(t, inspectCausalAuthority = false) {
+async function causalBook(t, inspectCausalAuthority = false, beforeRemove = () => {}) {
   const host = await openHeadlessMain(t, { completeStartup: true }, inspectCausalAuthority);
-  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  t.after(() => {
+    beforeRemove(host.root);
+    fs.rmSync(host.root, { recursive: true, force: true });
+  });
   const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
   const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
   const command = (id, payload = {}) => host.invoke('ui:command-bridge', id, payload);
@@ -486,6 +490,445 @@ async function causalBook(t, inspectCausalAuthority = false) {
   }
   return { host, create, command, ok, hashCanonicalValue };
 }
+
+function storyEventRenderer(host, book, text, hashCanonicalValue) {
+  const panel = new Element('root'), focus = [], sent = [], ids = ['event-a', 'event-b'];
+  const offsets = [3, 14];
+  let hold = null;
+  const env = vm.createContext({
+    Element, HTMLElement: Element,
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21', crypto: { randomUUID: () => ids.shift() } },
+    document: { createElement: tag => Object.assign(new Element(tag), { value: '', focus() {} }) },
+    editor: { isConnected: true }, atlasStoryEventPanel: null, atlasContinuityLedgerExplicitOpen: true,
+    atlasPublicationEpoch: 0, atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0, manualMapDraftOwnership: null,
+    currentProjectId: book.projectId, currentDocumentId: book.source.sceneId, currentDocumentKind: 'scene',
+    currentRightTab: 'atlas', currentAtlasSurface: 'continuity', currentTreeContentPublicationId: 1,
+    localDirty: false, localEditGeneration: 1, lastAckedGeneration: 1, flowModeState: { active: false },
+    ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
+    ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID: ledgerQuery,
+    getSelectionOffsets: () => ({ start: offsets[0], end: offsets[1] }),
+    getPlainText: () => text, composeDocumentContent: () => host.editor.content,
+    parseDocumentContent: require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload,
+    hashCanonicalValue,
+    reviewSurfaceIsPlainObject: value => Boolean(value && typeof value === 'object' && !Array.isArray(value)),
+    updateStatusText() {},
+    focusEditorSurface(route, options) { focus.push([route, options.immediate]); return { performed: true }; },
+    setSelectionRange(start, end) { offsets.splice(0, 2, start, end); },
+    async invokeWorkspaceQueryBridge(id, payload) {
+      const result = await host.invoke('ui:workspace-query-bridge', id, structuredClone(payload));
+      if (payload.storyEventFragment && hold) {
+        const { wait, reached } = hold;
+        hold = null;
+        reached();
+        await wait;
+      }
+      return result;
+    },
+    dispatchUiCommand(id, payload) {
+      sent.push(structuredClone(payload));
+      return book.author(id, structuredClone(payload));
+    },
+  });
+  const names = ['captureAtlasPublication', 'readAtlasQueryProjection', 'normalizeAtlasAuthoredAssociations',
+    'readAtlasTemporalSceneTimeBasis', 'readAtlasStoryEventSelection', 'appendAtlasStoryEvents', 'focusAtlasContinuityLedgerEvidence'];
+  vm.runInContext(names.map(name => rendererFunction(name)).join('\n'), env);
+  env.appendAtlasStoryEvents(panel);
+  const control = label => walk(panel).find(node => node.tagName === 'button' && node.textContent === label);
+  const input = walk(panel).find(node => node.tagName === 'input');
+  const select = (...range) => {
+    offsets.splice(0, 2, ...range);
+    env.atlasStoryEventPanel.updateSelection();
+  };
+  return {
+    control, input, select, focus, offsets, sent, panel, env,
+    titles: () => walk(panel).filter(node => node.tagName === 'strong').map(node => node.textContent),
+    holdNextQuery() {
+      let release, reached;
+      const wait = new Promise(resolve => { release = resolve; });
+      const ready = new Promise(resolve => { reached = resolve; });
+      hold = { wait, reached };
+      return { release, ready };
+    },
+  };
+}
+
+async function coldStoryOpen({ root, projectId, sceneId, fragment }) {
+  const assert = require('node:assert/strict');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const net = require('node:net');
+  const { EventEmitter } = require('node:events');
+  const Module = require('node:module');
+  const stockRequire = Module.prototype.require, stockServer = net.createServer;
+  let temporaryRoot;
+  net.createServer = () => Object.assign(new EventEmitter(), {
+    listen() { this.emit('listening'); }, unref() {}, close(done) { done(); },
+  });
+  try {
+    Module.prototype.require = function (id, ...args) {
+      const result = stockRequire.call(this, id, ...args);
+      if (id === 'electron' && this.filename === path.resolve('src/main.js')) {
+        result.app.getPath = key => key === 'userData' ? path.join(root, 'userData')
+          : key === 'documents' ? path.join(root, 'Documents') : root;
+      }
+      return result;
+    };
+    const host = await require('./test/support/atlas-reader-main.cjs')({ after() {}, diagnostic() {} }, { completeStartup: true });
+    temporaryRoot = host.root;
+    require('./src/utils/fileManager.js').getDocumentsPath = () => path.join(root, 'Documents', 'craftsman');
+    Module.prototype.require = stockRequire;
+    const timeout = setTimeout(() => { throw new Error('Cold editor startup did not complete'); }, 10000);
+    try { await host.startup.ready; } finally { clearTimeout(timeout); }
+    const opened = await host.invoke('ui:command-bridge', 'cmd.project.lifecycle.open', { projectId });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const document = await host.invoke('ui:command-bridge', 'cmd.project.document.open', { projectId, nodeId: sceneId });
+    assert.equal(document.ok, true, JSON.stringify(document));
+    const result = await host.invoke('ui:workspace-query-bridge', 'query.atlasContinuityLedgerSurface',
+      { projectId, selectedSceneId: sceneId, storyEventFragment: fragment, explicitOpen: true });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    process.stdout.write(JSON.stringify(result.atlasContinuityLedgerSurface.storyEvents));
+  } finally {
+    net.createServer = stockServer;
+    Module.prototype.require = stockRequire;
+    if (temporaryRoot) fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+test('Atlas shows only the confirmed events in the selected fragment', async t => {
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, true);
+  const book = await create('Two occurrences of the same story event text');
+  const text = '🧭 Мира входит. Мира входит.';
+  await book.save(book.target, text);
+  await book.save(book.source, text);
+  const revision = file => 'sha256:' + createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const parsedManifest = () => JSON.parse(fs.readFileSync(book.manifest, 'utf8'));
+  const selection = (startOffset, endOffset, scene = book.source) => ({
+    sceneId: scene.sceneId, sceneRevision: revision(scene.file),
+    sceneTextHash: hashCanonicalValue(text), startOffset, endOffset,
+    quoteHash: hashCanonicalValue(text.slice(startOffset, endOffset)),
+  });
+  const fragment = (range, scene) => ({ manifestRevision: revision(book.manifest), ...selection(...range, scene) });
+  const query = async (range, overrides = {}) => ok(await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
+    projectId: book.projectId, selectedSceneId: book.source.sceneId, explicitOpen: true, rowLimit: 1,
+    storyEventFragment: fragment(range), ...overrides,
+  })).atlasContinuityLedgerSurface.storyEvents;
+  const intent = (eventId, source = selection(16, 27)) => ({
+    projectId: book.projectId, operation: 'CONFIRM', eventId, label: 'An explicit event', expectedRecordHash: 'NONE',
+    expectedManifestRevision: revision(book.manifest), source,
+  });
+  const mainRead = async (id, payload) => host.invoke('ui:workspace-query-bridge', id, payload);
+  const manuscript = fs.readFileSync(book.source.file), other = fs.readFileSync(book.target.file);
+  const beforeEvents = book.snapshot();
+  assert.equal(text.slice(3, 14), text.slice(16, 27));
+  assert.deepEqual((await query([16, 27])).rows, []);
+  assert.deepEqual(book.snapshot(), beforeEvents, 'reading an unconfirmed quote writes neither a product nor a receipt');
+
+  const ui = storyEventRenderer(host, book, text, hashCanonicalValue);
+  const notice = message => assert.ok(walk(ui.panel).some(node => node.textContent === message));
+  const confirm = async (range, title) => {
+    ui.select(...range);
+    await ui.control('События выделения').send('click');
+    assert.equal(ui.input.parentElement.hidden, false);
+    ui.input.value = title;
+    ui.input.send('input');
+    await ui.control('Подтвердить событие').send('click');
+    notice('Событие сохранено.');
+  };
+  await confirm([3, 14], 'First arrival');
+  await book.openScene(book.target);
+  ok(await book.author('atlas.storyEvent.record', intent('event-c', selection(16, 27, book.target))));
+  await book.openScene(book.source);
+  await confirm([16, 27], 'Second arrival');
+  assert.deepEqual(ui.titles(), ['Second arrival']);
+  assert.deepEqual((await query([3, 14])).rows.map(row => row.eventId), ['event-a']);
+  assert.deepEqual((await query([4, 27])).rows.map(row => row.eventId), ['event-b'], 'filter containment before applying rowLimit=1');
+  assert.deepEqual((await query([16, 26])).rows, [], 'an event crossing the exclusive end is outside');
+  assert.equal((await query([1, 14])).state, 'unavailable', 'a half-surrogate is not a fragment');
+  assert.equal((await query([16, 27], { projectId: 'foreign-project' })), undefined);
+  const [before] = (await query([16, 27])).rows;
+  assert.equal(before.eventId, 'event-b');
+  assert.deepEqual([before.evidence.startOffset, before.evidence.endOffset, before.evidence.quote], [16, 27, 'Мира входит']);
+
+  const noLocateWrite = book.snapshot();
+  const lateLocate = ui.holdNextQuery();
+  const delayed = ui.control('Locate').send('click');
+  await lateLocate.ready;
+  ui.select(3, 14);
+  ui.select(16, 27);
+  lateLocate.release();
+  await delayed;
+  assert.deepEqual(ui.focus, [], 'late A→B→A never focuses the editor');
+  assert.deepEqual(ui.offsets, [16, 27]);
+  assert.deepEqual(ui.titles(), []);
+  const lateRead = ui.holdNextQuery();
+  const staleProjection = ui.control('События выделения').send('click');
+  await lateRead.ready;
+  ui.select(3, 14);
+  ui.select(16, 27);
+  lateRead.release();
+  await staleProjection;
+  assert.deepEqual(ui.titles(), [], 'late results do not publish on the same apparent selection');
+  assert.deepEqual(book.snapshot(), noLocateWrite);
+
+  await ui.control('События выделения').send('click');
+  const locate = ui.control('Locate');
+  await locate.send('click');
+  assert.deepEqual(ui.offsets, [16, 27]);
+  assert.deepEqual(ui.focus, [['atlas-continuity-ledger', true]]);
+  assert.deepEqual(book.snapshot(), noLocateWrite, 'Locate is read-only');
+  ui.env.localDirty = true;
+  await locate.send('click');
+  assert.equal(ui.focus.length, 1, 'dirty or detached controls leave focus and caret alone');
+  assert.deepEqual(ui.offsets, [16, 27]);
+  ui.env.localDirty = false;
+  await ui.control('События выделения').send('click');
+  ui.control('Исправить название').send('click');
+  ui.input.value = 'Mira arrives again';
+  ui.input.send('input');
+  await ui.control('Сохранить название').send('click');
+  assert.deepEqual(ui.titles(), ['Mira arrives again']);
+  assert.deepEqual(ui.sent.map(item => [item.operation, item.eventId]), [['CONFIRM', 'event-a'], ['CONFIRM', 'event-b'], ['CORRECT', 'event-b']]);
+  ok(await command('cmd.project.save'));
+
+  const { getBootstrap } = host.main.causalTestBindings();
+  const beforeReopen = getBootstrap().getRuntime();
+  ok(await command('cmd.project.lifecycle.open', { projectId: book.projectId }));
+  const reopenedRuntime = getBootstrap().getRuntime();
+  assert.notEqual(reopenedRuntime, beforeReopen, 'the project opens through a fresh Stage10 runtime');
+  const reopened = await query([16, 27]);
+  assert.deepEqual(reopened.rows.map(row => [row.eventId, row.label]), [['event-b', 'Mira arrives again']]);
+  assert.deepEqual(reopened.rows[0].evidence, before.evidence);
+  assert.deepEqual(reopened.rows[0].origin, before.origin);
+  assert.notEqual(reopened.fragment.manifestRevision, before.origin.manifestRevision);
+  const finalUi = storyEventRenderer(host, book, text, hashCanonicalValue);
+  finalUi.select(16, 27);
+  await finalUi.control('События выделения').send('click');
+  assert.deepEqual(finalUi.titles(), ['Mira arrives again']);
+  await finalUi.control('Locate').send('click');
+  assert.deepEqual(finalUi.offsets, [16, 27]);
+  assert.deepEqual(finalUi.focus, [['atlas-continuity-ledger', true]]);
+  const cold = JSON.parse(execFileSync(process.execPath, ['-e',
+    '(' + coldStoryOpen + ')(JSON.parse(process.argv[1])).catch(error => { console.error(error); process.exitCode = 1; })',
+    JSON.stringify({ root: host.root, projectId: book.projectId, sceneId: book.source.sceneId, fragment: fragment([16, 27]) }),
+  ], { encoding: 'utf8', timeout: 20000 }));
+  assert.deepEqual(cold, reopened, 'a new process verifies and serves the same saved Event and provenance');
+
+
+  const event = parsedManifest().atlas.storyEvents.records['event-b'];
+  assert.deepEqual(event.versions.map(row => row.label), ['Second arrival', 'Mira arrives again']);
+  const session = reopenedRuntime.getSession();
+  for (const version of event.versions) {
+    const authored = session.eventLog.events.find(row => row.opId === version.opId);
+    assert.equal(authored.commandId, 'atlas.storyEvent.record');
+    assert.equal(version.actorId, session.actorId);
+    assert.equal(version.actorId, authored.actorId);
+    assert.equal(version.projectId, authored.operationEnvelope.projectId);
+    assert.equal(Object.hasOwn(authored.operationEnvelope.payload, 'actorId'), false);
+  }
+  assert.deepEqual(fs.readFileSync(book.source.file), manuscript);
+  assert.deepEqual(fs.readFileSync(book.target.file), other);
+  const wse = await mainRead(ledgerQuery, { projectId: book.projectId, explicitOpen: true, selectedSceneId: book.source.sceneId });
+  assert.equal(wse.atlasContinuityLedgerSurface.storyEvents, undefined);
+  assert.ok(wse.atlasContinuityLedgerSurface.wseThreadsExplanation);
+});
+
+test('Atlas refuses an untrusted, changed or tampered selection before product writes', async t => {
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, true);
+  const a = await create('Story event source guards');
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const eventCommand = 'atlas.storyEvent.record';
+  const file = a.source.file;
+  const rawScene = fs.readFileSync(file);
+  const rawManifest = fs.readFileSync(a.manifest);
+  const payload = {
+    projectId: a.projectId, operation: 'CONFIRM', eventId: 'original', label: 'The warning',
+    expectedManifestRevision: 'sha256:' + hash(rawManifest), expectedRecordHash: 'NONE',
+    source: { sceneId: a.source.sceneId, sceneRevision: 'sha256:' + hash(rawScene),
+      startOffset: 3, endOffset: 13, sceneTextHash: hashCanonicalValue(a.source.text), quoteHash: hashCanonicalValue('Anna reads') },
+  };
+  const clean = a.snapshot();
+  const refused = (reply, code) => {
+    const error = reply.error || reply.value?.result?.error || reply.value?.error;
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.equal(error?.code ?? reply.code, code, JSON.stringify(reply));
+    assert.notEqual(reply.receipt?.status ?? reply.value?.result?.receipt?.status, 'APPLIED');
+    assert.deepEqual(a.snapshot(), clean);
+  };
+  for (const forged of [{ actorId: 'forged' }, { opId: 'not-from-kernel' }]) {
+    refused(await a.author(eventCommand, { ...payload, ...forged }), 'E_ATLAS_STORY_EVENT_INVALID');
+  }
+  refused(await a.author(eventCommand, { ...payload, projectId: 'foreign-project' }), 'E_STAGE10_APPLICATION_PROJECT_MISMATCH');
+  refused(await a.author(eventCommand, { ...payload, expectedManifestRevision: 'sha256:' + '0'.repeat(64) }),
+    'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+  for (const field of [{ sceneId: a.target.sceneId }, { sceneRevision: 'sha256:' + '0'.repeat(64) },
+    { quoteHash: '0'.repeat(64) }, { startOffset: 1 }]) {
+    refused(await a.author(eventCommand, { ...payload, source: { ...payload.source, ...field } }),
+      'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+  }
+  const exactLease = path.join(a.anchorHome, 'project-transaction.lease');
+  const { createStage10ApplicationCommandRoute } = await import('../../src/product/stage10ApplicationCommandRoute.mjs');
+  const { getBootstrap, prepare } = host.main.causalTestBindings();
+  let calledUnderLease = false;
+  for (const check of [undefined, async () => {
+    calledUnderLease = fs.existsSync(path.join(exactLease, 'owner.v3.json'));
+    return null;
+  }]) {
+    const route = createStage10ApplicationCommandRoute({ getBootstrap, canonicalProjectTruthPort: {
+      async prepare(id, intent) { return { ...await prepare(id, intent), assertSourceCurrent: check }; },
+    } });
+    const result = await route.dispatch(eventCommand, payload);
+    assert.equal(result.error?.details?.storageWritten ?? result.storageWritten, false);
+    refused(result, 'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+  }
+  assert.equal(calledUnderLease, true);
+
+  const pending = path.join(a.anchorHome, 'pending-transaction.v1.json');
+  fs.writeFileSync(pending, 'intact pending fixture', { flag: 'wx' });
+  const held = await a.author(eventCommand, payload);
+  assert.equal(fs.readFileSync(pending, 'utf8'), 'intact pending fixture');
+  fs.unlinkSync(pending);
+  refused(held, 'E_ATLAS_STORY_EVENT_RECOVERY_REQUIRED');
+
+  const mkdir = fs.promises.mkdir, read = fs.promises.readFile;
+  const drift = ok(composeDocumentContentFromBase({ baseContent: rawScene.toString(), nextVisibleText: a.source.text + ' Changed.' }));
+  for (const [fileToChange, changed, original] of [[file, drift.content, rawScene], [a.manifest, Buffer.concat([rawManifest, Buffer.from(' ')]), rawManifest]]) {
+    let drifted = false, leaseRead = false;
+    const barrier = t.mock.method(fs.promises, 'mkdir', async (fileName, ...args) => {
+      const result = await mkdir(fileName, ...args);
+      if (fileName === exactLease && !drifted) {
+        drifted = true;
+        fs.writeFileSync(fileToChange, changed);
+      }
+      return result;
+    });
+    const observe = t.mock.method(fs.promises, 'readFile', async (fileName, ...args) => {
+      if (fileName === fileToChange && drifted && fs.existsSync(path.join(exactLease, 'owner.v3.json'))) leaseRead = true;
+      return read(fileName, ...args);
+    });
+    let result;
+    try {
+      result = await a.author(eventCommand, payload);
+      assert.deepEqual(fs.readFileSync(fileToChange), Buffer.from(changed));
+      assert.ok(drifted && leaseRead, 'the changed physical operand was reread under the real Save lease');
+    } finally {
+      barrier.mock.restore();
+      observe.mock.restore();
+      fs.writeFileSync(fileToChange, original);
+    }
+    refused(result, 'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+  }
+  const dirty = Math.max(host.editor.generation, 1) + 2;
+  host.editor.generation = dirty;
+  ok(await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation: dirty }));
+  refused(await a.author(eventCommand, payload), 'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+  await a.save(a.source);
+
+  ok(await a.author(eventCommand, payload));
+  const saved = fs.readFileSync(a.manifest);
+  const savedManifest = JSON.parse(saved);
+  const savedRecord = savedManifest.atlas.storyEvents.records.original;
+  const revision = 'sha256:' + hash(saved);
+  const after = a.snapshot();
+  const duplicate = await a.author(eventCommand, { ...payload, expectedManifestRevision: revision });
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.value?.error?.reason, 'STORY_EVENT_RECORD_STALE');
+  const wrongRevision = await a.author(eventCommand, { ...payload, operation: 'CORRECT', expectedManifestRevision: revision,
+    expectedRecordHash: 'f'.repeat(64) });
+  assert.equal(wrongRevision.ok, false);
+  assert.deepEqual(a.snapshot(), after);
+
+  savedRecord.versions[0].actorId = 'forged-author';
+  fs.writeFileSync(a.manifest, JSON.stringify(savedManifest));
+  const tampered = a.snapshot();
+  try {
+    const projection = await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
+      projectId: a.projectId, selectedSceneId: a.source.sceneId, explicitOpen: true,
+      storyEventFragment: { ...payload.source, manifestRevision: 'sha256:' + hash(fs.readFileSync(a.manifest)) },
+    });
+    assert.equal(projection.atlasContinuityLedgerSurface.storyEvents.state, 'unavailable');
+    const reopen = await command('cmd.project.lifecycle.open', { projectId: a.projectId });
+    assert.equal(reopen.ok, false, JSON.stringify(reopen));
+    assert.deepEqual(a.snapshot(), tampered, 'reopen neither adopts nor repairs forged authority');
+  } finally { fs.writeFileSync(a.manifest, saved); }
+  ok(await command('cmd.project.lifecycle.open', { projectId: a.projectId }));
+  assert.deepEqual(fs.readFileSync(file), rawScene);
+});
+
+test('Atlas archive COPY retains only verified active source coordinates', async t => {
+  const copyName = 'Story event archive fork';
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, false, root => {
+    const carrier = path.join(root, 'Documents', 'craftsman', copyName, '.stage10-local', 'recovery', 'import-copy-source');
+    if (!fs.existsSync(carrier)) return;
+    for (const entry of fs.readdirSync(carrier, { withFileTypes: true })) {
+      assert.ok(entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name));
+      fs.chmodSync(path.join(carrier, entry.name), 0o700);
+    }
+  });
+  const a = await create('Story event archive donor');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const A = fs.readFileSync(a.source.file);
+  const source = { sceneId: a.source.sceneId, sceneRevision: 'sha256:' + hash(A), sceneTextHash: hashCanonicalValue(a.source.text),
+    quoteHash: hashCanonicalValue('Anna reads'), startOffset: 3, endOffset: 13 };
+  ok(await a.author('atlas.storyEvent.record', { operation: 'CONFIRM', eventId: 'original', label: 'The warning',
+    expectedManifestRevision: 'sha256:' + hash(fs.readFileSync(a.manifest)), expectedRecordHash: 'NONE', source }));
+  ok(await command('cmd.project.save'));
+  const originalAtlas = JSON.parse(fs.readFileSync(a.manifest, 'utf8')).atlas;
+  const original = originalAtlas.storyEvents.records.original;
+  const exactBytes = a.snapshot();
+  const archive = path.join(host.root, 'story-events.zip');
+  host.dialog.showSaveDialog = async () => ({ canceled: false, filePath: archive });
+  ok(await command('cmd.project.exportFullArchiveV1', { requestId: 'p17-copy', confirmed: true }));
+  host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [archive] });
+  const request = { requestId: 'p17-copy', mode: 'copy' };
+  const preview = ok(await command('cmd.project.importFullArchiveV1', request)).value;
+  assert.equal(preview.copyAvailable, true);
+  const copied = ok(await command('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
+    openAfterImport: false, projectName: copyName })).value;
+  assert.notEqual(copied.projectId, a.projectId);
+  const copiedRoot = path.join(host.documents, 'craftsman', copyName);
+  const copyManifest = path.join(copiedRoot, 'project.craftsman.json');
+  const bytes = fs.readFileSync(copyManifest);
+  assert.deepEqual(JSON.parse(bytes).atlas.storyEvents.records.original, { ...original, projectId: copied.projectId });
+  assert.deepEqual(a.snapshot(), exactBytes, 'COPY leaves donor manuscript, manifest and receipt bytes intact');
+  ok(await command('cmd.project.lifecycle.open', { projectId: copied.projectId }));
+  ok(await command('cmd.project.document.open', { projectId: copied.projectId, nodeId: a.source.sceneId }));
+  const result = ok(await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
+    projectId: copied.projectId, selectedSceneId: a.source.sceneId, explicitOpen: true,
+    storyEventFragment: { ...source, manifestRevision: 'sha256:' + hash(fs.readFileSync(copyManifest)) },
+  })).atlasContinuityLedgerSurface.storyEvents;
+  assert.deepEqual(result.rows.map(row => [row.eventId, row.origin.projectId, row.origin.actorId, row.evidence.quote]),
+    [['original', a.projectId, original.versions[0].actorId, 'Anna reads']]);
+
+  const { rebindAtlasContinuityFactsForProjectCopy } = await import('../../src/core/runtime.mjs');
+  const noMap = rebindAtlasContinuityFactsForProjectCopy(originalAtlas, a.projectId, 'unmapped-fork');
+  const wrongBytes = new Map([[source.sceneId, { id: source.sceneId, sceneRevision: source.sceneRevision, text: 'Different text' }]]);
+  const invalid = rebindAtlasContinuityFactsForProjectCopy(originalAtlas, a.projectId, 'invalid-fork', wrongBytes);
+  for (const [atlas, projectId] of [[noMap, 'unmapped-fork'], [invalid, 'invalid-fork']]) {
+    assert.deepEqual(atlas.storyEvents.records.original, { ...original, projectId, source: null });
+  }
+});
+
+test('Atlas story events inherit V20 without granting the command to older profiles', () => {
+  const profile = require('../../src/core/writer-local-profile-v1.cjs');
+  const registry = require('../../src/shared/productCommandRegistry.cjs');
+  const options = { isPackaged: true, platform: 'darwin' };
+  const prior = profile.createWriterAuthoredAlternativeProfileProjection(options);
+  const current = profile.createWriterStoryEventProfileProjection(options);
+  const id = 'atlas.storyEvent.record';
+  assert.deepEqual(current, { ...prior, profileId: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21',
+    schemaVersion: 'writer-local-profile.v21', admittedCommandIds: [...prior.admittedCommandIds, id] });
+  const access = (which, commandId) => profile.evaluateWriterLocalCommandAccess({ profile: which, commandId,
+    productCommandRecord: registry.getProductCommandRecord(commandId) }).allowed;
+  for (const command of prior.admittedCommandIds) assert.equal(access(current, command), access(prior, command), command);
+  for (const queryId of prior.admittedQueryIds) {
+    assert.equal(profile.evaluateWriterLocalQueryAccess({ profile: current, queryId }).allowed,
+      profile.evaluateWriterLocalQueryAccess({ profile: prior, queryId }).allowed, queryId);
+  }
+  assert.equal(access(current, id), true);
+  for (const other of [prior, { ...current, admittedCommandIds: prior.admittedCommandIds }, null,
+    profile.createWriterStoryEventProfileProjection({ isPackaged: true, platform: 'win32' })]) assert.equal(access(other, id), false);
+});
+
 
 async function recordCausalFromAssociationForm(host, scene, hashCanonicalValue, expectedDigest) {
   const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');

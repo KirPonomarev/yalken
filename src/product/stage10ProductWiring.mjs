@@ -1,3 +1,4 @@
+import { ATLAS_STORY_EVENT_COMMAND, ATLAS_STORY_EVENT_ERROR, ATLAS_STORY_EVENT_SOURCE_STALE, ATLAS_STORY_EVENT_RECOVERY_REQUIRED } from '../core/atlas-story-events-v1.mjs';
 import { AUTHORED_ALTERNATIVE_ERROR } from '../core/atlas-authored-alternative-v1.mjs';
 import { REVISION_PASS_ERROR } from '../core/writer-revision-pass-v1.mjs';
 import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy, ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED, READER_DISCLOSURE_ERROR } from '../core/atlas-reader-disclosure-v1.mjs';
@@ -471,8 +472,10 @@ async function commitCommandState({ session, authorityState, persistencePort, re
       ...(atlasBookCommandPolicy(reason, session.eventLog.events.at(-1)?.operationEnvelope?.payload) ? { assertSourceCurrent } : {}),
     },
   ));
-  if (reason === 'atlas.association.record' && committed?.ok === false && committed.storageWritten === false
-    && [ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED].includes(committed.error?.code)) return committed;
+  const sourceErrors = reason === ATLAS_STORY_EVENT_COMMAND
+    ? [ATLAS_STORY_EVENT_SOURCE_STALE, ATLAS_STORY_EVENT_RECOVERY_REQUIRED]
+    : reason === 'atlas.association.record' ? [ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED] : [];
+  if (committed?.ok === false && committed.storageWritten === false && sourceErrors.includes(committed.error?.code)) return committed;
   if (committed?.ok !== true || committed.storageWritten !== true || committed.readbackVerified !== true) {
     throw typedError('E_STAGE10_TRANSACTION_COMMIT_FAILED', 'stage10.productWiring.commit', 'STAGE10_TRANSACTION_COMMIT_NOT_ACKNOWLEDGED');
   }
@@ -618,7 +621,12 @@ function isCoreCommand(commandId) {
 
 function applyStage10ReplayCommand(state, command) {
   if (isCoreCommand(command?.type)) {
-    const recoveryProvenance = command.event?.operationEnvelope?.recoveryProvenance;
+    const { event } = command;
+    const envelope = event?.operationEnvelope;
+    const storyAuthority = command.type === ATLAS_STORY_EVENT_COMMAND && event?.commandId === command.type
+      && envelope?.commandId === command.type && envelope.correlationId === event.opId
+      ? { projectId: envelope.projectId, actorId: event.actorId, opId: event.opId } : null;
+    const recoveryProvenance = envelope?.recoveryProvenance;
     if (recoveryProvenance !== undefined) {
       const validation = validateStage10RecoveryProvenance(recoveryProvenance, {
         projectId: command.event?.operationEnvelope?.projectId,
@@ -633,9 +641,9 @@ function applyStage10ReplayCommand(state, command) {
           events: [],
         };
       }
-      return reduceCoreState(validation.provenance.coreState, command);
+      return reduceCoreState(validation.provenance.coreState, command, storyAuthority);
     }
-    return reduceCoreState(state, command);
+    return reduceCoreState(state, command, storyAuthority);
   }
   if (
     command?.type === STAGE10_PROJECT_TRUTH_RECOVERY_COMMAND_ID
@@ -891,9 +899,18 @@ async function dispatchCoreCommand({
     applyCommand: (state, command) => reduceCoreState(
       canonicalRecoveryProvenance ? canonicalRecoveryProvenance.coreState : state,
       command,
+      commandId === ATLAS_STORY_EVENT_COMMAND ? { projectId: session.projectId, actorId: session.actorId, opId } : null,
     ),
   });
-  if (!applied.ok) return applied;
+  if (!applied.ok) {
+    const coreError = applied.applyResult?.error;
+    if (commandId === ATLAS_STORY_EVENT_COMMAND && coreError) {
+      return { ok: false, storageWritten: false, error: {
+        ...coreError, details: { ...coreError.details, storageWritten: false },
+      } };
+    }
+    return applied;
+  }
 
   if (isPlainObject(canonicalProjectTruth)) {
     projectTruthMutation = await maybeAwait(canonicalPrepareMutation.call(canonicalProjectTruth, {
@@ -1770,7 +1787,10 @@ export async function createStage10ProductRuntime(input = {}) {
     const sourcePolicy = atlasBookCommandPolicy(commandId, payloadInput);
     if (sourcePolicy) {
       try { sourcePolicy.validate(payloadInput); }
-      catch (error) { return { ok: false, error: typedError(error.code, commandId, error.message) }; }
+      catch (error) {
+        return { ok: false, error: typedError(error.code, commandId, error.message,
+          sourcePolicy.storyEvent ? { storageWritten: false } : undefined) };
+      }
     }
 
     if (commandId === CORE_COMMAND_IDS.ATLAS_CONTINUITY_FACT_RECORD) {
@@ -1797,8 +1817,8 @@ export async function createStage10ProductRuntime(input = {}) {
         throw Object.assign(new Error('TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED'), { code: sourcePolicy.errorCode });
       }
     } catch (error) {
-      if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, ATLAS_CAUSAL_SOURCE_STALE].includes(error?.code)) throw error;
-      return { ok: false, error: typedError(error.code, commandId, error.message, sourcePolicy?.causalAssociation ? { storageWritten: false } : undefined) };
+      if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, ATLAS_CAUSAL_SOURCE_STALE, ATLAS_STORY_EVENT_ERROR, ATLAS_STORY_EVENT_SOURCE_STALE].includes(error?.code)) throw error;
+      return { ok: false, error: typedError(error.code, commandId, error.message, sourcePolicy?.causalAssociation || sourcePolicy?.storyEvent ? { storageWritten: false } : undefined) };
     }
     const payload = isPlainObject(payloadInput) ? cloneJson(payloadInput) : {};
     const opId = normalizeString(payload.opId) || nextOpId(authorityState.store, commandId);

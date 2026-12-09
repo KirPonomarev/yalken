@@ -14,7 +14,7 @@ import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
 import { buildEmptyNotesDocument, computeNotesHash } from '../../src/core/notesStorage.mjs';
 
-const profile = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
+const profile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
 const projectName = 'Synthetic packaged scene Review DOCX';
 const first = ['Перенесённая сцена · Cafe\u0301 🧭', 'עברית · العربية'];
 const second = ['Соседняя сцена · Ω 👩🏽‍💻', '最後'];

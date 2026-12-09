@@ -1,3 +1,4 @@
+import { ATLAS_STORY_EVENT_SOURCE_STALE, ATLAS_STORY_EVENT_RECOVERY_REQUIRED } from '../core/atlas-story-events-v1.mjs';
 import { assertAtlasBookAuthoringCoreState, atlasBookCommandPolicy, ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED } from '../core/atlas-reader-disclosure-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState } from '../core/atlas-authored-decision-memory-v1.mjs';
 import { readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../core/atlas-authored-time-knowledge-v1.mjs';
@@ -2021,18 +2022,22 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       const event = Array.isArray(events) ? events.at(-1) : null;
       const envelope = event?.operationEnvelope;
       const eventPolicy = atlasBookCommandPolicy(envelope?.commandId, envelope?.payload);
-      const causalPolicy = reason === 'atlas.association.record' || events?.length === options.expectedPreviousRevision + 1
+      const eventSourcePolicy = reason === 'atlas.association.record' || events?.length === options.expectedPreviousRevision + 1
         ? eventPolicy : null;
-      const sourcePolicy = causalPolicy?.causalAssociation ? causalPolicy : atlasBookCommandPolicy(reason);
+      const sourcePolicy = eventSourcePolicy?.causalAssociation || eventSourcePolicy?.storyEvent
+        ? eventSourcePolicy : atlasBookCommandPolicy(reason);
+      const storyEvent = sourcePolicy?.storyEvent === true;
       const causal = sourcePolicy?.causalAssociation === true;
       const assertSourceCurrent = sourcePolicy ? readAtlasAuthoredTimeKnowledgeOwnData(options, 'assertSourceCurrent') : null;
-      const refuseCausal = (code, message) => ({ ok: false, storageWritten: false, error: typedError(code, message, { storageWritten: false }) });
-      if (causal && (reason !== event.commandId || envelope.projectId !== projectId || typeof assertSourceCurrent !== 'function')) {
-        return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
+      const refuseSource = (code, message) => ({ ok: false, storageWritten: false, error: typedError(code, message, { storageWritten: false }) });
+      const strictSource = causal || storyEvent;
+      const recoveryError = storyEvent ? ATLAS_STORY_EVENT_RECOVERY_REQUIRED : ATLAS_CAUSAL_RECOVERY_REQUIRED;
+      if (strictSource && (reason !== event?.commandId || envelope?.projectId !== projectId || typeof assertSourceCurrent !== 'function')) {
+        return refuseSource(sourcePolicy.errorCode, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
       }
       if (sourcePolicy && typeof assertSourceCurrent !== 'function') throw typedError(sourcePolicy.errorCode, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED');
       const paths = pathsFor(projectId);
-      const causalRootReady = async () => {
+      const strictSourceRootReady = async () => {
         try {
           let current = anchorRoot;
           if (!(await fs.lstat(current)).isDirectory()) return false;
@@ -2058,12 +2063,12 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         if (!isPlainObject(nextBundle.session) || !isPlainObject(nextBundle.authorityStore) || !isPlainObject(nextBundle.integrityAnchor)) {
           throw typedError('E_STAGE10_PERSISTENCE_BUNDLE_INVALID', 'PERSISTENCE_BUNDLE_REQUIRED');
         }
-        if (causal) {
+        if (strictSource) {
           await lease.assertOwned();
-          if (!await causalRootReady()) return refuseCausal(ATLAS_CAUSAL_RECOVERY_REQUIRED, 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
+          if (!await strictSourceRootReady()) return refuseSource(recoveryError, storyEvent ? 'STORY_EVENT_RECOVERY_OR_MIGRATION_PENDING' : 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
         }
-        const copyIntent = causal ? null : await recoverImportedCopy(projectId, lease);
-        if (!causal) await recoverPendingTransaction(projectId, lease);
+        const copyIntent = strictSource ? null : await recoverImportedCopy(projectId, lease);
+        if (!strictSource) await recoverPendingTransaction(projectId, lease);
         const previousBundle = await readRawBundle(projectId);
         const expectedPreviousDigest = normalizeString(options.expectedPreviousIntegrityAnchorDigest);
         const actualPreviousDigest = normalizeString(previousBundle?.integrityAnchor?.integrityAnchorDigest);
@@ -2097,19 +2102,20 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           throw typedError('E_NOTES_PUBLICATION_PENDING', 'NOTES_PUBLICATION_PENDING');
         }
         const projectTruthMutation = normalizeProjectTruthMutation(projectId, options.projectTruthMutation);
-        if (causal && (!projectTruthMutation || projectTruthMutation.externalArtifactMutation)) {
-          return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
+        if (strictSource && (!projectTruthMutation || projectTruthMutation.externalArtifactMutation)) {
+          return refuseSource(sourcePolicy.errorCode, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
         }
         if (sourcePolicy && !projectTruthMutation) throw typedError(sourcePolicy.errorCode, 'CANONICAL_PROJECT_TRUTH_MUTATION_REQUIRED');
         let externalArtifactReservation = null;
         if (projectTruthMutation) {
           await assertArtifactPublicationAvailable(projectTruthMutation.externalArtifactMutation, lease);
-          await assertProjectTruthText(
-            projectTruthMutation,
-            projectTruthMutation.previousText,
-            projectTruthMutation.previousHash,
-            'PROJECT_TRUTH_REVISION_CONFLICT',
-          );
+          try {
+            await assertProjectTruthText(projectTruthMutation, projectTruthMutation.previousText,
+              projectTruthMutation.previousHash, 'PROJECT_TRUTH_REVISION_CONFLICT');
+          } catch (error) {
+            if (!storyEvent) throw error;
+            return refuseSource(sourcePolicy.errorCode, 'STORY_EVENT_MANIFEST_STALE');
+          }
           if (projectTruthMutation.externalArtifactMutation?.schemaVersion === PDF_ARTIFACT_SCHEMA
             || projectTruthMutation.externalArtifactMutation?.format === 'markdown') {
             await assertExternalArtifactBefore(projectTruthMutation.externalArtifactMutation);
@@ -2124,10 +2130,36 @@ export function createStage10MainPersistenceAdapter(input = {}) {
               try { current = await assertSourceCurrent(); }
               catch (error) {
                 if (error?.code !== ATLAS_CAUSAL_SOURCE_STALE) throw error;
-                return refuseCausal(error.code, error.message);
+                return refuseSource(error.code, error.message);
               }
               if (!expected || !current || !sameValue(current, expected)) {
-                return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'TRUSTED_CAUSAL_BASIS_MISMATCH');
+                return refuseSource(ATLAS_CAUSAL_SOURCE_STALE, 'TRUSTED_CAUSAL_BASIS_MISMATCH');
+              }
+            } else if (storyEvent) {
+              const { payload } = envelope;
+              const atlas = nextBundle.session.coreState?.data?.projects?.[projectId]?.atlas;
+              const record = atlas?.storyEvents?.records?.[payload.eventId];
+              const version = record?.versions.at(-1);
+              let current;
+              try { current = await assertSourceCurrent(); }
+              catch (error) {
+                if (error?.code !== ATLAS_STORY_EVENT_SOURCE_STALE) throw error;
+                return refuseSource(error.code, error.message);
+              }
+              if (!record || !version || version.projectId !== projectId || version.actorId !== event.actorId || version.opId !== event.opId
+                || envelope.correlationId !== event.opId || payload.projectId !== projectId
+                || payload.expectedManifestRevision !== 'sha256:' + projectTruthMutation.previousHash
+                || !sameValue(payload.source, record.source)
+                || !sameValue(JSON.parse(projectTruthMutation.nextText).atlas?.storyEvents, atlas.storyEvents)
+                || !sameValue(current, { projectId, manifestRevision: payload.expectedManifestRevision,
+                  ...record.source, quote: record.origin.quote })) {
+                return refuseSource(ATLAS_STORY_EVENT_SOURCE_STALE, 'TRUSTED_STORY_EVENT_SOURCE_MISMATCH');
+              }
+              try {
+                await assertProjectTruthText(projectTruthMutation, projectTruthMutation.previousText,
+                  projectTruthMutation.previousHash, 'STORY_EVENT_MANIFEST_STALE');
+              } catch {
+                return refuseSource(ATLAS_STORY_EVENT_SOURCE_STALE, 'STORY_EVENT_MANIFEST_STALE');
               }
             } else await assertSourceCurrent();
             await lease.assertOwned();
@@ -2246,10 +2278,10 @@ export function createStage10MainPersistenceAdapter(input = {}) {
           bundle: cloneJson(verified),
         };
       };
-      if (notesLease && causal) return refuseCausal(ATLAS_CAUSAL_SOURCE_STALE, 'SAVE_LEASE_REQUIRED');
+      if (notesLease && strictSource) return refuseSource(sourcePolicy.errorCode, 'SAVE_LEASE_REQUIRED');
       if (notesLease) return commit(notesLease);
-      if (causal) {
-        if (!await causalRootReady()) return refuseCausal(ATLAS_CAUSAL_RECOVERY_REQUIRED, 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
+      if (strictSource) {
+        if (!await strictSourceRootReady()) return refuseSource(recoveryError, storyEvent ? 'STORY_EVENT_RECOVERY_OR_MIGRATION_PENDING' : 'CAUSAL_RECOVERY_OR_MIGRATION_PENDING');
       } else await ensureProjectAnchorRootBinding(projectId);
       return serializeProjectOperation(projectId, () => leaseManager.withLease(projectId, commit));
     },
