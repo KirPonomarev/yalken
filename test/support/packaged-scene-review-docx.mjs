@@ -4444,6 +4444,60 @@ function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId
 }
 
 function mac16InsertionIngress(browser, editor, pm, view, current, at, read, initial, token, steps) {
+  function equalJsonValues(actual, expected) {
+    const actualParents = new Set();
+    const expectedParents = new Set();
+
+    function sameValue(left, right) {
+      if (typeof left !== typeof right) return false;
+      if (left === null || right === null) return left === right;
+      if (typeof left === 'string' || typeof left === 'boolean') return left === right;
+      if (typeof left === 'number') return Number.isFinite(left) && Object.is(left, right);
+      if (typeof left !== 'object' || actualParents.has(left) || expectedParents.has(right)) return false;
+
+      const array = Array.isArray(left);
+      if (array !== Array.isArray(right)) return false;
+      for (const value of [left, right]) {
+        const prototype = Object.getPrototypeOf(value);
+        if (array ? prototype !== Array.prototype : prototype !== null && prototype !== Object.prototype) return false;
+      }
+
+      const leftFields = Object.getOwnPropertyDescriptors(left);
+      const rightFields = Object.getOwnPropertyDescriptors(right);
+      const keys = Reflect.ownKeys(leftFields);
+      if (keys.length !== Reflect.ownKeys(rightFields).length) return false;
+      if (array) {
+        const length = leftFields.length.value;
+        if (length !== rightFields.length.value || keys.length !== length + 1) return false;
+        // A JSON array has only the length property and a data field at each index.
+        for (let index = 0; index < length; index++) {
+          if (!Object.hasOwn(leftFields, index)) return false;
+        }
+      }
+
+      actualParents.add(left);
+      expectedParents.add(right);
+      try {
+        return keys.every(key => {
+          if (array && key === 'length') return true;
+          if (typeof key !== 'string' || !Object.hasOwn(rightFields, key)) return false;
+          const a = leftFields[key], b = rightFields[key];
+          return a.enumerable && b.enumerable && Object.hasOwn(a, 'value') && Object.hasOwn(b, 'value')
+            && sameValue(a.value, b.value);
+        });
+      } finally {
+        actualParents.delete(left);
+        expectedParents.delete(right);
+      }
+    }
+
+    try {
+      return sameValue(actual, expected);
+    } catch {
+      return false;
+    }
+  }
+
   const controller = new AbortController();
   const options = { capture: true, passive: false, signal: controller.signal };
   let index = 0, pending, terminal, samePage = true;
@@ -4585,7 +4639,7 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
       return value;
     };
     if (!held(next, 'unsaved', check)
-      || !check('EDITOR_JSON', JSON.stringify(editor.getJSON()) === JSON.stringify(step.doc))) {
+      || !check('EDITOR_JSON', equalJsonValues(editor.getJSON(), step.doc))) {
       return { ...finish(close('UNKNOWN', 'edit-result')), postUpdate: { part, firstFalse, passed } };
     }
     token = next;
@@ -6443,7 +6497,7 @@ async function testMac16History() {
       { kind: 'text', text: 'line', position: 24, offset: 22, doc: { stage: 'text' } },
       { kind: 'enter', position: 26, offset: 23, doc: { stage: 'enter' } },
     ];
-    function realm() {
+    function realm(initialSteps = steps, readJson = doc => doc) {
       const native = new Map(), subscriptions = new Map();
       const pm = { composing: false, state: { doc: { stage: 'original' }, selection: {} } };
       const token = { doc: pm.state.doc, selection: pm.state.selection, position: 20, offset: 18 };
@@ -6455,14 +6509,14 @@ async function testMac16History() {
         native.set(name, fn);
         options.signal.addEventListener('abort', () => native.delete(name));
       } };
-      const editor = { getJSON: () => pm.state.doc,
+      const editor = { getJSON: () => readJson(pm.state.doc),
         on(name, fn) { subscriptions.set(name, fn); },
         off(name, fn) { assert.equal(subscriptions.get(name), fn); subscriptions.delete(name); },
       };
       const run = mac16InsertionIngress(browser, editor, pm, view, expected => sameOwner && save === expected,
-        (x, y) => x === position && y === offset, () => initial, initial, token, steps);
+        (x, y) => x === position && y === offset, () => initial, initial, token, initialSteps);
       function send(part, change, apply = true) {
-        const step = steps[part];
+        const step = initialSteps[part];
         const event = { type: part === 0 ? 'beforeinput' : 'keydown', isTrusted: true, cancelable: true, eventPhase: 1,
           inputType: 'insertText', data: 'line', key: 'Enter', code: 'Enter', keyCode: 13,
           defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, composedPath: () => [view], ...change };
@@ -6523,6 +6577,32 @@ async function testMac16History() {
         assert.equal(r.effects(), invalid === 'between' ? 1 : 2);
       }
       assert.equal(r.callbacks(), 0, invalid);
+    }
+
+    const expectedDoc = { type: 'paragraph', content: [{ type: 'text', text: 'е\u0308' }], attrs: { indent: 0 } };
+    const reordered = { type: 'paragraph', attrs: Object.assign(Object.create(null), { indent: 0 }),
+      content: [{ text: 'е\u0308', type: 'text' }] };
+    const unicodeChanged = { ...reordered, content: [{ text: 'ё', type: 'text' }] };
+    const invalidJson = { ...expectedDoc, attrs: { indent: undefined } };
+    for (const [actual, expected, accepted] of [
+      [reordered, expectedDoc, true],
+      [unicodeChanged, expectedDoc, false],
+      [invalidJson, invalidJson, false],
+    ]) {
+      let reads = 0;
+      const r = realm([{ ...steps[0], doc: expected }, steps[1]], () => { reads++; return actual; });
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      r.send(0);
+      const result = await r.run('finish', 0);
+      assert.equal(reads, 1);
+      assert.equal(result.status, accepted ? 'ACCEPTED' : 'UNKNOWN');
+      if (!accepted) {
+        assert.equal(result.postUpdate.firstFalse, 'EDITOR_JSON');
+        assert.equal((await r.run('arm', 1)).status, 'UNKNOWN');
+      }
+      assert.equal(r.effects(), 1);
+      await r.run('close', accepted ? 1 : 0);
+      assert.equal(r.callbacks(), 0);
     }
 
     for (const kind of ['text', 'enter', 'noncancelable', 'close', 'outside-edit']) {
