@@ -254,3 +254,91 @@ test('Product stays red for mandatory failure, skipped, missing or different sea
   assert.equal(aggregate({ ...all, archive: 'skipped' }, seals, false).results.archive, 'NOT_APPLICABLE');
   assert.equal(aggregate({ ...all, archive: 'skipped' }, seals, false).status, 'PASS');
 });
+
+test('Product retains the first qualified History refusal and its exact observed prefix inside the cap', async () => {
+  const { runProductConsumer } = await productEvidence();
+  const row = { phase: 'mac16-history-first-failure', phaseName: 'warm', checkpoint: 'current-setup',
+    failure: 'exception', operand: 'caret-native-accept-text' };
+  const link = { part: 'TEXT', inputAcknowledged: true, reply: 'RENDERER_RESULT', rendererStatus: 'UNKNOWN',
+    rendererReason: 'edit-result', eventLinked: true, transactionLinked: true, updateLinked: true,
+    hostFrame: 'CURRENT', lastProven: 'RENDERER_UPDATE' };
+  const firstFalse = { state: 'FIRST_FALSE', firstFalse: 'FRAME', passed: ['PAGE'], remaining: 'NOT_EVALUATED' };
+  const run = (rows, code = 1) => runProductConsumer('mac16', sealed, async () => sealed,
+    async () => processResult(rows, code));
+  const before = await run([row]);
+  const midway = await run([{ ...row, finishLink: link }]);
+  const finished = await run([...Array(43).fill({ phase: 'mac16-history-caret' }),
+    { ...row, finishLink: { ...link, postUpdate: { ...firstFalse, privatePayload: '/private/inert.txt' } } }]);
+  for (const result of [before, midway, finished]) assert.equal(result.status, 'FAIL');
+  assert.equal(before.receipts[0].finishLink, undefined);
+  assert.deepEqual(midway.receipts[0].finishLink, link);
+  assert.equal(finished.receipts.length, 40);
+  assert.deepEqual(finished.receipts.at(-1).finishLink, { ...link, postUpdate: firstFalse });
+  assert.doesNotMatch(JSON.stringify(finished), /privatePayload|inert\.txt/u);
+  for (const state of ['UNKNOWN', 'UNAVAILABLE']) {
+    const result = await run([{ ...row, finishLink: { ...link, postUpdate: { state } } }]);
+    assert.deepEqual(result.receipts[0].finishLink.postUpdate, { state });
+  }
+  const foreign = await run([{ ...row, finishLink: { ...link, part: 'ENTER' } }]);
+  assert.equal(foreign.receipts[0].finishLink, undefined);
+  const badPrefix = await run([{ ...row, finishLink: { ...link, postUpdate: { ...firstFalse, passed: ['SCENE'] } } }]);
+  assert.deepEqual(badPrefix.receipts[0].finishLink, link);
+  const success = await run([...historyReceipts, { ...row, finishLink: link }], 0);
+  assert.equal(success.status, 'PASS');
+  assert.equal(success.receipts.find(receipt => receipt.phase === row.phase).finishLink, undefined);
+});
+
+test('Product keeps MAC-05 independent ACK evidence and preserves unknown comparisons', async () => {
+  const { runProductConsumer } = await productEvidence();
+  const ack = { ordinal: 1, producer: 'ORDINARY', attempt: 9, request: 'EXACT_ORDINARY_SNAPSHOT',
+    saved: 7, latest: 7, revision: 7, transactionClass: 1, idempotent: false, receiptLink: 'DURABLE_RECEIPT_AT_SEND' };
+  const row = { phase: 'mac05-markdown-save-ack-provenance', failurePhase: 'SAVE_ASSERTION',
+    owner: 'OWNED_WARM', comparison: 'UNKNOWN', commonCut: 'UNPROVEN', deliveryLink: 'UNKNOWN',
+    main: { observed: 1, count: 'RECORDS_OBSERVED', unbound: 0, retained: 1, rows: [ack] },
+    renderer: { observed: 2, count: 'CALLBACKS_OBSERVED', retained: 2, capped: false, rows: [
+      { ordinal: 1, owner: 'BOUND', saved: 7, latest: 7 }, { ordinal: 2, owner: 'BOUND', saved: 7, latest: 7 },
+    ] } };
+  const run = value => runProductConsumer('mac05', sealed, async () => sealed, async () => processResult([value], 1));
+  const result = await run({ ...row, main: { ...row.main, rows: [{ ...ack, rawPath: '/private/record.txt' }] } });
+  assert.equal(result.status, 'FAIL');
+  assert.deepEqual(result.receipts[0], row);
+  const absent = { phase: row.phase, failurePhase: 'SIGNAL_WAIT', owner: 'UNKNOWN', comparison: 'UNKNOWN', deliveryLink: 'UNKNOWN' };
+  assert.deepEqual((await run(absent)).receipts[0], absent);
+  const cappedMain = { observed: 9, count: 'AT_LEAST', unbound: 0, retained: 8,
+    rows: Array.from({ length: 8 }, (_, i) => ({ ...ack, ordinal: i + 1 })) };
+  const cappedRenderer = { observed: 11, count: 'CALLBACKS_OBSERVED', retained: 8, capped: true,
+    rows: Array.from({ length: 8 }, (_, i) => ({ ...row.renderer.rows[0], ordinal: i + 1 })) };
+  const capped = { ...row, main: cappedMain, renderer: cappedRenderer };
+  assert.deepEqual((await run(capped)).receipts[0], capped);
+  const injected = await run({ ...row, main: { ...row.main, rows: [{ ...ack, request: '/private/record' }] } });
+  assert.equal(injected.receipts[0].main, undefined);
+  assert.deepEqual(injected.receipts[0].renderer, row.renderer);
+});
+
+test('Product retains MAC-07 qualified failure facts without a payload or invented attribution', async () => {
+  const { runProductConsumer } = await productEvidence();
+  const rearm = { main: 'present', isolated: 'observed', correlation: 'match', callsite: 'match',
+    predicate: 'read-after-rearm', operands: { ordinal: 0, receipts: 1, receiptOrdinal: 2, receiptLine: 30,
+      readOrdinal: 1, readCalls: 2, firstBytes: 1 } };
+  const write = { producer: 'ordinary-save', timing: 'within-preview-bounds', revision: 3,
+    transactionSha256: 'a'.repeat(64), writeStart: 2, writeEnd: 3, previewStart: 1, previewEnd: 4 };
+  const unknown = { producer: 'unknown', timing: 'unknown', reason: 'physical-unverified' };
+  const row = { phase: 'mac07-owned-docx-first-failure', checkpoint: 'preview-isolated-rearm',
+    failure: 'assertion', ordinal: 0, rearm, write: unknown };
+  const run = value => runProductConsumer('mac07', sealed, async () => sealed, async () => processResult([value], 1));
+  const result = await run({ ...row, write: { ...unknown, path: '/private/scene' },
+    rearm: { ...rearm, operands: { ...rearm.operands, privateNote: 'inert' } } });
+  assert.equal(result.status, 'FAIL');
+  assert.deepEqual(result.receipts[0], row);
+  const physical = { phase: row.phase, checkpoint: 'protected-files', failure: 'assertion', ordinal: 0, write };
+  assert.deepEqual((await run(physical)).receipts[0], physical);
+  const unavailable = Object.fromEntries(Object.keys(rearm.operands).map(key => [key, 'unavailable']));
+  const foreign = { ...row, rearm: { ...rearm, correlation: 'mismatch', predicate: 'correlation', operands: unavailable },
+    write: { producer: 'unknown', timing: 'unknown', reason: 'writer-unjoined' } };
+  assert.deepEqual((await run(foreign)).receipts[0], foreign);
+  const unsafe = await run({ ...row, rearm: { ...foreign.rearm, operands: rearm.operands },
+    write });
+  assert.equal(unsafe.receipts[0].rearm, undefined);
+  assert.equal(unsafe.receipts[0].write, undefined);
+  assert.equal((await run({ ...physical, write: { ...write, timing: 'after-preview' } })).receipts[0].write, undefined);
+});
