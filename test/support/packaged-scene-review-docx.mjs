@@ -2592,6 +2592,7 @@ function observeMac07Rearm() {
   let armed = false;
   let invalid = false;
   let repeated = false;
+  let firstFailure;
   function observe(event) {
     if (!owner || event.sessionId !== owner.sessionId) {
       if (event.method === 'Target.detachedFromTarget' && event.params?.sessionId === owner?.sessionId) invalid = true;
@@ -2640,6 +2641,39 @@ function observeMac07Rearm() {
   function contextFor(id) {
     return contexts.get(id);
   }
+  function traceField(trace, key) {
+    return trace && typeof trace === 'object' && !Array.isArray(trace) ? Object.getOwnPropertyDescriptor(trace, key) : undefined;
+  }
+  function describe(trace) {
+    const match = (available, equal) => !available ? 'unavailable' : equal ? 'match' : 'mismatch';
+    const evidence = { isolated: 'absent', correlation: 'unavailable', callsite: 'unavailable' };
+    if (invalid || !armed || !selected || contextFor(selected.id) !== selected) {
+      return { ...evidence, isolated: 'invalid-or-stale' };
+    }
+    if (!marker) return evidence;
+    const correlation = traceField(trace, 'correlationSha256')?.value;
+    const line = traceField(trace, 'receiptLine')?.value;
+    return {
+      isolated: 'observed',
+      correlation: match(typeof correlation === 'string' && /^[a-f0-9]{64}$/u.test(correlation),
+        correlation === sha256(marker.correlation)),
+      callsite: match(Number.isSafeInteger(line) && line > 0, line === marker.preloadLine),
+    };
+  }
+  function describeFailure(trace, ordinal, predicate) {
+    const main = trace == null ? 'absent' : traceField(trace, 'ordinal')?.value === ordinal ? 'present' : 'invalid';
+    const evidence = describe(main === 'present' ? trace : undefined);
+    const sameWitness = main === 'present' && evidence.isolated === 'observed' && evidence.correlation === 'match';
+    const operands = {};
+    for (const key of ['ordinal', 'receipts', 'receiptOrdinal', 'receiptLine', 'readOrdinal', 'readCalls', 'firstBytes']) {
+      const field = sameWitness ? traceField(trace, key) : undefined;
+      if (!sameWitness) operands[key] = 'unavailable';
+      else if (!field) operands[key] = 'missing';
+      else if (field.value === null) operands[key] = 'unavailable';
+      else operands[key] = Number.isFinite(field.value) ? field.value : 'invalid';
+    }
+    return Object.freeze({ main, ...evidence, predicate, operands: Object.freeze(operands) });
+  }
   return {
     observe,
     bind(value) {
@@ -2656,39 +2690,47 @@ function observeMac07Rearm() {
       selected = eligible[0];
       armed = true;
     },
-    describe(trace) {
-      const match = (available, equal) => !available ? 'unavailable' : equal ? 'match' : 'mismatch';
-      const evidence = { isolated: 'absent', correlation: 'unavailable', callsite: 'unavailable' };
-      if (invalid || !armed || !selected || contextFor(selected.id) !== selected) {
-        return { ...evidence, isolated: 'invalid-or-stale' };
-      }
-      if (!marker) return evidence;
-      const correlation = trace?.correlationSha256;
-      const line = trace?.receiptLine;
-      return {
-        isolated: 'observed',
-        correlation: match(typeof correlation === 'string' && /^[a-f0-9]{64}$/u.test(correlation),
-          correlation === sha256(marker.correlation)),
-        callsite: match(Number.isSafeInteger(line) && line > 0, line === marker.preloadLine),
-      };
-    },
+    describe,
     finish(trace, ordinal) {
-      assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
-      assert.equal(trace.ordinal, ordinal);
-      assert.equal(trace.correlationSha256, sha256(marker.correlation));
-      assert.equal(trace.receipts, 1);
-      assert.equal(trace.receiptLine, marker.preloadLine);
-      assert.ok(Number.isSafeInteger(trace.receiptOrdinal) && trace.receiptOrdinal > 0);
-      if (ordinal === 0) {
-        assert.ok(Number.isSafeInteger(trace.readOrdinal) && trace.receiptOrdinal < trace.readOrdinal
-          && Number.isSafeInteger(trace.readCalls) && trace.readCalls > 0 && trace.firstBytes > 0,
-        'DOCX actual read was not independently ordered after renderer rearm');
-      } else {
-        assert.deepEqual([trace.readOrdinal, trace.readCalls, trace.firstBytes], [null, 0, 0]);
+      let predicate = 'isolated-witness';
+      try {
+        assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
+        predicate = 'ordinal';
+        assert.equal(trace.ordinal, ordinal);
+        predicate = 'correlation';
+        assert.equal(trace.correlationSha256, sha256(marker.correlation));
+        predicate = 'receipt-count';
+        assert.equal(trace.receipts, 1);
+        predicate = 'receipt-line';
+        assert.equal(trace.receiptLine, marker.preloadLine);
+        predicate = 'receipt-ordinal';
+        assert.ok(Number.isSafeInteger(trace.receiptOrdinal) && trace.receiptOrdinal > 0);
+        if (ordinal === 0) {
+          const message = 'DOCX actual read was not independently ordered after renderer rearm';
+          predicate = 'read-ordinal';
+          assert.ok(Number.isSafeInteger(trace.readOrdinal), message);
+          predicate = 'read-after-rearm';
+          assert.ok(trace.receiptOrdinal < trace.readOrdinal, message);
+          predicate = 'read-calls';
+          assert.ok(Number.isSafeInteger(trace.readCalls) && trace.readCalls > 0, message);
+          predicate = 'first-bytes';
+          assert.ok(trace.firstBytes > 0, message);
+        } else {
+          predicate = 'over-limit-no-read';
+          assert.deepEqual([trace.readOrdinal, trace.readCalls, trace.firstBytes], [null, 0, 0]);
+        }
+      } catch (error) {
+        try {
+          firstFailure ??= { error, evidence: describeFailure(trace, ordinal, predicate) };
+        } catch { /* Preserve the original failure. */ }
+        throw error;
       }
       completed.add(marker.correlation);
       marker = undefined;
       armed = false;
+    },
+    failureFor(error) {
+      return firstFailure?.error === error ? firstFailure?.evidence : undefined;
     },
     assertNoLateDuplicate() {
       assert.equal(repeated, false, 'duplicate terminal DOCX rearm marker');
@@ -3001,16 +3043,86 @@ async function testOwnedDocxQualified() {
       send('Runtime.executionContextCreated', { context });
       return { observer, send };
     };
+    const seeded = () => {
+      const probe = setup();
+      probe.observer.arm();
+      probe.send('Runtime.consoleAPICalled', marker);
+      return probe;
+    };
+    const refusal = (observer, sample, ordinal = 0) => {
+      let caught;
+      assert.throws(() => observer.finish(sample, ordinal), error => {
+        caught = error;
+        return true;
+      });
+      return { observer, caught };
+    };
+    const attachment = ({ observer, caught }) => observer.failureFor(caught);
+    const tuple = { ordinal: 0, receipts: 1, receiptOrdinal: 1, receiptLine: 30, readOrdinal: 2, readCalls: 2, firstBytes: 1 };
+    const correlated = { main: 'present', isolated: 'observed', correlation: 'match', callsite: 'match' };
+
+    // Both witnesses passed the same isolated checks. Their first failed operands differ.
+    const duplicateTrace = { ...trace, receipts: 2 };
+    const duplicate = refusal(seeded().observer, duplicateTrace);
+    duplicateTrace.receipts = 17;
+    assert.equal(duplicate.observer.failureFor(new Error('different failure')), undefined);
+    assert.deepEqual(attachment(duplicate), { ...correlated, predicate: 'receipt-count',
+      operands: { ...tuple, receipts: 2 } });
+    const both = refusal(seeded().observer, { ...trace, receipts: 2, readOrdinal: 1 });
+    assert.equal(attachment(both).predicate, 'receipt-count');
+    const readFirst = refusal(seeded().observer, { ...trace, receiptOrdinal: 2, readOrdinal: 1 });
+    assert.match(readFirst.caught.message, /not independently ordered/u);
+    assert.deepEqual(attachment(readFirst), { ...correlated, predicate: 'read-after-rearm',
+      operands: { ...tuple, receiptOrdinal: 2, readOrdinal: 1 } });
+
+    for (const [patch, predicate, expected] of [
+      [{ receiptLine: 31, receipts: 1 }, 'receipt-line', { receiptLine: 31 }],
+      [{ receiptOrdinal: 'raw-internal/path' }, 'receipt-ordinal', { receiptOrdinal: 'invalid' }],
+      [{ readOrdinal: false }, 'read-ordinal', { readOrdinal: 'invalid' }],
+      [{ readCalls: 0 }, 'read-calls', { readCalls: 0 }],
+      [{ firstBytes: null }, 'first-bytes', { firstBytes: 'unavailable' }],
+      [{ firstBytes: Infinity, readCalls: 0 }, 'read-calls', { firstBytes: 'invalid', readCalls: 0 }],
+    ]) {
+      const summary = attachment(refusal(seeded().observer, { ...trace, ...patch }));
+      assert.deepEqual(summary, { ...correlated, ...(predicate === 'receipt-line' ? { callsite: 'mismatch' } : {}),
+        predicate, operands: { ...tuple, ...expected } });
+      assert.doesNotMatch(JSON.stringify(summary), /raw-internal|corr-|scriptId|preload\.bundle/u);
+    }
+    const withoutCount = { ...trace };
+    delete withoutCount.receipts;
+    assert.deepEqual(attachment(refusal(seeded().observer, withoutCount)), {
+      ...correlated, predicate: 'receipt-count', operands: { ...tuple, receipts: 'missing' },
+    });
+    const absent = Object.fromEntries(Object.keys(tuple).map(key => [key, 'unavailable']));
+    for (const [sample, classes] of [
+      [undefined, { main: 'absent', correlation: 'unavailable', callsite: 'unavailable', predicate: 'ordinal' }],
+      [{ ...trace, ordinal: 1 }, { main: 'invalid', correlation: 'unavailable', callsite: 'unavailable', predicate: 'ordinal' }],
+      [{ ...trace, correlationSha256: sha256('foreign') }, { ...correlated, correlation: 'mismatch', predicate: 'correlation' }],
+    ]) {
+      assert.deepEqual(attachment(refusal(seeded().observer, sample)), {
+        isolated: 'observed', ...classes, operands: absent,
+      });
+    }
+    const stale = seeded();
+    stale.send('Runtime.executionContextsCleared', {});
+    assert.deepEqual(attachment(refusal(stale.observer, trace)), {
+      main: 'present', isolated: 'invalid-or-stale', correlation: 'unavailable', callsite: 'unavailable',
+      predicate: 'isolated-witness', operands: absent,
+    });
+
+    assert.deepEqual(attachment(refusal(seeded().observer, { ...trace, ordinal: 1, readOrdinal: null,
+      readCalls: 1, firstBytes: 0 }, 1)), { ...correlated, predicate: 'over-limit-no-read',
+      operands: { ...tuple, ordinal: 1, readOrdinal: 'unavailable', readCalls: 1, firstBytes: 0 } });
     const good = setup();
     good.send('Runtime.consoleAPICalled', marker);
     good.observer.arm();
     good.send('Runtime.consoleAPICalled', marker);
-    good.observer.finish(trace, 0);
+    assert.equal(good.observer.finish(trace, 0), undefined);
     good.observer.arm();
     const secondCorrelation = correlation + '2';
     good.send('Runtime.consoleAPICalled', { ...marker, args: [{ type: 'string', value: mac07RearmLabel + secondCorrelation }] });
-    good.observer.finish({ ...trace, correlationSha256: sha256(secondCorrelation),
-      ordinal: 1, readOrdinal: null, readCalls: 0, firstBytes: 0 }, 1);
+    assert.equal(good.observer.finish({ ...trace, correlationSha256: sha256(secondCorrelation),
+      ordinal: 1, readOrdinal: null, readCalls: 0, firstBytes: 0 }, 1), undefined);
     good.send('Runtime.consoleAPICalled', marker);
     assert.throws(() => good.observer.assertNoLateDuplicate(), /duplicate terminal/u);
     for (const alter of [
@@ -3612,9 +3724,9 @@ async function mainMac07DocxOwned() {
     verified = true;
   } catch (error) {
     try {
-      let rearm;
-      if (['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
-        'preview-main-receipt-shape', 'preview-isolated-rearm'].includes(checkpoint)) {
+      let rearm = checkpoint === 'preview-isolated-rearm' ? observer.failureFor(error) : undefined;
+      if (!rearm && ['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
+        'preview-main-receipt-shape'].includes(checkpoint)) {
         const trace = readTraces[previewOrdinal];
         const main = diagnosticsInvalid || (trace && trace.ordinal !== previewOrdinal) ? 'invalid' : trace ? 'present' : 'absent';
         rearm = { main, ...observer.describe(main === 'present' ? trace : undefined) };
