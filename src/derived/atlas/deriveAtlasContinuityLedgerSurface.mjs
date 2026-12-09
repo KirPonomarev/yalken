@@ -398,24 +398,38 @@ function emptyState(projectId, reason = '') {
 
 function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, authoredTime) {
   const book = selection.knowledgeScope === 'BOOK';
+  const scoped = Object.hasOwn(selection, 'knowledgeFragment');
   const sceneId = isContinuityId(selection.selectedSceneId) ? selection.selectedSceneId : '';
   const subjectEntityId = isContinuityId(selection.subjectEntityId) ? selection.subjectEntityId : '';
   const result = { projectId, sceneId, subjectEntityId, sourceRevision: meta.invalidationKey, generation: 0,
     state: 'unknown', reason: 'UNKNOWN_SELECTION', temporalState: 'UNKNOWN', totalCount: null, visibleCount: 0,
-    omittedCount: 0, unknownCount: 0, rows: [], ...(book ? { scope: 'BOOK' } : {}) };
+    omittedCount: 0, unknownCount: 0, rows: [], ...(scoped ? { scope: 'FRAGMENT', fragment: null } : book ? { scope: 'BOOK' } : {}) };
   const scene = Object.hasOwn(project.scenes || {}, sceneId) ? project.scenes[sceneId] : null;
   const subject = Object.hasOwn(project.atlas?.entities || {}, subjectEntityId) ? project.atlas.entities[subjectEntityId] : null;
   if (project.id !== projectId || !sceneId || !subjectEntityId || !isPlainObject(scene) || scene.id !== sceneId
     || !isPlainObject(subject) || subject.id !== subjectEntityId || subject.entityKind !== 'character') return result;
+  if (scoped) {
+    const fragment = selection.knowledgeFragment;
+    if (book) return result;
+    try {
+      validateAtlasStoryEventFragment(fragment);
+      if (fragment.sceneId !== sceneId) return result;
+      captureAtlasStoryEventSource(project, fragment, isGraphemeBoundaryAligned);
+    } catch { return result; }
+    result.fragment = fragment;
+  }
   const raw = project.atlas?.continuityFactLedgers?.knowledge;
   result.reason = 'UNKNOWN_NOT_RECORDED';
-  if (!isPlainObject(raw) || typeof scene.text !== 'string') return result;
+  if (typeof scene.text !== 'string' || (!scoped && !isPlainObject(raw))) return result;
   const sceneOrder = book ? buildSceneOrdinalIndex(project) : null;
   const accepted = [];
-  for (const [id, fact] of Object.entries(raw)) {
-    if (!isPlainObject(fact)) { result.unknownCount += 1; continue; }
+  for (const [id, fact] of Object.entries(raw || {})) {
+    if (!isPlainObject(fact)) { if (!scoped) result.unknownCount += 1; continue; }
     if (fact.subjectEntityId !== subjectEntityId || (!book && fact.sceneId !== sceneId)) continue;
     const anchor = fact.evidenceAnchor;
+    if (scoped && (!Number.isSafeInteger(anchor?.startOffset) || !Number.isSafeInteger(anchor?.endOffset)
+      || anchor.startOffset < result.fragment.startOffset || anchor.endOffset > result.fragment.endOffset
+      || anchor.startOffset >= anchor.endOffset)) continue;
     const valid = isCurrentAuthoredContinuityFact(project, projectId, id, fact, 'knowledge', isGraphemeBoundaryAligned);
     const factScene = project.scenes?.[fact.sceneId];
     if (!valid || (book && (!sceneOrder.has(fact.sceneId) || typeof factScene?.sceneRevision !== 'string'))) {
@@ -425,12 +439,14 @@ function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, a
     const cell = authoredTime.cellsById.get(id);
     accepted.push({ id, subjectEntityId, claim: fact.factValue, label: fact.factLabel, evidenceState: 'current',
       ...(cell ? { epistemicState: cell.epistemicState, modality: cell.modality, ...cell.tripleTime } : {}),
-      ...(book ? { sceneTitle: factScene.title, sceneRevision: factScene.sceneRevision,
+      ...(book ? { sceneTitle: factScene.title } : {}),
+      ...(book || scoped ? { sceneRevision: factScene.sceneRevision,
         manifestRevision: project.manifestRevision, factSourceHash: fact.sourceHash } : {}),
       evidence: { ...anchor, factId: id, evidenceState: 'current' } });
   }
-  accepted.sort((a, b) => (book ? (sceneOrder.get(a.evidence.sceneId) - sceneOrder.get(b.evidence.sceneId))
-    || a.evidence.startOffset - b.evidence.startOffset : 0) || a.id.localeCompare(b.id, 'en', { sensitivity: 'variant' }));
+  accepted.sort((a, b) => (book ? sceneOrder.get(a.evidence.sceneId) - sceneOrder.get(b.evidence.sceneId) : 0)
+    || (book || scoped ? a.evidence.startOffset - b.evidence.startOffset : 0)
+    || a.id.localeCompare(b.id, 'en', { sensitivity: 'variant' }));
   const timed = accepted.filter(row => authoredTime.cellsById.has(row.id)).length;
   result.temporalState = timed ? timed === accepted.length && !result.unknownCount ? 'READY' : 'PARTIAL' : 'UNKNOWN';
   result.temporalUnknownCount = accepted.length - timed + result.unknownCount;

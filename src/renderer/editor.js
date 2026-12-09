@@ -1053,6 +1053,7 @@ let atlasPromiseFragmentPanel = null;
 // The user's scope survives panel rebuilds. Scoped rows and their Locate proofs do not.
 let atlasPromiseFragmentScope = null;
 let atlasBookKnowledgeProject = '';
+let atlasKnowledgeFragmentScope = null;
 let atlasBookLocateIntent = null;
 let atlasBookLocateEpoch = 0;
 let atlasContinuityCausalPublication = null;
@@ -14938,7 +14939,10 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
   if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
     atlasBookLocateIntent.revoked = true;
   }
-  if (previous === 'continuity' && currentAtlasSurface !== previous) atlasStoryEventPanel?.invalidate();
+  if (previous === 'continuity' && currentAtlasSurface !== previous) {
+    atlasStoryEventPanel?.invalidate();
+    if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+  }
   if (ATLAS_DEFERRED_SURFACE_IDS.includes(currentAtlasSurface)) {
     if (currentAtlasSurface === 'heatmap') atlasHeatmapExplicitOpen = true;
     if (currentAtlasSurface === 'temporal') atlasTemporalLayoutExplicitOpen = true;
@@ -15027,7 +15031,10 @@ function applyRightTab(tab) {
   const hideAuthoredWorkspace = environmentChanged && tab !== 'atlas' && isAtlasWorkspaceAuthoredVisible();
   currentRightTab = tab;
   if (environmentChanged && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
-  if (environmentChanged && tab !== 'atlas') atlasStoryEventPanel?.invalidate();
+  if (environmentChanged && tab !== 'atlas') {
+    atlasStoryEventPanel?.invalidate();
+    if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+  }
   if (hideAuthoredWorkspace) {
     atlasWorkspaceAssociationPublication = null;
     renderAtlasWorkspaceState();
@@ -15766,6 +15773,7 @@ function manualMapText(value, fallback = '') {
 function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
+  if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
@@ -19374,6 +19382,7 @@ function setAtlasContinuityDraftField(fieldName, value) {
       if (atlasBookLocateIntent.adoption) return;
     }
     atlasPromiseFragmentScope = null;
+    if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
     invalidateAtlasSelectedKnowledge();
   }
   atlasContinuityAuthorDraft = {
@@ -19388,6 +19397,7 @@ function invalidateAtlasSelectedKnowledge() {
   invalidateAtlasSelectedPromises();
   atlasContinuityLedgerState.selectedKnowledge = null;
   atlasContinuityLedgerState.bookKnowledge = null;
+  atlasContinuityLedgerState.fragmentKnowledge = null;
   atlasContinuityLedgerState.authoredTimeKnowledge = null;
   atlasContinuityLedgerState.revisionPass = null;
   atlasContinuityLedgerState.readerState = null;
@@ -23542,6 +23552,11 @@ async function locateAtlasBookKnowledge(button) {
   return sendAtlasBookLocatePhase(intent, 'PREPARE');
 }
 
+function revokePendingAtlasBookLocateForSelection() {
+  const intent = atlasBookLocateIntent;
+  if (intent && !intent.adoption) intent.revoked = true;
+}
+
 function acceptAtlasBookLocateOffer(payload) {
   const intent = atlasBookLocateIntent, token = payload.bookKnowledgeLocate;
   if (!intent || !token || intent.adoption || token.nonce !== intent.request.nonce || token.epoch !== intent.request.epoch
@@ -23589,6 +23604,14 @@ function allowAtlasBookOrdinaryPublication(payload) {
   return true;
 }
 
+function setAtlasContinuityWseView(next) {
+  if (next !== atlasContinuityWseView) {
+    atlasKnowledgeFragmentScope = null;
+    if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
+  }
+  atlasContinuityWseView = next;
+}
+
 function handleAtlasContinuityLedgerClick(event) {
   const close = event.target instanceof Element ? event.target.closest('[data-atlas-continuity-ledger-close]') : null;
   if (close instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(close)) {
@@ -23598,10 +23621,7 @@ function handleAtlasContinuityLedgerClick(event) {
   const view = event.target instanceof Element ? event.target.closest('[data-atlas-wse-view]') : null;
   if (view instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(view)) {
     const next = view.dataset.atlasWseView || 'storyStateDebugger';
-    if (next !== atlasContinuityWseView && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
-      atlasBookLocateIntent.revoked = true;
-    }
-    atlasContinuityWseView = next;
+    setAtlasContinuityWseView(next);
     if (next === 'knowledgeMatrix' && typeof atlasBookKnowledgeProject !== 'undefined'
       && atlasBookKnowledgeProject && atlasBookKnowledgeProject === currentProjectId) {
       void refreshAtlasContinuityLedgerSurface();
@@ -23639,6 +23659,7 @@ function handleAtlasContinuityLedgerClick(event) {
     if (jump.dataset.atlasCausalEvidence) return focusAtlasCausalWhyEvidence(jump);
     if (jump.dataset.atlasSelectedPromiseFragmentEvidence) return atlasPromiseFragmentPanel?.locate(jump);
     if (jump.dataset.atlasBookKnowledgeFact) return locateAtlasBookKnowledge(jump);
+    if (jump.dataset.atlasFragmentKnowledgeFact) return locateAtlasFragmentKnowledge(jump);
     focusAtlasContinuityLedgerEvidence(jump);
     return;
   }
@@ -23741,14 +23762,76 @@ function appendAtlasWseEvidenceButton(parent, evidence) {
   return button;
 }
 
+function currentAtlasKnowledgeFragmentScope() {
+  const scope = atlasKnowledgeFragmentScope;
+  if (scope && (scope.projectId !== currentProjectId || scope.sceneId !== currentDocumentId
+    || scope.documentKind !== currentDocumentKind || scope.subjectEntityId !== atlasContinuityAuthorDraft.entityId)) {
+    atlasKnowledgeFragmentScope = null;
+    return null;
+  }
+  return scope;
+}
+
+function updateAtlasKnowledgeFragmentSelection() {
+  const scope = currentAtlasKnowledgeFragmentScope();
+  if (!scope || !editor?.isConnected || !atlasContinuityLedgerExplicitOpen
+    || currentRightTab !== 'atlas' || !isAtlasSurfaceActive('continuity') || atlasContinuityWseView !== 'knowledgeMatrix') return '';
+  const eligible = !localDirty && !flowModeState.active && lastAckedGeneration === localEditGeneration;
+  const { start, end } = eligible ? getSelectionOffsets() : {};
+  const key = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0
+    && end > start && end - start <= 4096 ? start + ':' + end : '';
+  if (scope.range !== key) {
+    scope.range = key;
+    scope.selectionEpoch += 1;
+    atlasContinuityLedgerState.fragmentKnowledge = null;
+    if (atlasSelectedKnowledgeRows) atlasSelectedKnowledgeRows.hidden = true;
+    if (atlasSelectedKnowledgeStatus) atlasSelectedKnowledgeStatus.textContent = 'Select saved text and read its knowledge.';
+  }
+  return key;
+}
+
+async function readAtlasKnowledgeFragment(scope, fragment) {
+  const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+    projectId: scope.projectId, selectedSceneId: scope.sceneId, subjectEntityId: scope.subjectEntityId,
+    explicitOpen: true, rowLimit: 16, knowledgeFragment: fragment,
+  }).catch(() => null);
+  const surface = reply?.ok === true && reply.atlasContinuityLedgerSurface;
+  const projection = surface?.selectedKnowledge;
+  return surface?.projectId === scope.projectId && projection?.scope === 'FRAGMENT'
+    && isAtlasSelectedKnowledgeCurrent(projection, surface.summary?.invalidationKey)
+    && ['ready', 'partial', 'unknown'].includes(projection.state) && Array.isArray(projection.rows)
+    && projection.fragment && hashCanonicalValue(projection.fragment) === hashCanonicalValue(fragment) ? projection : null;
+}
+
+async function locateAtlasFragmentKnowledge(button) {
+  if (atlasBookLocateIntent) return;
+  const view = atlasContinuityLedgerState.fragmentKnowledge;
+  if (!view?.current() || !button.isConnected) return;
+  const row = view.projection.rows.find(item => item.id === button.dataset.atlasFragmentKnowledgeFact);
+  if (!row || row.evidence?.factId !== row.id || row.evidence?.sceneId !== view.scope.sceneId) return;
+  const epoch = ++view.locateEpoch;
+  const fresh = await readAtlasKnowledgeFragment(view.scope, view.fragment);
+  if (atlasBookLocateIntent || view !== atlasContinuityLedgerState.fragmentKnowledge || epoch !== view.locateEpoch
+    || !view.current() || !button.isConnected) return;
+  const confirmed = fresh?.rows.find(item => item.id === row.id);
+  if (fresh?.sourceRevision !== view.projection.sourceRevision || !confirmed
+    || hashCanonicalValue(confirmed) !== hashCanonicalValue(row)) {
+    atlasContinuityLedgerState.fragmentKnowledge = null;
+    renderAtlasContinuityLedgerState();
+    return;
+  }
+  focusAtlasContinuityLedgerEvidence(button, view.text, confirmed.evidence);
+}
+
 function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   let presentation = normalizeWseStateEvidencePresentation(source, atlasContinuityWseView);
   const book = typeof atlasBookKnowledgeProject !== 'undefined' && typeof window !== 'undefined' && Boolean(currentProjectId)
     && atlasBookKnowledgeProject === currentProjectId && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
-  const scoped = book ? atlasContinuityLedgerState.bookKnowledge : null;
+  const fragment = presentation.viewId === 'knowledgeMatrix' && currentAtlasKnowledgeFragmentScope();
+  const scoped = fragment ? atlasContinuityLedgerState.fragmentKnowledge : book ? atlasContinuityLedgerState.bookKnowledge : null;
   const sceneSelection = isAtlasSelectedKnowledgeCurrent(selectedKnowledge, atlasContinuityLedgerState.summary?.invalidationKey)
     ? selectedKnowledge : null;
-  const selected = book ? (scoped?.current() ? scoped.projection : null) : sceneSelection;
+  const selected = book || fragment ? (scoped?.current() ? scoped.projection : null) : sceneSelection;
   if (presentation.viewId === 'knowledgeMatrix') presentation = { ...presentation, view: { ...presentation.view,
     rows: selected?.rows || [], totalCount: selected?.totalCount, visibleCount: selected?.rows?.length || 0,
     omittedCount: selected?.omittedCount || 0 } };
@@ -23789,10 +23872,44 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
         atlasBookLocateIntent.revoked = true;
         if (atlasBookLocateIntent.adoption) return;
       }
+      atlasKnowledgeFragmentScope = null;
       atlasBookKnowledgeProject = book ? '' : currentProjectId;
       void refreshAtlasContinuityLedgerSurface();
     });
     section.appendChild(scope);
+    const fragmentButton = document.createElement('button');
+    fragmentButton.type = 'button';
+    fragmentButton.className = 'right-rail-atlas-action';
+    fragmentButton.textContent = 'Knowledge in selection';
+    fragmentButton.dataset.atlasKnowledgeFragmentRead = 'true';
+    fragmentButton.setAttribute('aria-pressed', fragment ? 'true' : 'false');
+    fragmentButton.addEventListener('mousedown', event => event.preventDefault());
+    fragmentButton.addEventListener('click', () => {
+      if (!fragmentButton.isConnected || !currentDocumentId || !atlasContinuityAuthorDraft.entityId
+        || !['scene', 'chapter-file'].includes(currentDocumentKind)) return;
+      if (atlasBookLocateIntent) {
+        atlasBookLocateIntent.revoked = true;
+        if (atlasBookLocateIntent.adoption) return;
+      }
+      atlasBookKnowledgeProject = '';
+      atlasKnowledgeFragmentScope = { projectId: currentProjectId, sceneId: currentDocumentId, documentKind: currentDocumentKind,
+        subjectEntityId: atlasContinuityAuthorDraft.entityId, range: '', selectionEpoch: 0 };
+      return refreshAtlasContinuityLedgerSurface();
+    });
+    section.appendChild(fragmentButton);
+    if (fragment) {
+      const scene = document.createElement('button');
+      scene.type = 'button';
+      scene.className = 'right-rail-atlas-action';
+      scene.textContent = 'Scene knowledge';
+      scene.dataset.atlasKnowledgeFragmentScene = 'true';
+      scene.addEventListener('click', () => {
+        if (!scene.isConnected) return;
+        atlasKnowledgeFragmentScope = null;
+        return refreshAtlasContinuityLedgerSurface();
+      });
+      section.appendChild(scene);
+    }
     if (atlasBookLocateIntent) {
       const check = document.createElement('button');
       check.type = 'button';
@@ -23809,7 +23926,8 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     const subject = getAtlasJourneyEntities().find(entity => entity.entityId === selected?.subjectEntityId);
     const sceneName = typeof currentDocumentTitle === 'string' ? currentDocumentTitle.trim() : '';
     const subjectName = typeof subject?.name === 'string' ? subject.name.trim() : '';
-    status.textContent = (book ? 'Author statements for selected Subject in this book · ' : 'Author statements for current scene and selected Subject · ')
+    status.textContent = (fragment ? 'Author statements for the saved selection · '
+      : book ? 'Author statements for selected Subject in this book · ' : 'Author statements for current scene and selected Subject · ')
       + (selected ? (book ? '' : (sceneName && sceneName !== selected.sceneId ? sceneName : 'Scene name unavailable') + ' · ')
         + (subjectName && subjectName !== selected.subjectEntityId ? subjectName : 'Subject name unavailable')
         + ' · ' + selected.visibleCount + ' current · ' + selected.unknownCount + ' UNKNOWN' : 'UNKNOWN')
@@ -23820,7 +23938,10 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
       ? `${selected.sceneCoverage.verified} of ${selected.sceneCoverage.registered} saved scenes verified. Some scene sources are unavailable.`
       : selected?.reason === 'UNKNOWN_INVALID_OR_STALE_EVIDENCE'
       ? (book ? 'Some book evidence could not be confirmed.' : 'Source evidence could not be confirmed for the current scene. Check the source.')
-      : selected?.reason === 'UNKNOWN_NOT_RECORDED' ? 'No author statement recorded for this scene and Subject.' : '';
+      : selected?.reason === 'UNKNOWN_NOT_RECORDED' ? (fragment ? 'No author statement recorded in this selection.'
+        : 'No author statement recorded for this scene and Subject.')
+      : fragment && !selected ? (fragment.range ? 'Knowledge in the saved selection is unavailable.'
+        : 'Select saved text and read its knowledge.') : '';
     if (reason) status.textContent += ' · ' + reason;
     if (book && selected?.state === 'partial') status.textContent += ' · PARTIAL';
     if (book && atlasBookLocateIntent?.status) status.textContent += ' · Locate: ' + atlasBookLocateIntent.status;
@@ -23858,19 +23979,22 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     } else {
       title.textContent = row.label || row.subjectEntityId || 'Author statement';
       detail.textContent = (row.claim || 'UNKNOWN') + ' · ' + (row.evidenceState || 'unknown')
-        + (row.epistemicState ? ' · ' + row.epistemicState + ' · ' + row.modality : book ? ' · Knowledge state UNKNOWN' : '');
+        + (row.epistemicState ? ' · ' + row.epistemicState + ' · ' + row.modality : book || fragment ? ' · Knowledge state UNKNOWN' : '');
     }
     item.append(title, detail);
-    if (presentation.viewId === 'knowledgeMatrix' && book) {
-      const scene = document.createElement('p');
-      scene.textContent = row.sceneTitle || 'Scene name unavailable';
+    if (presentation.viewId === 'knowledgeMatrix' && (book || fragment)) {
+      if (book) {
+        const scene = document.createElement('p');
+        scene.textContent = row.sceneTitle || 'Scene name unavailable';
+        item.appendChild(scene);
+      }
       const coordinate = value => Number.isSafeInteger(value?.ordinal) ? `${value.ordinal} (${value.certainty})` : 'UNKNOWN';
       const timeline = document.createElement('p');
       timeline.textContent = `Narrative ${coordinate(row.narrativeTime)} · Story ${coordinate(row.storyTime)} · Knowledge ${coordinate(row.knowledgeTime)}`;
-      item.append(scene, timeline);
+      item.appendChild(timeline);
       const locate = appendAtlasWseEvidenceButton(item, row.evidence);
       if (locate) {
-        locate.dataset.atlasBookKnowledgeFact = row.id;
+        locate.dataset[fragment ? 'atlasFragmentKnowledgeFact' : 'atlasBookKnowledgeFact'] = row.id;
         locate.addEventListener('mousedown', event => event.preventDefault());
       }
     } else appendAtlasWseEvidenceButton(item, wseRowEvidence(row));
@@ -24482,7 +24606,7 @@ function handleAtlasContinuityLedgerKeydown(event) {
   else if (isSeriesView) atlasContinuitySeriesView = tabs[nextIndex].dataset.atlasWseSeriesView || 'seriesCanon';
   else if (isRevisionView) atlasContinuityRevisionView = tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff';
   else if (isThreadView) atlasContinuityThreadView = tabs[nextIndex].dataset.atlasWseThreadView || 'setupPayoffBoard';
-  else atlasContinuityWseView = tabs[nextIndex].dataset.atlasWseView || 'storyStateDebugger';
+  else setAtlasContinuityWseView(tabs[nextIndex].dataset.atlasWseView || 'storyStateDebugger');
   renderAtlasContinuityLedgerState();
   const nextView = isClaimsView ? atlasContinuityClaimsView
     : isSeriesView ? atlasContinuitySeriesView
@@ -25416,6 +25540,9 @@ function renderAtlasContinuityLedgerState() {
     ? document.activeElement : null;
   const focusedField = document.activeElement?.dataset?.atlasContinuityField
     && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement.dataset.atlasContinuityField : '';
+  const activeKnowledgeScope = document.activeElement?.dataset;
+  const returnToKnowledgeScope = (activeKnowledgeScope?.atlasKnowledgeFragmentRead || activeKnowledgeScope?.atlasKnowledgeFragmentScene)
+    && atlasContinuityLedgerHost.contains(document.activeElement);
   const alternativeField = document.activeElement?.dataset?.alternativeField && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
   const alternativeSelection = alternativeField ? [alternativeField.selectionStart, alternativeField.selectionEnd, alternativeField.selectionDirection] : null;
   const goalField = document.activeElement?.dataset?.revisionPassGoal && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
@@ -25480,6 +25607,9 @@ function renderAtlasContinuityLedgerState() {
     appendWriterRevisionPass(atlasContinuityLedgerHost, state);
   }
   appendAtlasWseView(atlasContinuityLedgerHost, state.wseStateEvidence, state.selectedKnowledge);
+  if (returnToKnowledgeScope) {
+    atlasContinuityLedgerHost.querySelector('[data-atlas-knowledge-fragment-read]')?.focus({ preventScroll: true });
+  }
   appendAtlasWseThreadsExplanation(atlasContinuityLedgerHost, state.wseThreadsExplanation);
   appendAtlasWseRevisionTimeObject(atlasContinuityLedgerHost, state.wseRevisionTimeObject);
   appendAtlasWseSeriesMultiLayer(atlasContinuityLedgerHost, state.wseSeriesMultiLayer);
@@ -25536,6 +25666,7 @@ function closeAtlasContinuityLedgerSurface() {
   atlasContinuityRequestEpoch += 1;
   atlasContinuityLedgerExplicitOpen = false;
   if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
+  atlasKnowledgeFragmentScope = null;
   atlasPromiseFragmentPanel = null;
   atlasStoryEventPanel = null;
   setCurrentAtlasSurface('matrices', { refresh: true });
@@ -25559,6 +25690,10 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   const alternativeFactOffset = atlasContinuityLedgerState.projectId === requestProject ? atlasContinuityLedgerState.alternativeFactOffset : 0;
   const requestSubject = atlasContinuityAuthorDraft.entityId || '', requestKind = currentDocumentKind;
   const requestedSavedScene = !localDirty && localEditGeneration === lastAckedGeneration;
+  const fragmentScope = currentAtlasKnowledgeFragmentScope();
+  const range = fragmentScope ? updateAtlasKnowledgeFragmentSelection() : '';
+  const selectionEpoch = fragmentScope?.selectionEpoch;
+  const selectedRange = range && readAtlasStoryEventSelection();
   const bookRequested = typeof atlasBookKnowledgeProject !== 'undefined' && Boolean(requestScene && requestSubject)
     && requestedSavedScene && atlasBookKnowledgeProject === requestProject && atlasContinuityWseView === 'knowledgeMatrix';
   atlasContinuityCausalPublication = null;
@@ -25572,6 +25707,7 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     revisionPass: null,
     selectedKnowledge: null,
     bookKnowledge: null,
+    fragmentKnowledge: null,
     selectedPromises: null,
     authoredTimeKnowledge: null,
   };
@@ -25587,10 +25723,27 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     ...(Number.isSafeInteger(alternativeOffset) && alternativeOffset > 0 ? { alternativeOffset } : {}),
     ...(Number.isSafeInteger(alternativeFactOffset) && alternativeFactOffset > 0 ? { alternativeFactOffset } : {}),
   };
+  const fragmentCurrent = () => {
+    if (!selectedRange || !current() || requestEpoch !== atlasContinuityRequestEpoch
+      || fragmentScope !== currentAtlasKnowledgeFragmentScope() || updateAtlasKnowledgeFragmentSelection() !== range
+      || fragmentScope.selectionEpoch !== selectionEpoch) return false;
+    const selection = readAtlasStoryEventSelection();
+    return selection?.start === selectedRange.start && selection.end === selectedRange.end && selection.text === selectedRange.text;
+  };
+  const fragmentRead = selectedRange ? (async () => {
+    const basis = await readAtlasTemporalSceneTimeBasis(requestProject, requestScene, fragmentCurrent);
+    if (!basis || !fragmentCurrent()) return null;
+    const { start, end, text } = selectedRange;
+    const fragment = { ...basis.selection, startOffset: start, endOffset: end, sceneTextHash: hashCanonicalValue(text),
+      quoteHash: hashCanonicalValue(text.slice(start, end)) };
+    const projection = await readAtlasKnowledgeFragment(fragmentScope, fragment);
+    return projection ? { scope: fragmentScope, text, fragment, projection, current: fragmentCurrent, locateEpoch: 0 } : null;
+  })().catch(() => null) : null;
   const bookRead = bookRequested ? invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
     { ...request, knowledgeScope: 'BOOK' }).catch(() => null) : null;
   const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
   const bookReply = bookRead ? await bookRead : null;
+  const fragmentReply = fragmentRead ? await fragmentRead : null;
   if (!current()) return;
   if (requestEpoch !== atlasContinuityRequestEpoch || atlasContinuityLedgerExplicitOpen !== true
     || currentRightTab !== 'atlas' || currentProjectId !== requestProjectId) return;
@@ -25619,6 +25772,7 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     atlasContinuitySelectedPromisesPublication = () => current() && requestEpoch === atlasContinuityRequestEpoch
       && requestKind === currentDocumentKind && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
   }
+  if (fragmentReply?.current()) atlasContinuityLedgerState.fragmentKnowledge = fragmentReply;
   const bookValue = bookReply?.ok === true && bookReply.atlasContinuityLedgerSurface;
   const bookProjection = bookValue?.selectedKnowledge;
   if (bookValue?.projectId === requestProjectId && bookProjection?.scope === 'BOOK' && Array.isArray(bookProjection.rows)
@@ -29661,7 +29815,7 @@ function markAsModified() {
   resetOrdinarySavePresentation();
   if (typeof atlasContinuityLedgerState !== 'undefined' && (atlasContinuityLedgerState.selectedKnowledge
     || atlasContinuityLedgerState.selectedPromises || (typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
-    || atlasContinuityLedgerState.authoredTimeKnowledge
+    || atlasContinuityLedgerState.authoredTimeKnowledge || atlasContinuityLedgerState.fragmentKnowledge
     || atlasContinuityLedgerState.state === 'loading')) invalidateAtlasSelectedKnowledge();
   if (flowModeState.active) {
     flowModeState = {
@@ -30799,6 +30953,7 @@ function updateToolbarPressedButton(button, active) {
 function syncToolbarFormattingState(nextState = null) {
   atlasStoryEventPanel?.updateSelection();
   atlasPromiseFragmentPanel?.updateSelection();
+  if (typeof atlasKnowledgeFragmentScope !== 'undefined' && atlasKnowledgeFragmentScope) updateAtlasKnowledgeFragmentSelection();
   const state = isTiptapMode
     ? normalizeToolbarFormattingState(nextState || getTiptapFormattingState())
     : normalizeToolbarFormattingState();
@@ -31599,6 +31754,7 @@ initializeFloatingToolbarStylesMenu();
 syncToolbarFormattingState();
 if (isTiptapMode) {
   setTiptapFormattingStateHandler(syncToolbarFormattingState);
+  primaryTiptapEditor?.on('selectionUpdate', revokePendingAtlasBookLocateForSelection);
 }
 initializeFloatingToolbarItemOffsetTuning();
 initializeFloatingToolbarDragFoundation();
@@ -33469,6 +33625,9 @@ if (window.electronAPI) {
     if (localDirty && ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
       || typeof atlasContinuitySelectedPromisesPublication === 'function')) {
       invalidateAtlasSelectedPromises();
+    }
+    if (localDirty && typeof atlasKnowledgeFragmentScope !== 'undefined' && atlasKnowledgeFragmentScope) {
+      updateAtlasKnowledgeFragmentSelection();
     }
     if (localDirty && typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
     if (localDirty && typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
