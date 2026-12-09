@@ -30135,6 +30135,7 @@ function assertTreeRecoverySnapshot(snapshot, admission) {
 function requestEditorSnapshot(
   timeoutMs = 2500, recoveryAdmission = null, environmentRequest = null,
   allowFlowAuthoring = false, readOnly = false, ordinarySaveAttempt = 0, ordinarySavePresentationId,
+  mac05Observation = null,
 ) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return Promise.reject(new Error('No active window'));
@@ -30188,6 +30189,7 @@ function requestEditorSnapshot(
       ...(environmentRequest.projectionOperationId ? { environmentProjectionOperationId: environmentRequest.projectionOperationId,
         environmentProjectionTargetWindow: environmentRequest.targetWindow } : {}),
     } : {}) });
+    if (mac05Observation) mac05Observation.request = requestId;
   });
 }
 
@@ -41894,7 +41896,94 @@ function updateStatus(status) {
   }
 }
 
-function setDirtyState(state, ack = null) {
+const mac05AckWitnessLimit = 8;
+let mac05AckWitnessOwner = null;
+
+function captureMac05AckOwner() {
+  const root = process.env.YALKEN_AUTONOMOUS_APP_PATH_ROOT;
+  const source = process.env.YALKEN_AUTONOMOUS_FILE_DIALOG_OPEN_MARKDOWN;
+  if (!root || !source || !app.isPackaged || process.platform !== 'darwin' || process.arch !== 'arm64') return null;
+  try {
+    if (!app.commandLine.hasSwitch('remote-debugging-pipe')) return null;
+    const documents = path.join(root, 'Documents');
+    const picker = path.join(documents, 'markdown-input');
+    const bootstrap = activeStage10ApplicationBootstrap, projectId = bootstrap?.getProjectId();
+    const profile = getWriterLocalRuntimeProfile().profileId;
+    const projectName = 'Markdown-' + projectId;
+    const projectRoot = path.join(documents, 'craftsman', projectName), file = currentFilePath;
+    const window = mainWindow, contents = window?.webContents, frame = contents?.mainFrame;
+    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('yalken-mac05-markdown-')
+      || app.getPath('documents') !== documents || app.getPath('appData') !== path.join(root, 'appData')
+      || app.getPath('userData') !== path.join(root, 'userData')
+      || process.env.YALKEN_AUTONOMOUS_FILE_DIALOG_ROOT !== picker || source !== path.join(picker, 'MAC05-small-unicode.md')
+      || profile !== 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' || !projectId
+      || currentProjectName !== projectName
+      || !file || path.dirname(file) !== path.join(projectRoot, 'roman', 'Imported')
+      || !frame || frame.detached || window.isDestroyed() || contents.isDestroyed()) return null;
+    return { root, projectId, profile, bootstrap, window, contents, frame, file, session: commentAuthoringSessionId };
+  } catch {
+    return null;
+  }
+}
+
+function sameMac05AckOwner(first, second) {
+  return first && second && first.root === second.root && first.projectId === second.projectId
+    && first.profile === second.profile && first.bootstrap === second.bootstrap && first.window === second.window
+    && first.contents === second.contents && first.frame === second.frame && first.file === second.file
+    && first.session === second.session;
+}
+
+function beginMac05AckObservation(producer, attempt = null) {
+  const owner = captureMac05AckOwner();
+  return owner ? { owner, producer, attempt, request: null, documentId: null } : null;
+}
+
+function bindMac05AckSnapshot(observation, snapshot) {
+  if (observation && snapshot?.projectId === observation.owner.projectId
+    && typeof snapshot.documentId === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(snapshot.documentId)) {
+    observation.documentId = snapshot.documentId;
+  }
+}
+
+function observeMac05AckSend(contents, ack, observation, receipt) {
+  try {
+    if (!process.env.YALKEN_AUTONOMOUS_FILE_DIALOG_OPEN_MARKDOWN || ack?.kind !== SAVE_ACK_KINDS.SAVED) return;
+    const owner = captureMac05AckOwner();
+    if (!owner || contents !== owner.contents) return;
+    const producerBound = Boolean(observation?.documentId && sameMac05AckOwner(observation.owner, owner));
+    const ownerBinding = documentId => computeHash(JSON.stringify([process.pid, owner.root, owner.profile, owner.projectId, documentId]));
+    if (!mac05AckWitnessOwner) {
+      const documentId = producerBound ? observation.documentId : null;
+      mac05AckWitnessOwner = { owner, documentId, binding: ownerBinding(documentId), ordinal: 0, transactions: new Map() };
+    }
+    const witness = mac05AckWitnessOwner;
+    if (!sameMac05AckOwner(witness.owner, owner) || witness.ordinal > mac05AckWitnessLimit) return;
+    if (!witness.documentId && producerBound) {
+      witness.binding = ownerBinding(observation.documentId);
+      witness.documentId = observation.documentId;
+    }
+    const ordinal = ++witness.ordinal;
+    const note = fields => console.info('YALKEN_MAC05_ACK_V1 ' + JSON.stringify({ binding: witness.binding, ordinal, ...fields }));
+    if (ordinal > mac05AckWitnessLimit) { note({ kind: 'CAPPED' }); return; }
+    if (!witness.documentId) { note({ kind: 'UNBOUND' }); return; }
+    const bound = producerBound && observation.documentId === witness.documentId;
+    const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const revision = bound && receipt?.success === true && receipt.projectTransaction === true
+      && receipt.revision === ack.savedGeneration ? number(receipt.revision) : null;
+    const transaction = revision !== null && typeof receipt.transactionId === 'string'
+      && /^[a-f0-9]{64}$/u.test(receipt.transactionId) ? receipt.transactionId : null;
+    if (transaction && !witness.transactions.has(transaction)) witness.transactions.set(transaction, witness.transactions.size + 1);
+    note({ kind: 'SAVED', producer: bound ? observation.producer : 'UNKNOWN',
+      attempt: bound ? number(observation.attempt) : null,
+      request: bound && observation.request ? computeHash(observation.request) : null, saved: number(ack.savedGeneration), latest: number(ack.latestEditGeneration),
+      revision, transactionClass: transaction ? witness.transactions.get(transaction) : null,
+      idempotent: transaction && typeof receipt.idempotent === 'boolean' ? receipt.idempotent : null });
+  } catch {
+    // Diagnostic output has no authority over the existing Save ACK.
+  }
+}
+
+function setDirtyState(state, ack = null, observation = null, receipt = null) {
   isDirty = state === true;
   if (state === false && ack && ack.kind === SAVE_ACK_KINDS.SAVED) {
     lastAcknowledgedEditGeneration = ack.savedGeneration;
@@ -41911,11 +42000,13 @@ function setDirtyState(state, ack = null) {
   if (mainWindow) {
     // R2.4 P1: the push carries the typed acknowledgement so the renderer can
     // fence dirty clears by exact generation instead of trusting a boolean.
-    mainWindow.webContents.send('set-dirty', { state, ack });
+    const contents = mainWindow.webContents;
+    contents.send('set-dirty', { state, ack });
+    if (ack?.kind === SAVE_ACK_KINDS.SAVED) observeMac05AckSend(contents, ack, observation, receipt);
   }
 }
 
-function acknowledgeMainOwnedSave(saveReceipt, capturedContent, capturedGeneration) {
+function acknowledgeMainOwnedSave(saveReceipt, capturedContent, capturedGeneration, observation = null) {
   if (saveReceipt?.bookmarkPublication) {
     return publishUserBookmarkSaveReceipt(saveReceipt, capturedContent, capturedGeneration);
   }
@@ -41932,7 +42023,7 @@ function acknowledgeMainOwnedSave(saveReceipt, capturedContent, capturedGenerati
   lastSignaledEditGeneration = observedLatestGeneration;
   const ack = binding.ack.kind===SAVE_ACK_KINDS.SAVED && typeof saveReceipt?.commentEditIntentsSha256==='string'
     ? {...binding.ack,commentEditIntentsSha256:saveReceipt.commentEditIntentsSha256} : binding.ack;
-  if (ack.kind === SAVE_ACK_KINDS.SAVED) setDirtyState(false, ack);
+  if (ack.kind === SAVE_ACK_KINDS.SAVED) setDirtyState(false, ack, observation, saveReceipt);
   else setDirtyState(true);
   return ack;
 }
@@ -45590,7 +45681,11 @@ async function runAutoSave() {
 
   autoSaveInProgress = true;
   try {
-    const snapshot = await requestEditorSnapshot();
+    const mac05Observation = beginMac05AckObservation('AUTO');
+    const snapshot = mac05Observation
+      ? await requestEditorSnapshot(2500, null, null, false, false, 0, undefined, mac05Observation)
+      : await requestEditorSnapshot();
+    bindMac05AckSnapshot(mac05Observation, snapshot);
     lastSignaledEditGeneration = mergeSignaledGeneration(lastSignaledEditGeneration, snapshot.generation);
     if (!isCurrentAutoSaveTarget()) {
       return lifecycleSaveFailure(lifecycleSubjectId, 'SUBJECT_CHANGED_DURING_CAPTURE');
@@ -45668,7 +45763,7 @@ async function runAutoSave() {
       if (!isCurrentAutoSaveTarget()) {
         return lifecycleSaveFailure(lifecycleSubjectId, 'SUBJECT_CHANGED_DURING_SAVE');
       }
-      const fileAck = await acknowledgeMainOwnedSave(saveReceipt, content, snapshot.generation);
+      const fileAck = await acknowledgeMainOwnedSave(saveReceipt, content, snapshot.generation, mac05Observation);
       lastAutosaveHash = computeHash(saveReceipt.bookmarkPublication?.savedContent || content);
       if (fileAck.kind === SAVE_ACK_KINDS.SAVED) {
         updateStatus('Автосохранено');
@@ -45978,11 +46073,13 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
   const guardSaveTarget = () => {
     if (!isCurrentSaveTarget()) throw Object.assign(Error('SAVE_AUTHORING_TARGET_STALE'), { code: 'E_SAVE_AUTHORING_TARGET_STALE' });
   };
+  const mac05Observation = ordinarySaveAttempt ? beginMac05AckObservation('ORDINARY', ordinarySaveAttempt) : null;
   let snapshot;
   try {
     snapshot = ordinarySaveAttempt
-      ? await requestEditorSnapshot(2500, null, null, false, false, ordinarySaveAttempt, ordinarySavePresentationId)
+      ? await requestEditorSnapshot(2500, null, null, false, false, ordinarySaveAttempt, ordinarySavePresentationId, mac05Observation)
       : await requestEditorSnapshot();
+    bindMac05AckSnapshot(mac05Observation, snapshot);
   } catch (error) {
     const canPresent = reportEarlySaveFailure();
     logDevError('handleSave', error);
@@ -46072,7 +46169,7 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
           }
         : null;
       await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture });
-      const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation);
+      const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation, mac05Observation);
       if (saveAck.kind === SAVE_ACK_KINDS.SAVED && (!ordinarySaveAttempt || saveAck.savedGeneration === snapshot.generation)) {
         const status = saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
           ? `Сохранено. История Pulse: не удалось подтвердить запись; возможна частичная запись (${saveResult.pulseHistoryOutcome.code}).`
