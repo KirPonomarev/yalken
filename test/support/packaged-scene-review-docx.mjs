@@ -1727,17 +1727,124 @@ function markdownEditFocused(document, owner, expected, observeRefusal) {
   if (!owner.view) {
     owner.view = view;
     owner.editor = view.editor;
+    if (owner.observeSaveAck) {
+      owner.documentId = expected.documentId;
+      owner.documentEpoch = expected.documentEpoch;
+    }
     // On Chromium Tiptap may defer the actual DOM focus to the next frame.
     view.editor.commands.focus('end');
   }
   return document.activeElement === view;
 }
 
+const mac05AckWitnessLabel = 'YALKEN_MAC05_ACK_V1 ';
+const mac05AckWitnessLimit = 8;
+const mac05AckProfile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
+
+function observeMac05AckWitness() {
+  const records = [];
+  let frame, frameChanged = false, malformed = false, remainder = '';
+  const pendingWire = () => remainder.length > 0
+    && (mac05AckWitnessLabel.startsWith(remainder) || remainder.startsWith(mac05AckWitnessLabel));
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+  function accept(line) {
+    try {
+      if (line.length > 512 || records.length > mac05AckWitnessLimit) throw new Error();
+      const data = JSON.parse(line.slice(mac05AckWitnessLabel.length));
+      const { binding, ordinal, kind } = data;
+      if (!digest(binding) || !Number.isSafeInteger(ordinal) || ordinal !== records.length + 1) throw new Error();
+      if (kind === 'CAPPED' && ordinal === mac05AckWitnessLimit + 1 && Object.keys(data).length === 3) {
+        records.push({ binding, ordinal, kind });
+        return;
+      }
+      const { producer, attempt, request, saved, latest, revision, transactionClass, idempotent } = data;
+      if (kind !== 'SAVED' || ordinal > mac05AckWitnessLimit || Object.keys(data).length !== 11
+        || !['ORDINARY', 'AUTO', 'UNKNOWN'].includes(producer)
+        || (request !== null && !digest(request))
+        || [attempt, saved, latest, revision, transactionClass].some(value => value !== null && count(value) === null)
+        || (transactionClass !== null && (transactionClass < 1 || transactionClass > ordinal))
+        || (idempotent !== null && typeof idempotent !== 'boolean')) throw new Error();
+      records.push({ binding, ordinal, kind, producer, attempt, request, saved, latest, revision, transactionClass, idempotent });
+    } catch {
+      malformed = true;
+    }
+  }
+  return {
+    bind(owner) { frame = owner; },
+    observe({ method, sessionId, params }) {
+      if (!frame) return;
+      if ((method === 'Target.detachedFromTarget' && params?.sessionId === frame.sessionId)
+        || (sessionId === frame.sessionId && method === 'Page.frameDetached' && params?.frameId === frame.frameId)
+        || (sessionId === frame.sessionId && method === 'Page.frameNavigated' && params?.frame?.id === frame.frameId)) frameChanged = true;
+    },
+    consume(bytes, other) {
+      const lines = (remainder + bytes.toString('utf8')).split('\n');
+      remainder = lines.pop();
+      for (const line of lines) {
+        if (line.startsWith(mac05AckWitnessLabel)) accept(line);
+        else other(line + '\n');
+      }
+      if (remainder.length > 512) {
+        if (remainder.startsWith(mac05AckWitnessLabel)) malformed = true;
+        else other(remainder);
+        remainder = '';
+      }
+    },
+    trailingDiagnostics() {
+      return pendingWire() ? '' : remainder;
+    },
+    summarize(proof, job) {
+      const sample = proof?.ackProvenance;
+      const bound = Boolean(frame && !frameChanged && sample?.profile === mac05AckProfile);
+      const binding = bound ? sha256(JSON.stringify([job.pid, job.root, mac05AckProfile, job.projectId, job.documentId])) : null;
+      const mainTrusted = binding && !malformed && !pendingWire()
+        && records.length > 0 && records.every(record => record.binding === binding);
+      const mainCapped = mainTrusted && records.at(-1).kind === 'CAPPED';
+      const snapshot = proof?.saves?.length === 1 ? proof.saves[0] : null;
+      const request = typeof snapshot?.requestId === 'string' && /^[a-f0-9]{16}$/u.test(snapshot.requestId)
+        ? sha256(snapshot.requestId) : null;
+      const mainRows = mainTrusted ? records.filter(record => record.kind === 'SAVED').map(record => ({
+        ordinal: record.ordinal, producer: record.producer, attempt: record.attempt,
+        request: record.request && request === record.request && snapshot.attempt === record.attempt
+          ? 'EXACT_ORDINARY_SNAPSHOT' : record.request ? 'MAIN_SNAPSHOT_ONLY' : 'UNKNOWN',
+        saved: record.saved, latest: record.latest, revision: record.revision,
+        transactionClass: record.transactionClass, idempotent: record.idempotent,
+        receiptLink: record.transactionClass === null ? 'UNKNOWN' : 'DURABLE_RECEIPT_AT_SEND',
+      })) : [];
+      const receivedCount = count(sample?.observed);
+      const rendererRows = bound && Array.isArray(sample?.rows) ? sample.rows.slice(0, mac05AckWitnessLimit).map((row, index) => ({
+        ordinal: index + 1, owner: row?.owner === true ? 'BOUND' : 'UNKNOWN',
+        saved: count(row?.saved), latest: count(row?.latest),
+      })) : [];
+      const rendererCapped = receivedCount !== null && receivedCount > rendererRows.length && bound;
+      const qualified = mainTrusted && bound && receivedCount === rendererRows.length
+        && rendererRows.every(row => row.owner === 'BOUND' && row.saved !== null && row.latest !== null)
+        && mainRows.every(row => row.saved !== null && row.latest !== null);
+      const generations = rows => rows.map(row => row.saved + ':' + row.latest).sort();
+      const matches = qualified && JSON.stringify(generations(mainRows)) === JSON.stringify(generations(rendererRows));
+      return {
+        owner: bound ? 'OWNED_WARM' : 'UNKNOWN',
+        main: { observed: mainTrusted ? records.length : null, count: mainCapped ? 'AT_LEAST' : mainTrusted ? 'RECORDS_OBSERVED' : 'UNKNOWN',
+          retained: mainRows.length, rows: mainRows },
+        renderer: { observed: bound ? receivedCount : null, count: bound && receivedCount !== null ? 'CALLBACKS_OBSERVED' : 'UNKNOWN',
+          retained: rendererRows.length, capped: rendererCapped, rows: rendererRows },
+        comparison: mainCapped || rendererCapped ? 'CAPPED' : !qualified ? 'UNKNOWN'
+          : mainRows.length !== rendererRows.length ? 'COUNT_DIFFERENCE'
+          : !matches ? 'GENERATION_DIFFERENCE'
+          : new Set(generations(mainRows)).size < mainRows.length ? 'AMBIGUOUS_EQUAL_GENERATIONS' : 'EQUAL_GENERATION_FIELDS',
+        deliveryLink: 'UNKNOWN',
+      };
+    },
+  };
+}
+
 function markdownObserveWarmEditor() {
-  const evidence = { publications: [], saves: [], acks: [], outcomes: [] };
+  const evidence = { publications: [], saves: [], acks: [], outcomes: [],
+    ackProvenance: { profile: window.__PRODUCT_PROFILE, observed: 0, rows: [] } };
   const retain = (list, value) => { if (list.length < 2) list.push(value); };
   window.__mac05MarkdownEvidence = evidence;
-  window.__mac05MarkdownEditOwner = {};
+  window.__mac05MarkdownEditOwner = { observeSaveAck: true };
   window.electronAPI.onEditorSetText(({ projectId, documentId, content }) => {
     retain(evidence.publications, { projectId, documentId, content });
   });
@@ -1749,7 +1856,17 @@ function markdownObserveWarmEditor() {
       state: document.querySelector('[data-save-state]')?.textContent });
   });
   window.electronAPI.onSetDirty(message => {
-    if (message?.ack?.kind === 'SAVED') retain(evidence.acks, message);
+    if (message?.ack?.kind !== 'SAVED') return;
+    retain(evidence.acks, message);
+    const received = evidence.ackProvenance;
+    received.observed = Math.min(Number.MAX_SAFE_INTEGER, received.observed + 1);
+    if (received.rows.length >= 8) return;
+    const owner = window.__mac05MarkdownEditOwner;
+    const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    received.rows.push({ saved: number(message.ack.savedGeneration), latest: number(message.ack.latestEditGeneration),
+      owner: Boolean(owner?.view?.isConnected && owner.view.editor === owner.editor && owner.editor?.isDestroyed === false
+        && evidence.publications.length === 1 && owner.documentId === evidence.publications[0].documentId
+        && owner.documentEpoch === document.querySelector('#status')?.ordinarySaveDocumentEpoch) });
   });
   window.electronAPI.onStatusUpdate(message => {
     if (message?.type === 'ordinary-scene-save') retain(evidence.outcomes, message);
@@ -1884,6 +2001,7 @@ async function confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadli
   const acceptedEvidence = confirm.finish(accepted);
   assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
   receipt('mac05-markdown-confirm-accepted', acceptedEvidence);
+  return frame;
 }
 
 function markdownDirectoryIdentity(directory, { device, owner }, role) {
@@ -1970,7 +2088,7 @@ function markdownExternalStartupReady(document, expected) {
     && document.querySelector('[data-save-state]')?.textContent === 'Save: saved');
 }
 
-async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, session, phase }) {
+async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, session, phase, pid, ackWitness }) {
   const { root, deadline, assertProtected, warmRoot } = session;
   const documents = join(root, 'Documents');
   const library = join(documents, 'craftsman');
@@ -1993,7 +2111,7 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
   };
   assert.equal(await driver.evaluate('(' + markdownObserveWarmEditor + ')()'), true);
   phase('preview-confirm');
-  await confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadline, checkNoWrite);
+  ackWitness.bind(await confirmMarkdownPreview(driver, cdp, rendererPath, confirm, deadline, checkNoWrite));
   phase('first-created-visible-scene');
   const warmEvidence = 'window.__mac05MarkdownEvidence';
   const firstPublication = await until(async timeout => {
@@ -2042,11 +2160,30 @@ async function exerciseMarkdownWarm({ driver, cdp, rendererPath, confirm, sessio
 
   phase('ordinary-save');
   await markdownKey(driver.send, 's', 'KeyS', 83, 4);
-  const savedSignals = await until(async timeout => {
-    const evidence = await driver.evaluate(warmEvidence, timeout);
-    return evidence.saves.length && evidence.acks.length && evidence.outcomes.length ? evidence : null;
-  }, 'same ordinary Save attempt and acknowledged generation');
-  const save = assertMarkdownSave(savedSignals, { projectId, documentId, documentEpoch: dirty.documentEpoch });
+  const job = { pid, root, projectId, documentId };
+  const capture = proof => {
+    try { return ackWitness.summarize(proof, job); }
+    catch { return { owner: 'UNKNOWN', comparison: 'UNKNOWN', deliveryLink: 'UNKNOWN' }; }
+  };
+  let sampled, save, witness;
+  let failurePhase = 'SIGNAL_WAIT';
+  try {
+    const savedSignals = await until(async timeout => {
+      const evidence = await driver.evaluate(warmEvidence, timeout);
+      sampled = evidence;
+      return evidence.saves.length && evidence.acks.length && evidence.outcomes.length ? evidence : null;
+    }, 'same ordinary Save attempt and acknowledged generation');
+    failurePhase = 'SAVE_ASSERTION';
+    witness = capture(savedSignals);
+    save = assertMarkdownSave(savedSignals, { projectId, documentId, documentEpoch: dirty.documentEpoch });
+  } catch (error) {
+    try {
+      receipt('mac05-markdown-save-ack-provenance', { failurePhase, ...(witness || capture(sampled)) });
+    } catch {
+      // Preserve the original assertion or observation failure.
+    }
+    throw error;
+  }
   await driver.waitSave('Save: saved', 'MAC-05 exact saved state');
   const saved = await markdownSaved(book, projectId, documentId);
   assert.equal(saved.revision, save.generation);
@@ -2087,25 +2224,30 @@ async function runMarkdownSession(session, name, exercise, previousPid) {
     stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise(resolveExit => child.once('close', (code, signal) => resolveExit({ code, signal })));
-  const transport = connectPipe(child, confirm?.observe);
+  const ackWitness = confirm ? observeMac05AckWitness() : null;
+  const transport = connectPipe(child, confirm ? event => { confirm.observe(event); ackWitness.observe(event); } : null);
   const cdp = (method, params, sessionId, timeout = 10000) =>
     transport(method, params, sessionId, workTimeout(deadline, timeout));
   const pid = child.pid;
   let step = 'startup';
   let verified = false;
   let diagnostics = '';
-  for (const stream of [child.stdout, child.stderr]) {
-    stream.on('data', bytes => { diagnostics = (diagnostics + bytes.toString('utf8')).slice(-3000); });
-  }
+  const appendDiagnostics = text => { diagnostics = (diagnostics + text).slice(-3000); };
+  child.stderr.on('data', bytes => appendDiagnostics(bytes.toString('utf8')));
+  child.stdout.on('data', bytes => {
+    if (ackWitness) ackWitness.consume(bytes, appendDiagnostics);
+    else appendDiagnostics(bytes.toString('utf8'));
+  });
   try {
     assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== previousPid, 'expected a new own packaged process');
     receipt('mac05-markdown-startup', { name, pid, executable, asar, head: session.head, tree: session.tree });
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-05');
-    const result = await exercise({ driver, cdp, rendererPath, confirm, session, pid, phase: value => { step = value; } });
+    const result = await exercise({ driver, cdp, rendererPath, confirm, ackWitness, session, pid, phase: value => { step = value; } });
     verified = true;
     return { pid, result };
   } catch (error) {
-    receipt('mac05-markdown-first-stop', { name, pid, step, reason: error.message, diagnostics,
+    const trailing = ackWitness?.trailingDiagnostics() || '';
+    receipt('mac05-markdown-first-stop', { name, pid, step, reason: error.message, diagnostics: (diagnostics + trailing).slice(-3000),
       source: stopFileEvidence(session.source), external: stopFileEvidence(session.control) });
     throw error;
   } finally {
@@ -2509,6 +2651,167 @@ async function testMarkdownPackagedPredicates() {
     assert.throws(() => assertMarkdownCold({ ...visible, documentEpoch: 0 }, tree, own, 42, 41), /positive Markdown document epoch/u);
     assert.throws(() => assertMarkdownCold(visible, { ...tree, projectId: 'other' }, own, 42, 41));
     assert.throws(() => assertMarkdownCold({ ...visible, doc: markdownImportedVisibleDocument }, tree, own, 42, 41));
+  });
+
+  test('MAC-05 keeps actual Main sends and independent ACK callbacks distinct', async () => {
+    const { runInNewContext } = await import('node:vm');
+    const path = await import('node:path');
+    const require = createRequire(import.meta.url);
+    const { bindSaveReceiptToAck } = require('../../src/core/save-receipt-ack-v1.cjs');
+    const { SAVE_ACK_KINDS } = require('../../src/core/dirty-admission-v1.cjs');
+    const { mergeSignaledGeneration } = require('../../src/core/autosave-generation-v1.cjs');
+    const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
+    const slice = (from, to) => {
+      const start = main.indexOf(from), end = main.indexOf(to, start + 1);
+      assert.ok(start >= 0 && end > start);
+      return main.slice(start, end);
+    };
+    const source = slice('const mac05AckWitnessLimit', 'async function publishUserBookmarkSaveReceipt')
+      + slice('function requestEditorSnapshot(', 'async function requestEditorText(');
+    const root = '/private/tmp/yalken-mac05-markdown-model', projectId = 'owned-project', pid = 6205;
+    const documentId = 'tree-node-' + 'a'.repeat(32), documentEpoch = 5, content = 'unpublished private test text';
+    const job = { root, projectId, pid, documentId };
+    const project = 'Markdown-' + projectId;
+    const file = path.join(root, 'Documents', 'craftsman', project, 'roman', 'Imported', 'private.txt');
+    const frame = { detached: false };
+    const savedAck = generation => ({ state: false, ack: { kind: 'SAVED', reason: '', savedGeneration: generation,
+      latestEditGeneration: generation } });
+    function fixture(enabled = true) {
+      const output = observeMac05AckWitness();
+      output.bind(binding);
+      const callbacks = {}, effects = [];
+      const status = { ordinarySaveDocumentEpoch: documentEpoch };
+      const document = { querySelector: key => key === '#status' ? status : { textContent: 'Save: unsaved' } };
+      const window = { __PRODUCT_PROFILE: mac05AckProfile, electronAPI: Object.fromEntries(
+        ['onEditorSetText', 'onEditorSnapshotRequest', 'onSetDirty', 'onStatusUpdate'].map(key => [key, fn => { callbacks[key] = fn; }])) };
+      assert.equal(runInNewContext('(' + markdownObserveWarmEditor + ')()', { document, window }), true);
+      const editor = { isDestroyed: false };
+      Object.assign(window.__mac05MarkdownEditOwner, { view: { isConnected: true, editor }, editor, documentId, documentEpoch });
+      callbacks.onEditorSetText({ projectId, documentId, content });
+      const evidence = window.__mac05MarkdownEvidence;
+      const webContents = { mainFrame: frame, isDestroyed: () => false, send(name, data) {
+        effects.push([name, structuredClone(data)]);
+        if (name === 'editor:snapshot-request') {
+          const { requestId, ordinarySaveAttempt: attempt, ordinarySavePresentationId: id } = data;
+          status.ordinarySavePending = attempt && { id, attempt, projectId, documentId, documentEpoch, generation: realm.generation() };
+          callbacks.onEditorSnapshotRequest(data);
+          return;
+        }
+        assert.equal(name, 'set-dirty');
+      } };
+      const pendingSnapshotRequests = new Map();
+      let serial = 0;
+      const realm = runInNewContext(source + '\n({ beginMac05AckObservation, bindMac05AckSnapshot, requestEditorSnapshot,'
+        + 'acknowledgeMainOwnedSave, generation: () => lastSignaledEditGeneration, edit(value) { lastSignaledEditGeneration = value; } })', {
+        crypto: { randomBytes: bytes => Buffer.alloc(bytes, ++serial) }, computeHash: sha256, path, os: { tmpdir: () => '/private/tmp' },
+        process: { pid, platform: 'darwin', arch: 'arm64', env: { YALKEN_AUTONOMOUS_APP_PATH_ROOT: root,
+          YALKEN_AUTONOMOUS_FILE_DIALOG_ROOT: path.join(root, 'Documents', 'markdown-input'),
+          YALKEN_AUTONOMOUS_FILE_DIALOG_OPEN_MARKDOWN: enabled
+            ? path.join(root, 'Documents', 'markdown-input', markdownFixture.sourceName) : '' } },
+        app: { isPackaged: true, commandLine: { hasSwitch: key => key === 'remote-debugging-pipe' },
+          getPath: key => path.join(root, key === 'documents' ? 'Documents' : key) },
+        mainWindow: { webContents, isDestroyed: () => false }, activeStage10ApplicationBootstrap: { getProjectId: () => projectId },
+        getWriterLocalRuntimeProfile: () => ({ profileId: mac05AckProfile }), currentProjectName: project, currentFilePath: file,
+        commentAuthoringSessionId: 'original', activePendingRecording: null, pendingSnapshotRequests,
+        bindSaveReceiptToAck, mergeSignaledGeneration, SAVE_ACK_KINDS, lastSignaledEditGeneration: 7,
+        lastAcknowledgedEditGeneration: 6, isDirty: true, setTimeout: () => 1,
+        preparePendingRecordingSnapshot: snapshot => snapshot,
+        console: { info: line => {
+          assert.equal(effects.at(-1)[0], 'set-dirty', 'observation follows the original send');
+          assert.doesNotMatch(line, /private test text|private\.txt|owned-project/u);
+          const consume = text => output.consume(Buffer.from(text), () => assert.fail('wire records must not leak into logs'));
+          consume(line.slice(0, 12));
+          consume(line.slice(12) + '\n');
+        } },
+      });
+      return { evidence, effects, output, edit: realm.edit, receive: callbacks.onSetDirty, frame: webContents,
+        async prepareSend(producer, attempt, generation, idempotent, identity = 'b') {
+          const observed = realm.beginMac05AckObservation(producer, attempt);
+          const pending = realm.requestEditorSnapshot(2500, null, null, false, false, attempt || 0, 'presentation', observed);
+          const requestId = effects.at(-1)[1].requestId;
+          await pendingSnapshotRequests.get(requestId).resolve({ projectId, documentId, generation });
+          realm.bindMac05AckSnapshot(observed, await pending);
+          return async () => {
+            const result = await realm.acknowledgeMainOwnedSave({ success: true, projectTransaction: true,
+              phases: projectTransaction.TRANSACTION_PHASE_CHAIN, transactionId: identity.repeat(64),
+              sceneDigest: sha256(content), revision: generation, idempotent }, content, generation, observed);
+            assert.deepEqual(structuredClone(result), savedAck(generation).ack);
+            return effects.at(-1)[1];
+          };
+        },
+        async makeSend(...args) { return (await this.prepareSend(...args))(); },
+        outcome(attempt = 9) { callbacks.onStatusUpdate({ type: 'ordinary-scene-save', attempt,
+          projectId, documentId, generation: 7, outcome: 'saved' }); },
+        witness() { return output.summarize(structuredClone(evidence), job); } };
+    }
+    const assertSave = state => assertMarkdownSave(state.evidence, { projectId, documentId, documentEpoch });
+    const pass = fixture(), disabled = fixture(false);
+    for (const control of [pass, disabled]) {
+      control.receive(await control.makeSend('ORDINARY', 9, 7, false));
+      control.outcome();
+      assert.equal(assertSave(control).generation, 7);
+    }
+    assert.deepEqual(pass.effects, disabled.effects);
+    assert.equal(pass.witness().main.rows[0].request, 'EXACT_ORDINARY_SNAPSHOT');
+    pass.output.consume(Buffer.from(mac05AckWitnessLabel.slice(0, 7)), () => assert.fail('partial wire was logged'));
+    assert.equal(pass.witness().comparison, 'UNKNOWN');
+    assert.equal(pass.output.trailingDiagnostics(), '');
+    assert.equal(disabled.witness().main.observed, null);
+
+    const same = fixture();
+    const ordinaryAfterContinuity = await same.prepareSend('ORDINARY', 9, 7, false);
+    same.receive(await same.makeSend('AUTO', null, 7, true));
+    same.receive(await ordinaryAfterContinuity());
+    same.outcome();
+    assert.throws(() => assertSave(same), /expected one ordinary snapshot, Save ACK and outcome/u);
+    assert.deepEqual(same.witness().main.rows.map(row => [row.producer, row.transactionClass, row.idempotent]),
+      [['AUTO', 1, true], ['ORDINARY', 1, false]]);
+    assert.equal(same.witness().comparison, 'AMBIGUOUS_EQUAL_GENERATIONS');
+    assert.equal(same.witness().deliveryLink, 'UNKNOWN');
+
+    const prior = fixture();
+    prior.edit(6);
+    const old = await prior.makeSend('AUTO', null, 6, false, 'a');
+    prior.edit(7);
+    prior.receive(await prior.makeSend('ORDINARY', 9, 7, false));
+    prior.receive(old);
+    prior.outcome();
+    assert.throws(() => assertSave(prior), /expected one ordinary snapshot/u);
+    assert.deepEqual(prior.witness().renderer.rows.map(row => row.saved), [7, 6]);
+    assert.deepEqual(prior.witness().main.rows.map(row => row.transactionClass), [1, 2]);
+    assert.equal(prior.witness().deliveryLink, 'UNKNOWN');
+
+    const duplicate = fixture();
+    const delivery = await duplicate.makeSend('ORDINARY', 9, 7, false);
+    duplicate.receive(delivery);
+    duplicate.receive(delivery);
+    duplicate.outcome();
+    assert.throws(() => assertSave(duplicate), /expected one ordinary snapshot/u);
+    assert.deepEqual([duplicate.witness().main.observed, duplicate.witness().renderer.observed, duplicate.witness().comparison],
+      [1, 2, 'COUNT_DIFFERENCE']);
+
+    const two = fixture();
+    two.receive(await two.makeSend('ORDINARY', 9, 7, false));
+    two.receive(await two.makeSend('ORDINARY', 10, 7, true));
+    two.outcome(10);
+    assert.throws(() => assertSave(two), /expected one ordinary snapshot/u);
+    assert.deepEqual(two.witness().main.rows.map(row => row.attempt), [9, 10]);
+    for (let index = 0; index < 9; index++) two.receive(await two.makeSend('AUTO', null, 7, true));
+    const capped = two.witness();
+    assert.deepEqual([capped.main.observed, capped.main.count, capped.main.retained, capped.renderer.observed,
+      capped.renderer.retained, capped.comparison, two.evidence.acks.length], [9, 'AT_LEAST', 8, 11, 8, 'CAPPED', 2]);
+
+    const foreign = fixture();
+    const staleSend = await foreign.prepareSend('ORDINARY', 9, 7, false);
+    foreign.frame.mainFrame = { detached: true };
+    foreign.receive(await staleSend());
+    assert.equal(foreign.witness().main.observed, null);
+    pass.output.observe({ method: 'Page.frameDetached', sessionId: binding.sessionId, params: { frameId: binding.frameId } });
+    assert.equal(pass.witness().comparison, 'UNKNOWN');
+    duplicate.output.consume(Buffer.from(mac05AckWitnessLabel + '{"secret":"/private-data"}\n'), () => assert.fail('malformed wire was logged'));
+    const untrusted = duplicate.witness();
+    assert.equal(untrusted.comparison, 'UNKNOWN');
+    assert.doesNotMatch(JSON.stringify(untrusted), /private-data|private\.txt|owned-project/u);
   });
 }
 
