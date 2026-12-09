@@ -130,6 +130,73 @@ const docxReceipts = [
   { phase: 'mac07-owned-docx-eof', ...eof },
   { phase: 'mac07-owned-docx-draft-at-eof', saved: true, revision: 1 },
 ];
+
+test('Product requires the finalized MAC-07 size refusal from the same sealed stock child', async () => {
+  const { runProductConsumer, aggregateProduct } = await productEvidence();
+  const executable = 'f'.repeat(64), build = { ...sealed, run: '81', attempt: '1', bundle: { ...sealed.bundle, executable } };
+  const scope = { head, tree, asarSha256: asar, executableSha256: executable, run: '81', attempt: '1', driverPid: 123, appPid: 124,
+    profileSha256: '9'.repeat(64), terminalInputIdentitySha256: '7'.repeat(64), sceneSha256: '8'.repeat(64) };
+  const { contents: _private, ...legacyPositive } = docxTraces[0];
+  const positive = { ...legacyPositive,
+    sourceSha256: 'c6154dc6f8f5d79dc8330869e5f5cb5c15473d24aa7445b49d52e4e323e5e302',
+    paragraphSha256: '475c1995be2873c25b38191830c5c6451dba074543ab0bf3be12349814a073d6' };
+  const over = { ...docxTraces[1], phase: 'size-refused', receipts: 0, receiptOrdinal: null, receiptLine: null,
+    decision: 'FILE_TOO_LARGE', sourceBytes: 16777217, sourceIdentitySha256: '7'.repeat(64),
+    descriptorClosed: true, jobSettled: true, readPortEntered: false, workerEntered: false, publicationEntered: false,
+    previewStart: 4, previewEnd: 5, sceneSha256: '8'.repeat(64), producerPid: 124 };
+  const qualified = (trace = over, binder = scope) => [
+    { ...docxReceipts[0], scope: binder, traces: [positive, trace] },
+    { ...docxReceipts[1], scope },
+    { ...docxReceipts[2], scope },
+  ];
+  const run = (rows, code = 0, observed = build) => runProductConsumer('mac07', build, async () => observed,
+    async () => ({ ...processResult(rows, code), mac07Finalized: true }));
+  const accepted = await run(qualified());
+  assert.equal(accepted.status, 'PASS');
+  assert.equal(accepted.receipts[0].traces[1].decision, 'FILE_TOO_LARGE');
+
+  for (const patch of [
+    { ordinal: 0 }, { decision: 'UNKNOWN' }, { sourceBytes: 16777216 }, { maxBytes: 16777217 },
+    { sourceIdentitySha256: '1'.repeat(64) }, { sceneSha256: '1'.repeat(64) }, { descriptorClosed: false },
+    { jobSettled: false }, { readPortEntered: true }, { workerEntered: true }, { publicationEntered: true },
+    { producerPid: 125 }, { previewStart: 5 }, { previewEnd: 33 }, { receipts: 1 }, { receiptLine: 220 },
+    { readCalls: 1 }, { correlations: 2 }, { requestSha256: positive.requestSha256 },
+    { correlationSha256: positive.correlationSha256 }, { extra: 'private' },
+  ]) assert.equal((await run(qualified({ ...over, ...patch }))).status, 'MISSING');
+  for (const key of ['sourceBytes', 'sourceIdentitySha256', 'jobSettled', 'descriptorClosed', 'producerPid', 'readPortEntered']) {
+    const incomplete = { ...over };
+    delete incomplete[key];
+    assert.equal((await run(qualified(incomplete))).status, 'MISSING');
+  }
+  for (const patch of [{ driverPid: 125 }, { appPid: 125 }, { head: 'a'.repeat(39) }, { tree: '4'.repeat(40) },
+    { asarSha256: '9'.repeat(64) }, { executableSha256: '9'.repeat(64) }, { run: '82' }, { attempt: '2' }]) {
+    assert.equal((await run(qualified(over, { ...scope, ...patch }))).status, 'MISSING');
+  }
+  assert.equal((await run(docxReceipts)).status, 'MISSING', 'a current stock child cannot fall back to the historical proof');
+  assert.equal((await run(qualified(docxTraces[1]))).status, 'MISSING');
+  const rows = qualified();
+  assert.equal((await run([rows[0], rows[0], ...rows.slice(1)])).status, 'MISSING');
+  assert.equal((await run([rows[1], rows[0], rows[2]])).status, 'MISSING');
+  assert.equal((await run([...rows, { phase: 'mac07-owned-docx-first-failure' }])).status, 'MISSING');
+  assert.equal((await run(rows.slice(0, -1))).status, 'MISSING');
+  assert.equal((await run(rows, 1)).status, 'FAIL');
+  assert.equal((await run(rows, 0, { ...build, attempt: '2' })).status, 'BLOCKED');
+  const actual = processResult(rows);
+  for (const stdout of [actual.stdout + '{"phase":"mac07-owned-docx-preview-visible"\n',
+    actual.stdout.replace('"positive":true', '"positive":false,"positive":true')]) {
+    assert.equal((await runProductConsumer('mac07', build, async () => build,
+      async () => ({ ...actual, mac07Finalized: true, stdout }))).status, 'MISSING');
+  }
+
+  const outcomes = Object.fromEntries(['seal', 'mac16', 'tests', 'review', 'mac14', 'archive', 'mac05', 'mac07']
+    .map(name => [name, 'success']));
+  const seals = Object.fromEntries(['mac16', 'archive', 'mac05', 'mac07'].map(name => [name, asar]));
+  for (const status of ['failure', 'skipped', undefined]) {
+    assert.equal(aggregateProduct({ ...outcomes, mac07: status }, seals, asar, true).status, 'FAIL');
+  }
+  assert.equal(aggregateProduct(outcomes, { ...seals, mac07: '0'.repeat(64) }, asar, true).status, 'FAIL');
+});
+
 const historyReceipts = [
   { phase: 'mac16-history-package', head, tree, asarSha256: asar },
   { phase: 'mac16-history-eof', phaseName: 'prep', ...eof },
