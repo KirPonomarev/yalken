@@ -1,0 +1,691 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { appendFile, lstat, mkdir, open, readdir, realpath, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { inspectClosedProductApp } from './packaged-app-transfer.mjs';
+
+const SCENARIOS = new Map([
+  ['mac16', '--mac16-history-restore-undo'],
+  ['archive', '--ci'],
+  ['mac05', '--mac05-markdown'],
+  ['mac07', '--mac07-docx-owned-input'],
+]);
+const BUNDLES = ['src/preload.bundle.cjs', 'src/renderer/editor.bundle.js'];
+const SOURCE_ROLES = ['src/main.js', 'src/renderer/index.html'];
+const OID = /^[a-f0-9]{40}$/u;
+const SHA = /^[a-f0-9]{64}$/u;
+const TOKEN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/u;
+const NUMBER = /^(?:[1-9][0-9]{0,18})$/u;
+const MAX_FILE = 32 * 1024 ** 2;
+const digest = data => createHash('sha256').update(data).digest('hex');
+const json = value => JSON.stringify(value);
+const emit = value => console.log(json(value));
+const count = value => Number.isSafeInteger(value) && value > 0;
+const nonNegativeCount = value => Number.isSafeInteger(value) && value >= 0;
+const hash = value => typeof value === 'string' && SHA.test(value);
+const identifier = value => typeof value === 'string' && TOKEN.test(value);
+const same = (left, right) => json(left) === json(right);
+const check = (condition, code) => {
+  if (!condition) throw Object.assign(new Error(code), { code });
+};
+const reason = error => typeof error?.code === 'string' && /^[A-Z][A-Z_0-9]{0,63}$/u.test(error.code)
+  ? error.code : 'PRODUCT_INTERNAL';
+
+function git(root, ...args) {
+  return execFileSync('/usr/bin/git', ['--no-optional-locks', '-C', root, ...args],
+    { timeout: 10_000, maxBuffer: MAX_FILE, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+async function ownedDirectory(dir, mode) {
+  const s = await lstat(dir, { bigint: true });
+  check(await realpath(dir) === dir && s.isDirectory() && s.uid === BigInt(process.getuid()) &&
+    (mode === undefined || (s.mode & 0o777n) === mode), 'PRODUCT_DIRECTORY');
+  return [s.dev, s.ino, s.uid, s.gid, s.mode].join(':');
+}
+
+function fileIdentity(s) {
+  return [s.dev, s.ino, s.uid, s.gid, s.mode, s.size, s.mtimeNs, s.ctimeNs].join(':');
+}
+
+async function readRole(file, max = MAX_FILE) {
+  check(await realpath(file) === file, 'PRODUCT_FILE_PATH');
+  const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const s = await fd.stat({ bigint: true });
+    check(s.isFile() && s.uid === BigInt(process.getuid()) && s.nlink === 1n &&
+      s.size > 0n && s.size <= BigInt(max), 'PRODUCT_FILE_ROLE');
+    const data = Buffer.alloc(Number(s.size));
+    for (let offset = 0; offset < data.length;) {
+      const { bytesRead } = await fd.read(data, offset, data.length - offset, offset);
+      check(bytesRead > 0, 'PRODUCT_FILE_DRIFT');
+      offset += bytesRead;
+    }
+    const id = fileIdentity(s);
+    check(BigInt(data.length) === s.size && id === fileIdentity(await fd.stat({ bigint: true })) &&
+      id === fileIdentity(await lstat(file, { bigint: true })), 'PRODUCT_FILE_DRIFT');
+    return { data, id };
+  } finally {
+    await fd.close();
+  }
+}
+
+async function admittedJob() {
+  const e = process.env;
+  const root = process.cwd();
+  check(process.platform === 'darwin' && process.arch === 'arm64' && process.version === 'v22.12.0' &&
+    process.getuid() === process.geteuid() && process.getuid() !== 0 &&
+    e.GITHUB_ACTIONS === 'true' && e.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    e.GITHUB_REPOSITORY === 'KirPonomarev/yalken' && e.GITHUB_JOB === 'editor' &&
+    e.GITHUB_WORKSPACE === root && path.isAbsolute(e.RUNNER_TEMP || '') &&
+    OID.test(e.GITHUB_SHA || '') && NUMBER.test(e.GITHUB_RUN_ID || '') &&
+    NUMBER.test(e.GITHUB_RUN_ATTEMPT || '') && TOKEN.test(e.GITHUB_EVENT_NAME || '') &&
+    ['true', 'false'].includes(e.PRODUCT_ARCHIVE_REQUIRED), 'PRODUCT_JOB');
+  const runner = await ownedDirectory(e.RUNNER_TEMP);
+  const holder = path.join(e.RUNNER_TEMP, 'yalken-product-evidence-' + e.GITHUB_RUN_ID + '-' + e.GITHUB_RUN_ATTEMPT);
+  const binding = { head: e.GITHUB_SHA, run: e.GITHUB_RUN_ID, attempt: e.GITHUB_RUN_ATTEMPT,
+    job: e.GITHUB_JOB, event: e.GITHUB_EVENT_NAME, archiveRequired: e.PRODUCT_ARCHIVE_REQUIRED === 'true' };
+  return { root, runner, runnerTemp: e.RUNNER_TEMP, holder, binding };
+}
+
+async function snapshot({ root, runner, runnerTemp, holder, binding }, verifyPacked = false) {
+  check(await ownedDirectory(runnerTemp) === runner, 'PRODUCT_RUNNER_DRIFT');
+  const checkout = await ownedDirectory(root);
+  const control = await ownedDirectory(holder, 0o700n);
+  const head = git(root, 'rev-parse', '--verify', 'HEAD').toString().trim();
+  const tree = git(root, 'rev-parse', '--verify', 'HEAD^{tree}').toString().trim();
+  check(head === binding.head && OID.test(tree), 'PRODUCT_CHECKOUT');
+  git(root, 'diff', '--no-ext-diff', '--quiet', 'HEAD', '--');
+
+  const dist = path.join(root, 'dist');
+  await ownedDirectory(dist);
+  const app = path.join(dist, 'mac-arm64', 'Yalken.app');
+  const dirs = (await readdir(dist)).filter(name => name.startsWith('mac'));
+  const apps = [];
+  for (const dir of dirs) {
+    const folder = path.join(dist, dir);
+    await ownedDirectory(folder);
+    if ((await readdir(folder)).includes('Yalken.app')) apps.push(dir);
+  }
+  check(apps.length === 1 && apps[0] === 'mac-arm64', 'PRODUCT_APP');
+  const asar = path.join(app, 'Contents', 'Resources', 'app.asar');
+  const roles = {};
+  const extract = verifyPacked ? createRequire(import.meta.url)('@electron/asar').extractFile : null;
+  for (const name of [...SOURCE_ROLES, ...BUNDLES]) {
+    const { data, id } = await readRole(path.join(root, name));
+    if (SOURCE_ROLES.includes(name)) check(data.equals(git(root, 'show', head + ':' + name)), 'PRODUCT_SOURCE_ROLE');
+    if (extract) check(data.equals(extract(asar, name)), 'PRODUCT_PACKED_ROLE');
+    roles[name] = { sha256: digest(data), id };
+  }
+  const bundle = await inspectClosedProductApp(app, Date.now() + 30_000);
+  return { ...binding, tree, runner, checkout, control, app, roles, bundle };
+}
+
+const terminal = {
+  mac16: ['mac16-history-package', 'mac16-history-eof', 'mac16-history-closed-readback'],
+  mac05: ['mac05-markdown-warm-saved', 'mac05-markdown-warm-closed', 'mac05-markdown-complete', 'mac05-markdown-exit'],
+  mac07: ['mac07-owned-docx-preview-visible', 'mac07-owned-docx-eof', 'mac07-owned-docx-draft-at-eof'],
+};
+const diagnostics = new Set([
+  'mac16-history-first-failure', 'mac16-history-cancel', 'mac16-history-restored',
+  'mac16-history-undone', 'mac16-history-cold', 'mac16-history-caret', 'mac16-history-cold-recovery-stamps',
+  'mac16-prepared-inventory', 'mac16-prepared-authority',
+  'mac05-markdown-first-stop', 'mac05-markdown-save-ack-provenance', 'mac05-markdown-startup',
+  'mac07-owned-docx-first-failure',
+]);
+
+function records(stdout) {
+  return stdout.split('\n').flatMap(line => {
+    if (!line.startsWith('{') || line.length > 1024 ** 2) return [];
+    try { return [JSON.parse(line)]; } catch { return []; }
+  });
+}
+
+function ordinaryEof(row) {
+  return row.alreadyExited === false && row.outcome?.code === 0 && row.outcome?.signal === null;
+}
+
+// Physical witnesses may carry paths and product bytes alongside these fixed stat roles.
+function physicalRole(role, fields) {
+  const result = {};
+  for (const field of fields) {
+    const value = role?.[field];
+    if (typeof value !== 'string' || !/^(?:0|[1-9][0-9]{0,20})$/u.test(value)) return null;
+    result[field] = value;
+  }
+  return result;
+}
+
+const statFields = ['dev', 'ino', 'uid', 'gid', 'mode', 'nlink'];
+const stamps = ['mtimeNs', 'ctimeNs'];
+
+function historyEvidence(unique, readbacks) {
+  const cancel = unique('mac16-history-cancel');
+  const restored = unique('mac16-history-restored');
+  const undone = unique('mac16-history-undone');
+  const cold = unique('mac16-history-cold');
+  const recovery = unique('mac16-history-cold-recovery-stamps');
+  const [warmClosed, coldClosed] = readbacks;
+  if (!cancel || !restored || !undone || !cold || !recovery || readbacks.length !== 2 ||
+      warmClosed.stage !== 'raw-warm-eof' || coldClosed.stage !== 'qualified-cold-eof' ||
+      !identifier(cancel.sceneId) || !identifier(cancel.snapshotId) || cancel.snapshotId !== restored.snapshotId ||
+      ![restored, undone, cold].every(row => row.sceneId === cancel.sceneId) || cold.wireObserved !== false ||
+      ![cancel, restored, undone].every(row => hash(row.transactionId)) ||
+      new Set([cancel.transactionId, restored.transactionId, undone.transactionId]).size !== 3 ||
+      ![warmClosed, cold, coldClosed].every(row => row.transactionId === undone.transactionId) ||
+      !count(restored.revision) || !count(undone.revision) ||
+      restored.noteOffsetUtf16 !== 49 || undone.noteOffsetUtf16 !== 82) return null;
+  const before = physicalRole(recovery.raw, statFields);
+  const after = physicalRole(recovery.qualified, statFields);
+  const rawTime = physicalRole(recovery.raw, stamps);
+  const qualifiedTime = physicalRole(recovery.qualified, stamps);
+  if (!before || !after || !rawTime || !qualifiedTime || before.nlink !== '2' || !same(before, after) ||
+      stamps.some(key => BigInt(qualifiedTime[key]) < BigInt(rawTime[key]))) return null;
+  const raw = { ...before, ...rawTime };
+  const qualified = { ...after, ...qualifiedTime };
+  const fields = [...statFields, ...stamps];
+  if (!same(physicalRole(warmClosed.recovery, fields), raw) ||
+      !same(physicalRole(coldClosed.recovery, fields), qualified)) return null;
+  const sceneSha256 = digest(cancel.sceneId);
+  const snapshotSha256 = digest(cancel.snapshotId);
+  return new Map([
+    [cancel, { transactionId: cancel.transactionId, sceneSha256, snapshotSha256 }],
+    [restored, { transactionId: restored.transactionId, noteOffsetUtf16: restored.noteOffsetUtf16, sceneSha256, snapshotSha256 }],
+    [undone, { transactionId: undone.transactionId, noteOffsetUtf16: undone.noteOffsetUtf16, sceneSha256 }],
+    [warmClosed, { transactionId: warmClosed.transactionId, recovery: raw }],
+    [recovery, { raw, qualified }],
+    [cold, { transactionId: cold.transactionId, sceneSha256, wireObserved: false }],
+    [coldClosed, { transactionId: coldClosed.transactionId, recovery: qualified }],
+  ]);
+}
+
+function wp201(value) {
+  if (!value || !hash(value.transactionId) || !count(value.revision)) return null;
+  const result = { revision: value.revision, transactionId: value.transactionId };
+  for (const name of ['manifest', 'scene', 'marker']) {
+    const role = physicalRole(value[name], [...statFields, 'size', ...stamps]);
+    if (!role || role.nlink !== '1' || !hash(value[name].sha256)) return null;
+    result[name] = { ...role, sha256: value[name].sha256 };
+  }
+  return result;
+}
+
+function markdownEvidence(unique, complete) {
+  const saved = unique('mac05-markdown-warm-saved');
+  const closed = unique('mac05-markdown-warm-closed');
+  const physical = wp201(saved?.physical);
+  if (!saved || !closed || !physical || !identifier(saved.requestId) || !identifier(saved.projectId) ||
+      !identifier(saved.documentId) || !count(saved.attempt) || !count(saved.documentEpoch) ||
+      saved.projectId !== complete.projectId || saved.documentId !== complete.documentId ||
+      saved.generation !== physical.revision || saved.ack?.kind !== 'SAVED' ||
+      saved.ack.savedGeneration !== saved.generation || saved.ack.latestEditGeneration !== saved.generation ||
+      !same(wp201(closed.physical), physical) || !same(wp201(complete.physical), physical) ||
+      closed.pid !== complete.warmPid || complete.wireObserved !== false) return null;
+  const wireId = saved.physical.wireId;
+  const witnesses = [[saved.physical, saved.continuity], [closed.physical, closed.continuity],
+    [complete.physical, complete.continuation]];
+  if (typeof wireId !== 'string' || !/^roman\/Imported\/[^\r\n/]+\.txt$/u.test(wireId) ||
+      !count(saved.continuity?.revision) ||
+      !witnesses.every(([wp, continuity]) => wp.wireId === wireId && continuity?.wireId === wireId &&
+        continuity.projectId === saved.projectId && count(continuity.revision) &&
+        continuity.revision >= saved.continuity.revision)) return null;
+  const ack = { kind: 'SAVED', savedGeneration: saved.ack.savedGeneration, latestEditGeneration: saved.ack.latestEditGeneration };
+  if (hash(saved.ack.commentEditIntentsSha256)) ack.commentEditIntentsSha256 = saved.ack.commentEditIntentsSha256;
+  const ownerSha256 = digest(json([saved.projectId, saved.documentId]));
+  // The stock warm-saved row follows assertMarkdownSave's exact 1/1/1 and the physical WP201 read.
+  return new Map([
+    [saved, { strictCounts: [1, 1, 1], attempt: saved.attempt, documentEpoch: saved.documentEpoch,
+      generation: saved.generation, requestSha256: digest(saved.requestId), ownerSha256, ack, physical }],
+    [closed, { ownerSha256, physical, continuityRevision: closed.continuity.revision }],
+    [complete, { ownerSha256, physical, continuityRevision: complete.continuation.revision, wireObserved: false }],
+  ]);
+}
+
+function docxEvidence(row) {
+  if (!row || row.positive !== true || row.over !== true || row.noWrite !== true ||
+      !Array.isArray(row.traces) || row.traces.length !== 2) return null;
+  const [positive, over] = row.traces;
+  const bound = (trace, ordinal) => trace?.ordinal === ordinal && trace.receipts === 1 &&
+    count(trace.receiptOrdinal) && count(trace.receiptLine) &&
+    hash(trace.requestSha256) && hash(trace.correlationSha256);
+  if (!bound(positive, 0) || !bound(over, 1) ||
+      positive.receiptLine !== over.receiptLine ||
+      positive.requestSha256 === over.requestSha256 || positive.correlationSha256 === over.correlationSha256 ||
+      positive.phase !== 'preview' || positive.distinctRefs !== true || positive.correlations !== 3 ||
+      positive.writeEffects !== false || positive.paragraphCount !== 5 ||
+      !hash(positive.sourceSha256) || !hash(positive.paragraphSha256) ||
+      !count(positive.readOrdinal) || positive.receiptOrdinal >= positive.readOrdinal ||
+      !count(positive.firstBytes) || !count(positive.readCalls) ||
+      over.phase !== 'over-limit' || over.correlations !== 1 || over.maxBytes !== 16 * 1024 ** 2 ||
+      over.readOrdinal !== null || over.readCalls !== 0 || over.firstBytes !== 0) return null;
+  const common = ['phase', 'ordinal', 'receiptOrdinal', 'receiptLine', 'receipts', 'readOrdinal',
+    'readCalls', 'firstBytes', 'correlations', 'requestSha256', 'correlationSha256'];
+  const pick = (trace, extra) => Object.fromEntries([...common, ...extra].map(key => [key, trace[key]]));
+  return new Map([[row, { traces: [
+    pick(positive, ['sourceSha256', 'paragraphSha256', 'paragraphCount', 'writeEffects', 'distinctRefs']),
+    pick(over, ['maxBytes']),
+  ] }]]);
+}
+
+function readStockEvidence(name, rows, seal) {
+  const by = (phase, predicate = () => true) =>
+    rows.filter(row => row.phase === phase && predicate(row));
+  const one = (phase, predicate) => by(phase).length === 1 && by(phase, predicate).length === 1;
+  const unique = phase => one(phase) ? by(phase)[0] : null;
+  const sameBuild = row => row.head === seal.head && row.tree === seal.tree &&
+    [seal.bundle.asar, 'sha256:' + seal.bundle.asar].includes(row.asarSha256);
+  const eof = (phase, key, stages) => by(phase).length === stages.length &&
+    stages.every(stage => by(phase, row => row[key] === stage && ordinaryEof(row)).length === 1);
+  switch (name) {
+    case 'mac16': {
+      return one('mac16-history-package', sameBuild) &&
+        eof('mac16-history-eof', 'phaseName', ['prep', 'warm', 'cold']) &&
+        historyEvidence(unique, by('mac16-history-closed-readback'));
+    }
+    case 'mac05':
+      return one('mac05-markdown-complete', row => sameBuild(row) && count(row.warmPid) &&
+        count(row.coldPid) && row.warmPid !== row.coldPid) &&
+        eof('mac05-markdown-exit', 'name', ['warm', 'cold']) &&
+        markdownEvidence(unique, unique('mac05-markdown-complete'));
+    case 'mac07':
+      return one('mac07-owned-docx-eof', ordinaryEof) &&
+        one('mac07-owned-docx-draft-at-eof', row => row.saved === true && count(row.revision)) &&
+        docxEvidence(unique('mac07-owned-docx-preview-visible'));
+    case 'archive': {
+      const row = rows[0];
+      const verified = rows.length === 1 && row.status === 'APP_TRANSFER_READBACK_PASS' &&
+        row.members === seal.bundle.roles + 1 && row.nativeChanges?.inode === row.members &&
+        count(row.archiveBytes) && nonNegativeCount(row.metadataCompanions) &&
+        hash(row.archiveSha256) && hash(row.manifestSha256) && row.asarSha256 === seal.bundle.asar;
+      return verified ? new Map() : null;
+    }
+  }
+}
+
+function archiveBoundary({ capped, tar, delivery, caught, localDestroy, streams, firstIncompleteClose } = {}) {
+  const safe = value => typeof value === 'boolean' || Number.isSafeInteger(value) ||
+    (typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/u.test(value));
+  const fields = (source, keys) => Object.fromEntries(keys.flatMap(key =>
+    safe(source?.[key]) ? [[key, source[key]]] : []));
+  const event = value => safe(value) ? value : fields(value,
+    ['ordinal', 'outcome', 'observation', 'errorClass', 'readableEnded', 'writableFinished', 'destroyed', 'closed']);
+  return {
+    ...fields({ capped, localDestroy }, ['capped', 'localDestroy']),
+    tar: event(tar), delivery: event(delivery), caught: event(caught),
+    firstIncompleteClose: safe(firstIncompleteClose) ? firstIncompleteClose :
+      fields(firstIncompleteClose, ['role', 'ordinal', 'side']),
+    streams: Array.isArray(streams) ? streams.slice(0, 3).map(row => ({
+      ...fields(row, ['role', 'startedOpen']), end: event(row?.end), finish: event(row?.finish),
+      close: event(row?.close), error: event(row?.error),
+    })) : [],
+  };
+}
+
+const oneOf = (...choices) => value => choices.includes(value);
+const boolean = value => typeof value === 'boolean';
+const nullable = validate => value => value === null || validate(value);
+
+function closedFields(value, schema) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const result = {};
+  for (const [key, validate] of Object.entries(schema)) {
+    if (!Object.hasOwn(value, key) || !validate(value[key])) return null;
+    result[key] = value[key];
+  }
+  return result;
+}
+
+const historyPostUpdateOrder = ['PAGE', 'FRAME', 'FOCUS_OWNER', 'MOUNTED_VIEW', 'LIVE_EDITOR', 'SCENE',
+  'STATUS_HOST', 'SAVE_EPOCH', 'SAVE_PENDING', 'SAVE_INDICATOR', 'UNSAVED', 'WIRE_PUBLICATION', 'WIRE_COUNTERS',
+  'WIRE_ACK', 'PM_DOC', 'PM_SELECTION', 'PM_CARET', 'DOM_RANGE', 'DOM_NODES', 'DOM_ANCHOR', 'DOM_FOCUS',
+  'UTF16', 'EDITOR_JSON'];
+
+function historyFailure(row) {
+  const link = closedFields(row.finishLink, {
+    part: oneOf('TEXT', 'ENTER'), inputAcknowledged: boolean,
+    reply: oneOf('UNKNOWN', 'RENDERER_RESULT', 'RENDERER_EXCEPTION'),
+    rendererStatus: oneOf('UNKNOWN', 'REFUSED', 'ACCEPTED'),
+    rendererReason: oneOf(null, 'context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission',
+      'stale-caret', 'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result', 'complete'),
+    eventLinked: nullable(boolean), transactionLinked: nullable(boolean), updateLinked: nullable(boolean),
+    hostFrame: oneOf('UNKNOWN', 'CURRENT', 'INVALID'),
+    lastProven: oneOf('NONE', 'INPUT_TRANSPORT', 'RENDERER_FINISH', 'RENDERER_EVENT', 'RENDERER_TRANSACTION', 'RENDERER_UPDATE'),
+  });
+  if (!link || typeof row.operand !== 'string' ||
+      !['accept', 'dispatch'].some(step => row.operand === 'caret-native-' + step + '-' + link.part.toLowerCase())) return {};
+  const { eventLinked, transactionLinked, updateLinked, reply, rendererStatus, rendererReason } = link;
+  if (reply === 'RENDERER_RESULT') {
+    if (![eventLinked, transactionLinked, updateLinked].every(boolean) || !link.inputAcknowledged ||
+        (updateLinked && !transactionLinked) || (transactionLinked && !eventLinked) ||
+        (rendererStatus === 'REFUSED' && (rendererReason !== 'stale-caret' || !eventLinked || transactionLinked)) ||
+        (rendererReason === 'missing-event' && eventLinked) || (rendererReason === 'edit-result' && !updateLinked) ||
+        (rendererStatus === 'ACCEPTED' && (!updateLinked || rendererReason !== (link.part === 'ENTER' ? 'complete' : null))) ||
+        (rendererStatus === 'UNKNOWN' && [null, 'complete'].includes(rendererReason))) return {};
+  } else if (rendererStatus !== 'UNKNOWN' || rendererReason !== null ||
+      ![eventLinked, transactionLinked, updateLinked].every(value => value === null)) return {};
+  const last = updateLinked ? 'RENDERER_UPDATE' : transactionLinked ? 'RENDERER_TRANSACTION'
+    : eventLinked ? 'RENDERER_EVENT' : reply === 'RENDERER_RESULT' ? 'RENDERER_FINISH'
+      : link.inputAcknowledged ? 'INPUT_TRANSPORT' : 'NONE';
+  if (last !== link.lastProven) return {};
+  const postUpdate = row.finishLink.postUpdate;
+  const state = postUpdate?.state;
+  if (['UNKNOWN', 'UNAVAILABLE', 'PASSED', 'NOT_EVALUATED'].includes(state)) {
+    // Keep an explicitly incomplete stock witness without interpreting it as an observed predicate.
+    if ((state !== 'PASSED' || rendererStatus === 'ACCEPTED') &&
+        (state !== 'NOT_EVALUATED' || reply === 'RENDERER_RESULT' && rendererReason !== 'edit-result')) {
+      link.postUpdate = { state };
+    }
+  } else if (state === 'FIRST_FALSE' && updateLinked && rendererReason === 'edit-result') {
+    const index = historyPostUpdateOrder.indexOf(postUpdate.firstFalse);
+    const passed = historyPostUpdateOrder.slice(0, index);
+    if (index >= 0 && Array.isArray(postUpdate.passed) && postUpdate.passed.length === index &&
+        passed.every((name, i) => postUpdate.passed[i] === name) &&
+        postUpdate.remaining === (index + 1 === historyPostUpdateOrder.length ? 'NONE' : 'NOT_EVALUATED')) {
+      link.postUpdate = { state, firstFalse: postUpdate.firstFalse, passed, remaining: postUpdate.remaining };
+    }
+  }
+  return { finishLink: link };
+}
+
+const ackWitnessLimit = 8;
+const retainedAcks = value => nonNegativeCount(value) && value <= ackWitnessLimit;
+const ackOrdinal = value => count(value) && value <= ackWitnessLimit;
+
+function mainAckWitness(value, owned) {
+  const main = closedFields(value, {
+    count: oneOf('UNKNOWN', 'AT_LEAST', 'RECORDS_OBSERVED'),
+    observed: nullable(value => count(value) && value <= ackWitnessLimit + 1),
+    unbound: nullable(retainedAcks), retained: retainedAcks,
+  });
+  if (!main || !Array.isArray(value.rows) || value.rows.length !== main.retained) return null;
+  const { observed, unbound, retained } = main;
+  if (observed === null ? main.count !== 'UNKNOWN' || unbound !== null || retained !== 0 :
+    !owned || unbound === null || retained + unbound !== Math.min(observed, ackWitnessLimit) ||
+    main.count !== (observed > ackWitnessLimit ? 'AT_LEAST' : 'RECORDS_OBSERVED')) return null;
+  const rows = value.rows.map(row => closedFields(row, {
+    ordinal: ackOrdinal, producer: oneOf('ORDINARY', 'AUTO', 'UNKNOWN'),
+    request: oneOf('EXACT_ORDINARY_SNAPSHOT', 'MAIN_SNAPSHOT_ONLY', 'UNKNOWN'),
+    attempt: nullable(nonNegativeCount), saved: nullable(nonNegativeCount), latest: nullable(nonNegativeCount),
+    revision: nullable(nonNegativeCount), transactionClass: nullable(ackOrdinal), idempotent: nullable(boolean),
+    receiptLink: oneOf('UNKNOWN', 'DURABLE_RECEIPT_AT_SEND'),
+  }));
+  if (rows.some((row, i) => !row || row.ordinal !== unbound + i + 1 ||
+      (row.transactionClass !== null && row.transactionClass > row.ordinal) ||
+      (row.receiptLink === 'DURABLE_RECEIPT_AT_SEND') !== (row.transactionClass !== null))) return null;
+  return { ...main, rows };
+}
+
+function rendererAckWitness(value, owned) {
+  const renderer = closedFields(value, {
+    count: oneOf('UNKNOWN', 'CALLBACKS_OBSERVED'),
+    observed: nullable(nonNegativeCount), retained: retainedAcks, capped: boolean,
+  });
+  if (!renderer || !Array.isArray(value.rows) || value.rows.length !== renderer.retained) return null;
+  const { observed, retained, capped } = renderer;
+  if (observed === null ? capped || renderer.count !== 'UNKNOWN' :
+    !owned || observed < retained || capped !== (observed > retained) || renderer.count !== 'CALLBACKS_OBSERVED') return null;
+  if (!owned && retained !== 0) return null;
+  const rows = value.rows.map(row => closedFields(row, {
+    ordinal: ackOrdinal, owner: oneOf('BOUND', 'UNKNOWN'), saved: nullable(nonNegativeCount), latest: nullable(nonNegativeCount),
+  }));
+  if (rows.some((row, i) => row?.ordinal !== i + 1)) return null;
+  return { ...renderer, rows };
+}
+
+function markdownFailure(row) {
+  const result = closedFields(row, {
+    failurePhase: oneOf('SIGNAL_WAIT', 'SAVE_ASSERTION'), owner: oneOf('OWNED_WARM', 'UNKNOWN'),
+    comparison: oneOf('UNKNOWN'), deliveryLink: oneOf('UNKNOWN'),
+  });
+  if (!result) return {};
+  const owned = result.owner === 'OWNED_WARM';
+  const main = mainAckWitness(row.main, owned);
+  const renderer = rendererAckWitness(row.renderer, owned);
+  return { ...result, ...(row.commonCut === 'UNPROVEN' ? { commonCut: row.commonCut } : {}),
+    ...(main ? { main } : {}), ...(renderer ? { renderer } : {}) };
+}
+
+function docxRearmFailure(value, ordinal) {
+  const match = oneOf('unavailable', 'match', 'mismatch');
+  const result = closedFields(value, {
+    main: oneOf('present', 'absent', 'invalid'), isolated: oneOf('observed', 'absent', 'invalid-or-stale'),
+    correlation: match, callsite: match,
+  });
+  if (!result) return null;
+  if (result.isolated !== 'observed' && (result.correlation !== 'unavailable' || result.callsite !== 'unavailable')) return null;
+  const coupled = result.main === 'present' && result.isolated === 'observed' && result.correlation === 'match';
+  if (value.predicate === undefined && value.operands === undefined) return result;
+  const isPredicate = oneOf('isolated-witness', 'ordinal', 'correlation', 'receipt-count', 'receipt-line',
+    'receipt-ordinal', 'read-ordinal', 'read-after-rearm', 'read-calls', 'first-bytes', 'over-limit-no-read');
+  if (!isPredicate(value.predicate)) return null;
+  const operand = value => value === 'unavailable' ||
+    coupled && (nonNegativeCount(value) || ['missing', 'invalid'].includes(value));
+  const operands = closedFields(value.operands, Object.fromEntries(
+    ['ordinal', 'receipts', 'receiptOrdinal', 'receiptLine', 'readOrdinal', 'readCalls', 'firstBytes'].map(key => [key, operand])));
+  if (!operands || (nonNegativeCount(operands.ordinal) && operands.ordinal !== ordinal)) return null;
+  return { ...result, predicate: value.predicate, operands };
+}
+
+function docxWriteFailure(value) {
+  if (value?.producer === 'unknown') {
+    return closedFields(value, {
+      producer: oneOf('unknown'), timing: oneOf('unknown'), reason: oneOf('physical-unverified',
+        'wp201-unchanged', 'order-invalid', 'preview-order-missing', 'writer-ambiguous', 'writer-unjoined',
+        'writer-mismatch', 'writer-unknown'),
+    });
+  }
+  const position = value => count(value) && value <= 32;
+  const result = closedFields(value, {
+    producer: oneOf('ordinary-save', 'autosave'), timing: oneOf('before-preview', 'after-preview', 'within-preview-bounds', 'overlap'),
+    transactionSha256: hash, revision: nonNegativeCount, writeStart: position, writeEnd: position,
+    previewStart: position, previewEnd: position,
+  });
+  if (!result) return null;
+  const { writeStart, writeEnd, previewStart, previewEnd, timing } = result;
+  if (writeStart >= writeEnd || previewStart >= previewEnd ||
+      new Set([writeStart, writeEnd, previewStart, previewEnd]).size !== 4) return null;
+  const observed = writeEnd < previewStart ? 'before-preview' : previewEnd < writeStart ? 'after-preview'
+    : previewStart < writeStart && writeEnd < previewEnd ? 'within-preview-bounds' : 'overlap';
+  return timing === observed ? result : null;
+}
+
+function docxFailure(row) {
+  const ordinal = [null, 0, 1].includes(row.ordinal) ? { ordinal: row.ordinal } : {};
+  const isolated = row.checkpoint === 'preview-isolated-rearm';
+  const mainRead = ['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
+    'preview-main-receipt-shape'].includes(row.checkpoint);
+  const rearm = [0, 1].includes(row.ordinal) && (isolated ||
+    (mainRead && row.rearm?.predicate === undefined && row.rearm?.operands === undefined))
+    ? docxRearmFailure(row.rearm, row.ordinal) : null;
+  const hasComparison = ['protected-files', 'protected-wp201', 'external-inputs',
+    'saved-editor-comparison', 'preview-cancel'].includes(row.checkpoint);
+  const write = row.write?.producer === 'unknown' || hasComparison ? docxWriteFailure(row.write) : null;
+  return { ...ordinal, ...(rearm ? { rearm } : {}), ...(write ? { write } : {}) };
+}
+
+const failureProjectors = {
+  mac16: ['mac16-history-first-failure', historyFailure],
+  mac05: ['mac05-markdown-save-ack-provenance', markdownFailure],
+  mac07: ['mac07-owned-docx-first-failure', docxFailure],
+};
+
+function technicalReceipts(name, rows, evidence, failed = false) {
+  const keys = ['phaseName', 'checkpoint', 'operand', 'failure', 'failurePhase', 'step', 'stage',
+    'name', 'pid', 'warmPid', 'coldPid', 'revision', 'positive', 'over', 'noWrite', 'saved',
+    'head', 'tree', 'asarSha256', 'members', 'metadataCompanions', 'archiveBytes', 'archiveSha256',
+    'manifestSha256', 'packedMembers', 'supplierMembers', 'lockedRuntimePackages', 'nestedNoticeCount',
+    'mainSha256', 'supplierCreditsSha256', 'looseSupplierCredits', 'code', 'role', 'check',
+    'expectedOffset', 'expectedPosition', 'from', 'to', 'anchor', 'sameScene', 'sameEpoch'];
+  const scenarioPhase = row => terminal[name]?.includes(row.phase) ||
+    (diagnostics.has(row.phase) && row.phase.startsWith(name + '-'));
+  const [failurePhase, projectFailure] = failureProjectors[name] ?? [];
+  const firstFailure = failed && failurePhase ? rows.find(row => row.phase === failurePhase) : undefined;
+  const diagnosticLimit = firstFailure ? 39 : 40;
+  let diagnosticsEmitted = 0;
+  return rows.filter(row => row === firstFailure || (evidence && (evidence.has(row) || terminal[name]?.includes(row.phase))) ||
+    ((scenarioPhase(row) || (name === 'archive' &&
+    ['APP_TRANSFER_READBACK_PASS', 'APP_TRANSFER_STOP'].includes(row.status))) && diagnosticsEmitted++ < diagnosticLimit)).map(row => {
+    const selected = scenarioPhase(row) ? { phase: row.phase } : { status: row.status };
+    for (const key of keys) {
+      const value = row[key];
+      if (typeof value === 'boolean' || Number.isSafeInteger(value) ||
+          (typeof value === 'string' && (TOKEN.test(value) || /^sha256:[a-f0-9]{64}$/u.test(value)))) selected[key] = value;
+    }
+    if (typeof row.alreadyExited === 'boolean') selected.alreadyExited = row.alreadyExited;
+    if (row.outcome === null || (row.outcome && (Number.isSafeInteger(row.outcome.code) || row.outcome.code === null) &&
+        (row.outcome.signal === null || /^SIG[A-Z0-9]+$/u.test(row.outcome.signal)))) {
+      selected.outcome = row.outcome && { code: row.outcome.code, signal: row.outcome.signal };
+    }
+    if (Number.isSafeInteger(row.nativeChanges?.inode)) selected.physicalRoles = row.nativeChanges.inode;
+    if (row.status === 'APP_TRANSFER_STOP' && row.archiveVerification) {
+      const { first, secondary, boundary } = row.archiveVerification;
+      const fields = (source, names) => Object.fromEntries(names.flatMap(key =>
+        typeof source?.[key] === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/u.test(source[key]) ? [[key, source[key]]] : []));
+      selected.archiveVerification = {
+        first: fields(first, ['branch', 'role', 'origin', 'nativeCode']),
+        secondary: fields(secondary, ['relation', 'branch', 'timing', 'nativeCode']),
+        ...(boundary && typeof boundary === 'object' ? { boundary: archiveBoundary(boundary) } : {}),
+      };
+    }
+    return { ...selected, ...evidence?.get(row), ...(row === firstFailure ? projectFailure(row) : {}) };
+  });
+}
+
+// Wait for both the driver and its stdio to close. Report spawn independently of completion.
+function stockCommand(name, app, temp, launched) {
+  const archive = name === 'archive';
+  const script = archive ? 'packaged-app-transfer.mjs' : 'packaged-scene-review-docx.mjs';
+  const argv = ['test/support/' + script, SCENARIOS.get(name), ...(archive ? [] : [app])];
+  return new Promise(resolve => {
+    let pid;
+    const child = execFile(process.execPath, argv,
+      { env: { ...process.env, TMPDIR: temp }, maxBuffer: 8 * 1024 ** 2 }, (error, stdout) => {
+        resolve({ pid, code: error ? error.code : 0, signal: error?.signal ?? null, stdout });
+      });
+    child.once('spawn', () => { pid = child.pid; launched(pid); });
+  });
+}
+
+// One consumer can fail while the shared operands still qualify for the next consumer.
+export async function runProductConsumer(name, sealed, observe, run) {
+  try {
+    check(same(await observe(), sealed), 'PRODUCT_IDENTITY_DRIFT');
+  } catch (error) {
+    return { status: 'BLOCKED', original: false, code: reason(error), started: false, receipts: [] };
+  }
+  let child;
+  try {
+    child = await run();
+  } catch (error) {
+    return { status: 'BLOCKED', original: false, code: reason(error), started: false, receipts: [] };
+  }
+  const rows = records(child.stdout).filter(row => row && typeof row === 'object' && !Array.isArray(row));
+  const started = count(child.pid);
+  const completed = started && child.code === 0 && child.signal === null;
+  try {
+    check(same(await observe(), sealed), 'PRODUCT_IDENTITY_DRIFT');
+  } catch (error) {
+    return { status: 'BLOCKED', original: false, code: reason(error), started, completed,
+      receipts: technicalReceipts(name, rows, undefined, started && !completed) };
+  }
+  const evidence = completed && readStockEvidence(name, rows, sealed);
+  const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed);
+  const status = started && !completed ? 'FAIL' : evidence ? 'PASS' : 'MISSING';
+  const failure = completed ? {} : {
+    exit: Number.isSafeInteger(child.code) ? child.code : null,
+    signal: typeof child.signal === 'string' && /^SIG[A-Z0-9]+$/u.test(child.signal) ? child.signal : null,
+  };
+  return { status, original: true, started, completed, ...failure, receipts };
+}
+
+const REQUIRED = ['seal', 'mac16', 'tests', 'review', 'mac14', 'archive', 'mac05', 'mac07'];
+
+export function aggregateProduct(outcomes, seals, seal, archiveRequired) {
+  const results = {};
+  for (const name of REQUIRED) {
+    const outcome = outcomes[name];
+    const optional = name === 'archive' && !archiveRequired;
+    if (optional && outcome === 'skipped') results[name] = 'NOT_APPLICABLE';
+    else if (outcome === 'failure') results[name] = 'FAIL';
+    else if (outcome === 'cancelled') results[name] = 'CANCELLED';
+    else if (outcome === 'success' &&
+        ((name !== 'seal' && !SCENARIOS.has(name)) || (SHA.test(seal || '') && (name === 'seal' || seals[name] === seal)))) {
+      results[name] = 'PASS';
+    } else results[name] = 'MISSING';
+  }
+  const statuses = Object.values(results);
+  return { status: statuses.includes('CANCELLED') ? 'CANCELLED'
+    : statuses.every(value => ['PASS', 'NOT_APPLICABLE'].includes(value)) ? 'PASS' : 'FAIL', results };
+}
+
+async function outputSeal(value) {
+  await appendFile(process.env.GITHUB_OUTPUT, 'seal=' + value + '\n');
+}
+
+async function cli(name) {
+  if (name === 'aggregate') {
+    check(['true', 'false'].includes(process.env.PRODUCT_ARCHIVE_REQUIRED), 'PRODUCT_JOB');
+    const outcomes = {}, seals = {};
+    for (const role of REQUIRED) {
+      outcomes[role] = process.env['PRODUCT_OUTCOME_' + role.toUpperCase()];
+      if (SCENARIOS.has(role)) seals[role] = process.env['PRODUCT_EVIDENCE_' + role.toUpperCase()];
+    }
+    const result = aggregateProduct(outcomes, seals, process.env.PRODUCT_SEAL, process.env.PRODUCT_ARCHIVE_REQUIRED === 'true');
+    emit({ phase: 'product-required', ...result });
+    if (result.status !== 'PASS') process.exitCode = 1;
+    return;
+  }
+  check(name === 'seal' || SCENARIOS.has(name), 'PRODUCT_ARGUMENT');
+  const job = await admittedJob();
+  const sealPath = path.join(job.holder, 'seal.json');
+  if (name === 'seal') {
+    await mkdir(job.holder, { mode: 0o700 });
+    const data = json(await snapshot(job, true));
+    await writeFile(sealPath, data, { flag: 'wx', mode: 0o400 });
+    const seal = digest(data);
+    check(digest((await readRole(sealPath, 16_384)).data) === seal, 'PRODUCT_SEAL_READBACK');
+    await outputSeal(seal);
+    const { head, tree, run, attempt, roles, bundle } = JSON.parse(data);
+    const source = Object.fromEntries(Object.entries(roles).map(([name, role]) => [name, role.sha256]));
+    emit({ phase: 'product-original-seal', seal, head, tree, run, attempt, ...bundle, source });
+    return;
+  }
+  const seal = process.env.PRODUCT_SEAL;
+  check(SHA.test(seal || ''), 'PRODUCT_SEAL');
+  await ownedDirectory(job.holder, 0o700n);
+  const { data } = await readRole(sealPath, 16_384);
+  check(digest(data) === seal, 'PRODUCT_SEAL_DRIFT');
+  const expected = JSON.parse(data);
+  check(name !== 'archive' || job.binding.archiveRequired, 'PRODUCT_ARCHIVE_INELIGIBLE');
+  const temp = path.join(job.holder, name);
+  let profileId;
+  const observe = async () => {
+    const current = await snapshot(job);
+    if (profileId) check(await ownedDirectory(temp, 0o700n) === profileId, 'PRODUCT_PROFILE_DRIFT');
+    return current;
+  };
+  const result = await runProductConsumer(name, expected, observe, async () => {
+    await mkdir(temp, { mode: 0o700 });
+    profileId = await ownedDirectory(temp, 0o700n);
+    check((await readdir(temp)).length === 0, 'PRODUCT_PROFILE_NOT_EMPTY');
+    return stockCommand(name, expected.app, temp, pid => emit({ phase: 'product-stock-start', consumer: name, seal, pid }));
+  });
+  for (const row of result.receipts) emit(row);
+  const { receipts, ...status } = result;
+  emit({ phase: 'product-stock-result', consumer: name, seal, ...status });
+  if (result.status === 'PASS') await outputSeal(seal);
+  else process.exitCode = 1;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    check(process.argv.length === 3, 'PRODUCT_ARGUMENT');
+    await cli(process.argv[2]);
+  } catch (error) {
+    emit({ phase: 'product-required-stop', status: 'BLOCKED', code: reason(error) });
+    process.exitCode = 1;
+  }
+}

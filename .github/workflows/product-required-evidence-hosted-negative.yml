@@ -1,0 +1,287 @@
+# This diagnostic job is expected to stay RED after the one verified MAC-16 refusal.
+# The normal required checks run independently in their existing workflows.
+name: Product evidence hosted negative
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    name: Diagnostic macOS Product evidence after MAC-16 profile refusal
+    if: >-
+      ${{ github.repository == 'KirPonomarev/yalken' && github.event.repository.private == false &&
+      github.event.action == 'opened' && github.event.pull_request.draft && github.run_attempt == '1' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.sha == 'ccf6f57f83106e3255e69591314990d735f00bfd' &&
+      github.event.pull_request.head.ref == 'codex/product-required-evidence-hosted-negative-20261209' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      PRODUCT_ARCHIVE_REQUIRED: >-
+        ${{ github.run_attempt == '1' && github.event_name == 'pull_request' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.action == 'opened' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Bind exact diagnostic checkout and stock sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { execFileSync } = require('node:child_process');
+          const { createHash } = require('node:crypto');
+          const { readFileSync, realpathSync } = require('node:fs');
+          const path = require('node:path');
+          const e = process.env;
+          const git = (...args) => execFileSync('/usr/bin/git', args);
+          const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+          const oid = /^[a-f0-9]{40}$/u;
+          const base = 'ccf6f57f83106e3255e69591314990d735f00bfd';
+          const carrier = '.github/workflows/product-required-evidence-hosted-negative.yml';
+          assert.equal(process.version, 'v22.12.0');
+          assert.equal(process.platform + '/' + process.arch, 'darwin/arm64');
+          assert.equal(process.cwd(), e.GITHUB_WORKSPACE);
+          assert.equal(realpathSync(e.RUNNER_TEMP), e.RUNNER_TEMP);
+          assert.equal(e.GITHUB_EVENT_PATH, path.join(e.RUNNER_TEMP, '_github_workflow', 'event.json'));
+          assert.equal(e.GITHUB_EVENT_NAME, 'pull_request');
+          assert.equal(e.GITHUB_RUN_ATTEMPT, '1');
+          assert.equal(e.GITHUB_JOB, 'editor');
+          assert.equal(e.PRODUCT_ARCHIVE_REQUIRED, 'true');
+          const event = JSON.parse(readFileSync(e.GITHUB_EVENT_PATH));
+          const pr = event.pull_request;
+          assert.equal(event.action, 'opened');
+          assert.ok(Number.isSafeInteger(event.number) && event.number > 0 && pr.draft === true);
+          assert.equal(e.GITHUB_REF, 'refs/pull/' + event.number + '/merge');
+          assert.equal(event.repository.full_name, 'KirPonomarev/yalken');
+          assert.equal(event.repository.private, false);
+          assert.equal(pr.base.repo.id, event.repository.id);
+          assert.equal(pr.head.repo.id, event.repository.id);
+          assert.equal(pr.base.ref, 'main');
+          assert.equal(pr.base.sha, base);
+          assert.equal(pr.head.ref, 'codex/product-required-evidence-hosted-negative-20261209');
+          assert.ok(oid.test(pr.head.sha) && oid.test(e.GITHUB_SHA));
+          const head = git('rev-parse', '--verify', 'HEAD').toString().trim();
+          const tree = git('rev-parse', '--verify', 'HEAD^{tree}').toString().trim();
+          const commitHeader = git('cat-file', 'commit', head).toString().split('\n\n', 1)[0].split('\n');
+          assert.equal(head, e.GITHUB_SHA);
+          assert.equal(commitHeader[0], 'tree ' + tree);
+          assert.deepEqual(commitHeader.filter(line => line.startsWith('parent ')), ['parent ' + base, 'parent ' + pr.head.sha]);
+          const pins = {
+            '.github/workflows/product.yml': 'b14635f9586948b2a065fe94ea39fe6c701357a1857db3b5d6a88e39aea8b29c',
+            'test/support/product-required-evidence.mjs': '531695b5827c32bbdd7969a8df496e4b1ffe191e1f8b3a93c56c959247cb18e3',
+            'test/support/packaged-app-transfer.mjs': '50c7d8f593e87653f42541860e5fb0d9df2d2a260d9ca0727ed2f7c3afb1806d',
+            'test/support/packaged-scene-review-docx.mjs': '89f30c76d047298982acc2d902d5c956d40e6d758988ce6bff8ea92978a3b568',
+          };
+          for (const [file, pin] of Object.entries(pins)) {
+            assert.equal(digest(readFileSync(file)), pin, file);
+            assert.equal(digest(git('show', head + ':' + file)), pin, file);
+          }
+          const carrierSha256 = digest(readFileSync(carrier));
+          assert.equal(carrierSha256, digest(git('show', head + ':' + carrier)));
+          console.log(JSON.stringify({ phase: 'hosted-negative-checkout', head, tree, parents: [base, pr.head.sha],
+            carrierSha256, run: e.GITHUB_RUN_ID, attempt: e.GITHUB_RUN_ATTEMPT, job: e.GITHUB_JOB }));
+          NODE
+      - name: Verify public tree
+        run: node scripts/check-public-tree.mjs
+      - run: npm ci --no-audit --no-fund
+      - name: Compile editor and preload
+        run: npm run build:renderer
+      - name: Prepare Electron distribution
+        run: npm run pretest
+      - name: Build macOS application
+        run: npm exec --offline -- electron-builder --mac --dir --publish never --config.electronDist=node_modules/electron/dist
+      - name: Verify packaged editor, licenses and native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundles=(dist/mac*/Yalken.app)
+          test "${#bundles[@]}" -eq 1
+          app="${bundles[0]}"
+          test -x "$app/Contents/MacOS/Yalken"
+          resources="$app/Contents/Resources"
+          test -x "$resources/yalken-native/project-archive-fs"
+          cmp LICENSE "$resources/licenses/Yalken-LICENSE.txt"
+          cmp NOTICE "$resources/licenses/NOTICE.txt"
+          cmp THIRD_PARTY_NOTICES.txt "$resources/licenses/THIRD_PARTY_NOTICES.txt"
+          test ! -e "$resources/atlas-language"
+          node - "$resources/app.asar" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { extractFile, statFile } = require('@electron/asar');
+          const { readFileSync } = require('node:fs');
+          for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt']) {
+            assert.deepEqual(extractFile(process.argv[2], name), readFileSync(name));
+          }
+          for (const path of [
+            'src/main.js',
+            'src/preload.bundle.cjs',
+            'src/renderer/index.html',
+            'src/renderer/editor.bundle.js',
+            'src/renderer/assets/fonts/RobotoMono-OFL.txt',
+          ]) {
+            assert.ok(statFile(process.argv[2], path).size > 0, path);
+          }
+          NODE
+      - name: Seal original application for Product evidence
+        id: seal
+        run: node test/support/product-required-evidence.mjs seal
+      - name: Run product tests
+        id: tests
+        run: npm --ignore-scripts test
+      - name: Exercise packaged scene Review DOCX export
+        id: review
+        timeout-minutes: 2
+        run: node test/support/packaged-scene-review-docx.mjs dist/mac*/Yalken.app
+      - name: Exercise packaged MAC-14 Workbench promotion and cold reopen
+        id: mac14
+        timeout-minutes: 3
+        run: node test/support/packaged-scene-review-docx.mjs --mac14 dist/mac*/Yalken.app
+      - name: Exercise one MAC-16 pre-App profile refusal
+        id: mac16
+        timeout-minutes: 3
+        shell: bash
+        env:
+          PRODUCT_SEAL: ${{ steps.seal.outputs.seal }}
+        run: |
+          set -euo pipefail
+          umask 077
+          probe="$(mktemp -d "$RUNNER_TEMP/yalken-hosted-negative.XXXXXXXX")"
+          hook="$probe/hosted-negative.mjs"
+          (set -o noclobber; cat > "$hook") <<'NODE'
+          import assert from 'node:assert/strict';
+          import childProcess from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { lstatSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          import { dirname, join, resolve } from 'node:path';
+          import { fileURLToPath } from 'node:url';
+          import { promisify } from 'node:util';
+
+          const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+          const uid = BigInt(process.getuid());
+          const e = process.env;
+          const runner = realpathSync(e.RUNNER_TEMP);
+          const directory = dirname(fileURLToPath(import.meta.url));
+          const runnerStat = lstatSync(runner, { bigint: true });
+          const directoryStat = lstatSync(directory, { bigint: true });
+          const fixture = join(directory, 'owned-not-a-directory');
+          const stock = childProcess.execFile;
+          const nativePromisifier = Object.getOwnPropertyDescriptor(stock, promisify.custom);
+          assert.equal(typeof nativePromisifier?.value, 'function');
+          const holder = join(runner, 'yalken-product-evidence-' + e.GITHUB_RUN_ID + '-' + e.GITHUB_RUN_ATTEMPT);
+          const sealBytes = readFileSync(join(holder, 'seal.json'));
+          const seal = JSON.parse(sealBytes);
+          const app = join(e.GITHUB_WORKSPACE, 'dist', 'mac-arm64', 'Yalken.app');
+          const stockTmp = join(holder, 'mac16');
+          const identity = role => {
+            const info = lstatSync(role, { bigint: true });
+            assert.equal(realpathSync(role), role);
+            assert.ok(info.isFile() && info.dev === runnerStat.dev && info.uid === uid &&
+              info.nlink === 1n && (info.mode & 0o777n) === 0o600n);
+            return [info.dev, info.ino, info.uid, info.mode, info.nlink, info.size, info.mtimeNs, info.ctimeNs].join(':');
+          };
+          const receipt = value => console.log(JSON.stringify(value));
+
+          assert.equal(dirname(directory), runner);
+          assert.equal(realpathSync(directory), directory);
+          assert.ok(directoryStat.isDirectory() && directoryStat.dev === runnerStat.dev &&
+            directoryStat.uid === uid && (directoryStat.mode & 0o777n) === 0o700n);
+          assert.equal(process.argv.length, 3);
+          assert.equal(process.argv[1], resolve(e.GITHUB_WORKSPACE, 'test/support/product-required-evidence.mjs'));
+          assert.equal(process.argv[2], 'mac16');
+          assert.equal(sha256(sealBytes), e.PRODUCT_SEAL);
+          assert.equal(seal.app, realpathSync(app));
+          assert.ok(lstatSync(app, { bigint: true }).dev === runnerStat.dev);
+          assert.equal(seal.head, e.GITHUB_SHA);
+          assert.equal(seal.run, e.GITHUB_RUN_ID);
+          assert.equal(seal.attempt, '1');
+          assert.equal(seal.job, 'editor');
+          assert.equal(seal.event, 'pull_request');
+          writeFileSync(fixture, 'owned MAC-16 TMPDIR negative\n', { flag: 'wx', mode: 0o600 });
+          const beforeIdentity = identity(fixture);
+          const fixtureSha256 = sha256(readFileSync(fixture));
+          assert.throws(() => mkdtempSync(join(fixture, 'yalken-mac16-history-')), { code: 'ENOTDIR' });
+
+          let matches = 0;
+          function scopedExecFile(file, argv, options, callback) {
+            if (file !== process.execPath || !Array.isArray(argv) || argv.length !== 3 ||
+                argv[0] !== 'test/support/packaged-scene-review-docx.mjs' ||
+                argv[1] !== '--mac16-history-restore-undo' || argv[2] !== app) {
+              return Reflect.apply(stock, this, arguments);
+            }
+            assert.equal(++matches, 1);
+            assert.equal(options.env.TMPDIR, stockTmp);
+            const tmp = lstatSync(stockTmp, { bigint: true });
+            assert.equal(realpathSync(stockTmp), stockTmp);
+            assert.ok(tmp.isDirectory() && tmp.dev === runnerStat.dev && tmp.uid === uid &&
+              (tmp.mode & 0o777n) === 0o700n);
+            assert.equal(identity(fixture), beforeIdentity);
+            assert.equal(sha256(readFileSync(fixture)), fixtureSha256);
+            receipt({ phase: 'hosted-negative-hook-match', matches, fixtureSha256,
+              fixturePrimitive: 'ENOTDIR', seal: e.PRODUCT_SEAL });
+            const childOptions = { ...options, env: { ...options.env, TMPDIR: fixture } };
+            return Reflect.apply(stock, this, [file, argv, childOptions, callback]);
+          }
+          Object.defineProperty(scopedExecFile, promisify.custom, nativePromisifier);
+          childProcess.execFile = scopedExecFile;
+          syncBuiltinESMExports();
+          process.once('exit', () => {
+            childProcess.execFile = stock;
+            syncBuiltinESMExports();
+            const unchanged = identity(fixture) === beforeIdentity && sha256(readFileSync(fixture)) === fixtureSha256;
+            receipt({ phase: 'hosted-negative-hook-end', matches, fixtureSha256, unchanged });
+            if (matches !== 1 || !unchanged) process.exitCode = 1;
+          });
+          NODE
+          node --import "$hook" test/support/product-required-evidence.mjs mac16
+      - name: Verify offline app archive readback
+        id: archive
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' && env.PRODUCT_ARCHIVE_REQUIRED == 'true' }}
+        env:
+          PRODUCT_SEAL: ${{ steps.seal.outputs.seal }}
+        run: node test/support/product-required-evidence.mjs archive
+      - name: Exercise packaged MAC-05 Markdown import and cold reopen
+        id: mac05
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          PRODUCT_SEAL: ${{ steps.seal.outputs.seal }}
+        run: node test/support/product-required-evidence.mjs mac05
+      - name: Exercise packaged MAC-07 DOCX Preview byte boundary
+        id: mac07
+        if: ${{ !cancelled() && steps.seal.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          PRODUCT_SEAL: ${{ steps.seal.outputs.seal }}
+        run: node test/support/product-required-evidence.mjs mac07
+      - name: Require independent Product evidence
+        if: ${{ !cancelled() }}
+        env:
+          PRODUCT_SEAL: ${{ steps.seal.outputs.seal }}
+          PRODUCT_OUTCOME_SEAL: ${{ steps.seal.outcome }}
+          PRODUCT_OUTCOME_MAC16: ${{ steps.mac16.outcome }}
+          PRODUCT_OUTCOME_TESTS: ${{ steps.tests.outcome }}
+          PRODUCT_OUTCOME_REVIEW: ${{ steps.review.outcome }}
+          PRODUCT_OUTCOME_MAC14: ${{ steps.mac14.outcome }}
+          PRODUCT_OUTCOME_ARCHIVE: ${{ steps.archive.outcome }}
+          PRODUCT_OUTCOME_MAC05: ${{ steps.mac05.outcome }}
+          PRODUCT_OUTCOME_MAC07: ${{ steps.mac07.outcome }}
+          PRODUCT_EVIDENCE_MAC16: ${{ steps.mac16.outputs.seal }}
+          PRODUCT_EVIDENCE_ARCHIVE: ${{ steps.archive.outputs.seal }}
+          PRODUCT_EVIDENCE_MAC05: ${{ steps.mac05.outputs.seal }}
+          PRODUCT_EVIDENCE_MAC07: ${{ steps.mac07.outputs.seal }}
+        run: node test/support/product-required-evidence.mjs aggregate
