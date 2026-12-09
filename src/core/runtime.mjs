@@ -2,6 +2,7 @@ import { assertObjectCustodyState, copyObjectCustody, OBJECT_CUSTODY_ERROR, read
 export { readObjectCustody } from './atlas-object-custody-v1.mjs';
 import { hashCanonicalValue } from './browser-safe-hash.mjs';
 import { readAtlasAuthoredTimeKnowledgeIntent, readAtlasAuthoredTimeKnowledgeRecords, appendAtlasAuthoredTimeKnowledgeRecord, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from './atlas-authored-time-knowledge-v1.mjs';
+import { ATLAS_STORY_EVENT_COMMAND, ATLAS_STORY_EVENT_ERROR, ATLAS_STORY_EVENT_SOURCE_STALE, assertAtlasStoryEventCoreState, copyAtlasStoryEvents, recordAtlasStoryEvent, validateAtlasStoryEventIntent } from './atlas-story-events-v1.mjs';
 import { emitCoreDomainEventsForCommandResult } from './domainEvents.mjs';
 import anchorLineageLaw from './anchor-lineage-browser-safe-v1.mjs';
 import atlasAnchorLineage from './atlas-anchor-lineage-v1.mjs';
@@ -14,6 +15,7 @@ import { READER_DISCLOSURE_COMMAND, READER_DISCLOSURE_ERROR, validateReaderDiscl
 import { AUTHORED_ALTERNATIVE_COMMAND, AUTHORED_ALTERNATIVE_ERROR, assertAuthoredAlternativeCoreState,
   copyAuthoredAlternatives, recordAuthoredAlternative, validateAuthoredAlternativeIntent } from './atlas-authored-alternative-v1.mjs';
 export { readAuthoredAlternatives, validateAuthoredAlternativeIntent } from './atlas-authored-alternative-v1.mjs';
+export { readAtlasStoryEvents, copyAtlasStoryEvents, captureAtlasStoryEventSource, validateAtlasStoryEventIntent, validateAtlasStoryEventFragment } from './atlas-story-events-v1.mjs';
 import { REVISION_PASS_COMMAND, REVISION_PASS_ERROR, assertRevisionPassCoreState, copyRevisionPasses,
   recordRevisionPass, validateRevisionPassIntent } from './writer-revision-pass-v1.mjs';
 export { validateRevisionPassIntent, readRevisionPasses } from './writer-revision-pass-v1.mjs';
@@ -48,6 +50,7 @@ export const CORE_COMMAND_IDS = Object.freeze({
   ATLAS_CONTINUITY_FACT_RECORD: 'atlas.continuityFact.record',
   ATLAS_AUTHOR_DECISION_RECORD: ATLAS_AUTHOR_DECISION_COMMAND,
   ATLAS_READER_DISCLOSURE_RECORD: READER_DISCLOSURE_COMMAND,
+  ATLAS_STORY_EVENT_RECORD: ATLAS_STORY_EVENT_COMMAND,
   ATLAS_AUTHORED_ALTERNATIVE_RECORD: AUTHORED_ALTERNATIVE_COMMAND,
   WRITER_REVISION_PASS_RECORD: REVISION_PASS_COMMAND,
   ATLAS_ASSOCIATION_RECORD: 'atlas.association.record',
@@ -2114,7 +2117,8 @@ function normalizeAtlasPromiseState(value) {
 
 // COPY changes the owning project of current authored facts, not the opaque
 // project-local fact/scene/anchor IDs or the separate historical event stream.
-export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId, projectId) {
+export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId, projectId, verifiedScenes) {
+  let storyEvents;
   let timeRecords, decisionMemory, readerDisclosures, revisionPasses, authoredAlternatives;
   try {
     assertAtlasAuthoredTimeKnowledgeDataCarrier(atlas);
@@ -2122,6 +2126,7 @@ export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId,
     decisionMemory = preserveAtlasDecisionMemoryForProjectCopy(atlas, sourceProjectId, projectId);
     readerDisclosures = preserveReaderDisclosuresForCopy(atlas, sourceProjectId, projectId);
     revisionPasses = copyRevisionPasses(atlas, sourceProjectId, projectId);
+    storyEvents = copyAtlasStoryEvents(atlas, sourceProjectId, projectId, verifiedScenes, isGraphemeBoundaryAligned);
     authoredAlternatives = copyAuthoredAlternatives(atlas, sourceProjectId, projectId);
   }
   catch (error) { throw typedError('E_PROJECT_ARCHIVE_COPY_AUTHOR_SCOPE_INVALID', 'project.archive.copy', error.message); }
@@ -2131,6 +2136,7 @@ export function rebindAtlasContinuityFactsForProjectCopy(atlas, sourceProjectId,
   catch (error) { throw typedError('E_PROJECT_ARCHIVE_COPY_AUTHOR_SCOPE_INVALID', 'project.archive.copy', error.code || 'COPY_RANGE_LANGUAGE_INVALID'); }
   if (readerDisclosures) atlas = { ...atlas, readerDisclosures };
   if (revisionPasses) atlas = { ...atlas, revisionPasses };
+  if (storyEvents) atlas = { ...atlas, storyEvents };
   if (authoredAlternatives) atlas = { ...atlas, authoredAlternatives };
   if (!isPlainObject(atlas) || (!Object.hasOwn(atlas, 'continuityFactLedgers')
     && !Object.hasOwn(atlas, 'sceneTemporalAnchors') && !Object.hasOwn(atlas, 'objectCustody'))) {
@@ -4396,15 +4402,15 @@ function applyTextEdit(state, payload) {
 }
 
 function rawAuthoredTimeStateFailure(state) {
-  try { assertAtlasAuthoredTimeKnowledgeCoreState(state); assertAtlasAuthoredDecisionCoreState(state); assertReaderDisclosureCoreState(state); assertRevisionPassCoreState(state); assertAuthoredAlternativeCoreState(state); assertObjectCustodyState(state); return null; }
+  try { assertAtlasAuthoredTimeKnowledgeCoreState(state); assertAtlasAuthoredDecisionCoreState(state); assertReaderDisclosureCoreState(state); assertRevisionPassCoreState(state); assertAuthoredAlternativeCoreState(state); assertObjectCustodyState(state); assertAtlasStoryEventCoreState(state); return null; }
   catch (error) {
-    if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, OBJECT_CUSTODY_ERROR].includes(error?.code)) throw error;
+    if (!['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', ATLAS_AUTHORED_DECISION_ERROR, READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, OBJECT_CUSTODY_ERROR, ATLAS_STORY_EVENT_ERROR].includes(error?.code)) throw error;
     // fail() hashes state; an invalid raw state must never enter that path.
     return { ok: false, state, stateHash: '', events: [], error: typedError(error.code, 'core.state', error.message) };
   }
 }
 
-export function reduceCoreState(stateInput, commandInput) {
+export function reduceCoreState(stateInput, commandInput, storyEventAuthority = null) {
   const rawFailure = rawAuthoredTimeStateFailure(stateInput);
   if (rawFailure) return rawFailure;
   const rawType = commandInput && typeof commandInput === 'object' ? Object.getOwnPropertyDescriptor(commandInput, 'type') : null;
@@ -4414,6 +4420,14 @@ export function reduceCoreState(stateInput, commandInput) {
     // Do not invoke a getter to discover which command it purports to be.
     return { ok: false, state: stateInput, stateHash: '', events: [],
       error: typedError('E_CORE_COMMAND_TYPE_INVALID', 'core.command', 'OWN_ENUMERABLE_TYPE_DATA_REQUIRED') };
+  }
+  if (rawType?.value === ATLAS_STORY_EVENT_COMMAND) {
+    try {
+      validateAtlasStoryEventIntent(Object.getOwnPropertyDescriptor(commandInput, 'payload')?.value);
+    } catch (error) {
+      return { ok: false, state: stateInput, stateHash: '', events: [],
+        error: typedError(error.code, rawType.value, error.message) };
+    }
   }
   if (rawType?.value === REVISION_PASS_COMMAND || rawType?.value === AUTHORED_ALTERNATIVE_COMMAND) {
     try {
@@ -4441,11 +4455,11 @@ export function reduceCoreState(stateInput, commandInput) {
     : { type: '' };
   const type = typeof command.type === 'string' ? command.type : '';
 
-  const result = reduceCoreStateWithoutDomainEvents(state, command, type);
+  const result = reduceCoreStateWithoutDomainEvents(state, command, type, storyEventAuthority);
   return attachDomainEventsToCoreResult(state, command, result);
 }
 
-function reduceCoreStateWithoutDomainEvents(state, command, type) {
+function reduceCoreStateWithoutDomainEvents(state, command, type, storyEventAuthority) {
 
   if (type === CORE_COMMAND_IDS.PROJECT_CREATE) {
     return applyCreateProject(state, command.payload || {});
@@ -4503,6 +4517,18 @@ function reduceCoreStateWithoutDomainEvents(state, command, type) {
   }
   if (type === CORE_COMMAND_IDS.ATLAS_AUTHOR_DECISION_RECORD) {
     return applyAtlasAuthorDecisionRecord(state, command.payload);
+  }
+  if (type === ATLAS_STORY_EVENT_COMMAND) {
+    try {
+      const storyEvents = recordAtlasStoryEvent(state, command.payload, storyEventAuthority, isGraphemeBoundaryAligned);
+      const next = cloneJson(state);
+      next.data.projects[command.payload.projectId].atlas.storyEvents = storyEvents;
+      next.data.lastCommandId += 1;
+      return ok(next);
+    } catch (error) {
+      if (![ATLAS_STORY_EVENT_ERROR, ATLAS_STORY_EVENT_SOURCE_STALE].includes(error.code)) throw error;
+      return fail(state, error.code, type, error.message);
+    }
   }
   if (type === AUTHORED_ALTERNATIVE_COMMAND) {
     try {

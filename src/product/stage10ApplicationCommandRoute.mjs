@@ -1,3 +1,4 @@
+import { ATLAS_STORY_EVENT_ERROR } from '../core/atlas-story-events-v1.mjs';
 import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
 import { AUTHORED_ALTERNATIVE_ERROR } from '../core/atlas-authored-alternative-v1.mjs';
 import { REVISION_PASS_ERROR } from '../core/writer-revision-pass-v1.mjs';
@@ -96,7 +97,7 @@ export function createStage10ApplicationCommandRoute(input = {}) {
             preparedInput = readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'payload');
             if (sourcePolicy) {
               sourcePolicy.validate(preparedInput);
-              if (sourcePolicy.causalAssociation && (hashCanonicalValue(preparedInput) !== hashCanonicalValue(payload)
+              if ((sourcePolicy.causalAssociation || sourcePolicy.storyEvent) && (hashCanonicalValue(preparedInput) !== hashCanonicalValue(payload)
                 || typeof readAtlasAuthoredTimeKnowledgeOwnData(canonicalProjectTruth, 'assertSourceCurrent') !== 'function')) {
                 return typedError(sourcePolicy.errorCode, commandId, 'TRUSTED_SOURCE_CURRENT_CHECK_REQUIRED', { storageWritten: false });
               }
@@ -104,9 +105,9 @@ export function createStage10ApplicationCommandRoute(input = {}) {
           } catch (error) {
             const causal = sourcePolicy?.causalAssociation;
             const authoringInputError = ['E_ATLAS_AUTHORED_TIME_KNOWLEDGE_INVALID', 'E_ATLAS_AUTHORED_DECISION_MEMORY_INVALID',
-              READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR].includes(error?.code);
+              READER_DISCLOSURE_ERROR, REVISION_PASS_ERROR, AUTHORED_ALTERNATIVE_ERROR, ATLAS_STORY_EVENT_ERROR].includes(error?.code);
             if (!authoringInputError && !(causal && error?.code?.startsWith('E_ATLAS_ASSOCIATION_'))) throw error;
-            return typedError(error.code, commandId, error.message, causal ? { storageWritten: false } : undefined);
+            return typedError(error.code, commandId, error.message, causal || sourcePolicy?.storyEvent ? { storageWritten: false } : undefined);
           }
         } else preparedInput = canonicalProjectTruth?.payload;
         const preparedPayload = preparedInput && typeof preparedInput === 'object' && !Array.isArray(preparedInput)

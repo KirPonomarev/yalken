@@ -218,8 +218,8 @@ const ATLAS_SURFACE_CONTRIBUTIONS = Object.freeze([
     slotId: 'rightRail.context.atlas.continuityLedger',
     hostKind: 'rightRail',
     stateClass: 'DERIVED_STATE',
-    commandIds: ['atlas.continuityFact.record'],
-    capabilityIds: ['cap.atlas.continuityFact.record'],
+    commandIds: ['atlas.continuityFact.record', 'atlas.storyEvent.record'],
+    capabilityIds: ['cap.atlas.continuityFact.record', 'cap.atlas.storyEvent.record'],
     explicitOpenRequired: true,
   },
 ]);

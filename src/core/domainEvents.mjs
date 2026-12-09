@@ -107,6 +107,7 @@ const CORE_REDUCER_COMMANDS = Object.freeze({
   ATLAS_CONTINUITY_FACT_RECORD: 'atlas.continuityFact.record',
   ATLAS_AUTHOR_DECISION_RECORD: 'atlas.authorDecision.record',
   ATLAS_READER_DISCLOSURE_RECORD: 'atlas.readerDisclosure.record',
+  ATLAS_STORY_EVENT_RECORD: 'atlas.storyEvent.record',
   ATLAS_AUTHORED_ALTERNATIVE_RECORD: 'atlas.authoredAlternative.record',
   WRITER_REVISION_PASS_RECORD: 'atlas.revisionPass.record',
   ATLAS_ASSOCIATION_RECORD: 'atlas.association.record',
@@ -195,6 +196,7 @@ export const CORE_EVENT_SOURCE_RULES = Object.freeze({
   [CORE_EVENT_IDS.DECISION_COMMITTED]: freezeRule('coreReducer', [
     CORE_REDUCER_COMMANDS.ATLAS_AUTHOR_DECISION_RECORD,
     CORE_REDUCER_COMMANDS.ATLAS_READER_DISCLOSURE_RECORD,
+    CORE_REDUCER_COMMANDS.ATLAS_STORY_EVENT_RECORD,
     CORE_REDUCER_COMMANDS.ATLAS_AUTHORED_ALTERNATIVE_RECORD,
     CORE_REDUCER_COMMANDS.WRITER_REVISION_PASS_RECORD,
     CORE_REDUCER_COMMANDS.ATLAS_MENTION_CONFIRM,
@@ -929,6 +931,11 @@ function commandFacts(commandType, payload, result) {
         },
         ...projectionInvalidated(payload, 'atlasContinuityDecisionCommitted', ['continuity']),
       ];
+    case CORE_REDUCER_COMMANDS.ATLAS_STORY_EVENT_RECORD:
+      return [{ type: CORE_EVENT_IDS.DECISION_COMMITTED, payload: {
+        projectId: payload.projectId, decisionKind: 'atlas.storyEvent', subjectId: payload.eventId,
+        decisionId: hashCanonicalValue([payload.eventId, result.state.data.lastCommandId, payload.operation]),
+      } }, ...projectionInvalidated(payload, 'storyEventChanged', ['atlas', 'continuity'])];
     case CORE_REDUCER_COMMANDS.ATLAS_AUTHORED_ALTERNATIVE_RECORD: {
       const domain = result.state.data.projects[payload.projectId].atlas.authoredAlternatives;
       const subjectId = payload.operation === 'CREATE' ? domain.records.at(-1).alternativeId : payload.alternativeId;

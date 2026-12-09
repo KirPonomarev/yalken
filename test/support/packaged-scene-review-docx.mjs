@@ -14,7 +14,7 @@ import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
 import { buildEmptyNotesDocument, computeNotesHash } from '../../src/core/notesStorage.mjs';
 
-const profile = 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20';
+const profile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
 const projectName = 'Synthetic packaged scene Review DOCX';
 const first = ['Перенесённая сцена · Cafe\u0301 🧭', 'עברית · العربية'];
 const second = ['Соседняя сцена · Ω 👩🏽‍💻', '最後'];
@@ -2592,6 +2592,7 @@ function observeMac07Rearm() {
   let armed = false;
   let invalid = false;
   let repeated = false;
+  let firstFailure;
   function observe(event) {
     if (!owner || event.sessionId !== owner.sessionId) {
       if (event.method === 'Target.detachedFromTarget' && event.params?.sessionId === owner?.sessionId) invalid = true;
@@ -2640,6 +2641,39 @@ function observeMac07Rearm() {
   function contextFor(id) {
     return contexts.get(id);
   }
+  function traceField(trace, key) {
+    return trace && typeof trace === 'object' && !Array.isArray(trace) ? Object.getOwnPropertyDescriptor(trace, key) : undefined;
+  }
+  function describe(trace) {
+    const match = (available, equal) => !available ? 'unavailable' : equal ? 'match' : 'mismatch';
+    const evidence = { isolated: 'absent', correlation: 'unavailable', callsite: 'unavailable' };
+    if (invalid || !armed || !selected || contextFor(selected.id) !== selected) {
+      return { ...evidence, isolated: 'invalid-or-stale' };
+    }
+    if (!marker) return evidence;
+    const correlation = traceField(trace, 'correlationSha256')?.value;
+    const line = traceField(trace, 'receiptLine')?.value;
+    return {
+      isolated: 'observed',
+      correlation: match(typeof correlation === 'string' && /^[a-f0-9]{64}$/u.test(correlation),
+        correlation === sha256(marker.correlation)),
+      callsite: match(Number.isSafeInteger(line) && line > 0, line === marker.preloadLine),
+    };
+  }
+  function describeFailure(trace, ordinal, predicate) {
+    const main = trace == null ? 'absent' : traceField(trace, 'ordinal')?.value === ordinal ? 'present' : 'invalid';
+    const evidence = describe(main === 'present' ? trace : undefined);
+    const sameWitness = main === 'present' && evidence.isolated === 'observed' && evidence.correlation === 'match';
+    const operands = {};
+    for (const key of ['ordinal', 'receipts', 'receiptOrdinal', 'receiptLine', 'readOrdinal', 'readCalls', 'firstBytes']) {
+      const field = sameWitness ? traceField(trace, key) : undefined;
+      if (!sameWitness) operands[key] = 'unavailable';
+      else if (!field) operands[key] = 'missing';
+      else if (field.value === null) operands[key] = 'unavailable';
+      else operands[key] = Number.isFinite(field.value) ? field.value : 'invalid';
+    }
+    return Object.freeze({ main, ...evidence, predicate, operands: Object.freeze(operands) });
+  }
   return {
     observe,
     bind(value) {
@@ -2656,39 +2690,47 @@ function observeMac07Rearm() {
       selected = eligible[0];
       armed = true;
     },
-    describe(trace) {
-      const match = (available, equal) => !available ? 'unavailable' : equal ? 'match' : 'mismatch';
-      const evidence = { isolated: 'absent', correlation: 'unavailable', callsite: 'unavailable' };
-      if (invalid || !armed || !selected || contextFor(selected.id) !== selected) {
-        return { ...evidence, isolated: 'invalid-or-stale' };
-      }
-      if (!marker) return evidence;
-      const correlation = trace?.correlationSha256;
-      const line = trace?.receiptLine;
-      return {
-        isolated: 'observed',
-        correlation: match(typeof correlation === 'string' && /^[a-f0-9]{64}$/u.test(correlation),
-          correlation === sha256(marker.correlation)),
-        callsite: match(Number.isSafeInteger(line) && line > 0, line === marker.preloadLine),
-      };
-    },
+    describe,
     finish(trace, ordinal) {
-      assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
-      assert.equal(trace.ordinal, ordinal);
-      assert.equal(trace.correlationSha256, sha256(marker.correlation));
-      assert.equal(trace.receipts, 1);
-      assert.equal(trace.receiptLine, marker.preloadLine);
-      assert.ok(Number.isSafeInteger(trace.receiptOrdinal) && trace.receiptOrdinal > 0);
-      if (ordinal === 0) {
-        assert.ok(Number.isSafeInteger(trace.readOrdinal) && trace.receiptOrdinal < trace.readOrdinal
-          && Number.isSafeInteger(trace.readCalls) && trace.readCalls > 0 && trace.firstBytes > 0,
-        'DOCX actual read was not independently ordered after renderer rearm');
-      } else {
-        assert.deepEqual([trace.readOrdinal, trace.readCalls, trace.firstBytes], [null, 0, 0]);
+      let predicate = 'isolated-witness';
+      try {
+        assert.ok(armed && !invalid && marker && contextFor(selected.id) === selected, 'incomplete DOCX preload witness');
+        predicate = 'ordinal';
+        assert.equal(trace.ordinal, ordinal);
+        predicate = 'correlation';
+        assert.equal(trace.correlationSha256, sha256(marker.correlation));
+        predicate = 'receipt-count';
+        assert.equal(trace.receipts, 1);
+        predicate = 'receipt-line';
+        assert.equal(trace.receiptLine, marker.preloadLine);
+        predicate = 'receipt-ordinal';
+        assert.ok(Number.isSafeInteger(trace.receiptOrdinal) && trace.receiptOrdinal > 0);
+        if (ordinal === 0) {
+          const message = 'DOCX actual read was not independently ordered after renderer rearm';
+          predicate = 'read-ordinal';
+          assert.ok(Number.isSafeInteger(trace.readOrdinal), message);
+          predicate = 'read-after-rearm';
+          assert.ok(trace.receiptOrdinal < trace.readOrdinal, message);
+          predicate = 'read-calls';
+          assert.ok(Number.isSafeInteger(trace.readCalls) && trace.readCalls > 0, message);
+          predicate = 'first-bytes';
+          assert.ok(trace.firstBytes > 0, message);
+        } else {
+          predicate = 'over-limit-no-read';
+          assert.deepEqual([trace.readOrdinal, trace.readCalls, trace.firstBytes], [null, 0, 0]);
+        }
+      } catch (error) {
+        try {
+          firstFailure ??= { error, evidence: describeFailure(trace, ordinal, predicate) };
+        } catch { /* Preserve the original failure. */ }
+        throw error;
       }
       completed.add(marker.correlation);
       marker = undefined;
       armed = false;
+    },
+    failureFor(error) {
+      return firstFailure?.error === error ? firstFailure?.evidence : undefined;
     },
     assertNoLateDuplicate() {
       assert.equal(repeated, false, 'duplicate terminal DOCX rearm marker');
@@ -2753,7 +2795,7 @@ async function testOwnedDocxBase() {
 async function testOwnedDocxQualified() {
   const { test } = await import('node:test');
   const { runInNewContext } = await import('node:vm');
-  const { EventEmitter } = await import('node:events');
+  const { EventEmitter, getEventListeners } = await import('node:events');
   const main = readFileSync(new URL('../../src/main.js', import.meta.url), 'utf8');
   const preload = readFileSync(new URL('../../src/preload.js', import.meta.url), 'utf8');
   const repoRequire = createRequire(import.meta.url);
@@ -2784,23 +2826,35 @@ async function testOwnedDocxQualified() {
   const correlation = 'corr-old00001-actual';
   const source = main.slice(main.indexOf('const docxOwnedInputNames'), main.indexOf('async function pickDocxImportLocalFilePreviewFile('));
   function fixture({ bytes = exact, ancestors = () => {}, paths = fixtures, descriptors = fixtures,
-    afterOpen, afterRead, failedOpen = false, budget, flags = constants } = {}) {
+    afterOpen, afterRead, afterStat, failedOpen = false, budget, manualReceipt = false, flags = constants } = {}) {
     const calls = [];
     const window = new EventEmitter();
-    window.mainFrame = {};
+    const frame = { detached: false };
+    window.mainFrame = frame;
+    window.isDestroyed = () => false;
+    const ownerWindow = { webContents: window, isDestroyed: () => false };
+    const timers = new Map();
+    let clock = 0;
+    let context = 'fixture-project';
     let active = true;
     const current = () => { if (!active) throw Error('fixture stale'); };
     const fakePath = { join, sep: '/' };
     const realpath = file => file;
     realpath.native = realpath;
-    const realm = runInNewContext(source + '\ncreateDocxOwnedInput', {
+    const realm = runInNewContext(source + `\n({
+      createDocxOwnedInput,
+      bind(job, probe) { docxImportComputeJob = job; docxOwnedReplyProbe = probe; },
+    })`, {
       fsSync: { constants: flags, realpathSync: realpath, lstatSync: file => paths.get(file) },
       fs: { async open(file, flags) {
         calls.push(['open', file, flags]);
         if (failedOpen && file !== picker) throw Error('fixture open refused');
         afterOpen?.(file);
         return {
-          stat: async () => descriptors.get(file),
+          async stat() {
+            await afterStat?.(file);
+            return descriptors.get(file);
+          },
           async close() { calls.push(['close', file]); },
           async read(buffer, offset, length, position) {
             calls.push(['read', file]);
@@ -2817,25 +2871,63 @@ async function testOwnedDocxQualified() {
       getAutonomousAppPathRoot: () => fixtureRoot,
       isPlainObjectValue: value => value !== null && typeof value === 'object' && !Array.isArray(value),
       require: () => ({ assertNoFollowComponents: ancestors }), DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
-      mainWindow: { webContents: window }, pathToFileURL: path => ({ href: 'file://' + path }),
+      mainWindow: ownerWindow, pathToFileURL: path => ({ href: 'file://' + path }),
+      docxImportComputeJob: null, docxOwnedReplyProbe: null, captureDocxImportPreviewContext: () => context,
+      performance: { now: () => clock },
+      setTimeout: (callback, ms) => {
+        const timer = { unref() {} };
+        timers.set(timer, { callback, ms });
+        return timer;
+      },
+      clearTimeout: timer => timers.delete(timer),
       Buffer, crypto: { createHash }, console: { info: line => calls.push(['info', line]) },
     });
-    const notify = () => window.emit('console-message', {
-      frame: window.mainFrame, level: 'info', message: mac07RearmLabel + correlation,
-      sourceId: '/inert/build/preload.bundle.cjs', lineNumber: 92,
+    const notify = overrides => window.emit('console-message', {
+      frame, level: 'info', message: mac07RearmLabel + correlation,
+      sourceId: '/inert/build/preload.bundle.cjs', lineNumber: 92, ...overrides,
     });
     const wait = budget ? callback => budget(callback, notify) : async callback => {
       calls.push(['port']);
       const selected = callback();
-      notify();
+      if (!manualReceipt) notify();
       return selected;
     };
-    const attach = (requestId = 'owned', config = configuration, port = { run: wait, docxOwnedCorrelation: correlation }) =>
-      realm(config, port, requestId, current);
-    return { calls, attach, stale: () => { active = false; } };
+    let attempts = 0;
+    let job;
+    const attach = (requestId = 'owned', config = configuration, port = {
+      run: wait, docxOwnedCorrelation: correlation, docxOwnedCaller: { window: ownerWindow, sender: window, frame },
+    }) => {
+      const input = realm.createDocxOwnedInput(config, port, requestId, current);
+      job = { requestId, context, window: ownerWindow, controller: new AbortController() };
+      const probe = { requestId, correlation, job, frame, step: 'local' };
+      realm.bind(job, probe);
+      const isExact = attempts++ === 0;
+      return { ...input, select: () => input.select(isExact ? probe : undefined) };
+    };
+    return {
+      calls, attach, notify, window, timers,
+      stale: () => { active = false; },
+      replaceContext: () => { context = 'different-project'; },
+      replaceJob: () => realm.bind({ ...job }, null),
+      abort: () => job.controller.abort(),
+      abortListeners: () => getEventListeners(job.controller.signal, 'abort').length,
+      advance: ms => { clock += ms; },
+      expire: () => {
+        assert.deepEqual([...timers.values()].map(({ ms }) => ms), [9000]);
+        clock += 9000;
+        [...timers.values()][0].callback();
+      },
+    };
   }
   const readCount = ({ calls }) => calls.filter(([op]) => op === 'read').length;
   const closeCount = ({ calls }) => calls.filter(([op]) => op === 'close').length;
+  const assertTornDown = probe => {
+    assert.equal(closeCount(probe), 2);
+    assert.deepEqual(probe.window.eventNames(), []);
+    assert.equal(probe.timers.size, 0);
+    assert.equal(probe.abortListeners(), 0);
+  };
+  const ownedRefusal = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_OWNED_INPUT_REFUSED' };
   const negative = async (probe, expected) => {
     const input = probe.attach();
     try { await assert.rejects(input.select(), expected); } finally { await input.finish(); }
@@ -2874,6 +2966,115 @@ async function testOwnedDocxQualified() {
     assert.deepEqual(times, ['rearmed']);
     assert.ok(trace.receiptOrdinal < trace.readOrdinal && trace.firstBytes > 0);
     assert.equal(closeCount(probe), 2);
+  });
+  await test('a late Main rearm delivery precedes the first physical read', async () => {
+    const probe = fixture({ manualReceipt: true });
+    const input = probe.attach();
+    let trace, before;
+    try {
+      const reading = input.read(await input.select());
+      await new Promise(resolve => setImmediate(resolve));
+      before = readCount(probe);
+      probe.notify();
+      assert.equal(sha256(await reading), mac07DocxSha);
+    } finally { trace = await input.finish(); }
+    assert.deepEqual([before, trace.receipts, trace.receiptOrdinal, trace.readOrdinal, trace.readCalls, trace.firstBytes],
+      [0, 1, 1, 2, 2, mac07DocxLimit]);
+    assertTornDown(probe);
+  });
+  const noFirstRead = async (probe, interrupt) => {
+    const input = probe.attach();
+    const selected = await input.select();
+    const rejected = assert.rejects(input.read(selected), ownedRefusal);
+    try {
+      interrupt(probe);
+      await rejected;
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+    assertTornDown(probe);
+  };
+  await test('missing or foreign Main receipts refuse without reading and tear down the owned input', async () => {
+    for (const interrupt of [
+      probe => probe.expire(),
+      probe => { probe.notify({ message: mac07RearmLabel + 'corr-unrelated' }); probe.expire(); },
+      probe => probe.notify({ frame: {} }),
+      probe => probe.notify({ sourceId: '/inert/foreign.js' }),
+      probe => probe.notify({ level: 'debug' }),
+      probe => probe.notify({ lineNumber: 0 }),
+    ]) await noFirstRead(fixture({ manualReceipt: true }), interrupt);
+  });
+  await test('an unclosed dialog cannot supply the receipt even from the expected frame and preload', async () => {
+    let probe;
+    probe = fixture({ manualReceipt: true, afterStat: () => probe.notify() });
+    const input = probe.attach();
+    try {
+      await assert.rejects(input.select(), ownedRefusal);
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+  });
+  await test('the stock Preview carries the typed receipt timeout and never hands off to the worker', async () => {
+    const probe = fixture({ manualReceipt: true });
+    const input = probe.attach();
+    let workers = 0;
+    const preview = createDocxImportLocalFilePreview({ requestId: 'owned' }, {
+      pickLocalFile: input.select, readLocalFileBytes: input.read, oneWayManuscript: true,
+      computePreview: () => { workers += 1; },
+    });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      probe.expire();
+      assert.deepEqual(await preview, { ok: false, error: {
+        ...ownedRefusal, reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_OWNED_INPUT_REFUSED',
+      } });
+      assert.equal(workers, 0);
+      assert.equal(readCount(probe), 0);
+      assertTornDown(probe);
+    } finally { await input.finish(); }
+  });
+  await test('a cancelled, stale or expired attempt, and a duplicate before reading, refuse with zero reads', async () => {
+    for (const interrupt of [
+      probe => probe.abort(),
+      probe => { probe.replaceJob(); probe.notify(); },
+      probe => { probe.replaceContext(); probe.notify(); },
+      probe => { probe.window.mainFrame = {}; probe.notify(); },
+      probe => probe.window.emit('did-start-navigation'),
+      probe => { probe.advance(9000); probe.notify(); },
+      probe => { probe.notify(); probe.notify(); },
+    ]) await noFirstRead(fixture({ manualReceipt: true }), interrupt);
+    await noFirstRead(fixture(), probe => probe.advance(9000));
+  });
+  await test('matching rearm is followed by fresh path and descriptor checks before bytes', async () => {
+    const file = join(picker, mac07DocxNames[0]);
+    for (const source of ['paths', 'descriptors']) {
+      const stamps = new Map(fixtures);
+      const probe = fixture({ [source]: stamps, manualReceipt: true });
+      await noFirstRead(probe, () => {
+        probe.notify();
+        stamps.set(file, stamp(220, false, exact.length));
+      });
+    }
+    for (const interrupt of [probe => probe.notify(), probe => probe.replaceJob(), probe => probe.abort()]) {
+      let duringVerification;
+      const probe = fixture({ manualReceipt: true, afterStat: file => {
+        if (file === picker && duringVerification) interrupt(probe);
+      } });
+      await noFirstRead(probe, () => {
+        duringVerification = true;
+        probe.notify();
+      });
+    }
+  });
+  await test('a matching duplicate after read stays visible to the strict independent observer', async () => {
+    let probe;
+    probe = fixture({ afterRead: () => { if (readCount(probe) === 1) probe.notify(); } });
+    const input = probe.attach();
+    assert.equal(sha256(await input.read(await input.select())), mac07DocxSha);
+    const trace = await input.finish();
+    assert.deepEqual([trace.receipts, trace.receiptOrdinal, trace.readOrdinal, trace.readCalls],
+      [2, 1, 2, 2]);
+    assertTornDown(probe);
   });
   await test('the accepted exact fixture reaches stock parser, plan and same content preview without a write', async () => {
     const probe = fixture();
@@ -2938,7 +3139,7 @@ async function testOwnedDocxQualified() {
     try {
       const selected = await input.select();
       probe.stale();
-      await assert.rejects(input.read(selected), /fixture stale/u);
+      await assert.rejects(input.read(selected), ownedRefusal);
       assert.equal(readCount(probe), 0);
     } finally { await input.finish(); }
     assert.equal(closeCount(probe), 2);
@@ -3001,16 +3202,86 @@ async function testOwnedDocxQualified() {
       send('Runtime.executionContextCreated', { context });
       return { observer, send };
     };
+    const seeded = () => {
+      const probe = setup();
+      probe.observer.arm();
+      probe.send('Runtime.consoleAPICalled', marker);
+      return probe;
+    };
+    const refusal = (observer, sample, ordinal = 0) => {
+      let caught;
+      assert.throws(() => observer.finish(sample, ordinal), error => {
+        caught = error;
+        return true;
+      });
+      return { observer, caught };
+    };
+    const attachment = ({ observer, caught }) => observer.failureFor(caught);
+    const tuple = { ordinal: 0, receipts: 1, receiptOrdinal: 1, receiptLine: 30, readOrdinal: 2, readCalls: 2, firstBytes: 1 };
+    const correlated = { main: 'present', isolated: 'observed', correlation: 'match', callsite: 'match' };
+
+    // Both witnesses passed the same isolated checks. Their first failed operands differ.
+    const duplicateTrace = { ...trace, receipts: 2 };
+    const duplicate = refusal(seeded().observer, duplicateTrace);
+    duplicateTrace.receipts = 17;
+    assert.equal(duplicate.observer.failureFor(new Error('different failure')), undefined);
+    assert.deepEqual(attachment(duplicate), { ...correlated, predicate: 'receipt-count',
+      operands: { ...tuple, receipts: 2 } });
+    const both = refusal(seeded().observer, { ...trace, receipts: 2, readOrdinal: 1 });
+    assert.equal(attachment(both).predicate, 'receipt-count');
+    const readFirst = refusal(seeded().observer, { ...trace, receiptOrdinal: 2, readOrdinal: 1 });
+    assert.match(readFirst.caught.message, /not independently ordered/u);
+    assert.deepEqual(attachment(readFirst), { ...correlated, predicate: 'read-after-rearm',
+      operands: { ...tuple, receiptOrdinal: 2, readOrdinal: 1 } });
+
+    for (const [patch, predicate, expected] of [
+      [{ receiptLine: 31, receipts: 1 }, 'receipt-line', { receiptLine: 31 }],
+      [{ receiptOrdinal: 'raw-internal/path' }, 'receipt-ordinal', { receiptOrdinal: 'invalid' }],
+      [{ readOrdinal: false }, 'read-ordinal', { readOrdinal: 'invalid' }],
+      [{ readCalls: 0 }, 'read-calls', { readCalls: 0 }],
+      [{ firstBytes: null }, 'first-bytes', { firstBytes: 'unavailable' }],
+      [{ firstBytes: Infinity, readCalls: 0 }, 'read-calls', { firstBytes: 'invalid', readCalls: 0 }],
+    ]) {
+      const summary = attachment(refusal(seeded().observer, { ...trace, ...patch }));
+      assert.deepEqual(summary, { ...correlated, ...(predicate === 'receipt-line' ? { callsite: 'mismatch' } : {}),
+        predicate, operands: { ...tuple, ...expected } });
+      assert.doesNotMatch(JSON.stringify(summary), /raw-internal|corr-|scriptId|preload\.bundle/u);
+    }
+    const withoutCount = { ...trace };
+    delete withoutCount.receipts;
+    assert.deepEqual(attachment(refusal(seeded().observer, withoutCount)), {
+      ...correlated, predicate: 'receipt-count', operands: { ...tuple, receipts: 'missing' },
+    });
+    const absent = Object.fromEntries(Object.keys(tuple).map(key => [key, 'unavailable']));
+    for (const [sample, classes] of [
+      [undefined, { main: 'absent', correlation: 'unavailable', callsite: 'unavailable', predicate: 'ordinal' }],
+      [{ ...trace, ordinal: 1 }, { main: 'invalid', correlation: 'unavailable', callsite: 'unavailable', predicate: 'ordinal' }],
+      [{ ...trace, correlationSha256: sha256('foreign') }, { ...correlated, correlation: 'mismatch', predicate: 'correlation' }],
+    ]) {
+      assert.deepEqual(attachment(refusal(seeded().observer, sample)), {
+        isolated: 'observed', ...classes, operands: absent,
+      });
+    }
+    const stale = seeded();
+    stale.send('Runtime.executionContextsCleared', {});
+    assert.deepEqual(attachment(refusal(stale.observer, trace)), {
+      main: 'present', isolated: 'invalid-or-stale', correlation: 'unavailable', callsite: 'unavailable',
+      predicate: 'isolated-witness', operands: absent,
+    });
+
+    assert.deepEqual(attachment(refusal(seeded().observer, { ...trace, ordinal: 1, readOrdinal: null,
+      readCalls: 1, firstBytes: 0 }, 1)), { ...correlated, predicate: 'over-limit-no-read',
+      operands: { ...tuple, ordinal: 1, readOrdinal: 'unavailable', readCalls: 1, firstBytes: 0 } });
     const good = setup();
     good.send('Runtime.consoleAPICalled', marker);
     good.observer.arm();
     good.send('Runtime.consoleAPICalled', marker);
-    good.observer.finish(trace, 0);
+    assert.equal(good.observer.finish(trace, 0), undefined);
     good.observer.arm();
     const secondCorrelation = correlation + '2';
     good.send('Runtime.consoleAPICalled', { ...marker, args: [{ type: 'string', value: mac07RearmLabel + secondCorrelation }] });
-    good.observer.finish({ ...trace, correlationSha256: sha256(secondCorrelation),
-      ordinal: 1, readOrdinal: null, readCalls: 0, firstBytes: 0 }, 1);
+    assert.equal(good.observer.finish({ ...trace, correlationSha256: sha256(secondCorrelation),
+      ordinal: 1, readOrdinal: null, readCalls: 0, firstBytes: 0 }, 1), undefined);
     good.send('Runtime.consoleAPICalled', marker);
     assert.throws(() => good.observer.assertNoLateDuplicate(), /duplicate terminal/u);
     for (const alter of [
@@ -3612,9 +3883,9 @@ async function mainMac07DocxOwned() {
     verified = true;
   } catch (error) {
     try {
-      let rearm;
-      if (['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
-        'preview-main-receipt-shape', 'preview-isolated-rearm'].includes(checkpoint)) {
+      let rearm = checkpoint === 'preview-isolated-rearm' ? observer.failureFor(error) : undefined;
+      if (!rearm && ['preview-receipt', 'preview-main-receipt-invalid', 'preview-main-receipt-deadline',
+        'preview-main-receipt-shape'].includes(checkpoint)) {
         const trace = readTraces[previewOrdinal];
         const main = diagnosticsInvalid || (trace && trace.ordinal !== previewOrdinal) ? 'invalid' : trace ? 'present' : 'absent';
         rearm = { main, ...observer.describe(main === 'present' ? trace : undefined) };

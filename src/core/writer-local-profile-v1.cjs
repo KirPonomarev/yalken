@@ -182,6 +182,9 @@ function manualMapProfileAccess(profile, selected, optional) {
 }
 
 function evaluateWriterLocalCommandAccess({ profile, commandId, productCommandRecord = null } = {}) {
+  if (commandId === STORY_EVENT_COMMAND || matchesBookProfilePrefix(profile, STORY_EVENT_PROFILE, STORY_EVENT_SCHEMA)) {
+    return evaluateStoryEventAccess(profile, commandId, productCommandRecord);
+  }
   if (matchesBookProfilePrefix(profile, ALTERNATIVE_PROFILE, ALTERNATIVE_SCHEMA)) return evaluateAlternativeAccess(profile, commandId, productCommandRecord);
   if (matchesBookProfilePrefix(profile, REVISION_PASS_PROFILE, REVISION_PASS_SCHEMA)) return evaluateRevisionPassAccess(profile, commandId, productCommandRecord);
   if (commandId === REVISION_PASS_COMMAND) {
@@ -228,6 +231,7 @@ function evaluateWriterLocalCommandAccess({ profile, commandId, productCommandRe
 }
 
 function evaluateWriterLocalQueryAccess({ profile, queryId } = {}) {
+  if (matchesBookProfilePrefix(profile, STORY_EVENT_PROFILE, STORY_EVENT_SCHEMA)) return evaluateStoryEventAccess(profile, queryId);
   if (matchesBookProfilePrefix(profile, ALTERNATIVE_PROFILE, ALTERNATIVE_SCHEMA)) return evaluateAlternativeAccess(profile, queryId);
   if (matchesBookProfilePrefix(profile, REVISION_PASS_PROFILE, REVISION_PASS_SCHEMA)) return evaluateRevisionPassAccess(profile, queryId);
   if (isReaderDisclosureProfileCandidate(profile)) return evaluateReaderDisclosureAccess(profile, queryId);
@@ -987,7 +991,29 @@ function evaluateAlternativeAccess(profile, identifier, record) {
   return Object.freeze({ allowed, profileId: ALTERNATIVE_PROFILE, reason: allowed ? '' : WRITER_LOCAL_OPTIONAL_SYSTEM_DISABLED });
 }
 
+const STORY_EVENT_PROFILE = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
+const STORY_EVENT_SCHEMA = 'writer-local-profile.v21';
+const STORY_EVENT_COMMAND = 'atlas.storyEvent.record';
+
+function createWriterStoryEventProfileProjection(options = {}) {
+  const prior = createWriterAuthoredAlternativeProfileProjection(options);
+  return prior.active ? Object.freeze({ ...prior, profileId: STORY_EVENT_PROFILE, schemaVersion: STORY_EVENT_SCHEMA,
+    admittedCommandIds: Object.freeze([...prior.admittedCommandIds, STORY_EVENT_COMMAND]) }) : prior;
+}
+
+function evaluateStoryEventAccess(profile, identifier, record) {
+  const settings = { isPackaged: true, platform: 'darwin' };
+  const valid = matchesExactAuthoringProfile(profile, createWriterStoryEventProfileProjection(settings));
+  if (valid && identifier !== STORY_EVENT_COMMAND) {
+    return Object.freeze({ ...evaluateAlternativeAccess(createWriterAuthoredAlternativeProfileProjection(settings),
+      identifier, record), profileId: STORY_EVENT_PROFILE });
+  }
+  const allowed = valid && matchesBookCommandRecord(record, STORY_EVENT_COMMAND);
+  return Object.freeze({ allowed, profileId: STORY_EVENT_PROFILE, reason: allowed ? '' : WRITER_LOCAL_OPTIONAL_SYSTEM_DISABLED });
+}
+
 module.exports = Object.freeze({
+  createWriterStoryEventProfileProjection,
   createWriterAuthoredAlternativeProfileProjection,
   createWriterRevisionPassProfileProjection,
   createWriterAtlasReaderDisclosureProfileProjection,

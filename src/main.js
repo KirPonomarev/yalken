@@ -301,7 +301,7 @@ const {
 const {
   createWriterAtlasRangeLanguageProfileProjection,
   createWriterAtlasProjectLanguageProfileProjection,
-  createWriterAuthoredAlternativeProfileProjection,
+  createWriterStoryEventProfileProjection,
   evaluateWriterLocalCommandAccess,
   evaluateWriterLocalQueryAccess,
 } = require('./core/writer-local-profile-v1.cjs');
@@ -14931,18 +14931,85 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
   let readCalls = 0;
   let firstBytes = 0;
   let observed = false;
+  let rearm;
+  let dialogSelected = false;
+  let readRequested = false;
+  const lifecycleEvents = ['did-start-navigation', 'render-process-gone', 'destroyed'];
 
+  function assertRearmCurrent() {
+    const { probe, job, caller, signal, expiresAt, refused } = rearm;
+    if (refused || performance.now() >= expiresAt || signal.aborted
+      || probe.invalid || docxOwnedReplyProbe !== probe || docxImportComputeJob !== job
+      || probe.step !== 'local' || probe.job !== job || job.requestId !== requestId
+      || probe.requestId !== requestId || probe.correlation !== correlation || probe.frame !== frame
+      || port.docxOwnedCorrelation !== correlation || port.docxOwnedCaller !== caller
+      || caller.frame !== frame || frame.detached || top.mainFrame !== frame
+      || caller.sender !== top || top.isDestroyed() || caller.window !== job.window || mainWindow !== job.window
+      || mainWindow.isDestroyed() || top !== mainWindow.webContents
+      || job.context !== captureDocxImportPreviewContext()) throw docxOwnedInputError();
+    assertCurrent();
+  }
+  function stopRearmWait() {
+    if (!rearm?.waiting) return;
+    rearm.waiting = false;
+    clearTimeout(rearm.timer);
+    rearm.signal.removeEventListener('abort', refuseRearm);
+    for (const event of lifecycleEvents) top.removeListener(event, refuseRearm);
+    rearm.wake?.();
+    rearm.wake = null;
+  }
+  function stopRearmObservation() {
+    if (observed) {
+      observed = false;
+      try { top.removeListener('console-message', observeRearm); } catch { receipts = 2; }
+    }
+  }
+  function refuseRearm() {
+    rearm.refused = true;
+    stopRearmObservation();
+    stopRearmWait();
+  }
+  function startRearmWait(probe) {
+    const caller = port.docxOwnedCaller;
+    const job = docxImportComputeJob;
+    const signal = job?.controller.signal;
+    if (rearm || !probe || !caller || !frame || !signal) throw docxOwnedInputError();
+    // Use the existing packaged evidence window without resetting the dialog or command budget.
+    const budgetMs = 9000;
+    rearm = { probe, job, caller, signal, expiresAt: performance.now() + budgetMs, waiting: true, refused: false };
+    assertRearmCurrent();
+    top.on('console-message', observeRearm);
+    observed = true;
+    for (const event of lifecycleEvents) top.on(event, refuseRearm);
+    signal.addEventListener('abort', refuseRearm, { once: true });
+    rearm.timer = setTimeout(refuseRearm, Math.max(0, Math.ceil(rearm.expiresAt - performance.now())));
+    rearm.timer.unref();
+  }
   function observeRearm(event) {
+    if (event?.message !== marker) return;
     try {
-      if (event?.frame !== frame || event.level !== 'info' || event.message !== marker
+      if (event.frame !== frame || event.level !== 'info'
         || (event.sourceId !== bundledPreload && event.sourceId !== pathToFileURL(bundledPreload).href)
-        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) return;
+        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) {
+        if (!readCalls) refuseRearm();
+        return;
+      }
+      if (!readCalls) {
+        assertRearmCurrent();
+        if (!dialogSelected) return refuseRearm();
+      }
       receipts = Math.min(2, receipts + 1);
       if (receipts === 1) {
         receiptOrdinal = ++sequence;
         receiptLine = event.lineNumber;
+        rearm.wake?.();
+      } else if (!readCalls) {
+        refuseRearm();
       }
-    } catch { receipts = 2; }
+    } catch {
+      if (!readCalls) refuseRearm();
+      else receipts = 2;
+    }
   }
   function verifyPaths() {
     assertCurrent();
@@ -14973,25 +15040,53 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
   }
   return {
     async select(probe) {
-      verifyPaths();
-      if (ordinal === 0) {
-        top.on('console-message', observeRearm);
-        observed = true;
+      try {
+        verifyPaths();
+        if (ordinal === 0) startRearmWait(probe);
+        directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        verifyPaths();
+        fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        await verifyHandles();
+        selection = Object.freeze({ name, size: expectedSize, requestId });
+        if (ordinal === 1) {
+          try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
+          return port.run(() => selection);
+        }
+        assertRearmCurrent();
+        return await port.run(() => {
+          dialogSelected = true;
+          return selection;
+        });
+      } catch (error) {
+        if (rearm) {
+          const refused = rearm.refused;
+          refuseRearm();
+          await close();
+          if (refused) throw docxOwnedInputError();
+        }
+        throw error;
       }
-      directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-      verifyPaths();
-      fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-      await verifyHandles();
-      selection = Object.freeze({ name, size: expectedSize, requestId });
-      if (ordinal === 1) {
-        try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
-      }
-      return port.run(() => selection);
     },
     async read(selected) {
-      if (selected !== selection || ordinal !== 0 || !fileHandle || readCalls) throw docxOwnedInputError();
-      await verifyHandles();
-      const buffer = Buffer.alloc(expectedSize + 1);
+      if (selected !== selection || ordinal !== 0 || !fileHandle || readRequested) throw docxOwnedInputError();
+      readRequested = true;
+      let buffer;
+      try {
+        assertRearmCurrent();
+        if (receipts === 0) await new Promise(resolve => { rearm.wake = resolve; });
+        assertRearmCurrent();
+        if (receipts !== 1) throw docxOwnedInputError();
+        // The console receipt proves order only. Revalidate custody after it arrives.
+        await verifyHandles();
+        buffer = Buffer.alloc(expectedSize + 1);
+        verifyPaths();
+        assertRearmCurrent();
+        stopRearmWait();
+      } catch {
+        refuseRearm();
+        await close();
+        throw docxOwnedInputError();
+      }
       let offset = 0;
       while (offset < buffer.length) {
         assertCurrent();
@@ -15013,10 +15108,9 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
       return bytes;
     },
     async finish() {
+      if (rearm?.waiting) refuseRearm();
       try { await close(); } finally {
-        if (observed) {
-          try { top.removeListener('console-message', observeRearm); } catch { receipts = 2; }
-        }
+        stopRearmObservation();
       }
       return {
         correlationSha256: crypto.createHash('sha256').update(correlation).digest('hex'),
@@ -17092,12 +17186,22 @@ async function bootstrapStage10ApplicationForProject(projectRoot, manifest, mode
   });
   const existingState = await persistencePort.readStage10State(projectId);
   await assertCurrent();
+  if (!existingState && Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')) {
+    const savedManifest = await readProjectManifestRawAtPath(path.join(projectRoot, PROJECT_MANIFEST_FILENAME));
+    await assertAtlasStoryEventManifestAuthority(projectRoot, savedManifest.manifest, null);
+    await assertCurrent();
+  }
   const result = mode === 'create' || !existingState || existingState.importCopyNeedsProjectCreate
     ? await bootstrap.createProjectRuntime({
       projectId,
       title: typeof manifest.projectName === 'string' ? manifest.projectName : projectId,
     })
     : await bootstrap.reopenProjectRuntime({ projectId });
+  if (Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')
+    || Object.hasOwn(existingState?.session?.coreState?.data?.projects?.[projectId]?.atlas ?? {}, 'storyEvents')) {
+    const savedManifest = await readProjectManifestRawAtPath(path.join(projectRoot, PROJECT_MANIFEST_FILENAME));
+    await assertAtlasStoryEventManifestAuthority(projectRoot, savedManifest.manifest, bootstrap.getRuntime().getSession());
+  }
   await assertCurrent();
   const commandRoute = createStage10ApplicationCommandRoute({
     getBootstrap: () => activeStage10ApplicationBootstrap,
@@ -20850,6 +20954,10 @@ async function buildProductCoreStateForCurrentProject({ requireRegisteredSceneCo
     const { readReaderDisclosures } = await loadCoreRuntimeModule();
     readReaderDisclosures(rawAtlas, projectId);
   }
+  if (rawAtlas && Object.hasOwn(rawAtlas, 'storyEvents')) {
+    const { readAtlasStoryEvents } = await loadCoreRuntimeModule();
+    readAtlasStoryEvents(rawAtlas, projectId);
+  }
   const projectRoot = path.dirname(manifestPath);
   const envelopeModule = await loadDocumentContentEnvelopeModule();
   const scenes = {};
@@ -21077,7 +21185,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     const profile = getWriterLocalRuntimeProfile();
     return !isDirty && languageContext.every((value, index) => value === now[index])
       && languageContext[0] && !languageContext[0].isDestroyed() && !languageContext[0].webContents.isDestroyed()
-      && ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(profile.profileId)
+      && ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(profile.profileId)
       && evaluateWriterLocalQueryAccess({ profile, queryId }).allowed;
   };
   const authoredRequested = payload && Object.getOwnPropertyDescriptor(payload, 'includeAuthoredAssociations')?.value === true
@@ -21089,7 +21197,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     if (!authoredContext) return true;
     const profile = getWriterLocalRuntimeProfile(), window = authoredContext[0];
     return window && !window.isDestroyed() && !window.webContents.isDestroyed()
-      && ['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(profile.profileId)
+      && ['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(profile.profileId)
       && evaluateWriterLocalQueryAccess({ profile, queryId }).allowed
       && (payload.sourceScope?.kind === 'BOOK' || !isDirty)
       && readAuthoredContext().every((value, index) => value === authoredContext[index]);
@@ -21976,7 +22084,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(payload = {}) {
 }
 
 async function handleWorkspaceAtlasRelationDossierQuery(payload = {}) {
-  if (['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) {
+  if (['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) {
     if (!isPlainObjectValue(payload) || ['projectId', 'authoredOffset', 'selectedAssociationId'].some(key => {
       const d = Object.getOwnPropertyDescriptor(payload, key);
       return d && (!Object.hasOwn(d, 'value') || !d.enumerable || (key === 'authoredOffset'
@@ -22032,7 +22140,7 @@ async function handleWorkspaceAtlasRelationDossierQuery(payload = {}) {
     return {
       ok: true,
       atlasRelationDossier: { ...dossier.value,
-        ...(['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId) ? {
+        ...(['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId) ? {
           authoredAssociations: (await import(pathToFileURL(path.join(__dirname, 'derived/atlas/deriveAtlasAuthoredAssociations.mjs')).href))
             .deriveAtlasAuthoredAssociations({ coreState, params: { projectId, offset: safePayload.authoredOffset, selectedAssociationId: safePayload.selectedAssociationId } }),
         } : {}),
@@ -22058,7 +22166,7 @@ async function handleWorkspaceAtlasMatricesQuery(payload = {}) {
     if (safePayload.includeAuthoredAssociations !== true || !safePayload.projectId || !Object.hasOwn(safePayload, 'sourceScope')) {
       return { ok: true, atlasMatrices: makeAtlasMatricesFallback(safePayload.projectId, 'ATLAS_AUTHORED_ASSOCIATION_REQUEST_INVALID') };
     }
-    if (!['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) {
+    if (!['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) {
       return { ok: true, atlasMatrices: makeAtlasMatricesFallback(safePayload.projectId, 'ATLAS_AUTHORED_ASSOCIATION_PROFILE_UNAVAILABLE') };
     }
   }
@@ -22194,7 +22302,7 @@ async function handleWorkspaceAtlasGlobalCompositeGraphQuery(payload = {}) {
           return createAtlasGlobalCompositeQuery({
             canRead: () => {
               const profile = getWriterLocalRuntimeProfile();
-              return ['WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(profile.profileId)
+              return ['WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(profile.profileId)
                 && [ATLAS_GLOBAL_COMPOSITE_GRAPH_QUERY_ID, ATLAS_OVERVIEW_QUERY_ID, ATLAS_TEMPORAL_LAYOUT_QUERY_ID,
                   MANUAL_MAP_WORKBENCH_QUERY_ID, PROJECTION_INSPECTOR_QUERY_ID]
                   .every(queryId => evaluateWriterLocalQueryAccess({ profile, queryId }).allowed);
@@ -22296,6 +22404,212 @@ function resolveAtlasCausalScenePath(binding, sceneId) {
   return result.ok ? result.payload?.file || null : null;
 }
 
+function atlasStoryEventSourceStale(reason) {
+  return Object.assign(new Error(reason), { code: 'E_ATLAS_STORY_EVENT_SOURCE_STALE' });
+}
+
+const ATLAS_STORY_COPY_CARRIER = '.stage10-local/recovery/import-copy-source';
+const STAGE10_COPY_HISTORY_FILES = [
+  '.stage10-local/product-session.v2.json',
+  '.stage10-local/command-receipt-authority-store.v2.json',
+  '.stage10-local/recovery/project-truth.latest.v1.json',
+];
+
+async function readAtlasStoryEventArchiveScenes(projectId, copyPayload, originalPayload) {
+  const files = new Map(copyPayload.entries.map(entry => [entry.relativePath, entry.buffer]));
+  const manifest = JSON.parse(files.get(PROJECT_MANIFEST_FILENAME).toString('utf8'));
+  if (!Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')) return undefined;
+  if (manifest.projectId !== projectId) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
+  const { readAtlasStoryEvents } = await loadCoreRuntimeModule();
+  const saved = readAtlasStoryEvents(manifest.atlas, projectId);
+  if (!Object.keys(saved.records).length) return undefined;
+  const history = STAGE10_COPY_HISTORY_FILES.map(relativePath => originalPayload.entries.find(entry => entry.relativePath === relativePath));
+  if (!history[0] || !history[1]) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+  if (history.filter(Boolean).some(entry => !files.get(entry.relativePath)?.equals(entry.buffer))) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+  }
+  const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
+  const newDigest = hash(history.slice(0, 2).map(entry => ({
+    name: path.posix.basename(entry.relativePath), relativePath: entry.relativePath,
+    bytes: entry.buffer.length, sha256: computeHash(entry.buffer),
+  })));
+  const prefix = ATLAS_STORY_COPY_CARRIER + '/';
+  const digests = new Set(copyPayload.directories.filter(dir => path.posix.dirname(dir.relativePath) === ATLAS_STORY_COPY_CARRIER)
+    .map(dir => path.posix.basename(dir.relativePath)));
+  if (digests.has(newDigest) || files.has(prefix + newDigest)) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_CONFLICT');
+  }
+  if ([...digests].some(digest => !/^[a-f0-9]{64}$/u.test(digest))
+    || [...files.keys()].some(name => name.startsWith(prefix) && path.posix.dirname(name) === ATLAS_STORY_COPY_CARRIER)) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+  }
+  const { storyEvents } = await readAtlasStoryEventReplayHistory(history[0].buffer, history[1].buffer, projectId);
+  await assertAtlasStoryEventCopyHistory(manifest, storyEvents, async () => ({
+    digests, read: (digest, name) => files.get(prefix + digest + '/' + name),
+  }));
+  const sceneIds = new Set(Object.values(saved.records).flatMap(record => record.source ? [record.source.sceneId] : []));
+  if (!sceneIds.size) return undefined;
+  const { normalizeProjectTreeIdentity } = await loadProjectTreeIdentityModule();
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  if (!registry.ok) throw registry.error;
+  const { parseObservablePayload } = await loadDocumentContentEnvelopeModule();
+  const scenes = new Map();
+  for (const id of sceneIds) {
+    const node = registry.value.nodes[id];
+    if (node?.present !== true || !['scene', 'chapter-file'].includes(node.kind) || !node.bindingKey.startsWith('file:')) continue;
+    const bytes = files.get(node.bindingKey.slice(5));
+    if (!bytes) continue;
+    const parsed = parseObservablePayload(bytes.toString('utf8'));
+    if (!parsed.issue) scenes.set(id, { id, text: parsed.text, sceneRevision: 'sha256:' + computeHash(bytes) });
+  }
+  return scenes;
+}
+
+async function readAtlasStoryEventReplayHistory(sessionBytes, authorityBytes, projectId) {
+  const { validateStage10MissingAnchorRecoveryPair } = await import(
+    pathToFileURL(path.join(__dirname, 'product', 'stage10ProductWiring.mjs')).href);
+  try {
+    const session = JSON.parse(sessionBytes.toString('utf8')), authority = JSON.parse(authorityBytes.toString('utf8'));
+    validateStage10MissingAnchorRecoveryPair(session, authority, projectId);
+    return { storyEvents: session.coreState.data.projects[projectId]?.atlas?.storyEvents,
+      denominator: { events: session.eventLog.events.length, uiEvents: session.uiEvents.length, receipts: authority.receipts.length } };
+  } catch {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+  }
+}
+
+async function assertAtlasStoryEventManifestAuthority(projectRoot, manifest, session) {
+  const trusted = session?.coreState?.data?.projects?.[manifest.projectId]?.atlas?.storyEvents;
+  return assertAtlasStoryEventCopyHistory(manifest, trusted, async () => {
+    const carrier = path.join(projectRoot, ATLAS_STORY_COPY_CARRIER);
+    const entries = await fs.readdir(carrier, { withFileTypes: true });
+    const digests = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
+    const physicalRoot = await fs.realpath(projectRoot);
+    return { digests, read: async (digest, name) => {
+      const file = path.join(carrier, digest, name);
+      const resolved = await fs.realpath(file);
+      if (resolved !== path.join(physicalRoot, ATLAS_STORY_COPY_CARRIER, digest, name)) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PATH_INVALID');
+      }
+      return fs.readFile(file);
+    } };
+  });
+}
+
+async function assertAtlasStoryEventCopyHistory(manifest, trusted, readCarrier) {
+  const raw = manifest.atlas?.storyEvents, projectId = manifest.projectId;
+  if (raw === undefined && trusted === undefined) return;
+  const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
+  const { readAtlasStoryEvents } = await loadCoreRuntimeModule();
+  const saved = readAtlasStoryEvents(manifest.atlas, projectId);
+  if (raw && trusted && hash(raw) === hash(trusted)) return;
+  for (const [id, event] of Object.entries(trusted?.records ?? {})) {
+    if (!saved.records[id] || hash(event) !== hash(saved.records[id])) {
+      throw atlasStoryEventSourceStale('STORY_EVENT_MANIFEST_HISTORY_MISMATCH');
+    }
+  }
+  const pending = new Map(Object.entries(saved.records).filter(([id]) => !Object.hasOwn(trusted?.records ?? {}, id)));
+  if ([...pending.values()].some(event => event.origin.projectId === projectId)) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_WITHOUT_OPERATION_AUTHORITY');
+  }
+  if (!pending.size) return;
+  const donorId = normalizeStableProjectId(manifest.copiedFromProjectId);
+  if (!donorId || donorId !== manifest.copiedFromProjectId || donorId === projectId) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
+  }
+  try {
+    const { digests, read } = await readCarrier();
+    const byOwner = new Map();
+    for (const digest of digests) {
+      if (!/^[a-f0-9]{64}$/u.test(digest)) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      const rawIndex = await read(digest, 'provenance.v1.json');
+      if (!rawIndex) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+      const index = JSON.parse(rawIndex.toString('utf8'));
+      if (index.schemaVersion !== 'yalken.stage10.importCopySource.v1' || index.role !== 'HISTORICAL_ONLY'
+        || !index.projectId || normalizeStableProjectId(index.projectId) !== index.projectId
+        || !index.sourceProjectId || normalizeStableProjectId(index.sourceProjectId) !== index.sourceProjectId
+        || index.projectId === index.sourceProjectId || index.rawPairDigest !== digest
+        || !Array.isArray(index.files) || index.files.length < 2 || index.files.length > STAGE10_COPY_HISTORY_FILES.length
+        || hash(index.files.slice(0, 2)) !== digest) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      }
+      if (byOwner.has(index.projectId)) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_AMBIGUOUS');
+      byOwner.set(index.projectId, { index, rawIndex });
+    }
+    const seen = new Set();
+    let owner = projectId;
+    while (pending.size) {
+      const carrier = byOwner.get(owner);
+      if (!carrier) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+      const { index, rawIndex } = carrier;
+      if ((owner === projectId && index.sourceProjectId !== donorId) || seen.has(index.sourceProjectId)) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+      }
+      seen.add(owner);
+      const bytes = await Promise.all(index.files.map(async (file, i) => {
+        const name = path.posix.basename(STAGE10_COPY_HISTORY_FILES[i]);
+        if (!isPlainObjectValue(file) || Object.keys(file).sort().join(',') !== 'bytes,name,relativePath,sha256'
+          || file.name !== name || file.relativePath !== STAGE10_COPY_HISTORY_FILES[i]
+          || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > 32 * 1024 * 1024) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+        }
+        const data = await read(index.rawPairDigest, name);
+        if (!data) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+        if (file.bytes !== data.length || file.sha256 !== computeHash(data)) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+        }
+        return data;
+      }));
+      const { storyEvents, denominator } = await readAtlasStoryEventReplayHistory(bytes[0], bytes[1], index.sourceProjectId);
+      const expectedIndex = { schemaVersion: index.schemaVersion, role: index.role, projectId: owner,
+        sourceProjectId: index.sourceProjectId, rawPairDigest: index.rawPairDigest, files: index.files, denominator };
+      if (!rawIndex.equals(Buffer.from(`${JSON.stringify(expectedIndex, null, 2)}
+`))) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      }
+      for (const [id, record] of pending) {
+        if (!Object.hasOwn(storyEvents?.records ?? {}, id)) continue;
+        const original = storyEvents.records[id];
+        // Match the nearest replayed version, even when COPY detached its current source.
+        if (hash({ ...original, projectId, source: record.source === null ? null : original.source }) !== hash(record)) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+        }
+        pending.delete(id);
+      }
+      owner = index.sourceProjectId;
+    }
+  } catch (error) {
+    if (error?.code === 'E_ATLAS_STORY_EVENT_SOURCE_STALE') throw error;
+    throw atlasStoryEventSourceStale(error?.code === 'ENOENT'
+      ? 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED' : 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+  }
+}
+
+async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, verifyAuthority = false) {
+  checkCurrent();
+  const { captureAtlasStoryEventSource, isGraphemeBoundaryAligned } = await loadCoreRuntimeModule();
+  const project = binding.coreState.data.projects[binding.projectId];
+  const manifest = await readProjectManifestRawAtPath(binding.manifestPath);
+  if (verifyAuthority) await assertAtlasStoryEventManifestAuthority(binding.projectRoot, manifest.manifest,
+    activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession());
+  const node = await resolveProjectTreeNodeIdentity(fragment.sceneId, binding.projectId, { ...binding, ...manifest });
+  const target = ['scene', 'chapter-file'].includes(node.kind) ? getResolvedTreeDocumentTarget(node) : null;
+  const paths = target && sanitizePathFieldsWithinRoot({ source: target.filePath, current: currentFilePath },
+    ['source', 'current'], binding.projectRoot, { mode: 'any', resolveSymlinks: true });
+  if (!paths?.ok || paths.payload.source !== paths.payload.current
+    || 'sha256:' + computeHash(manifest.raw) !== fragment.manifestRevision) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_SAVED_TARGET_CHANGED');
+  }
+  const file = paths.payload.source;
+  const bytes = await fs.readFile(file);
+  const again = await readProjectManifestRawAtPath(binding.manifestPath);
+  checkCurrent();
+  if ('sha256:' + computeHash(bytes) !== fragment.sceneRevision || again.raw !== manifest.raw) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_SAVED_BYTES_CHANGED');
+  }
+  return { file, source: captureAtlasStoryEventSource(project, fragment, isGraphemeBoundaryAligned) };
+}
+
 async function readAtlasAssociationChoicesForSavedSelection(projectId, sceneId, descriptor) {
   const unavailable = () => ({ ok: true, atlasContinuityLedgerSurface: { state: 'unavailable', projectId,
     unavailableReason: 'ATLAS_CAUSAL_ASSOCIATION_CHOICES_UNAVAILABLE' } });
@@ -22336,6 +22650,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     return readAtlasAssociationChoicesForSavedSelection(safePayload.projectId, safePayload.selectedSceneId,
       Object.getOwnPropertyDescriptor(payload, 'causalAssociationChoices'));
   }
+  const storySelection = Object.getOwnPropertyDescriptor(payload, 'storyEventFragment');
   const requestOwner = activeStage10ApplicationBootstrap, window = requestOwner ? mainWindow : null;
   const file = window ? currentFilePath : null, session = window ? commentAuthoringSessionId : null;
   const generation = window ? lastSignaledEditGeneration : null;
@@ -22344,9 +22659,29 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     && session === commentAuthoringSessionId && generation === lastSignaledEditGeneration && !isDirty;
   const continuityLedgerModule = await loadAtlasContinuityLedgerSurfaceModule();
   try {
-    const { projectId, coreState } = await buildProductCoreStateForCurrentProject({
-      requireRegisteredSceneCoverage: !safePayload.selectedSceneId && !safePayload.subjectEntityId,
+    const binding = await buildProductCoreStateForCurrentProject({
+      requireRegisteredSceneCoverage: Boolean(storySelection) || !safePayload.selectedSceneId && !safePayload.subjectEntityId,
     });
+    const { projectId, coreState } = binding;
+    let storyFragment = null;
+    const storyUnavailable = { state: 'unavailable', projectId, fragment: null, rows: [], totalCount: null };
+    const checkStoryPublication = () => {
+      if (!publicationCurrent() || getWriterLocalRuntimeProfile().profileId !== 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21') {
+        throw atlasStoryEventSourceStale('STORY_EVENT_PRESENTATION_STALE');
+      }
+    };
+    if (storySelection) {
+      try {
+        checkStoryPublication();
+        if (!storySelection.enumerable || !Object.hasOwn(storySelection, 'value') || safePayload.projectId !== projectId) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_SELECTOR_INVALID');
+        }
+        const { validateAtlasStoryEventFragment } = await loadCoreRuntimeModule();
+        validateAtlasStoryEventFragment(storySelection.value);
+        if (safePayload.selectedSceneId !== storySelection.value.sceneId) throw atlasStoryEventSourceStale('STORY_EVENT_SCENE_MISMATCH');
+        storyFragment = storySelection.value;
+      } catch { storyFragment = null; }
+    }
     if (safePayload.projectId && safePayload.projectId !== projectId) {
       return {
         ok: true,
@@ -22385,6 +22720,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         alternativeOffset: safePayload.alternativeOffset,
         alternativeFactOffset: safePayload.alternativeFactOffset,
         previousSnapshot,
+        ...(storyFragment ? { storyEventFragment: storyFragment } : {}),
         selectedSceneId: safePayload.selectedSceneId,
         subjectEntityId: safePayload.subjectEntityId,
         ...(safePayload.selectedSceneId && safePayload.malformedPromiseSubject ? { malformedPromiseSubject: true } : {}),
@@ -22426,9 +22762,16 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       }
       if (!current) continuityLedger = deriveLedger(true);
     }
+    let storyEvents = continuityLedger.value.storyEvents;
+    if (storySelection) {
+      try {
+        if (!storyFragment) throw atlasStoryEventSourceStale('STORY_EVENT_SELECTOR_UNAVAILABLE');
+        await readAtlasStoryEventSavedSource(binding, storyFragment, checkStoryPublication, true);
+      } catch { storyEvents = storyUnavailable; }
+    }
     return {
       ok: true,
-      atlasContinuityLedgerSurface: { ...continuityLedger.value, pulseClaim },
+      atlasContinuityLedgerSurface: { ...continuityLedger.value, pulseClaim, ...(storySelection ? { storyEvents } : {}) },
     };
   } catch (error) {
     logDevError('query.atlasContinuityLedgerSurface', error);
@@ -22589,7 +22932,7 @@ function getAtlasLanguageAnalysisPort(isClosing = null) {
 async function handleWorkspaceAtlasCurrentSceneQuery(payload = {}, analysisJob = {}) {
   if (isPlainObjectValue(payload) && Object.hasOwn(payload, 'rangeLanguage')) {
     const page = payload.rangeLanguage;
-    if (!['WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId) || !isPlainObjectValue(page)
+    if (!['WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId) || !isPlainObjectValue(page)
       || Object.keys(payload).some(key => !['projectId', 'nodeId', 'rangeLanguage'].includes(key))
       || Object.keys(page).some(key => !['offset', 'historyTagId', 'historyOffset'].includes(key))
       || ['offset', 'historyOffset'].some(key => Object.hasOwn(page, key) && (!Number.isSafeInteger(page[key]) || page[key] < 0 || page[key] > 1000000))
@@ -22614,7 +22957,7 @@ async function handleWorkspaceAtlasCurrentSceneQuery(payload = {}, analysisJob =
   const assertContext = () => {
     const profile = getWriterLocalRuntimeProfile();
     if (!app.isPackaged || process.platform !== 'darwin' || process.arch !== 'arm64'
-      || !['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(profile.profileId)
+      || !['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(profile.profileId)
       || !evaluateWriterLocalQueryAccess({ profile, queryId: ATLAS_CURRENT_SCENE_QUERY_ID }).allowed
       || !context[0] || context[0].isDestroyed() || context[0].webContents.isDestroyed()
       || !context[1] || context[1].getProjectId?.() !== safePayload.projectId || isDirty
@@ -26764,6 +27107,11 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
           duplicatedFromProjectId: binding.projectId,
         };
         delete nextManifest.treeIdentity;
+        if (Object.hasOwn(nextManifest.atlas ?? {}, 'storyEvents')) {
+          const { copyAtlasStoryEvents } = await loadCoreRuntimeModule();
+          nextManifest.atlas = { ...nextManifest.atlas,
+            storyEvents: copyAtlasStoryEvents(nextManifest.atlas, binding.projectId, newProjectId) };
+        }
         return await authority.withProjectLease(newProjectId, async (targetLease) => {
           await targetLease.assertOwned();
           await retireCopiedProjectLocation(tempManifestPath, binding.projectId, newProjectId, sourceLocation.bindingText,
@@ -37652,6 +38000,21 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       return makeTypedProjectArchiveImportError(error.code, error.message);
     }
   }
+  let copyPayload = null, verifiedStoryScenes;
+  if (mode === 'copy') {
+    try {
+      copyPayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
+        || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+      // Qualify the exact bytes that stock staging and final readback will compare before acquiring destination authority.
+      verifiedStoryScenes = await readAtlasStoryEventArchiveScenes(archiveProjectId, copyPayload, archivePayload);
+    } catch (error) {
+      if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;
+      return makeTypedProjectArchiveImportError(error?.code, error?.reason || error?.message, {
+        publication: { namePublished: false, publicationOutcome: 'NOT_STARTED', directorySynced: false, readbackVerified: false },
+        cleanup: 'NO_OWNED_STAGING',
+      });
+    }
+  }
   const authority = await getMainProjectManifestAuthority();
   const sameArchiveObject = (a,b) => a && b && a.dev === b.dev && a.ino === b.ino;
   const matchesArchiveSource = (stat, realPath) => stat.isFile() && !stat.isSymbolicLink()
@@ -37773,12 +38136,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       await assertLibraryRestoreCurrent();
       assertTrustedRestoreHandoffCurrent();
-      let stagedArchivePayload = archivePayload;
-      if (mode === 'copy') {
-        stagedArchivePayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
-          || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
-        await lease.assertOwned();
-      }
+      let stagedArchivePayload = copyPayload || archivePayload;
       const startingJournal = {
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
@@ -37841,7 +38199,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         if (Object.keys(registry.value.nodes).length === 0) delete nextManifest.treeIdentity;
         if (Object.hasOwn(sourceManifest, 'atlas')) {
           const { rebindAtlasContinuityFactsForProjectCopy } = await loadCoreRuntimeModule();
-          nextManifest.atlas = rebindAtlasContinuityFactsForProjectCopy(sourceManifest.atlas, archiveProjectId, newProjectId);
+          nextManifest.atlas = rebindAtlasContinuityFactsForProjectCopy(
+            sourceManifest.atlas, archiveProjectId, newProjectId, verifiedStoryScenes);
         }
         if (routingEntry) {
           const retired = await retireCopiedProjectLocation(tempManifestPath, archiveProjectId, newProjectId,
@@ -37889,8 +38248,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       const expectedManifest = mode === 'copy' ? Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, 'utf8')
         : archivePayload.entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME).buffer;
       if (mode === 'copy') {
-        const historyFiles = ['.stage10-local/product-session.v2.json', '.stage10-local/command-receipt-authority-store.v2.json',
-          '.stage10-local/recovery/project-truth.latest.v1.json'].map(relative => archivePayload.entries.find(entry => entry.relativePath === relative));
+        const historyFiles = STAGE10_COPY_HISTORY_FILES.map(relative => archivePayload.entries.find(entry => entry.relativePath === relative));
         if (historyFiles.some(Boolean)) {
           if (!historyFiles[0] || !historyFiles[1]) throw Error('PROJECT_ARCHIVE_COPY_HISTORY_PAIR_REQUIRED');
           copyForkIntent = { sourceProjectId: archiveProjectId, projectId: newProjectId, manifestSha256: computeHash(expectedManifest),
@@ -41621,6 +41979,11 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
     };
   }
 
+  if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && Object.hasOwn(payload, 'storyEventFragment')) {
+    if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_ATLAS_STORY_EVENT_OWNER' };
+    return handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload);
+  }
+
   if (queryId === MANUAL_MAP_WORKBENCH_QUERY_ID && Object.hasOwn(payload, 'groupCopyPreview')) {
     if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_MAP_GROUP_COPY_OWNER' };
     return previewManualMapGroupCopy(payload);
@@ -44234,7 +44597,7 @@ guardedHandle('ui:open-section', async (_, payload) => {
 });
 
 function getWriterLocalRuntimeProfile() {
-  return createWriterAuthoredAlternativeProfileProjection({
+  return createWriterStoryEventProfileProjection({
     isPackaged: app.isPackaged === true,
     platform: process.platform,
   });
@@ -46839,7 +47202,7 @@ const MANUAL_MAP_LOCAL_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
 function isSceneLanguagePayloadValid(commandId, payload) {
   if (Object.hasOwn(payload, 'rangeIntentVersion')) return isRangeLanguagePayloadValid(commandId, payload);
-  if (payload.scopeKind === 'project' && ['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) {
+  if (payload.scopeKind === 'project' && ['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) {
     return isProjectLanguagePayloadValid(commandId, payload);
   }
   for (const key of ['projectId', 'sceneId', 'scopeKind', 'scope', 'blockId', 'tagId', 'languageCode', 'note', 'expectedTagHash']) {
@@ -46850,7 +47213,7 @@ function isSceneLanguagePayloadValid(commandId, payload) {
   if (commandId === 'atlas.languageTag.set' && typeof payload.languageCode !== 'string') return false;
   for (const key of ['startOffset', 'endOffset']) if (Object.hasOwn(payload, key) && !Number.isSafeInteger(payload[key])) return false;
   const bound = Object.hasOwn(payload, 'expectedManifestRevision') || Object.hasOwn(payload, 'expectedSceneRevision')
-    || ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId);
+    || ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId);
   return !bound || payload.scopeKind === 'scene' && typeof payload.projectId === 'string' && Boolean(payload.projectId.trim())
     && typeof payload.sceneId === 'string' && Boolean(payload.sceneId.trim())
     && typeof payload.expectedManifestRevision === 'string' && typeof payload.expectedSceneRevision === 'string'
@@ -46860,11 +47223,11 @@ function isSceneLanguagePayloadValid(commandId, payload) {
 
 async function prepareSceneLanguageIntent(commandId, payload, binding, previousHash, guard) {
   if (Object.hasOwn(payload, 'rangeIntentVersion')) return prepareRangeLanguageIntent(commandId, payload, binding, previousHash, guard);
-  if (payload.scopeKind === 'project' && ['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) {
+  if (payload.scopeKind === 'project' && ['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) {
     return prepareProjectLanguageIntent(commandId, payload, binding, previousHash, guard);
   }
   const bound = Object.hasOwn(payload, 'expectedManifestRevision') || Object.hasOwn(payload, 'expectedSceneRevision')
-    || ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId);
+    || ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId);
   if (!bound) return null;
   const refuse = code => { throw Object.assign(new Error(code), { code }); };
   if (!isSceneLanguagePayloadValid(commandId, payload)) refuse('E_PRODUCT_COMMAND_PAYLOAD_INVALID');
@@ -46917,7 +47280,7 @@ async function prepareSceneLanguageIntent(commandId, payload, binding, previousH
 
 function isProjectLanguagePayloadValid(commandId, payload) {
   if (!app.isPackaged || process.platform !== 'darwin'
-    || !['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) return false;
+    || !['WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) return false;
   const set = commandId === 'atlas.languageTag.set';
   if (!set && commandId !== 'atlas.languageTag.clear') return false;
   const keys = new Set(['projectId', 'scopeKind', 'expectedManifestRevision', 'tagId', 'expectedTagHash', 'editorMode',
@@ -46987,7 +47350,7 @@ async function prepareProjectLanguageIntent(commandId, payload, binding, previou
 
 function isRangeLanguagePayloadValid(commandId, payload) {
   if (!app.isPackaged || process.platform !== 'darwin'
-    || !['WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) return false;
+    || !['WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) return false;
   const set = commandId === 'atlas.languageTag.set';
   if (!set && commandId !== 'atlas.languageTag.clear') return false;
   const required = ['projectId', 'sceneId', 'scopeKind', 'rangeIntentVersion', 'expectedManifestRevision', 'expectedSceneRevision', 'sceneTextHash'];
@@ -47093,6 +47456,19 @@ function captureAtlasAssociationPreparationGuard(commandId, record) {
   const base = captureManualMapPreparationGuard(commandId, record, 'ATLAS_ASSOCIATION');
   const check = () => { if (isDirty) throw Object.assign(new Error('ATLAS_ASSOCIATION_SOURCE_UNSAVED'), { code: 'E_ATLAS_ASSOCIATION_SOURCE_UNSAVED' }); };
   return (binding, hash) => { check(); const result = base(binding, hash); return result?.then ? result.then(check) : result; };
+}
+
+function captureAtlasStoryEventPreparationGuard(commandId, record) {
+  const base = captureManualMapPreparationGuard(commandId, record, 'ATLAS_STORY_EVENT');
+  return (binding, hash) => {
+    try {
+      if (isDirty) throw new Error('STORY_EVENT_SOURCE_UNSAVED');
+      const result = base(binding, hash);
+      return result?.catch(error => { throw atlasStoryEventSourceStale(error.message); }) ?? result;
+    } catch (error) {
+      throw atlasStoryEventSourceStale(error.message);
+    }
+  };
 }
 
 async function prepareAtlasAssociationIntent(payload, binding, previousHash, guard, captureCausalBasis = null) {
@@ -47524,6 +47900,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     error.code = 'E_STAGE10_CANONICAL_PROJECT_TRUTH_COMMAND_NOT_SUPPORTED';
     throw error;
   }
+  const storyEvent = commandId === 'atlas.storyEvent.record';
   const bookAuthorCommand = ['atlas.authorDecision.record', 'atlas.readerDisclosure.record', 'atlas.revisionPass.record', 'atlas.authoredAlternative.record'].includes(commandId);
   let captureCausalBasis = null;
   if (commandId === 'atlas.association.record' && Object.hasOwn(payload, 'causalIntentV1')) {
@@ -47531,7 +47908,8 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     causal.validateAtlasAssociationPayload(payload);
     captureCausalBasis = causal.captureAtlasCausalAssociationBasis;
   }
-  const guard = bookAuthorCommand ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_AUTHOR_DECISION')
+  const guard = storyEvent ? captureAtlasStoryEventPreparationGuard(commandId, record)
+    : bookAuthorCommand ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_AUTHOR_DECISION')
     : commandId === 'atlas.association.record' ? captureAtlasAssociationPreparationGuard(commandId, record)
     : record.domain === 'manualMap' ? captureManualMapPreparationGuard(commandId, record)
     : ATLAS_TEMPORAL_AUTHORING_COMMAND_IDS.includes(commandId)
@@ -47543,7 +47921,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
         : SCENE_LANGUAGE_TAG_COMMAND_IDS.includes(commandId)
           ? (Object.hasOwn(payload, 'rangeIntentVersion') ? captureRangeLanguagePreparationGuard(commandId, record)
             : captureManualMapPreparationGuard(commandId, record, 'SCENE_LANGUAGE_TAG')) : null;
-  const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: Boolean(captureCausalBasis) });
+  const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: storyEvent || Boolean(captureCausalBasis) });
   if (guard) await guard(binding);
   const requestedProjectId = typeof payload?.projectId === 'string' ? payload.projectId.trim() : '';
   if (requestedProjectId && requestedProjectId !== binding.projectId) {
@@ -47555,6 +47933,8 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
   if (schemaFailure) return schemaFailure;
   const rawRecord = await readProjectManifestRawAtPath(binding.manifestPath);
   const previousHash = computeHash(rawRecord.raw);
+  await assertAtlasStoryEventManifestAuthority(binding.projectRoot, rawRecord.manifest,
+    activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession());
   if (guard && binding.coreState?.data?.projects?.[binding.projectId]?.manifestRevision !== `sha256:${previousHash}`) {
     throw Object.assign(new Error('PRODUCT_COMMAND_REVISION_CONFLICT'), { code: 'E_PRODUCT_COMMAND_REVISION_CONFLICT' });
   }
@@ -47596,7 +47976,22 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     ? await prepareSceneLanguageIntent(commandId, payload, binding, previousHash, guard) : null;
   const association = commandId === 'atlas.association.record'
     ? await prepareAtlasAssociationIntent(payload, binding, previousHash, guard, captureCausalBasis) : null;
-  const assertSavedSource = association?.assertSourceCurrent || assertSourceCurrent;
+  let checkStorySource = null;
+  if (storyEvent) {
+    const fragment = { manifestRevision: payload.expectedManifestRevision, ...payload.source };
+    const admitted = await readAtlasStoryEventSavedSource(binding, fragment, guard);
+    checkStorySource = async () => {
+      try {
+        await guard(binding, previousHash);
+        const current = await readAtlasStoryEventSavedSource(binding, fragment, guard);
+        if (current.file !== admitted.file) throw atlasStoryEventSourceStale('STORY_EVENT_SAVED_TARGET_CHANGED');
+        return current.source;
+      } catch (error) {
+        throw atlasStoryEventSourceStale(error.message);
+      }
+    };
+  }
+  const assertSavedSource = checkStorySource || association?.assertSourceCurrent || assertSourceCurrent;
   const editKind = commandId === 'manualMap.node.update' ? 'node'
     : commandId === 'manualMap.edge.update' ? 'edge' : '';
   const mapEditPayload = editKind && Object.hasOwn(payload, `${editKind}EditIntent`)
@@ -47624,6 +48019,21 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
       }
       if (sceneLanguage) sceneLanguage.assertNoLoss(nextProject);
       if (association) association.assertNoLoss(nextProject);
+      if (storyEvent) {
+        const { storyEvents, ...otherAtlas } = nextProject.atlas;
+        const { storyEvents: previousEvents, ...otherSavedAtlas } = binding.coreState.data.projects[binding.projectId].atlas;
+        const record = storyEvents?.records[payload.eventId];
+        const old = previousEvents?.records[payload.eventId];
+        const hash = require('./core/browser-safe-hash.cjs').hashCanonicalValue;
+        const { [payload.eventId]: ignored, ...otherRecords } = storyEvents?.records || {};
+        const { [payload.eventId]: ignoredOld, ...otherSavedRecords } = previousEvents?.records || {};
+        if (!record || hash(otherAtlas) !== hash(otherSavedAtlas) || hash(otherRecords) !== hash(otherSavedRecords)
+          || record.versions.length !== (old?.versions.length || 0) + 1
+          || old && (hash(old.origin) !== hash(record.origin) || hash(old.source) !== hash(record.source)
+            || hash(old.versions) !== hash(record.versions.slice(0, -1)))) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_NO_LOSS_CHECK_FAILED');
+        }
+      }
       if (commandId === 'manualMap.create' || commandId === 'manualMap.import.jsonRepeat' || commandId === MANUAL_MAP_GROUP_COPY_COMMAND) {
         const resultMapId = groupCopyPayload?.ids.mapId || portability?.payload?.mapId || payload.mapId;
         const appliedMap = nextProject.manualMaps?.maps?.[resultMapId];
@@ -47985,10 +48395,31 @@ async function dispatchProductCommandBridge(commandId, payload = {}, hostEffectP
     }
   }
 
+  let storyEventGuard = null;
+  if (commandId === 'atlas.storyEvent.record') {
+    try {
+      storyEventGuard = captureAtlasStoryEventPreparationGuard(commandId, record);
+      storyEventGuard();
+      const descriptors = Object.getOwnPropertyDescriptors(payload), mode = descriptors.editorMode;
+      if (mode && (!mode.enumerable || !Object.hasOwn(mode, 'value') || !['tiptap', 'legacy'].includes(mode.value))) {
+        return makeProductCommandBridgeError(commandId, 'E_ATLAS_STORY_EVENT_INVALID', 'EDITOR_MODE_INVALID');
+      }
+      delete descriptors.editorMode;
+      const raw = Object.defineProperties(Object.create(null), descriptors);
+      const { validateAtlasStoryEventIntent } = await loadCoreRuntimeModule();
+      storyEventGuard();
+      validateAtlasStoryEventIntent(raw);
+      payload = cloneJsonSafe(raw);
+    } catch (error) {
+      return makeProductCommandBridgeError(commandId, error.code || 'E_ATLAS_STORY_EVENT_INVALID', error.message,
+        { mutationApplied: false, storageWritten: false });
+    }
+  }
+
   let associationGuard = null;
   if (commandId === 'atlas.association.record') {
     try {
-      if (!app.isPackaged || process.platform !== 'darwin' || !['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20'].includes(getWriterLocalRuntimeProfile().profileId)) {
+      if (!app.isPackaged || process.platform !== 'darwin' || !['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(getWriterLocalRuntimeProfile().profileId)) {
         throw Object.assign(new Error('ATLAS_ASSOCIATION_PROFILE_UNAVAILABLE'), { code: 'E_ATLAS_ASSOCIATION_PROFILE_UNAVAILABLE' });
       }
       associationGuard = captureAtlasAssociationPreparationGuard(commandId, record); associationGuard();
@@ -48072,7 +48503,7 @@ async function dispatchProductCommandBridge(commandId, payload = {}, hostEffectP
     }
     const mapGroupGuard = MANUAL_MAP_GROUP_COPY_COMMANDS.includes(commandId)
       ? captureManualMapPreparationGuard(commandId, record, 'MAP_GROUP_COPY') : null;
-    const queueGuard = mapGroupGuard || associationGuard || (ATLAS_TEMPORAL_AUTHORING_COMMAND_IDS.includes(commandId)
+    const queueGuard = mapGroupGuard || associationGuard || storyEventGuard || (ATLAS_TEMPORAL_AUTHORING_COMMAND_IDS.includes(commandId)
       ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_TEMPORAL_AUTHORING')
       : ATLAS_ENTITY_CORRECTION_COMMAND_IDS.includes(commandId)
         ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_ENTITY_CORRECTION')

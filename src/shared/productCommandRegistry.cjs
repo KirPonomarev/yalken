@@ -2,6 +2,14 @@ const PRODUCT_COMMAND_SCHEMA_VERSION = 'product-command-registry.v1';
 
 const PRODUCT_COMMAND_ROWS = Object.freeze([
   {
+    key: 'ATLAS_STORY_EVENT_RECORD',
+    id: 'atlas.storyEvent.record',
+    label: 'Записать событие фрагмента',
+    group: 'atlas',
+    domain: 'atlas',
+    capabilityId: 'cap.atlas.storyEvent.record',
+  },
+  {
     key: 'ATLAS_AUTHORED_ALTERNATIVE_RECORD',
     id: 'atlas.authoredAlternative.record',
     label: 'Записать авторский вариант факта',
