@@ -2923,6 +2923,7 @@ async function verifyInterruptedPortablePublication(root, h, donor, phase, held)
 }
 
 const plainBasisPhaseFile = (root, phase) => path.join(root, phase + '.json');
+const plainBasisCarrier = stateDir + '/recovery/import-copy-source/';
 
 function plainBasisInput(root) {
   const file = archiveAt(root, 'plain-basis');
@@ -2934,9 +2935,10 @@ function plainBasisInput(root) {
     .filter(([, node]) => node.present && ['scene', 'chapter-file'].includes(node.kind))
     .map(([id, node]) => ({ id, relative: node.bindingKey.slice('file:'.length) }))
     .map(scene => ({ ...scene, source: entries.get(scene.relative).buffer,
-      marker: entries.get(scene.relative + suffix).buffer }));
+      marker: entries.get(scene.relative + suffix)?.buffer }));
   assert.ok(scenes.length >= 2);
-  return { file, bytes, archive, manifest, scenes };
+  const inherited = archive.entries.filter(row => row.relativePath.startsWith('.yalken-wp201.inherited-'));
+  return { file, bytes, archive, manifest, scenes, inherited };
 }
 
 async function exportPlainBasisDonor(root, h) {
@@ -2979,15 +2981,18 @@ async function exportPlainBasisDonor(root, h) {
 }
 
 function assertPlainBasisHistory(book, input, activeId = null) {
-  const expected = [];
+  const expected = new Set(input.inherited.map(row => row.relativePath));
+  for (const row of input.inherited) assert.deepEqual(fs.readFileSync(path.join(book, row.relativePath)), row.buffer);
   for (const scene of input.scenes) {
-    const name = archiveHistoryName(sha(scene.marker));
-    expected.push(name);
-    assert.deepEqual(fs.readFileSync(path.join(book, name)), scene.marker);
+    if (scene.marker) {
+      const name = archiveHistoryName(sha(scene.marker));
+      expected.add(name);
+      assert.deepEqual(fs.readFileSync(path.join(book, name)), scene.marker);
+    }
     assert.equal(fs.existsSync(path.join(book, scene.relative + suffix)), scene.id === activeId);
   }
   const files = fs.readdirSync(book);
-  assert.deepEqual(files.filter(name => name.startsWith('.yalken-wp201.inherited-')).sort(), expected.sort());
+  assert.deepEqual(files.filter(name => name.startsWith('.yalken-wp201.inherited-')).sort(), [...expected].sort());
   assert.equal(fs.existsSync(path.join(book, pendingName)), false);
   assert.equal(fs.existsSync(path.join(book, '.yalken-location.v1.json')), false);
 }
@@ -2997,6 +3002,9 @@ function assertPlainBasisProvenance(book, input, projectId, requireLive = true) 
   assert.equal(manifest.projectId, projectId);
   assert.equal(manifest.copiedFromProjectId, input.manifest.projectId);
   for (const { id, relative } of input.scenes) assert.equal(manifest.treeIdentity.nodes[id].bindingKey, 'file:' + relative);
+  for (const row of input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier))) {
+    assert.deepEqual(fs.readFileSync(path.join(book, row.relativePath)), row.buffer);
+  }
   const pair = [sessionName, authorityName].map(name => input.archive.entries.find(row => row.relativePath === stateDir + '/' + name));
   const livePath = path.join(book, stateDir, sessionName);
   if (requireLive || pair.every(Boolean)) {
@@ -3034,7 +3042,8 @@ async function copyPlainBasisAndSave(root, h, phase, donorBook = null) {
   assert.notEqual(copied.projectId, sourceProject);
   assert.equal(copied.publication.readbackVerified, true);
   const book = projectById(h.library, copied.projectId);
-  const scene = input.scenes.find(row => JSON.parse(row.marker).manifestDigest === input.archive.manifest.project.manifestSha256);
+  const scene = input.scenes.find(row => row.marker
+    && JSON.parse(row.marker).manifestDigest === input.archive.manifest.project.manifestSha256);
   assert.ok(scene);
   for (const row of input.scenes) assert.deepEqual(fs.readFileSync(path.join(book, row.relative)), row.source);
   assertPlainBasisProvenance(book, input, copied.projectId, false);
@@ -3090,6 +3099,58 @@ async function reopenPlainBasis(root, saved, h, phase) {
   assert.deepEqual(archiveFixtureRoster(saved.book), before);
   fs.writeFileSync(plainBasisPhaseFile(root, phase), JSON.stringify({ pid: process.pid, savePid: saved.pid,
     projectId: saved.projectId, sceneId: saved.sceneId, markerSha: saved.markerSha, sceneSha: saved.sceneSha }), { flag: 'wx' });
+}
+
+async function exportPlainBasisRecopy(root, first, h) {
+  await h.command('cmd.project.lifecycle.open', { projectId: first.projectId });
+  await h.command('cmd.project.document.open', { projectId: first.projectId, nodeId: first.sceneId });
+  assert.equal(sha(h.host.editor.content), first.sceneSha);
+  fs.mkdirSync(root);
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: archiveAt(root, 'plain-basis') });
+  await h.command('cmd.project.exportFullArchiveV1', { requestId: 'plain-basis-recopy-export', confirmed: true });
+  const input = plainBasisInput(root);
+  assert.equal(input.archive.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.equal(input.manifest.projectId, first.projectId);
+  assert.equal(input.scenes.length, 3);
+  assert.deepEqual(input.scenes.filter(row => row.marker).map(row => sha(row.marker)), [first.markerSha]);
+  assert.equal(input.inherited.length, 3);
+  assert.equal(input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier)
+    && row.relativePath.endsWith('/provenance.v1.json')).length, 1);
+  fs.writeFileSync(plainBasisPhaseFile(root, 'first-copy-roster'), JSON.stringify(archiveFixtureRoster(first.book)), { flag: 'wx' });
+}
+
+async function rejectUnverifiedPlainBasisCarrier(root, h) {
+  const input = plainBasisInput(root);
+  const members = input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier));
+  const index = members.find(row => row.relativePath.endsWith('/provenance.v1.json'));
+  const session = members.find(row => row.relativePath.endsWith('/' + sessionName));
+  assert.ok(index && session);
+  const libraryBefore = archiveFixtureRoster(h.root);
+  const record = JSON.parse(index.buffer);
+  const directory = path.posix.dirname(index.relativePath);
+  const unexpected = directory + '/unknown.json';
+  const cases = [
+    ['role', index, { ...record, role: 'LIVE_AUTHORITY' }],
+    ['foreign-owner', index, { ...record, projectId: 'project-foreign-archive-owner' }],
+    ['pair-bytes', session, { ...JSON.parse(session.buffer), newAuthority: true }],
+    ['extra-member', { relativePath: unexpected, archivePath: 'project/' + unexpected, type: 'file' }, {}],
+  ];
+  for (const [label, changed, value] of cases) {
+    const buffer = Buffer.from(JSON.stringify(value, null, 2) + '\n');
+    const file = archiveAt(root, 'plain-basis-invalid-carrier-' + label);
+    const rows = [...input.archive.entries.filter(row => row !== changed),
+      { ...changed, buffer, size: buffer.length, sha256: sha(buffer) }];
+    fs.writeFileSync(file, await resealGraphArchive(input.archive, rows), { flag: 'wx' });
+    const before = fs.readFileSync(file);
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+    const request = { requestId: 'plain-basis-carrier-' + label, mode: 'copy' };
+    assert.equal((await h.command(portableImportCommand, request)).copyAvailable, false, label);
+    const reply = await h.call(portableImportCommand, { ...request, confirmed: true, openAfterImport: false });
+    assert.equal(reply.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED', JSON.stringify(reply));
+    assert.deepEqual(archiveFixtureRoster(h.root), libraryBefore);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  assert.deepEqual(fs.readFileSync(input.file), input.bytes);
 }
 
 async function rejectUnverifiedPlainBasis(root, h) {
@@ -3223,6 +3284,27 @@ if (process.argv[2] === '--archive-copy-phase') {
       return copyPlainBasisAndSave(root, h, phase, projectById(h.library, donor.projectId));
     }
     if (phase === 'plain-basis-portable') return copyPlainBasisAndSave(root, await openHost('', true), phase);
+    if (phase.startsWith('plain-basis-recopy-')) {
+      const recopy = path.join(root, 'recopy');
+      const first = json(plainBasisPhaseFile(root, 'plain-basis-portable'));
+      if (phase === 'plain-basis-recopy-export') {
+        return exportPlainBasisRecopy(recopy, first, await openHost(first.root, true));
+      }
+      if (phase === 'plain-basis-recopy-copy') {
+        await copyPlainBasisAndSave(recopy, await openHost('', true), phase);
+      } else if (phase === 'plain-basis-recopy-cold') {
+        const second = json(plainBasisPhaseFile(recopy, 'plain-basis-recopy-copy'));
+        assert.notEqual(second.projectId, first.projectId);
+        assert.notEqual(second.sceneSha, first.sceneSha);
+        await reopenPlainBasis(recopy, second, await openHost(second.root, true), phase);
+      } else if (phase === 'plain-basis-recopy-invalid') {
+        await rejectUnverifiedPlainBasisCarrier(recopy, await openHost('', true));
+      } else {
+        throw Error('Unknown plain V3 Archive Copy phase: ' + phase);
+      }
+      assert.deepEqual(archiveFixtureRoster(first.book), json(plainBasisPhaseFile(recopy, 'first-copy-roster')));
+      return;
+    }
     if (phase === 'plain-basis-without-pair' || phase === 'plain-basis-without-pair-cold') {
       const withoutPair = path.join(root, 'without-pair');
       if (phase.endsWith('-cold')) {
@@ -3331,7 +3413,9 @@ if (process.argv[2] === '--archive-copy-phase') {
   });
   archiveTest('Plain V3 Copy gives a multi-scene archived book its own first Save and cold Open',
     ['plain-basis-donor', 'plain-basis-local', 'plain-basis-local-cold', 'plain-basis-portable', 'plain-basis-portable-cold',
-      'plain-basis-without-pair', 'plain-basis-without-pair-cold', 'plain-basis-invalid', 'plain-basis-foreign-active']);
+      'plain-basis-without-pair', 'plain-basis-without-pair-cold', 'plain-basis-invalid',
+      'plain-basis-recopy-export', 'plain-basis-recopy-copy', 'plain-basis-recopy-cold', 'plain-basis-recopy-invalid',
+      'plain-basis-foreign-active']);
   archiveTest('Registered Native V3 Archive Copy admits only owned annotations and saves in the recipient',
     ['native-archive-copy-registered']);
   archiveTest('Registered Native V3 Archive Copy preserves the first annotated Move across Save and cold Open',
