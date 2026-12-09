@@ -137,11 +137,21 @@ const diagnostics = new Set([
   'mac07-owned-docx-first-failure',
 ]);
 
-function records(stdout) {
-  return stdout.split('\n').flatMap(line => {
-    if (!line.startsWith('{') || line.length > 1024 ** 2) return [];
-    try { return [JSON.parse(line)]; } catch { return []; }
-  });
+function records(stdout, strict = false) {
+  const rows = [];
+  for (const line of stdout.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    if (line.length > 1024 ** 2) {
+      if (strict) return null;
+      continue;
+    }
+    try {
+      const value = JSON.parse(line);
+      if (strict && JSON.stringify(value) !== line) return null;
+      rows.push(value);
+    } catch { if (strict) return null; }
+  }
+  return rows;
 }
 
 function ordinaryEof(row) {
@@ -244,33 +254,75 @@ function markdownEvidence(unique, complete) {
   ]);
 }
 
-function docxEvidence(row) {
+const docxMaxBytes = 16 * 1024 ** 2;
+const docxTraceFields = ['phase', 'ordinal', 'receiptOrdinal', 'receiptLine', 'receipts', 'readOrdinal',
+  'readCalls', 'firstBytes', 'correlations', 'requestSha256', 'correlationSha256'];
+const docxPositiveFields = ['sourceSha256', 'paragraphSha256', 'paragraphCount', 'writeEffects', 'distinctRefs'];
+const docxSizeFields = ['maxBytes', 'sourceBytes', 'sourceIdentitySha256', 'decision', 'descriptorClosed', 'jobSettled',
+  'readPortEntered', 'workerEntered', 'publicationEntered', 'previewStart', 'previewEnd', 'sceneSha256', 'producerPid'];
+const docxScopeFields = ['head', 'tree', 'asarSha256', 'executableSha256', 'run', 'attempt', 'driverPid', 'appPid',
+  'profileSha256', 'terminalInputIdentitySha256', 'sceneSha256'];
+const closedDocxRecord = (record, fields) => record !== null && typeof record === 'object' && !Array.isArray(record) &&
+  Object.keys(record).length === fields.length && fields.every(key => Object.hasOwn(record, key));
+
+export function isMac07FinalizedSizeRefusal(trace) {
+  return closedDocxRecord(trace, [...docxTraceFields, ...docxSizeFields]) &&
+    trace.phase === 'size-refused' && trace.ordinal === 1 && trace.decision === 'FILE_TOO_LARGE' &&
+    trace.correlations === 1 && hash(trace.requestSha256) && hash(trace.correlationSha256) &&
+    trace.maxBytes === docxMaxBytes && trace.sourceBytes === docxMaxBytes + 1 &&
+    hash(trace.sourceIdentitySha256) && hash(trace.sceneSha256) && count(trace.producerPid) &&
+    trace.receipts === 0 && trace.receiptOrdinal === null && trace.receiptLine === null &&
+    trace.readOrdinal === null && trace.readCalls === 0 && trace.firstBytes === 0 &&
+    trace.descriptorClosed === true && trace.jobSettled === true &&
+    trace.readPortEntered === false && trace.workerEntered === false && trace.publicationEntered === false &&
+    count(trace.previewStart) && count(trace.previewEnd) && trace.previewStart < trace.previewEnd && trace.previewEnd <= 32;
+}
+
+function docxEvidence(row, eof, draft, seal, child) {
   if (!row || row.positive !== true || row.over !== true || row.noWrite !== true ||
       !Array.isArray(row.traces) || row.traces.length !== 2) return null;
   const [positive, over] = row.traces;
   const bound = (trace, ordinal) => trace?.ordinal === ordinal && trace.receipts === 1 &&
     count(trace.receiptOrdinal) && count(trace.receiptLine) &&
     hash(trace.requestSha256) && hash(trace.correlationSha256);
-  if (!bound(positive, 0) || !bound(over, 1) ||
-      positive.receiptLine !== over.receiptLine ||
+  if (!bound(positive, 0) || !over ||
       positive.requestSha256 === over.requestSha256 || positive.correlationSha256 === over.correlationSha256 ||
       positive.phase !== 'preview' || positive.distinctRefs !== true || positive.correlations !== 3 ||
       positive.writeEffects !== false || positive.paragraphCount !== 5 ||
       !hash(positive.sourceSha256) || !hash(positive.paragraphSha256) ||
       !count(positive.readOrdinal) || positive.receiptOrdinal >= positive.readOrdinal ||
-      !count(positive.firstBytes) || !count(positive.readCalls) ||
-      over.phase !== 'over-limit' || over.correlations !== 1 || over.maxBytes !== 16 * 1024 ** 2 ||
-      over.readOrdinal !== null || over.readCalls !== 0 || over.firstBytes !== 0) return null;
-  const common = ['phase', 'ordinal', 'receiptOrdinal', 'receiptLine', 'receipts', 'readOrdinal',
-    'readCalls', 'firstBytes', 'correlations', 'requestSha256', 'correlationSha256'];
-  const pick = (trace, extra) => Object.fromEntries([...common, ...extra].map(key => [key, trace[key]]));
-  return new Map([[row, { traces: [
-    pick(positive, ['sourceSha256', 'paragraphSha256', 'paragraphCount', 'writeEffects', 'distinctRefs']),
-    pick(over, ['maxBytes']),
-  ] }]]);
+      !count(positive.firstBytes) || positive.firstBytes > docxMaxBytes || !count(positive.readCalls)) return null;
+  const pick = (trace, extra) => Object.fromEntries([...docxTraceFields, ...extra].map(key => [key, trace[key]]));
+  if (child.mac07Finalized === true || [row, eof, draft].some(value => Object.hasOwn(value, 'scope'))) {
+    const scope = row.scope;
+    if (!closedDocxRecord(row, ['phase', 'positive', 'over', 'noWrite', 'scope', 'traces']) ||
+        !closedDocxRecord(eof, ['phase', 'outcome', 'alreadyExited', 'scope']) ||
+        !closedDocxRecord(draft, ['phase', 'saved', 'revision', 'scope']) ||
+        !closedDocxRecord(scope, docxScopeFields) ||
+        ![eof.scope, draft.scope].every(value => closedDocxRecord(value, docxScopeFields) &&
+          docxScopeFields.every(key => value[key] === scope[key])) ||
+        scope.head !== seal.head || scope.tree !== seal.tree ||
+        !hash(scope.asarSha256) || scope.asarSha256 !== seal.bundle.asar ||
+        !hash(scope.executableSha256) || scope.executableSha256 !== seal.bundle.executable ||
+        typeof scope.run !== 'string' || !NUMBER.test(scope.run) || scope.run !== seal.run ||
+        typeof scope.attempt !== 'string' || !NUMBER.test(scope.attempt) || scope.attempt !== seal.attempt ||
+        scope.driverPid !== child.pid || !count(scope.appPid) || scope.appPid === scope.driverPid ||
+        !hash(scope.profileSha256) || !hash(scope.terminalInputIdentitySha256) || !hash(scope.sceneSha256) ||
+        !closedDocxRecord(positive, [...docxTraceFields, ...docxPositiveFields]) ||
+        positive.sourceSha256 !== 'c6154dc6f8f5d79dc8330869e5f5cb5c15473d24aa7445b49d52e4e323e5e302' ||
+        positive.paragraphSha256 !== '475c1995be2873c25b38191830c5c6451dba074543ab0bf3be12349814a073d6' ||
+        !isMac07FinalizedSizeRefusal(over) || over.producerPid !== scope.appPid ||
+        over.sourceIdentitySha256 !== scope.terminalInputIdentitySha256 || over.sceneSha256 !== scope.sceneSha256) return null;
+    return new Map([[row, { scope, traces: [pick(positive, docxPositiveFields), pick(over, docxSizeFields)] }]]);
+  }
+  if (!bound(over, 1) || positive.receiptLine !== over.receiptLine ||
+      over.phase !== 'over-limit' || over.correlations !== 1 || over.maxBytes !== docxMaxBytes ||
+      over.readOrdinal !== null || over.readCalls !== 0 || over.firstBytes !== 0 ||
+      docxSizeFields.some(key => key !== 'maxBytes' && Object.hasOwn(over, key))) return null;
+  return new Map([[row, { traces: [pick(positive, docxPositiveFields), pick(over, ['maxBytes'])] }]]);
 }
 
-function readStockEvidence(name, rows, seal) {
+function readStockEvidence(name, rows, seal, child) {
   const by = (phase, predicate = () => true) =>
     rows.filter(row => row.phase === phase && predicate(row));
   const one = (phase, predicate) => by(phase).length === 1 && by(phase, predicate).length === 1;
@@ -290,10 +342,14 @@ function readStockEvidence(name, rows, seal) {
         count(row.coldPid) && row.warmPid !== row.coldPid) &&
         eof('mac05-markdown-exit', 'name', ['warm', 'cold']) &&
         markdownEvidence(unique, unique('mac05-markdown-complete'));
-    case 'mac07':
-      return one('mac07-owned-docx-eof', ordinaryEof) &&
-        one('mac07-owned-docx-draft-at-eof', row => row.saved === true && count(row.revision)) &&
-        docxEvidence(unique('mac07-owned-docx-preview-visible'));
+    case 'mac07': {
+      const preview = unique('mac07-owned-docx-preview-visible');
+      const closed = unique('mac07-owned-docx-eof');
+      const draft = unique('mac07-owned-docx-draft-at-eof');
+      return preview && closed && draft && by('mac07-owned-docx-first-failure').length === 0 &&
+        rows.indexOf(preview) < rows.indexOf(closed) && rows.indexOf(closed) < rows.indexOf(draft) &&
+        ordinaryEof(closed) && draft.saved === true && count(draft.revision) && docxEvidence(preview, closed, draft, seal, child);
+    }
     case 'archive': {
       const row = rows[0];
       const verified = rows.length === 1 && row.status === 'APP_TRANSFER_READBACK_PASS' &&
@@ -563,7 +619,8 @@ function stockCommand(name, app, temp, launched) {
     let pid;
     const child = execFile(process.execPath, argv,
       { env: { ...process.env, TMPDIR: temp }, maxBuffer: 8 * 1024 ** 2 }, (error, stdout) => {
-        resolve({ pid, code: error ? error.code : 0, signal: error?.signal ?? null, stdout });
+        resolve({ pid, code: error ? error.code : 0, signal: error?.signal ?? null, stdout,
+          ...(name === 'mac07' ? { mac07Finalized: true } : {}) });
       });
     child.once('spawn', () => { pid = child.pid; launched(pid); });
   });
@@ -582,7 +639,8 @@ export async function runProductConsumer(name, sealed, observe, run) {
   } catch (error) {
     return { status: 'BLOCKED', original: false, code: reason(error), started: false, receipts: [] };
   }
-  const rows = records(child.stdout).filter(row => row && typeof row === 'object' && !Array.isArray(row));
+  const parsed = records(child.stdout, name === 'mac07' && child.mac07Finalized === true);
+  const rows = parsed?.filter(row => row && typeof row === 'object' && !Array.isArray(row)) ?? [];
   const started = count(child.pid);
   const completed = started && child.code === 0 && child.signal === null;
   try {
@@ -591,7 +649,7 @@ export async function runProductConsumer(name, sealed, observe, run) {
     return { status: 'BLOCKED', original: false, code: reason(error), started, completed,
       receipts: technicalReceipts(name, rows, undefined, started && !completed) };
   }
-  const evidence = completed && readStockEvidence(name, rows, sealed);
+  const evidence = completed && parsed && readStockEvidence(name, rows, sealed, child);
   const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed);
   const status = started && !completed ? 'FAIL' : evidence ? 'PASS' : 'MISSING';
   const failure = completed ? {} : {

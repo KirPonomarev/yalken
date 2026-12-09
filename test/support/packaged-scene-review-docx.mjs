@@ -13,6 +13,7 @@ import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
 import { buildEmptyNotesDocument, computeNotesHash } from '../../src/core/notesStorage.mjs';
+import { isMac07FinalizedSizeRefusal } from './product-required-evidence.mjs';
 
 const profile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
 const projectName = 'Synthetic packaged scene Review DOCX';
@@ -2958,6 +2959,7 @@ function observeMac07Rearm() {
   let owner;
   let selected;
   let marker;
+  let terminalRearm;
   let armed = false;
   let invalid = false;
   let repeated = false;
@@ -2990,17 +2992,24 @@ function observeMac07Rearm() {
       const value = args[0]?.value;
       const callsite = params.stackTrace?.callFrames?.[0];
       const correlation = typeof value === 'string' ? value.slice(mac07RearmLabel.length) : '';
+      const currentMarker = params.type === 'info' && args.length === 1 && args[0].type === 'string'
+        && typeof value === 'string' && value.startsWith(mac07RearmLabel) && /^corr-[a-z0-9-]{8,122}$/u.test(correlation)
+        && contextFor(params.executionContextId) === selected
+        && owner.preloadUrls.includes(callsite?.url) && callsite?.lineNumber === owner.preloadLine - 1
+        && typeof callsite?.scriptId === 'string' && callsite.scriptId.length > 0;
       if (args.some(arg => typeof arg.value === 'string' && arg.value.startsWith(mac07RearmLabel)
         && completed.has(arg.value.slice(mac07RearmLabel.length)))) {
         repeated = true;
         invalid = true;
       }
-      if (!armed) return;
-      if (marker || params.type !== 'info' || args.length !== 1 || args[0].type !== 'string'
-        || !value.startsWith(mac07RearmLabel) || !/^corr-[a-z0-9-]{8,122}$/u.test(correlation)
-        || contextFor(params.executionContextId) !== selected
-        || !owner.preloadUrls.includes(callsite?.url) || callsite?.lineNumber !== owner.preloadLine - 1
-        || typeof callsite?.scriptId !== 'string' || callsite.scriptId.length === 0) {
+      if (!armed) {
+        if (terminalRearm) {
+          if (terminalRearm.seen || !currentMarker || sha256(correlation) !== terminalRearm.hash) repeated = true;
+          else terminalRearm.seen = true;
+        }
+        return;
+      }
+      if (marker || !currentMarker) {
         invalid = true;
         return;
       }
@@ -3060,6 +3069,15 @@ function observeMac07Rearm() {
       armed = true;
     },
     describe,
+    finishSizeRefusal(trace) {
+      assert.ok(armed && !invalid && selected && contextFor(selected.id) === selected,
+        'stale isolated owner for the finalized DOCX refusal');
+      assert.ok(isMac07FinalizedSizeRefusal(trace), 'invalid finalized DOCX refusal');
+      if (marker) assert.equal(sha256(marker.correlation), trace.correlationSha256);
+      terminalRearm = { hash: trace.correlationSha256, seen: Boolean(marker) };
+      marker = undefined;
+      armed = false;
+    },
     finish(trace, ordinal) {
       let predicate = 'isolated-witness';
       try {
@@ -3680,26 +3698,37 @@ async function testOwnedDocxQualified() {
     const world = {};
     const webContents = Object.assign(new EventEmitter(), { mainFrame: world, isDestroyed: () => false });
     const window = { webContents, isDestroyed: () => false };
-    const job = { window, context: 'saved-project-context', requestId: 'live-request', controller: new AbortController() };
+    const job = { window, context: 'saved-project-context', requestId: 'live-request', controller: new AbortController(), preparing: false };
     const replySource = main.slice(main.indexOf('const docxOwnedInputSha256'), main.indexOf('const docxOwnedInputRequests'));
     const projected = [];
     const realCanvas = createRequire(import.meta.url)('../../src/shared/commandBridgeResponse.cjs');
-    const project = runInNewContext(replySource + '\n({ bind(probe) { docxOwnedReplyProbe = probe; }, recordDocxOwnedReply, armDocxOwnedOverLimitReceipt })', {
+    let clock = 0;
+    const ownRoot = '/inert/own';
+    const project = runInNewContext(replySource +
+      '\n({ bind(probe) { docxOwnedReplyProbe = probe; }, recordDocxOwnedReply, armDocxOwnedSizeRefusal, beginDocxOwnedPreviewOrder })', {
       mainWindow: window, docxImportComputeJob: job, captureDocxImportPreviewContext: () => job.context,
       DOCX_IMPORT_LOCAL_FILE_PREVIEW_COMMAND_ID: 'cmd.project.docx.previewLocalFile',
       DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES: mac07DocxLimit,
       crypto: { createHash }, require: createRequire(import.meta.url.replace('/test/support/', '/src/')),
-      pathToFileURL, performance, setTimeout, clearTimeout,
+      process: { pid: 19, platform: 'darwin', arch: 'arm64',
+        env: { YALKEN_AUTONOMOUS_DOCX_OWNED_INPUT: '1', YALKEN_AUTONOMOUS_APP_PATH_ROOT: ownRoot } },
+      app: { isPackaged: true, getPath: () => ownRoot + '/Documents' }, path: { join, sep: '/' },
+      currentFilePath: ownRoot + '/Documents/craftsman/book/scene', computeHash: sha256,
+      performance: { now: () => clock }, setTimeout, clearTimeout,
       console: { info: line => projected.push(JSON.parse(line.slice(mac07ReadLabel.length))) },
     });
     const control = (change = 'none') => {
       projected.length = 0;
+      clock = 0;
       const requestId = job.requestId;
-      const overLimit = change === 'over-late' || change === 'over-early';
+      const overLimit = change.startsWith('over-');
       const probe = { correlation, requestId, job, frame: world, step: 'local', usedCorrelations: new Set(),
-        trace: { ...trace, ordinal: overLimit ? 1 : 0,
+        trace: { ...trace, requestSha256: sha256(requestId), ordinal: overLimit ? 1 : 0,
           ...(overLimit ? { readCalls: 0, readOrdinal: null, firstBytes: 0,
-            receipts: 0, receiptOrdinal: null, receiptLine: null } : {}) } };
+            receipts: 0, receiptOrdinal: null, receiptLine: null, closedSizeSource: {
+              sourceBytes: change === 'over-size' ? mac07DocxLimit : mac07DocxLimit + 1,
+              sourceIdentitySha256: '6'.repeat(64), descriptorClosed: true,
+            } } : {}) } };
       project.bind(probe);
       const contentRef = '1'.repeat(64), planRef = '2'.repeat(64);
       const source = { sourceArtifactSha256: change === 'digest' ? 'c'.repeat(64) : mac07DocxSha };
@@ -3720,21 +3749,28 @@ async function testOwnedDocxQualified() {
       const rawPlan = realCanvas.makeCommandBridgeSuccess({ ok: true, requestId, importPreviewOk: true,
         docxImportPreviewPlan: plan, docxImportPreviewRef: change === 'same-ref' ? contentRef : planRef });
       if (overLimit) {
-        const error = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE',
+        const error = { code: 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE', op: firstCommand,
           reason: 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE', details: { maxBytes: mac07DocxLimit } };
         const port = { docxOwnedCorrelation: correlation, docxOwnedCaller: { window, sender: webContents, frame: world } };
+        probe.writeOrder = project.beginDocxOwnedPreviewOrder(port.docxOwnedCaller, requestId);
         const producer = '/inert/build/preload.bundle.cjs';
         const mark = () => webContents.emit('console-message', { frame: world, level: 'info',
           message: mac07RearmLabel + correlation, sourceId: producer, lineNumber: 30 });
-        project.armDocxOwnedOverLimitReceipt(probe, port, producer);
+        project.armDocxOwnedSizeRefusal(probe, port);
         if (change === 'over-early') mark();
+        if (change === 'over-expired') clock += 9000;
+        if (change === 'over-stale') webContents.emit('did-start-navigation');
+        if (change === 'over-worker') probe.overLimitReceipt.entries.workerEntered = true;
         assert.equal(projected.length, 0);
-        send(firstCommand, firstPayload, realCanvas.makeCommandBridgeFailure(error.reason, { ok: false, error }), correlation, port);
+        const reply = realCanvas.makeCommandBridgeFailure(error.reason, { ok: false, error });
+        send(firstCommand, firstPayload, reply, change === 'over-foreign' ? correlation + '2' : correlation, port);
         if (change === 'over-late') {
-          assert.equal(projected.length, 0);
+          assert.equal(projected.filter(record => record.phase === 'size-refused').length, 1);
           mark();
         }
+        if (change === 'over-duplicate') send(firstCommand, firstPayload, reply, correlation, port);
         assert.equal(webContents.listenerCount('console-message'), 0);
+        assert.deepEqual(webContents.eventNames(), []);
         return;
       }
       if (change === 'order') send(planCommand, { requestId, docxContentPreviewRef: contentRef }, rawPlan, 'corr-plan0001-actual');
@@ -3748,16 +3784,44 @@ async function testOwnedDocxQualified() {
         writeEffects: false, summary: { sceneCount: 1, revisionCount: 0, commentCount: 0, noteCount: 0 } }), 'corr-summary0001-actual');
     };
     control();
+    const positiveReceipt = projected[0];
     assert.deepEqual(projected.map(row => [row.phase, row.correlations, row.distinctRefs, row.paragraphCount]), [['preview', 3, true, 5]]);
     for (const bad of ['order', 'duplicate', 'frame', 'request', 'digest', 'paragraphs', 'same-ref', 'create', 'content-ref', 'plan-ref']) {
       control(bad);
       assert.deepEqual(projected.map(row => row.phase), ['refused'], bad);
     }
-    for (const order of ['over-early', 'over-late']) {
+    for (const order of ['over-early', 'over-late', 'over-missing']) {
       control(order);
-      assert.deepEqual(projected.map(row => [row.phase, row.readCalls, row.readOrdinal, row.receiptLine]),
-        [['over-limit', 0, null, 30]]);
+      const packet = projected.find(row => row.phase === 'size-refused');
+      assert.deepEqual(projected.map(row => row.phase), ['preview-order', 'size-refused']);
+      assert.ok(isMac07FinalizedSizeRefusal(packet));
+      const cases = [undefined, 'before', 'after'];
+      for (const witness of cases) {
+        const next = setup();
+        next.observer.arm();
+        if (witness === 'before') next.send('Runtime.consoleAPICalled', marker);
+        next.observer.finishSizeRefusal(packet);
+        if (witness === 'after') next.send('Runtime.consoleAPICalled', marker);
+        next.observer.assertNoLateDuplicate();
+        if (witness) {
+          next.send('Runtime.consoleAPICalled', marker);
+          assert.throws(() => next.observer.assertNoLateDuplicate(), /duplicate terminal/u);
+        }
+      }
+      const accepted = [];
+      pushMac07ReadTrace(accepted, positiveReceipt, '');
+      pushMac07ReadTrace(accepted, packet, JSON.stringify(packet));
+      assertMac07SizeRefusalScope(packet,
+        { appPid: 19, terminalInputIdentitySha256: '6'.repeat(64), sceneSha256: packet.sceneSha256 },
+        { invalid: false, records: projected.slice(0, 1) });
+      assert.throws(() => pushMac07ReadTrace(accepted, packet, JSON.stringify(packet)));
     }
+    for (const problem of ['over-expired', 'over-stale', 'over-worker', 'over-foreign', 'over-size']) {
+      control(problem);
+      assert.equal(projected.some(row => row.phase === 'size-refused'), false, problem);
+    }
+    control('over-duplicate');
+    assert.deepEqual(projected.map(row => row.phase), ['preview-order', 'size-refused', 'refused']);
 
   });
   await test('stock transfer independently checks Git bytes before four producer pins', async () => {
@@ -3967,6 +4031,29 @@ function appendMac07WriteOrder(witness, record) {
   return true;
 }
 
+function pushMac07ReadTrace(readTraces, trace, encoded) {
+  assert.ok(readTraces.length < 2 && trace.ordinal === readTraces.length);
+  if (trace.ordinal === 1) {
+    assert.ok(isMac07FinalizedSizeRefusal(trace) && JSON.stringify(trace) === encoded);
+  } else {
+    const keys = ['correlationSha256', 'correlations', 'firstBytes', 'ordinal', 'phase',
+      'readCalls', 'readOrdinal', 'receiptLine', 'receiptOrdinal', 'receipts', 'requestSha256',
+      'distinctRefs', 'paragraphCount', 'paragraphSha256', 'sourceSha256', 'writeEffects'];
+    assert.ok(trace.phase === 'preview' && Object.keys(trace).length === keys.length
+      && keys.every(key => Object.hasOwn(trace, key)));
+  }
+  readTraces.push(trace);
+}
+
+function assertMac07SizeRefusalScope(trace, scope, witness) {
+  assert.ok(!witness.invalid && isMac07FinalizedSizeRefusal(trace));
+  assert.deepEqual([trace.producerPid, trace.sourceIdentitySha256, trace.sceneSha256],
+    [scope.appPid, scope.terminalInputIdentitySha256, scope.sceneSha256]);
+  const orders = witness.records.filter(order => order.phase === 'preview-order' && order.requestSha256 === trace.requestSha256);
+  assert.equal(orders.length, 1, 'expected one Main order for the same finalized DOCX refusal');
+  assert.deepEqual([orders[0].start, orders[0].end, orders[0].sceneSha256], [trace.previewStart, trace.previewEnd, trace.sceneSha256]);
+}
+
 function classifyMac07Write(witness, trace, subject, before, after) {
   const unknown = reason => ({ producer: 'unknown', timing: 'unknown', reason });
   if (!after || !before) return unknown('physical-unverified');
@@ -4055,6 +4142,7 @@ async function mainMac07DocxOwned() {
   const preloadPath = join(asar, 'src', 'preload.bundle.cjs');
   const readGit = ref => execFileSync('git', ['--no-optional-locks', 'show', ref], { maxBuffer: 8 * 1024 * 1024 });
   const head = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   assert.equal(head, process.env.GITHUB_SHA);
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
   for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
@@ -4110,16 +4198,10 @@ async function mainMac07DocxOwned() {
       if (!line.startsWith(mac07ReadLabel)) continue;
       try {
         assert.ok(line.length < 1024);
-        const trace = JSON.parse(line.slice(mac07ReadLabel.length));
+        const encoded = line.slice(mac07ReadLabel.length);
+        const trace = JSON.parse(encoded);
         if (appendMac07WriteOrder(writeWitness, trace)) continue;
-        assert.ok(readTraces.length < 2);
-        const common = ['correlationSha256', 'correlations', 'firstBytes', 'ordinal', 'phase',
-          'readCalls', 'readOrdinal', 'receiptLine', 'receiptOrdinal', 'receipts', 'requestSha256'];
-        const phase = trace.phase === 'preview' ? ['distinctRefs', 'paragraphCount', 'paragraphSha256', 'sourceSha256', 'writeEffects']
-          : trace.phase === 'over-limit' ? ['maxBytes'] : null;
-        assert.ok(phase && Object.keys(trace).length === common.length + phase.length);
-        assert.ok([...common, ...phase].every(key => Object.hasOwn(trace, key)));
-        readTraces.push(trace);
+        pushMac07ReadTrace(readTraces, trace, encoded);
       } catch {
         diagnosticsInvalid = true;
       }
@@ -4129,6 +4211,7 @@ async function mainMac07DocxOwned() {
   child.stderr.resume();
   let preserved;
   let finalDraft;
+  let scope;
   let verified = false;
   let checkpoint = 'setup', previewOrdinal = null, comparison = null;
   try {
@@ -4172,6 +4255,10 @@ async function mainMac07DocxOwned() {
     preserved = () => mac07ReadProtected(documents, book, projectId, documentId, root);
     const initialProtection = preserved();
     const initialSaved = await mac07CheckSavedAuthority(initialProtection);
+    scope = Object.freeze({ head, tree, asarSha256: launch.asar.sha256, executableSha256: launch.executable.sha256,
+      run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, driverPid: process.pid, appPid: child.pid,
+      profileSha256: sha256(JSON.stringify(owned.root)), terminalInputIdentitySha256: sha256(JSON.stringify(owned.files[1])),
+      sceneSha256: sha256(initialProtection.scenePath) });
     const savedEditor = await state();
     assertMarkdownVisibleDocument(savedEditor?.mounted, savedDocument, documentId, 'Save: saved', documentEpoch);
     assert.deepEqual(savedEditor.publication, { projectId, documentId });
@@ -4203,17 +4290,18 @@ async function mainMac07DocxOwned() {
       }, 'MAC-07 same owned read trace', undefined, () => { checkpoint = 'preview-main-receipt-deadline'; });
       checkpoint = 'preview-main-receipt-shape';
       assert.match(trace.requestSha256, /^[a-f0-9]{64}$/u);
-      assert.equal(trace.phase, ordinal === 0 ? 'preview' : 'over-limit');
+      assert.equal(trace.phase, ordinal === 0 ? 'preview' : 'size-refused');
       if (ordinal === 0) {
         assert.deepEqual([trace.correlations, trace.distinctRefs, trace.sourceSha256, trace.paragraphCount, trace.paragraphSha256, trace.writeEffects],
           [3, true, mac07DocxSha, 5, sha256(mac07DocxTexts.join('\n')), false]);
       } else {
         assert.notEqual(trace.requestSha256, readTraces[0].requestSha256);
         assert.notEqual(trace.correlationSha256, readTraces[0].correlationSha256);
-        assert.deepEqual([trace.correlations, trace.maxBytes], [1, mac07DocxLimit]);
+        assertMac07SizeRefusalScope(trace, scope, writeWitness);
       }
       checkpoint = 'preview-isolated-rearm';
-      observer.finish(trace, ordinal);
+      if (ordinal === 0) observer.finish(trace, ordinal);
+      else observer.finishSizeRefusal(trace);
       checkpoint = 'preview-frame';
       assert.deepEqual(await markdownTopFrame(driver, cdp, rendererPath), frame);
       checkpoint = 'protected-files';
@@ -4230,8 +4318,7 @@ async function mainMac07DocxOwned() {
       checkpoint = 'preview-cancel';
       if (ordinal === 0) await driver.click('[data-docx-import-preview-modal]:not([hidden]) button[data-docx-import-preview-cancel]');
     }
-    receipt('mac07-owned-docx-preview-visible', { positive: true, over: true, noWrite: true,
-      evidence: 'finalized Main bridge replies and owned Renderer outcome', traces: readTraces });
+    receipt('mac07-owned-docx-preview-visible', { positive: true, over: true, noWrite: true, scope, traces: readTraces });
 
     checkpoint = 'eof-draft-setup';
     previewOrdinal = null;
@@ -4273,9 +4360,10 @@ async function mainMac07DocxOwned() {
       child.stdio.forEach(stream => stream?.destroy());
       child.unref();
     }
-    receipt('mac07-owned-docx-eof', { outcome, alreadyExited });
+    receipt('mac07-owned-docx-eof', { outcome, alreadyExited, scope });
     if (verified) {
-      assert.ok(!diagnosticsInvalid && readTraces.length === 2, 'unexpected late DOCX bridge receipt');
+      assert.ok(!diagnosticsInvalid && !writeWitness.invalid && readTraces.length === 2 &&
+        !pending.startsWith(mac07ReadLabel), 'unexpected late DOCX bridge receipt');
       observer.assertNoLateDuplicate();
       assert.ok(mac14EofAccepted('eof', outcome, alreadyExited, performance.now() <= workDeadline));
       const after = preserved();
@@ -4289,7 +4377,7 @@ async function mainMac07DocxOwned() {
       for (const { file, physical } of inputs) assert.deepEqual(markdownFile(file).proof, physical);
       assert.deepEqual(markdownFile(asar).proof, launch.asar);
       assert.deepEqual(markdownFile(executable).proof, launch.executable);
-      receipt('mac07-owned-docx-draft-at-eof', { saved: true, revision: saved.revision });
+      receipt('mac07-owned-docx-draft-at-eof', { saved: true, revision: saved.revision, scope });
     }
   }
 }

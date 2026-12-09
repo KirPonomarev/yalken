@@ -14681,10 +14681,12 @@ function finishDocxOwnedPreviewOrder(probe) {
     if (!observed || observed.filePath !== currentFilePath) return;
     const end = nextDocxOwnedOrder(observed.window, observed.frame);
     if (end === null) return;
-    emitDocxOwnedOrder({
+    const order = {
       phase: 'preview-order', start: observed.start, end,
       sceneSha256: computeHash(observed.filePath), requestSha256: probe.trace.requestSha256,
-    });
+    };
+    emitDocxOwnedOrder(order);
+    return order;
   } catch {
     // Diagnostic failure cannot change the bridge reply.
   }
@@ -14711,38 +14713,35 @@ function docxOwnedPlanMatches(plan) {
   return crypto.createHash('sha256').update(text).digest('hex') === docxOwnedParagraphSha256;
 }
 
-// Ordinal 1 has no content read. Keep its narrow Main evidence window
-// independent of both descriptor custody and the stock Preview response.
-function armDocxOwnedOverLimitReceipt(probe, port, bundledPreload) {
+// A finalized size refusal is observed at the Main reply boundary.
+function armDocxOwnedSizeRefusal(probe, port) {
   if (!probe || docxOwnedReplyProbe !== probe) return;
   const { job, frame, correlation, requestId } = probe;
   const caller = port.docxOwnedCaller;
   const { window, sender } = caller ?? {};
   const signal = job.controller.signal;
-  const marker = 'YALKEN_DOCX_REARM_V1 ' + correlation;
-  const sourceUrl = pathToFileURL(bundledPreload).href;
-  // Bound once, using the existing packaged read-trace evidence window.
-  const budgetMs = 9000;
-  const expiresAt = performance.now() + budgetMs;
+  const expiresAt = performance.now() + 9000;
+  const events = ['did-start-navigation', 'render-process-gone', 'destroyed'];
   let timer;
   let stopped = false;
-  let receiptLine = null;
-  let terminal = null;
-
-  const listeners = [
-    ['console-message', observeRearm],
-    ['did-start-navigation', stop],
-    ['render-process-gone', stop],
-    ['destroyed', stop],
-  ];
+  const entries = { readPortEntered: false, workerEntered: false, publicationEntered: false };
   const observation = {
+    entries,
     stop,
     stopFor(deliveredPort) { if (deliveredPort === port) stop(); },
-    accept(deliveredPort, trace) {
+    accept(deliveredPort, trace, order) {
       try {
-        if (deliveredPort !== port || terminal || probe.step !== 'terminal') return stop();
-        terminal = trace;
-        join();
+        if (deliveredPort !== port || probe.step !== 'terminal' || !current() || job.preparing !== false
+          || !order || order.requestSha256 !== trace.requestSha256 || !trace.closedSizeSource
+          || Object.values(entries).some(Boolean)) return stop();
+        const { closedSizeSource, ...readTrace } = trace;
+        const record = {
+          ...readTrace, ...closedSizeSource, ...entries,
+          phase: 'size-refused', decision: 'FILE_TOO_LARGE', correlations: 1,
+          maxBytes: DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES, jobSettled: true, producerPid: process.pid,
+          previewStart: order.start, previewEnd: order.end, sceneSha256: order.sceneSha256,
+        };
+        if (stop()) emitDocxOwnedOrder(record);
       } catch { stop(); }
     },
   };
@@ -14757,36 +14756,16 @@ function armDocxOwnedOverLimitReceipt(probe, port, bundledPreload) {
       && frame && !frame.detached && sender.mainFrame === frame;
   }
   function stop() {
-    if (stopped) return;
+    if (stopped) return false;
     stopped = true;
-    terminal = null;
     clearTimeout(timer);
-    try { signal.removeEventListener('abort', stop); } catch { /* Diagnostic cleanup only. */ }
-    for (const [event, listener] of listeners) {
-      try { sender?.removeListener(event, listener); } catch { /* Diagnostic cleanup only. */ }
+    let clean = true;
+    try { signal.removeEventListener('abort', stop); } catch { clean = false; }
+    for (const event of events) {
+      try { sender?.removeListener(event, stop); } catch { clean = false; }
     }
     if (probe.overLimitReceipt === observation) probe.overLimitReceipt = null;
-  }
-  function join() {
-    if (!current()) return stop();
-    if (!terminal || receiptLine === null) return;
-    const record = {
-      ...terminal, receipts: 1, receiptOrdinal: 1, receiptLine,
-      phase: 'over-limit', correlations: 1, maxBytes: DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES,
-    };
-    stop();
-    emitDocxOwnedOrder(record);
-  }
-  function observeRearm(event) {
-    try {
-      if (!current()) return stop();
-      if (event?.message !== marker) return;
-      if (receiptLine !== null || event.frame !== frame || event.level !== 'info'
-        || (event.sourceId !== bundledPreload && event.sourceId !== sourceUrl)
-        || !Number.isSafeInteger(event.lineNumber) || event.lineNumber < 1) return stop();
-      receiptLine = event.lineNumber;
-      join();
-    } catch { stop(); }
+    return clean;
   }
 
   if (probe.overLimitReceipt) { probe.overLimitReceipt.stop(); return; }
@@ -14794,7 +14773,7 @@ function armDocxOwnedOverLimitReceipt(probe, port, bundledPreload) {
   try {
     if (!current()) return stop();
     signal.addEventListener('abort', stop, { once: true });
-    for (const [event, listener] of listeners) sender.on(event, listener);
+    for (const event of events) sender.on(event, stop);
     timer = setTimeout(stop, Math.max(0, Math.ceil(expiresAt - performance.now())));
     timer.unref();
   } catch { stop(); }
@@ -14827,13 +14806,15 @@ function recordDocxOwnedReply(probe, sender, frame, commandId, payload, correlat
         if (response.ok !== false || response.reason !== 'DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE'
           || value?.ok !== false
           || value.error?.code !== 'E_DOCX_IMPORT_LOCAL_FILE_PREVIEW_FILE_TOO_LARGE'
+          || value.error.op !== commandId || value.error.reason !== response.reason
           || value.error.details?.maxBytes !== DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES
           || value.docxContentPreviewRef != null || value.docxImportPreviewPlan != null
           || probe.trace.receipts !== 0 || probe.trace.receiptOrdinal !== null || probe.trace.receiptLine !== null
-          || probe.trace.readCalls !== 0 || probe.trace.readOrdinal !== null || probe.trace.firstBytes !== 0) return refuse();
+          || probe.trace.readCalls !== 0 || probe.trace.readOrdinal !== null || probe.trace.firstBytes !== 0
+          || probe.trace.closedSizeSource?.sourceBytes !== DOCX_IMPORT_LOCAL_FILE_PREVIEW_MAX_BYTES + 1) return refuse();
         probe.step = 'terminal';
-        finishDocxOwnedPreviewOrder(probe);
-        probe.overLimitReceipt?.accept(port, probe.trace);
+        const order = finishDocxOwnedPreviewOrder(probe);
+        probe.overLimitReceipt?.accept(port, probe.trace, order);
         return;
       }
       if (response.ok !== true || value?.ok !== true || value?.requestId !== probe.requestId
@@ -14923,6 +14904,7 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
   let directoryHandle;
   let fileHandle;
   let selection;
+  let sizeSource;
   let sequence = 0;
   let receiptOrdinal = null;
   let receiptLine = null;
@@ -15028,8 +15010,10 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
     assertCurrent();
     validateDocxOwnedIdentity(await directoryHandle.stat({ bigint: true }), config.directory, docxOwnedFileFields, true);
     assertCurrent();
-    validateDocxOwnedIdentity(await fileHandle.stat({ bigint: true }), config.files[ordinal], docxOwnedFileFields, false);
+    const fileStat = await fileHandle.stat({ bigint: true });
+    validateDocxOwnedIdentity(fileStat, config.files[ordinal], docxOwnedFileFields, false);
     verifyPaths();
+    return fileStat;
   }
   async function close() {
     const heldFile = fileHandle;
@@ -15046,11 +15030,22 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
         directoryHandle = await fs.open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         verifyPaths();
         fileHandle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-        await verifyHandles();
+        const verified = await verifyHandles();
         selection = Object.freeze({ name, size: expectedSize, requestId });
         if (ordinal === 1) {
-          try { armDocxOwnedOverLimitReceipt(probe, port, bundledPreload); } catch { /* Diagnostic only. */ }
-          return port.run(() => selection);
+          try { armDocxOwnedSizeRefusal(probe, port); } catch { /* Diagnostic only. */ }
+          return port.run(() => {
+            if (probe?.overLimitReceipt) {
+              try {
+                const identity = docxOwnedFileFields.map(field => String(verified[field]));
+                sizeSource = {
+                  sourceBytes: Number(verified.size),
+                  sourceIdentitySha256: crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex'),
+                };
+              } catch { probe.overLimitReceipt.stop(); }
+            }
+            return selection;
+          });
         }
         assertRearmCurrent();
         return await port.run(() => {
@@ -15109,6 +15104,7 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
     },
     async finish() {
       if (rearm?.waiting) refuseRearm();
+      const closesSizeSource = Boolean(sizeSource && fileHandle && directoryHandle);
       try { await close(); } finally {
         stopRearmObservation();
       }
@@ -15116,6 +15112,7 @@ function createDocxOwnedInput(value, port, requestId, assertCurrent) {
         correlationSha256: crypto.createHash('sha256').update(correlation).digest('hex'),
         requestSha256: crypto.createHash('sha256').update(requestId).digest('hex'),
         ordinal, receipts, receiptOrdinal, receiptLine, readOrdinal, readCalls, firstBytes,
+        ...(closesSizeSource ? { closedSizeSource: { ...sizeSource, descriptorClosed: true } } : {}),
       };
     },
   };
@@ -15352,6 +15349,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
         return selected;
       },
       readLocalFileBytes: async selection => {
+        if (ownedReply?.overLimitReceipt) ownedReply.overLimitReceipt.entries.readPortEntered = true;
         assertCurrent();
         const bytes = await (ownedInput ? ownedInput.read(selection) : readDocxImportLocalFilePreviewBytes(selection));
         if (ownedInput) assertOwnedCurrent();
@@ -15362,6 +15360,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
       novelImport: true,
       oneWayManuscript: payload.target === 'new-project',
       ...(payload.target === 'new-project' ? { computePreview: input => {
+        if (ownedReply?.overLimitReceipt) ownedReply.overLimitReceipt.entries.workerEntered = true;
         if (ownedInput) assertOwnedCurrent();
         return runDocxImportComputation('local-preview', input, docxImportComputeOptions(payload.requestId));
       } } : {}),
@@ -15445,6 +15444,7 @@ async function handleDocxImportLocalFilePreviewCommandSurface(payload = {}, opti
 
   const result = buildDocxImportLocalFilePreviewCommandResult(previewResult);
   if (referenceContext !== null && result.contentPreviewOk) {
+    if (ownedReply?.overLimitReceipt) ownedReply.overLimitReceipt.entries.publicationEntered = true;
     const reference = rememberDocxImportPreviewReference('content', result.docxContentPreviewReport, referenceContext);
     if (!reference) return makeDocxImportLocalFilePreviewTypedError('E_DOCX_IMPORT_REFERENCE_UNAVAILABLE', 'DOCX_IMPORT_REFERENCE_STALE_OR_FULL');
     result.docxContentPreviewRef = reference;
