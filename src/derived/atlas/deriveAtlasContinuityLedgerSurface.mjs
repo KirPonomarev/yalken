@@ -537,6 +537,47 @@ function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
   return result;
 }
 
+function buildSelectedStoryClock(project, projectId, params, meta) {
+  const fragment = params.timeFragment;
+  const selected = {
+    scope: 'FRAGMENT', projectId, sceneId: params.selectedSceneId, sourceRevision: meta.invalidationKey, generation: 0,
+    projectRevisionId: project.projectRevisionId, state: 'unavailable', reason: 'UNKNOWN_SELECTION',
+    fragment: null, rows: [], totalCount: null, visibleCount: 0, omittedCount: 0, unknownCount: null,
+  };
+  const surface = { projectId, state: 'unavailable', summary: { invalidationKey: meta.invalidationKey }, selectedStoryClock: selected };
+  try {
+    validateAtlasStoryEventFragment(fragment);
+    if (fragment.sceneId !== params.selectedSceneId || project.revisionScope !== 'WHOLE_PROJECT') return surface;
+    captureAtlasStoryEventSource(project, fragment, isGraphemeBoundaryAligned);
+  } catch { return surface; }
+
+  const authoredTime = buildAuthoredTimeKnowledgeInput(project, projectId, isGraphemeBoundaryAligned);
+  if (!authoredTime.input && !['UNKNOWN_NOT_RECORDED', 'UNKNOWN_STALE_OR_INVALID_AUTHOR_TIME'].includes(authoredTime.reason)) {
+    selected.reason = authoredTime.reason;
+    return surface;
+  }
+  const rows = [];
+  for (const cell of authoredTime.cellsById.values()) {
+    const fact = authoredTime.factsById.get(cell.propositionId);
+    const anchor = fact.evidenceAnchor;
+    if (anchor.sceneId !== fragment.sceneId || anchor.startOffset < fragment.startOffset
+      || anchor.endOffset > fragment.endOffset || cell.scope.sceneRevision !== fragment.sceneRevision
+      || cell.tripleTime.storyTime.ordinal === null) continue;
+    rows.push({ id: fact.id, label: fact.factLabel, claim: fact.factValue,
+      subjectName: project.atlas.entities[fact.subjectEntityId].name, sceneName: project.scenes[fact.sceneId].title,
+      factSourceHash: fact.sourceHash, sceneRevision: cell.scope.sceneRevision,
+      epistemicState: cell.epistemicState, modality: cell.modality, ...cell.tripleTime,
+      evidence: { ...anchor, factId: fact.id, evidenceState: 'current' } });
+  }
+  rows.sort((a, b) => a.storyTime.ordinal - b.storyTime.ordinal || a.id.localeCompare(b.id));
+  const visible = rows.slice(0, params.rowLimit);
+  Object.assign(selected, { fragment, rows: visible, totalCount: rows.length, visibleCount: visible.length,
+    omittedCount: rows.length - visible.length, unknownCount: 0, state: visible.length ? 'ready' : 'unknown',
+    reason: visible.length ? '' : 'UNKNOWN_NOT_RECORDED' });
+  surface.state = rows.length ? 'ready' : 'empty';
+  return surface;
+}
+
 function buildState({ coreState, project, projectId, findingsResult, factLedgersResult, seriesPackageResult, rowLimit, selection, previousSnapshot = null, meta }) {
   const authoredTime = buildAuthoredTimeKnowledgeInput(project, projectId, isGraphemeBoundaryAligned);
   let causalContext = null;
@@ -798,6 +839,7 @@ export function deriveAtlasContinuityLedgerSurface(input = {}) {
       }
       const project = getProject(coreState, params.projectId);
       if (!project) throw createDerivedError('E_ATLAS_PROJECT_NOT_FOUND', VIEW_ID, 'PROJECT_NOT_FOUND', { projectId: params.projectId });
+      if (Object.hasOwn(params, 'timeFragment')) return buildSelectedStoryClock(project, params.projectId, params, meta);
       const factLedgers = deriveAtlasContinuityFactLedgers({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
       if (!factLedgers.ok) throw createDerivedError(factLedgers.error?.code, VIEW_ID, factLedgers.error?.reason, factLedgers.error?.details);
       const findings = deriveAtlasContinuityFindings({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });

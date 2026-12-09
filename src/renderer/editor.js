@@ -1054,6 +1054,7 @@ let atlasPromiseFragmentPanel = null;
 let atlasPromiseFragmentScope = null;
 let atlasBookKnowledgeProject = '';
 let atlasKnowledgeFragmentScope = null;
+let atlasStoryClockFragmentScope = null;
 let atlasBookLocateIntent = null;
 let atlasBookLocateEpoch = 0;
 let atlasContinuityCausalPublication = null;
@@ -14942,6 +14943,7 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
   if (previous === 'continuity' && currentAtlasSurface !== previous) {
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+    atlasStoryClockFragmentScope = null;
   }
   if (ATLAS_DEFERRED_SURFACE_IDS.includes(currentAtlasSurface)) {
     if (currentAtlasSurface === 'heatmap') atlasHeatmapExplicitOpen = true;
@@ -15034,6 +15036,7 @@ function applyRightTab(tab) {
   if (environmentChanged && tab !== 'atlas') {
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+    atlasStoryClockFragmentScope = null;
   }
   if (hideAuthoredWorkspace) {
     atlasWorkspaceAssociationPublication = null;
@@ -15774,6 +15777,7 @@ function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+  if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
@@ -19383,6 +19387,7 @@ function setAtlasContinuityDraftField(fieldName, value) {
     }
     atlasPromiseFragmentScope = null;
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
+    if (typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
     invalidateAtlasSelectedKnowledge();
   }
   atlasContinuityAuthorDraft = {
@@ -23639,6 +23644,7 @@ function handleAtlasContinuityLedgerClick(event) {
   const revisionView = event.target instanceof Element ? event.target.closest('[data-atlas-wse-revision-view]') : null;
   if (revisionView instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(revisionView)) {
     atlasContinuityRevisionView = revisionView.dataset.atlasWseRevisionView || 'semanticDiff';
+    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
     renderAtlasContinuityLedgerState();
     return;
   }
@@ -23660,6 +23666,7 @@ function handleAtlasContinuityLedgerClick(event) {
     if (jump.dataset.atlasSelectedPromiseFragmentEvidence) return atlasPromiseFragmentPanel?.locate(jump);
     if (jump.dataset.atlasBookKnowledgeFact) return locateAtlasBookKnowledge(jump);
     if (jump.dataset.atlasFragmentKnowledgeFact) return locateAtlasFragmentKnowledge(jump);
+    if (jump.dataset.atlasFragmentStoryClockFact) return locateAtlasFragmentStoryClock(jump);
     focusAtlasContinuityLedgerEvidence(jump);
     return;
   }
@@ -24110,16 +24117,84 @@ function appendAtlasWseThreadsExplanation(parent, source) {
   parent.appendChild(section);
 }
 
+function currentAtlasStoryClockFragmentScope() {
+  const scope = atlasStoryClockFragmentScope;
+  if (scope && (scope.projectId !== currentProjectId || scope.sceneId !== currentDocumentId
+    || scope.documentKind !== currentDocumentKind || scope.subject !== (atlasContinuityAuthorDraft.entityId || ''))) {
+    atlasStoryClockFragmentScope = null;
+    return null;
+  }
+  return scope;
+}
+
+function updateAtlasStoryClockFragmentSelection() {
+  const scope = currentAtlasStoryClockFragmentScope();
+  if (!scope) return '';
+  const eligible = editor?.isConnected && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
+    && currentRightTab === 'atlas' && atlasContinuityRevisionView === 'storyClock'
+    && !localDirty && !flowModeState.active && lastAckedGeneration === localEditGeneration;
+  const { start, end } = eligible ? getSelectionOffsets() : {};
+  const range = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0
+    && end > start && end - start <= 4096 ? start + ':' + end : '';
+  if (range !== scope.range) {
+    scope.range = range;
+    scope.selectionEpoch += 1;
+    scope.view = null;
+    if (atlasAuthoredStoryClockRows) atlasAuthoredStoryClockRows.hidden = true;
+    if (atlasAuthoredStoryClockStatus) atlasAuthoredStoryClockStatus.textContent = 'Select saved text and read its story time.';
+  }
+  return range;
+}
+
+async function readAtlasStoryClockFragment(scope, fragment, projectRevisionId) {
+  const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+    projectId: scope.projectId, selectedSceneId: scope.sceneId, explicitOpen: true, rowLimit: 16, timeFragment: fragment,
+  }).catch(() => null);
+  const surface = reply?.ok === true && reply.atlasContinuityLedgerSurface;
+  const projection = surface?.selectedStoryClock;
+  return surface?.projectId === scope.projectId && projection?.projectId === scope.projectId
+    && projection.sceneId === scope.sceneId && projection.scope === 'FRAGMENT'
+    && projection.projectRevisionId === projectRevisionId && projection.generation === 0
+    && Boolean(projection.sourceRevision) && projection.sourceRevision === surface.summary?.invalidationKey
+    && ['ready', 'unknown'].includes(projection.state) && Array.isArray(projection.rows)
+    && projection.fragment && hashCanonicalValue(projection.fragment) === hashCanonicalValue(fragment) ? projection : null;
+}
+
+async function locateAtlasFragmentStoryClock(button) {
+  if (atlasBookLocateIntent) return;
+  const scope = currentAtlasStoryClockFragmentScope(), view = scope?.view;
+  if (!view?.current() || !button.isConnected) return;
+  const row = view.projection.rows.find(item => item.id === button.dataset.atlasFragmentStoryClockFact);
+  if (!row || row.sceneRevision !== view.fragment.sceneRevision
+    || row.evidence?.factId !== row.id || row.evidence?.sceneId !== scope.sceneId) return;
+  const attempt = ++view.locateEpoch;
+  const fresh = await readAtlasStoryClockFragment(scope, view.fragment, view.projection.projectRevisionId);
+  if (atlasBookLocateIntent || scope.view !== view || attempt !== view.locateEpoch || !view.current() || !button.isConnected) return;
+  const confirmed = fresh?.rows.find(item => item.id === row.id);
+  if (fresh?.sourceRevision !== view.projection.sourceRevision || !confirmed
+    || hashCanonicalValue(confirmed) !== hashCanonicalValue(row)) {
+    scope.view = null;
+    renderAtlasContinuityLedgerState();
+    return;
+  }
+  focusAtlasContinuityLedgerEvidence(button, view.text, confirmed.evidence);
+}
+
 function appendAtlasWseRevisionTimeObject(parent, source) {
   let presentation = normalizeWseRevisionTimeObjectPresentation(source, atlasContinuityRevisionView);
   if (presentation.viewId === 'semanticDiff' && source?.projectId !== currentProjectId) {
     presentation = normalizeWseRevisionTimeObjectPresentation({}, presentation.viewId);
   }
   const authored = atlasContinuityLedgerState.authoredTimeKnowledge;
+  const fragment = presentation.viewId === 'storyClock' && currentAtlasStoryClockFragmentScope();
+  const scoped = fragment?.view?.current() ? fragment.view.projection : null;
   const current = isAtlasSelectedKnowledgeCurrent(authored, atlasContinuityLedgerState.summary?.invalidationKey)
     && localEditGeneration === lastAckedGeneration && authored.wseProjectionDigest === source?.projectionDigest;
-  const authorRows = new Map((current && Array.isArray(authored.rows) ? authored.rows : []).map(row => [row.id, row]));
-  if (presentation.viewId === 'storyClock' && (!current || presentation.view.rows.some(row => !authorRows.has(row.id)))) {
+  const authorRows = new Map((fragment ? scoped?.rows || [] : current && Array.isArray(authored.rows) ? authored.rows : [])
+    .map(row => [row.id, row]));
+  if (fragment) {
+    presentation = { ...presentation, view: { ...presentation.view, rows: scoped?.rows || [], omittedCount: scoped?.omittedCount || 0 } };
+  } else if (presentation.viewId === 'storyClock' && (!current || presentation.view.rows.some(row => !authorRows.has(row.id)))) {
     presentation = { ...presentation, view: { ...presentation.view, rows: [], visibleCount: 0, totalCount: 0,
       omittedCount: 0, state: 'unknown', reason: 'UNKNOWN_CURRENT_AUTHORED_TIME' } };
   }
@@ -24153,11 +24228,48 @@ function appendAtlasWseRevisionTimeObject(parent, source) {
   section.id = 'atlas-wse-revision-panel-' + presentation.viewId;
   section.setAttribute('role', 'tabpanel');
   section.setAttribute('aria-labelledby', 'atlas-wse-revision-tab-' + presentation.viewId);
+  if (presentation.viewId === 'storyClock' && typeof window !== 'undefined'
+    && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' && currentDocumentId
+    && ['scene', 'chapter-file'].includes(currentDocumentKind)) {
+    const read = document.createElement('button');
+    read.type = 'button';
+    read.className = 'right-rail-atlas-action';
+    read.dataset.atlasStoryClockFragmentRead = 'true';
+    read.textContent = 'Story time in selection';
+    read.setAttribute('aria-pressed', fragment ? 'true' : 'false');
+    read.addEventListener('mousedown', event => event.preventDefault());
+    read.addEventListener('click', () => {
+      if (!read.isConnected || atlasBookLocateIntent?.adoption) return;
+      revokePendingAtlasBookLocateForSelection();
+      atlasStoryClockFragmentScope = { projectId: currentProjectId, sceneId: currentDocumentId, documentKind: currentDocumentKind,
+        subject: atlasContinuityAuthorDraft.entityId || '', range: '', selectionEpoch: 0, view: null };
+      return refreshAtlasContinuityLedgerSurface();
+    });
+    section.appendChild(read);
+    if (fragment) {
+      const project = document.createElement('button');
+      project.type = 'button';
+      project.className = 'right-rail-atlas-action';
+      project.dataset.atlasStoryClockProject = 'true';
+      project.textContent = 'Project clock';
+      project.addEventListener('click', () => {
+        if (!project.isConnected) return;
+        atlasStoryClockFragmentScope = null;
+        return refreshAtlasContinuityLedgerSurface();
+      });
+      section.appendChild(project);
+    }
+  }
   const status = document.createElement('div');
   status.className = 'right-rail-atlas-wse-status';
   status.textContent = presentation.view.visibleCount + ' of ' + presentation.view.totalCount
     + (presentation.view.reason ? ' · ' + presentation.view.reason : '') + ' · read only';
-  if (presentation.viewId === 'storyClock' && current) status.textContent = presentation.view.totalCount
+  if (fragment) {
+    status.setAttribute('role', 'status');
+    status.textContent = !scoped ? 'Story time unavailable for the current saved selection.'
+      : scoped.state === 'unknown' ? 'No authored story time recorded in this selection.'
+        : scoped.visibleCount + ' of ' + scoped.totalCount + ' authored story times in selection · read only';
+  } else if (presentation.viewId === 'storyClock' && current) status.textContent = presentation.view.totalCount
     + ' explicit time records across project · ' + authored.unknownCount + ' UNKNOWN · read only';
   section.appendChild(status);
   const rowsHost = presentation.viewId === 'storyClock' ? document.createElement('div') : section;
@@ -24165,7 +24277,7 @@ function appendAtlasWseRevisionTimeObject(parent, source) {
     section.appendChild(rowsHost); atlasAuthoredStoryClockRows = rowsHost; atlasAuthoredStoryClockStatus = status;
   }
 
-  if (presentation.view.rows.length === 0) {
+  if (!fragment && presentation.view.rows.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
     empty.textContent = presentation.view.reason || 'No explicit revision, time, or custody evidence is available.';
@@ -24202,7 +24314,9 @@ function appendAtlasWseRevisionTimeObject(parent, source) {
       item.dataset.wseRevisionStatus = row.status || 'UNKNOWN';
     }
     item.append(title, detail);
-    appendAtlasWseEvidenceButton(item, presentation.viewId === 'storyClock' ? authorRows.get(row.id)?.evidence : wseRevisionTimeObjectRowEvidence(row));
+    const evidence = appendAtlasWseEvidenceButton(item,
+      presentation.viewId === 'storyClock' ? authorRows.get(row.id)?.evidence : wseRevisionTimeObjectRowEvidence(row));
+    if (fragment && evidence) evidence.dataset.atlasFragmentStoryClockFact = row.id;
     rowsHost.appendChild(item);
   }
   if (presentation.view.omittedCount > 0) {
@@ -24604,7 +24718,10 @@ function handleAtlasContinuityLedgerKeydown(event) {
     : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   if (isClaimsView) atlasContinuityClaimsView = tabs[nextIndex].dataset.atlasWseClaimsView || 'userJobs';
   else if (isSeriesView) atlasContinuitySeriesView = tabs[nextIndex].dataset.atlasWseSeriesView || 'seriesCanon';
-  else if (isRevisionView) atlasContinuityRevisionView = tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff';
+  else if (isRevisionView) {
+    atlasContinuityRevisionView = tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff';
+    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
+  }
   else if (isThreadView) atlasContinuityThreadView = tabs[nextIndex].dataset.atlasWseThreadView || 'setupPayoffBoard';
   else setAtlasContinuityWseView(tabs[nextIndex].dataset.atlasWseView || 'storyStateDebugger');
   renderAtlasContinuityLedgerState();
@@ -25543,6 +25660,8 @@ function renderAtlasContinuityLedgerState() {
   const activeKnowledgeScope = document.activeElement?.dataset;
   const returnToKnowledgeScope = (activeKnowledgeScope?.atlasKnowledgeFragmentRead || activeKnowledgeScope?.atlasKnowledgeFragmentScene)
     && atlasContinuityLedgerHost.contains(document.activeElement);
+  const returnToClockScope = (activeKnowledgeScope?.atlasStoryClockFragmentRead || activeKnowledgeScope?.atlasStoryClockProject)
+    && atlasContinuityLedgerHost.contains(document.activeElement);
   const alternativeField = document.activeElement?.dataset?.alternativeField && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
   const alternativeSelection = alternativeField ? [alternativeField.selectionStart, alternativeField.selectionEnd, alternativeField.selectionDirection] : null;
   const goalField = document.activeElement?.dataset?.revisionPassGoal && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement : null;
@@ -25612,6 +25731,9 @@ function renderAtlasContinuityLedgerState() {
   }
   appendAtlasWseThreadsExplanation(atlasContinuityLedgerHost, state.wseThreadsExplanation);
   appendAtlasWseRevisionTimeObject(atlasContinuityLedgerHost, state.wseRevisionTimeObject);
+  if (returnToClockScope) {
+    atlasContinuityLedgerHost.querySelector('[data-atlas-story-clock-fragment-read]')?.focus({ preventScroll: true });
+  }
   appendAtlasWseSeriesMultiLayer(atlasContinuityLedgerHost, state.wseSeriesMultiLayer);
   appendAtlasWseClaims(atlasContinuityLedgerHost, state.wseClaims);
   appendPulseHistory(atlasContinuityLedgerHost, state.pulseClaim);
@@ -25667,6 +25789,7 @@ function closeAtlasContinuityLedgerSurface() {
   atlasContinuityLedgerExplicitOpen = false;
   if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   atlasKnowledgeFragmentScope = null;
+  atlasStoryClockFragmentScope = null;
   atlasPromiseFragmentPanel = null;
   atlasStoryEventPanel = null;
   setCurrentAtlasSurface('matrices', { refresh: true });
@@ -25694,6 +25817,11 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   const range = fragmentScope ? updateAtlasKnowledgeFragmentSelection() : '';
   const selectionEpoch = fragmentScope?.selectionEpoch;
   const selectedRange = range && readAtlasStoryEventSelection();
+  const clockScope = currentAtlasStoryClockFragmentScope();
+  const clockRange = clockScope && updateAtlasStoryClockFragmentSelection();
+  const clockEpoch = clockScope?.selectionEpoch;
+  const clockSelection = clockRange && readAtlasStoryEventSelection();
+  if (clockScope) clockScope.view = null;
   const bookRequested = typeof atlasBookKnowledgeProject !== 'undefined' && Boolean(requestScene && requestSubject)
     && requestedSavedScene && atlasBookKnowledgeProject === requestProject && atlasContinuityWseView === 'knowledgeMatrix';
   atlasContinuityCausalPublication = null;
@@ -25739,11 +25867,28 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     const projection = await readAtlasKnowledgeFragment(fragmentScope, fragment);
     return projection ? { scope: fragmentScope, text, fragment, projection, current: fragmentCurrent, locateEpoch: 0 } : null;
   })().catch(() => null) : null;
+  const clockCurrent = () => {
+    if (!clockSelection || !current() || requestEpoch !== atlasContinuityRequestEpoch
+      || clockScope !== currentAtlasStoryClockFragmentScope() || updateAtlasStoryClockFragmentSelection() !== clockRange
+      || clockScope.selectionEpoch !== clockEpoch || atlasBookLocateIntent?.adoption) return false;
+    const selection = readAtlasStoryEventSelection();
+    return selection?.start === clockSelection.start && selection.end === clockSelection.end && selection.text === clockSelection.text;
+  };
+  const clockRead = clockSelection && (async () => {
+    const basis = await readAtlasTemporalSceneTimeBasis(requestProject, requestScene, clockCurrent);
+    if (!basis || !clockCurrent()) return null;
+    const { start, end, text } = clockSelection;
+    const fragment = { ...basis.selection, startOffset: start, endOffset: end, sceneTextHash: hashCanonicalValue(text),
+      quoteHash: hashCanonicalValue(text.slice(start, end)) };
+    const projection = await readAtlasStoryClockFragment(clockScope, fragment, basis.projectRevisionId);
+    return projection ? { text, fragment, projection, current: clockCurrent, locateEpoch: 0 } : null;
+  })().catch(() => null);
   const bookRead = bookRequested ? invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
     { ...request, knowledgeScope: 'BOOK' }).catch(() => null) : null;
   const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
   const bookReply = bookRead ? await bookRead : null;
   const fragmentReply = fragmentRead ? await fragmentRead : null;
+  const clockReply = clockRead ? await clockRead : null;
   if (!current()) return;
   if (requestEpoch !== atlasContinuityRequestEpoch || atlasContinuityLedgerExplicitOpen !== true
     || currentRightTab !== 'atlas' || currentProjectId !== requestProjectId) return;
@@ -25773,6 +25918,7 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
       && requestKind === currentDocumentKind && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
   }
   if (fragmentReply?.current()) atlasContinuityLedgerState.fragmentKnowledge = fragmentReply;
+  if (clockReply?.current()) clockScope.view = clockReply;
   const bookValue = bookReply?.ok === true && bookReply.atlasContinuityLedgerSurface;
   const bookProjection = bookValue?.selectedKnowledge;
   if (bookValue?.projectId === requestProjectId && bookProjection?.scope === 'BOOK' && Array.isArray(bookProjection.rows)
@@ -30954,6 +31100,7 @@ function syncToolbarFormattingState(nextState = null) {
   atlasStoryEventPanel?.updateSelection();
   atlasPromiseFragmentPanel?.updateSelection();
   if (typeof atlasKnowledgeFragmentScope !== 'undefined' && atlasKnowledgeFragmentScope) updateAtlasKnowledgeFragmentSelection();
+  if (atlasStoryClockFragmentScope) updateAtlasStoryClockFragmentSelection();
   const state = isTiptapMode
     ? normalizeToolbarFormattingState(nextState || getTiptapFormattingState())
     : normalizeToolbarFormattingState();
@@ -33628,6 +33775,9 @@ if (window.electronAPI) {
     }
     if (localDirty && typeof atlasKnowledgeFragmentScope !== 'undefined' && atlasKnowledgeFragmentScope) {
       updateAtlasKnowledgeFragmentSelection();
+    }
+    if (localDirty && typeof atlasStoryClockFragmentScope !== 'undefined' && atlasStoryClockFragmentScope) {
+      updateAtlasStoryClockFragmentSelection();
     }
     if (localDirty && typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
     if (localDirty && typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();

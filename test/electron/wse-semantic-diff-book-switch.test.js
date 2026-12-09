@@ -133,6 +133,8 @@ function ledgerRenderer(initial, source, model) {
     atlasPromiseFragmentPanel: null,
     atlasPromiseFragmentScope: null,
     atlasKnowledgeFragmentScope: null,
+    atlasStoryClockFragmentScope: null,
+    atlasBookLocateIntent: null,
     atlasContinuityCausalPublication: null,
     atlasSelectedKnowledgeRows: null, atlasSelectedKnowledgeStatus: null,
     atlasAuthoredStoryClockRows: null, atlasAuthoredStoryClockStatus: null,
@@ -185,6 +187,8 @@ function ledgerRenderer(initial, source, model) {
     'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface', 'invalidateAtlasSelectedKnowledge',
     'setAtlasContinuityDraftField', 'currentAtlasKnowledgeFragmentScope', 'updateAtlasKnowledgeFragmentSelection',
     'readAtlasKnowledgeFragment', 'locateAtlasFragmentKnowledge',
+    'currentAtlasStoryClockFragmentScope', 'updateAtlasStoryClockFragmentSelection',
+    'readAtlasStoryClockFragment', 'locateAtlasFragmentStoryClock', 'revokePendingAtlasBookLocateForSelection',
     'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
     'focusAtlasContinuityLedgerEvidence', 'setAtlasContinuityWseView', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
@@ -236,7 +240,7 @@ function ledgerRenderer(initial, source, model) {
   run(functions.map(name => rendererFunction(name)).join('\n'));
   const selectionBinding = editor.match(/^\s*primaryTiptapEditor\?\.on\('selectionUpdate', revokePendingAtlasBookLocateForSelection\);/m);
   if (bookPort && selectionBinding) {
-    run(rendererFunction('revokePendingAtlasBookLocateForSelection') + '\n' + selectionBinding[0]);
+    run(selectionBinding[0]);
   }
   const ackStart = editor.indexOf('window.electronAPI.onSetDirty(');
   const ackEnd = editor.indexOf('\n  });', ackStart);
@@ -340,7 +344,7 @@ function ledgerRenderer(initial, source, model) {
       const changed = start !== selection[0] || end !== selection[1];
       selection.splice(0, 2, start, end);
       if (bookPort && changed) bookSelectionUpdates.emit('selectionUpdate');
-      run('atlasPromiseFragmentPanel?.updateSelection(); updateAtlasKnowledgeFragmentSelection()');
+      run('atlasPromiseFragmentPanel?.updateSelection(); updateAtlasKnowledgeFragmentSelection(); updateAtlasStoryClockFragmentSelection()');
     },
     click(target) { env.target = target; return run('handleAtlasContinuityLedgerClick({ target })'); },
     find(selector) { return host.querySelector(selector); },
@@ -1984,6 +1988,190 @@ test('Atlas Knowledge Matrix scopes authored knowledge to the exact saved fragme
   assert.deepEqual([dirty.state, dirty.rows, dirty.totalCount], ['unavailable', [], null]);
 });
 
+test('Atlas Story Clock reads and locates only authored time in the selected saved fragment', async t => {
+  const { host, create, ok, hashCanonicalValue } = await causalBook(t);
+  const book = await create('Story Clock at two identical quotes');
+  const text = '🧭 Мира входит. Мира входит.';
+  const sceneId = book.source.sceneId;
+  await book.save(book.source, text);
+  const recordTime = async (factId, startOffset, endOffset, ordinal, expectedFactHash) => {
+    const quote = text.slice(startOffset, endOffset);
+    ok(await book.author('atlas.continuityFact.record', {
+      factId, ledgerKind: 'knowledge', subjectEntityId: 'anna', sceneId,
+      factLabel: factId, factValue: factId,
+      ...(expectedFactHash ? { expectedFactHash } : {}),
+      evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: factId + '-anchor', projectId: book.projectId,
+        sceneId, entityId: 'anna', startOffset, endOffset, quote,
+        quoteHash: hashCanonicalValue(quote), sceneTextHash: hashCanonicalValue(text) },
+      ...(ordinal === undefined ? {} : { timeKnowledge: {
+        schemaVersion: 'atlas.authoredTimeKnowledgeIntent.v1', epistemicState: 'KNOWN', modality: 'ASSERTED',
+        storyTime: { certainty: 'EXACT', ordinal }, knowledgeTime: { certainty: 'EXACT', ordinal: 4 },
+      } }),
+    }));
+  };
+  await recordTime('time-a', 3, 14, 3);
+  await recordTime('time-b', 16, 27);
+  const bHash = () => hashCanonicalValue(JSON.parse(fs.readFileSync(book.manifest, 'utf8')).atlas.continuityFactLedgers.knowledge['time-b']);
+  const revision = file => 'sha256:' + createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const fragment = (startOffset, endOffset) => ({
+    manifestRevision: revision(book.manifest), sceneId, sceneRevision: revision(book.source.file),
+    sceneTextHash: hashCanonicalValue(text), startOffset, endOffset,
+    quoteHash: hashCanonicalValue(text.slice(startOffset, endOffset)),
+  });
+  const frame = { url: host.url, detached: false };
+  host.window.webContents.mainFrame = frame;
+  const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+  const read = (overrides = {}, senderFrame = frame) => host.handlers.get('ui:workspace-query-bridge')(
+    { sender: host.window.webContents, senderFrame }, createEnvelope('ui:workspace-query-bridge', ledgerQuery, {
+      projectId: book.projectId, selectedSceneId: sceneId, explicitOpen: true, rowLimit: 1, ...overrides,
+    }),
+  );
+  const readClock = async (overrides, senderFrame) => (await read(overrides, senderFrame)).atlasContinuityLedgerSurface.selectedStoryClock;
+  const physical = () => [book.snapshot(), fs.readFileSync(book.target.file)];
+  const untimed = await readClock({ timeFragment: fragment(16, 27) });
+  assert.deepEqual([untimed?.state, untimed?.reason, untimed?.rows, untimed?.totalCount],
+    ['unknown', 'UNKNOWN_NOT_RECORDED', [], 0]);
+  await recordTime('time-b', 16, 27, 11, bHash());
+  const before = physical(), expected = fragment(16, 27);
+  const selected = await readClock({ timeFragment: expected });
+  assert.equal(selected?.scope, 'FRAGMENT', 'the registered query must use the scoped Clock instead of the globally capped clock');
+  assert.deepEqual(selected.rows.map(row => [row.id, row.storyTime.certainty, row.storyTime.ordinal,
+    row.evidence.anchorId, row.evidence.startOffset, row.evidence.endOffset]),
+  [['time-b', 'EXACT', 11, 'time-b-anchor', 16, 27]]);
+  assert.deepEqual([selected.totalCount, selected.visibleCount, selected.omittedCount, selected.unknownCount], [1, 1, 0, 0]);
+  assert.deepEqual(selected.fragment, expected);
+  const partial = await readClock({ timeFragment: fragment(17, 27) });
+  assert.deepEqual([partial.state, partial.reason, partial.rows, partial.totalCount], ['unknown', 'UNKNOWN_NOT_RECORDED', [], 0]);
+  const all = await readClock({ timeFragment: fragment(3, 27) });
+  assert.deepEqual([all.rows[0].id, all.totalCount, all.visibleCount, all.omittedCount], ['time-a', 2, 1, 1]);
+  const stale = 'sha256:' + '0'.repeat(64);
+  const refuse = async (overrides, senderFrame) => {
+    const reply = await readClock({ timeFragment: expected, ...overrides }, senderFrame);
+    assert.deepEqual([reply.scope, reply.state, reply.rows, reply.totalCount, reply.fragment], ['FRAGMENT', 'unavailable', [], null, null]);
+    assert.deepEqual(physical(), before);
+  };
+  for (const overrides of [
+    { timeFragment: null }, { timeFragment: fragment(1, 14) }, { timeFragment: fragment(16, text.length + 1) },
+    { timeFragment: { ...expected, extra: true } }, { timeFragment: { ...expected, sceneRevision: stale } },
+    { timeFragment: { ...expected, manifestRevision: stale } }, { timeFragment: { ...expected, sceneTextHash: '0'.repeat(64) } },
+    { timeFragment: { ...expected, quoteHash: '0'.repeat(64) } },
+    { projectId: 'another-project' }, { selectedSceneId: book.target.sceneId }, { explicitOpen: false },
+    { knowledgeFragment: expected }, { knowledgeScope: 'BOOK' }, { knowledgeLocateOutcome: {} },
+    { promiseFragment: expected }, { storyEventFragment: expected }, { causalAssociationChoices: {} },
+  ]) await refuse(overrides);
+  await refuse({}, { ...frame });
+  const unavailableSibling = book.target.file + '.temporarily-unavailable';
+  fs.renameSync(book.target.file, unavailableSibling);
+  try {
+    const incomplete = await readClock({ timeFragment: expected });
+    assert.deepEqual([incomplete.state, incomplete.rows, incomplete.totalCount], ['unavailable', [], null]);
+  } finally { fs.renameSync(unavailableSibling, book.target.file); }
+  assert.deepEqual(physical(), before);
+
+  const revisionModel = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
+  const ui = ledgerRenderer({ atlasContinuityLedgerSurface: { state: 'empty' } }, { ...book.source, text }, {
+    ...revisionModel, hashCanonicalValue, window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
+    ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
+    composeDocumentContent: () => host.editor.content,
+    parseDocumentContent: require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload,
+  });
+  let hold = null;
+  const reads = [];
+  ui.useQuery(async (id, payload) => {
+    if (id !== ledgerQuery) return host.invoke('ui:workspace-query-bridge', id, structuredClone(payload));
+    const selection = payload.timeFragment;
+    const reply = await read({ ...structuredClone(payload), ...(selection ? { rowLimit: 1 } : {}) });
+    if (selection) {
+      reads.push(structuredClone(selection));
+      if (hold) {
+        const waiter = hold;
+        hold = null;
+        waiter.arrived();
+        await waiter.wait;
+      }
+    }
+    return reply;
+  });
+  const scoped = () => ui.find('[data-atlas-story-clock-fragment-read]').send('click');
+  const locate = () => ui.find('[data-atlas-fragment-story-clock-fact]');
+  const scopeStatus = () => ui.visible().status;
+  const defer = async (run, during) => {
+    let release, arrived;
+    const observed = new Promise(resolve => { arrived = resolve; });
+    hold = { arrived, wait: new Promise(resolve => { release = resolve; }) };
+    const pending = run();
+    await Promise.race([observed, pending.then(() => assert.fail('scoped request never reached barrier'))]);
+    try { await during(); }
+    finally { release(); }
+    await pending;
+  };
+  await ui.refreshLive();
+  await ui.click(ui.find('[data-atlas-wse-revision-view="storyClock"]'));
+  ui.range(15, 27);
+  await scoped();
+  assert.equal(locate().dataset.atlasFragmentStoryClockFact, 'time-b');
+  assert.match(locate().parentElement.children[1].textContent, /story 11 \(EXACT\).*knowledge 4/);
+  assert.match(scopeStatus(), /1 of 1/);
+  const beforeLocate = reads.length;
+  await ui.click(locate());
+  assert.equal(reads.length, beforeLocate + 1);
+  assert.deepEqual(reads.at(-1), fragment(15, 27));
+  assert.deepEqual(ui.authoring(), { text, selection: [16, 27], navigation: ['atlas-continuity-ledger'], dirty: false });
+
+  await ui.refreshLive();
+  await defer(() => ui.click(locate()), () => ui.range(3, 14));
+  assert.deepEqual(ui.authoring().selection, [3, 14]);
+  assert.equal(ui.authoring().navigation.length, 1);
+  await defer(scoped, () => { ui.range(16, 27); ui.range(3, 14); });
+  assert.equal(locate(), null, 'A → B → A may not publish the older A');
+  await defer(scoped, async () => {
+    ui.range(16, 27);
+    await scoped();
+    assert.equal(locate().dataset.atlasFragmentStoryClockFact, 'time-b');
+  });
+  assert.equal(locate().dataset.atlasFragmentStoryClockFact, 'time-b', 'late A leaves the newer B in place');
+  await defer(() => ui.click(locate()), () => ui.refreshLive());
+  assert.equal(ui.authoring().navigation.length, 1, 'refresh invalidates a pending Locate');
+  ui.range(17, 27);
+  await scoped();
+  assert.equal(locate(), null);
+  assert.match(scopeStatus(), /No authored story time/);
+  await ui.refreshLive();
+  assert.equal(locate(), null);
+  assert.match(scopeStatus(), /No authored story time/);
+  await ui.find('[data-atlas-story-clock-project]').send('click');
+  assert.equal(ui.find('[data-atlas-story-clock-project]'), null);
+  ui.range(16, 27);
+  await scoped();
+  await defer(() => ui.click(locate()), () => ui.edit(text + ' Unsaved.'));
+  assert.equal(locate()?.isConnected && !locate().parentElement.parentElement.hidden, false);
+  assert.equal(ui.authoring().text, text + ' Unsaved.');
+  assert.equal(ui.authoring().navigation.length, 1);
+  assert.deepEqual(physical(), before, 'reads, refresh and Locate preserve both scenes and all saved author facts');
+
+  await recordTime('time-b', 16, 27, 12, bHash());
+  const afterCorrection = await readClock({ timeFragment: fragment(16, 27) });
+  assert.deepEqual(afterCorrection.rows.map(row => [row.id, row.storyTime.ordinal, row.evidence.anchorId]),
+    [['time-b', 12, 'time-b-anchor']]);
+  const combining = text + ' е\u0308';
+  await book.save(book.source, combining);
+  const live = { ...fragment(16, 27), sceneTextHash: hashCanonicalValue(combining) };
+  const split = await readClock({ timeFragment: {
+    ...live,
+    startOffset: combining.length - 1, endOffset: combining.length,
+    quoteHash: hashCanonicalValue(combining.slice(-1)),
+  } });
+  assert.deepEqual([split.state, split.rows, split.totalCount], ['unavailable', [], null]);
+  const staleAfterSave = await readClock({ timeFragment: afterCorrection.fragment });
+  assert.deepEqual([staleAfterSave.state, staleAfterSave.rows], ['unavailable', []]);
+  const newSource = await readClock({ timeFragment: live });
+  assert.equal(newSource.state, 'unknown', 'the edited scene does not inherit old authored evidence');
+  const generation = host.editor.generation + 1;
+  ok(await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation }));
+  const dirty = await readClock({ timeFragment: live });
+  assert.deepEqual([dirty.state, dirty.rows, dirty.totalCount], ['unavailable', [], null]);
+});
+
 test('Atlas BOOK Knowledge reads the selected character across saved scenes', { timeout: 25000 }, async t => {
   const { host, create, ok, hashCanonicalValue } = await causalBook(t);
   const book = await create('One character across two scenes');
@@ -2232,6 +2420,17 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   assert.deepEqual(fs.readFileSync(settings), settingsBefore);
   assert.deepEqual(ui.authoring(), original);
   await ui.selectBook();
+  await ui.click(targetButton());
+  const clockOffer = sent.at(-1);
+  await ui.click(ui.find('[data-atlas-wse-revision-view="storyClock"]'));
+  await ui.find('[data-atlas-story-clock-fragment-read]').send('click');
+  await ui.receiveBookOffer(clockOffer);
+  assert.equal(adoptionCount, 0, 'entering Fragment Story Clock revokes the queued BOOK intent before adoption');
+  const clockDecline = (await read({ knowledgeLocateOutcome: clockOffer.bookKnowledgeLocate })).knowledgeLocateOutcome;
+  assert.deepEqual([clockDecline.status, clockDecline.phase, clockDecline.opened], ['PRECOMMIT_ABORT', 'PRECOMMIT_ABORT', false]);
+  assert.deepEqual(fs.readFileSync(settings), settingsBefore);
+  assert.deepEqual(ui.authoring(), original);
+  await ui.find('[data-atlas-story-clock-project]').send('click');
   await ui.click(targetButton());
   const target = sent.at(-1);
   assert.notEqual(target.bookKnowledgeLocate.nonce, revokedOffer.bookKnowledgeLocate.nonce);
