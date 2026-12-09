@@ -649,6 +649,109 @@ function archiveFailureOrigin(error, branch, role, nativeCode, aborted) {
   return 'UNKNOWN';
 }
 
+function observeArchiveBoundary(input, bounded, gzip, onStreamError) {
+  const limit = 32;
+  const errorIds = new WeakMap();
+  let ordinal = 0, capped = false, errorOrdinal = 0;
+  let tar = 'UNOBSERVED', delivery = 'UNOBSERVED', caught, localDestroy;
+  const next = () => {
+    if (ordinal < limit) return ++ordinal;
+    capped = true;
+    return 'CAPPED';
+  };
+  const errorId = error => {
+    if (!error || typeof error !== 'object') return 'UNKNOWN';
+    if (!errorIds.has(error)) errorIds.set(error, ++errorOrdinal);
+    return errorIds.get(error);
+  };
+  const flag = value => typeof value === 'boolean' ? value : 'UNKNOWN';
+  const roles = [
+    { role: 'INPUT', stream: input, writable: false },
+    { role: 'COMPRESSED_BOUND', stream: bounded, writable: true },
+    { role: 'GUNZIP', stream: gzip, writable: true },
+  ];
+  for (const observation of roles) {
+    const { stream, role, writable } = observation;
+    observation.startedOpen = stream.readableEnded === false && (!writable || stream.writableFinished === false)
+      && stream.destroyed === false && stream.closed === false && stream.errored === null;
+    observation.events = {};
+    observation.repeated = new Set();
+    const observe = (event, details) => {
+      const observed = next();
+      if (observation.events[event]) observation.repeated.add(event);
+      else observation.events[event] = { ordinal: observed, ...(observed === 'CAPPED' ? undefined : details?.()) };
+    };
+    stream.on('end', () => observe('end'));
+    if (writable) stream.on('finish', () => observe('finish'));
+    stream.on('close', () => observe('close', () => {
+      const error = stream.errored;
+      return {
+        readableEnded: flag(stream.readableEnded),
+        writableFinished: writable ? flag(stream.writableFinished) : 'NOT_APPLICABLE',
+        destroyed: flag(stream.destroyed), closed: flag(stream.closed), errorClass: error === null ? 'NONE' : errorId(error),
+      };
+    }));
+    stream.once('error', error => {
+      onStreamError(role, error);
+      observe('error', () => ({ errorClass: errorId(error) }));
+    });
+  }
+  const settlement = (outcome, error) => ({
+    ordinal: next(), outcome, errorClass: outcome === 'FULFILLED' ? 'NONE' : errorId(error),
+  });
+  return {
+    tar(outcome, error) { tar = settlement(outcome, error); },
+    delivery(outcome, error) { delivery = settlement(outcome, error); },
+    caught(error) { caught = { ordinal: next(), errorClass: errorId(error) }; },
+    localDestroy() { localDestroy = next(); },
+    receipt() {
+      const streams = roles.map(({ role, writable, startedOpen, events, repeated }) => {
+        const close = events.close;
+        // An unset flag at the actual native close proves absence through that boundary.
+        const complete = startedOpen && Number.isInteger(close?.ordinal) && !repeated.has('close')
+          && close.destroyed === true && close.closed === true;
+        const event = (name, absentAtClose, presentAtClose) => {
+          const entry = events[name];
+          if (entry?.ordinal === 'CAPPED') return 'CAPPED';
+          if (entry) {
+            const inconsistent = complete && (entry.ordinal > close.ordinal || absentAtClose);
+            return repeated.has(name) || inconsistent ? { ...entry, observation: 'AMBIGUOUS' } : entry;
+          }
+          if (capped) return 'CAPPED';
+          if (complete && absentAtClose) return 'ABSENT';
+          return complete && presentAtClose ? 'AMBIGUOUS' : 'UNOBSERVED';
+        };
+        return {
+          role, startedOpen,
+          end: event('end', close?.readableEnded === false, close?.readableEnded === true),
+          finish: writable ? event('finish', close?.writableFinished === false, close?.writableFinished === true) : 'NOT_APPLICABLE',
+          close: event('close'),
+          error: event('error', close?.errorClass === 'NONE', Number.isInteger(close?.errorClass)),
+        };
+      });
+      let firstIncompleteClose = 'UNKNOWN';
+      // Callback order reports a boundary, and cannot attribute the original failure.
+      if (!capped && delivery.outcome === 'REJECTED' && streams.every(stream => stream.startedOpen)) {
+        const cutoff = Math.min(delivery.ordinal, localDestroy);
+        const prior = streams.filter(stream => stream.close.ordinal < cutoff).sort((a, b) => a.close.ordinal - b.close.ordinal);
+        const ambiguous = event => event === 'AMBIGUOUS' || event.observation === 'AMBIGUOUS';
+        for (const { role, close, end, finish } of prior) {
+          if (close.observation || close.closed !== true || close.destroyed !== true
+            || close.readableEnded === 'UNKNOWN' || close.writableFinished === 'UNKNOWN'
+            || ambiguous(end) || ambiguous(finish)) break;
+          const read = close.readableEnded === false;
+          const write = close.writableFinished === false;
+          if (read || write) {
+            firstIncompleteClose = { role, ordinal: close.ordinal, side: read && write ? 'BOTH' : read ? 'READABLE' : 'WRITABLE' };
+            break;
+          }
+        }
+      }
+      return { capped, tar, delivery, caught, localDestroy, streams, firstIncompleteClose };
+    },
+  };
+}
+
 async function verifyArchive(file, size, expectedDigest, rows, deadline) {
   const signal = deadlineSignal(deadline);
   const digest = createHash('sha256');
@@ -657,9 +760,7 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
   const bounded = boundedStream(LIMIT.compressed, 'ARCHIVE_COMPRESSED_LIMIT', digest);
   const streamErrors = [], rejections = [];
   let afterDestroy = false, upstreamClosedEarly = false, localGunzipClose = false, deliveryComplete = false;
-  for (const [stream, role] of [[input, 'INPUT'], [bounded, 'COMPRESSED_BOUND'], [gzip, 'GUNZIP']]) {
-    stream.once('error', error => { streamErrors.push({ role, error }); });
-  }
+  const boundary = observeArchiveBoundary(input, bounded, gzip, (role, error) => streamErrors.push({ role, error }));
   input.once('close', () => { upstreamClosedEarly ||= !input.readableEnded; });
   bounded.once('close', () => { upstreamClosedEarly ||= !bounded.readableEnded || !bounded.writableFinished; });
   gzip.once('close', () => {
@@ -671,9 +772,13 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
   });
   const reading = inspectTar(gzip, rows);
   const delivery = pipeline(input, bounded, gzip, { signal });
-  void reading.catch(error => { rejections.push({ branch: 'TAR_READER', error, afterDestroy, aborted: signal.aborted }); });
-  void delivery.catch(error => {
+  void reading.then(() => boundary.tar('FULFILLED'), error => {
+    rejections.push({ branch: 'TAR_READER', error, afterDestroy, aborted: signal.aborted });
+    boundary.tar('REJECTED', error);
+  });
+  void delivery.then(() => boundary.delivery('FULFILLED'), error => {
     rejections.push({ branch: 'DELIVERY_PIPELINE', error, afterDestroy, aborted: signal.aborted, localGunzipClose });
+    boundary.delivery('REJECTED', error);
   });
   try {
     const [result] = await Promise.all([reading, delivery]);
@@ -681,6 +786,7 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
     requireThat(digest.digest('hex') === expectedDigest, 'ARCHIVE_DRIFT');
     return result;
   } catch (error) {
+    boundary.caught(error);
     const observed = rejections.find(rejection => Object.is(rejection.error, error));
     const branch = observed?.branch ?? (deliveryComplete ? 'VERIFY_DIGEST' : 'UNKNOWN');
     const role = streamErrors.find(item => Object.is(item.error, error))?.role ?? 'UNKNOWN';
@@ -688,6 +794,7 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
     const origin = archiveFailureOrigin(error, branch, role, nativeCode, observed?.aborted === true);
     const initiatedClose = !gzip.destroyed;
     afterDestroy = true;
+    boundary.localDestroy();
     gzip.destroy();
     await Promise.allSettled([reading, delivery]);
     const selected = error instanceof TransferError ? error : new TransferError(signal.aborted ? 'TIME_LIMIT' : 'ARCHIVE_GZIP');
@@ -703,7 +810,7 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
       secondary = { relation: same ? 'SAME' : teardown ? 'TEARDOWN' : distinct ? 'DISTINCT' : 'UNKNOWN',
         branch: other.branch, timing: other.afterDestroy ? 'AFTER_DESTROY' : 'BEFORE_DESTROY', nativeCode: code };
     }
-    archiveVerificationReceipts.set(selected, { first: { branch, role, origin, nativeCode }, secondary });
+    archiveVerificationReceipts.set(selected, { first: { branch, role, origin, nativeCode }, secondary, boundary: boundary.receipt() });
     throw selected;
   }
 }
