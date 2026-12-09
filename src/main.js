@@ -22649,8 +22649,69 @@ async function readAtlasAssociationChoicesForSavedSelection(projectId, sceneId, 
   }
 }
 
-async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null) {
+async function readAtlasPromiseFragment(safe, descriptor, caller) {
+  const unavailable = reason => ({
+    ok: true,
+    atlasContinuityLedgerSurface: {
+      ...makeAtlasContinuityLedgerSurfaceFallback(safe.projectId, reason),
+      selectedPromises: { state: 'unavailable', reason, fragment: null, rows: [], totalCount: null, visibleCount: 0 },
+    },
+  });
+  const window = mainWindow, owner = activeStage10ApplicationBootstrap;
+  const sender = window?.webContents, frame = caller?.senderFrame;
+  if (!sender || caller?.sender !== sender || !frame || sender.mainFrame !== frame || frame.detached) {
+    return unavailable('ATLAS_PROMISE_FRAGMENT_OWNER_MISMATCH');
+  }
+  if (!safe.explicitOpen || !safe.projectId || !safe.selectedSceneId || safe.malformedPromiseSubject
+    || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) {
+    return unavailable('ATLAS_PROMISE_FRAGMENT_INVALID');
+  }
+  const file = currentFilePath, session = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration, root = getProjectRootPath();
+  const checkCurrent = () => {
+    const profile = getWriterLocalRuntimeProfile();
+    if (!owner || owner.getProjectId() !== safe.projectId || owner !== activeStage10ApplicationBootstrap
+      || window !== mainWindow || window.isDestroyed() || sender !== window.webContents
+      || sender.isDestroyed() || sender.mainFrame !== frame || frame.detached
+      || root !== getProjectRootPath() || file !== currentFilePath || session !== commentAuthoringSessionId
+      || generation !== lastSignaledEditGeneration || generation !== lastAcknowledgedEditGeneration || isDirty
+      || profile.profileId !== 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'
+      || !evaluateWriterLocalQueryAccess({ profile, queryId: ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID }).allowed) {
+      throw Object.assign(new Error('ATLAS_PROMISE_FRAGMENT_STALE'), { code: 'ATLAS_PROMISE_FRAGMENT_STALE' });
+    }
+  };
+  const fragment = descriptor.value;
+  try {
+    checkCurrent();
+    const { validateAtlasStoryEventFragment } = await loadCoreRuntimeModule();
+    validateAtlasStoryEventFragment(fragment);
+    if (safe.selectedSceneId !== fragment.sceneId) return unavailable('ATLAS_PROMISE_FRAGMENT_INVALID');
+    checkCurrent();
+    const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+    if (binding.projectId !== safe.projectId) return unavailable('ATLAS_PROMISE_FRAGMENT_INVALID');
+    const module = await loadAtlasContinuityLedgerSurfaceModule();
+    checkCurrent();
+    const result = module.deriveAtlasContinuityLedgerSurface({
+      coreState: binding.coreState,
+      suppressAuthoredCausality: true,
+      params: { projectId: safe.projectId, selectedSceneId: safe.selectedSceneId, subjectEntityId: safe.subjectEntityId,
+        rowLimit: safe.rowLimit, promiseFragment: fragment },
+    });
+    if (!result.ok || !result.value.selectedPromises?.fragment) return unavailable('ATLAS_PROMISE_FRAGMENT_UNAVAILABLE');
+    await readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, false);
+    checkCurrent();
+    const { projectId, state, summary, selectedPromises } = result.value;
+    return { ok: true, atlasContinuityLedgerSurface: { projectId, state, summary, selectedPromises } };
+  } catch (error) {
+    if (error?.code === 'E_ATLAS_STORY_EVENT_INVALID') return unavailable('ATLAS_PROMISE_FRAGMENT_INVALID');
+    return unavailable('ATLAS_PROMISE_FRAGMENT_STALE');
+  }
+}
+
+async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null, caller = null) {
   const safePayload = normalizeAtlasContinuityLedgerSurfacePayload(payload);
+  const promiseSelection = Object.getOwnPropertyDescriptor(payload, 'promiseFragment');
+  if (promiseSelection) return readAtlasPromiseFragment(safePayload, promiseSelection, caller);
   if (safePayload.explicitOpen !== true) {
     return {
       ok: true,
@@ -42129,6 +42190,10 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
       error: profileAccess.reason,
       profileId: profileAccess.profileId,
     };
+  }
+
+  if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && Object.hasOwn(payload, 'promiseFragment')) {
+    return handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload, null, _);
   }
 
   if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && Object.hasOwn(payload, 'storyEventFragment')) {
