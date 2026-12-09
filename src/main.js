@@ -22366,34 +22366,43 @@ async function assertAtlasStoryEventManifestAuthority(projectRoot, manifest, ses
   if (inherited.some(([, event]) => event.origin.projectId === projectId)) {
     throw atlasStoryEventSourceStale('STORY_EVENT_WITHOUT_OPERATION_AUTHORITY');
   }
-  const active = inherited.filter(([, event]) => event.source);
-  if (!active.length) return;
+  if (!inherited.length) return;
   const donorId = normalizeStableProjectId(manifest.copiedFromProjectId);
   if (!donorId || donorId === projectId) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
   const root = path.join(projectRoot, '.stage10-local', 'recovery', 'import-copy-source');
-  const entries = await fs.readdir(root, { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !/^[a-f0-9]{64}$/u.test(entry.name)) continue;
-    const folder = path.join(root, entry.name);
-    const safeRead = async name => {
-      const file = path.join(folder, name);
-      const resolved = await fs.realpath(file);
-      if (resolved !== path.join(await fs.realpath(projectRoot), path.relative(projectRoot, file))) {
-        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PATH_INVALID');
-      }
-      return fs.readFile(file);
-    };
-    const index = JSON.parse((await safeRead('provenance.v1.json')).toString('utf8'));
-    if (index.schemaVersion !== 'yalken.stage10.importCopySource.v1' || index.role !== 'HISTORICAL_ONLY'
-      || index.sourceProjectId !== donorId || index.projectId !== projectId || index.rawPairDigest !== entry.name
-      || !Array.isArray(index.files) || hash(index.files.slice(0, 2)) !== entry.name) continue;
-    const names = ['product-session.v2.json', 'command-receipt-authority-store.v2.json'];
-    const bytes = await Promise.all(names.map(safeRead));
-    if (!bytes.every((data, i) => index.files[i].name === names[i] && index.files[i].bytes === data.length
-      && index.files[i].sha256 === computeHash(data))) continue;
-    const donor = await readAtlasStoryEventReplayHistory(bytes[0], bytes[1], donorId);
-    if (active.every(([id, record]) => Object.hasOwn(donor?.records ?? {}, id)
-      && hash({ ...donor.records[id], projectId }) === hash(record))) return;
+  try {
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{64}$/u.test(entry.name)) continue;
+      const folder = path.join(root, entry.name);
+      const safeRead = async name => {
+        const file = path.join(folder, name);
+        const resolved = await fs.realpath(file);
+        if (resolved !== path.join(await fs.realpath(projectRoot), path.relative(projectRoot, file))) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PATH_INVALID');
+        }
+        return fs.readFile(file);
+      };
+      const index = JSON.parse((await safeRead('provenance.v1.json')).toString('utf8'));
+      if (index.schemaVersion !== 'yalken.stage10.importCopySource.v1' || index.role !== 'HISTORICAL_ONLY'
+        || index.sourceProjectId !== donorId || index.projectId !== projectId || index.rawPairDigest !== entry.name
+        || !Array.isArray(index.files) || hash(index.files.slice(0, 2)) !== entry.name) continue;
+      const names = ['product-session.v2.json', 'command-receipt-authority-store.v2.json'];
+      const bytes = await Promise.all(names.map(safeRead));
+      if (!bytes.every((data, i) => index.files[i].name === names[i] && index.files[i].bytes === data.length
+        && index.files[i].sha256 === computeHash(data))) continue;
+      const donor = await readAtlasStoryEventReplayHistory(bytes[0], bytes[1], donorId);
+      if (inherited.every(([id, record]) => {
+        if (!Object.hasOwn(donor?.records ?? {}, id)) return false;
+        const original = donor.records[id];
+        // COPY may detach a quote from the current manuscript. Its original event and revisions still need proof.
+        return hash({ ...original, projectId, source: record.source === null ? null : original.source }) === hash(record);
+      })) return;
+    }
+  } catch (error) {
+    if (error?.code === 'E_ATLAS_STORY_EVENT_SOURCE_STALE') throw error;
+    throw atlasStoryEventSourceStale(error?.code === 'ENOENT'
+      ? 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED' : 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
   }
   throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
 }

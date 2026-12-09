@@ -552,7 +552,7 @@ function storyEventRenderer(host, book, text, hashCanonicalValue) {
   };
 }
 
-async function coldStoryOpen({ root, projectId, sceneId, fragment }) {
+async function coldStoryOpen({ root, projectId, sceneId, fragment, reportOpen = false }) {
   const assert = require('node:assert/strict');
   const fs = require('node:fs');
   const path = require('node:path');
@@ -580,13 +580,18 @@ async function coldStoryOpen({ root, projectId, sceneId, fragment }) {
     const timeout = setTimeout(() => { throw new Error('Cold editor startup did not complete'); }, 10000);
     try { await host.startup.ready; } finally { clearTimeout(timeout); }
     const opened = await host.invoke('ui:command-bridge', 'cmd.project.lifecycle.open', { projectId });
+    if (reportOpen && !opened.ok) {
+      process.stdout.write(JSON.stringify({ opened }));
+      return;
+    }
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const document = await host.invoke('ui:command-bridge', 'cmd.project.document.open', { projectId, nodeId: sceneId });
     assert.equal(document.ok, true, JSON.stringify(document));
     const result = await host.invoke('ui:workspace-query-bridge', 'query.atlasContinuityLedgerSurface',
       { projectId, selectedSceneId: sceneId, storyEventFragment: fragment, explicitOpen: true });
     assert.equal(result.ok, true, JSON.stringify(result));
-    process.stdout.write(JSON.stringify(result.atlasContinuityLedgerSurface.storyEvents));
+    const events = result.atlasContinuityLedgerSurface.storyEvents;
+    process.stdout.write(JSON.stringify(reportOpen ? { opened, events } : events));
   } finally {
     net.createServer = stockServer;
     Module.prototype.require = stockRequire;
@@ -892,12 +897,24 @@ test('Atlas archive COPY retains only verified active source coordinates', async
   assert.deepEqual(a.snapshot(), exactBytes, 'COPY leaves donor manuscript, manifest and receipt bytes intact');
   ok(await command('cmd.project.lifecycle.open', { projectId: copied.projectId }));
   ok(await command('cmd.project.document.open', { projectId: copied.projectId, nodeId: a.source.sceneId }));
-  const result = ok(await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
+  const query = async () => ok(await host.invoke('ui:workspace-query-bridge', ledgerQuery, {
     projectId: copied.projectId, selectedSceneId: a.source.sceneId, explicitOpen: true,
     storyEventFragment: { ...source, manifestRevision: 'sha256:' + hash(fs.readFileSync(copyManifest)) },
   })).atlasContinuityLedgerSurface.storyEvents;
+  const result = await query();
   assert.deepEqual(result.rows.map(row => [row.eventId, row.origin.projectId, row.origin.actorId, row.evidence.quote]),
     [['original', a.projectId, original.versions[0].actorId, 'Anna reads']]);
+  ok(await command('atlas.storyEvent.record', { editorMode: 'tiptap', projectId: copied.projectId,
+    operation: 'CORRECT', eventId: 'original', label: 'The revised warning', source,
+    expectedManifestRevision: result.fragment.manifestRevision, expectedRecordHash: result.rows[0].recordHash }));
+  ok(await command('cmd.project.lifecycle.open', { projectId: copied.projectId }));
+  ok(await command('cmd.project.document.open', { projectId: copied.projectId, nodeId: a.source.sceneId }));
+  const [corrected] = (await query()).rows;
+  assert.equal(corrected.eventId, 'original');
+  assert.equal(corrected.label, 'The revised warning');
+  assert.deepEqual(corrected.origin, result.rows[0].origin);
+  assert.deepEqual(corrected.evidence, result.rows[0].evidence);
+  assert.deepEqual(a.snapshot(), exactBytes, 'copy correction and reopen leave donor bytes intact');
 
   const { rebindAtlasContinuityFactsForProjectCopy } = await import('../../src/core/runtime.mjs');
   const noMap = rebindAtlasContinuityFactsForProjectCopy(originalAtlas, a.projectId, 'unmapped-fork');
@@ -906,6 +923,97 @@ test('Atlas archive COPY retains only verified active source coordinates', async
   for (const [atlas, projectId] of [[noMap, 'unmapped-fork'], [invalid, 'invalid-fork']]) {
     assert.deepEqual(atlas.storyEvents.records.original, { ...original, projectId, source: null });
   }
+});
+
+test('Atlas archive COPY verifies detached Event history on cold reopen', async t => {
+  const copyName = 'Detached story event copy';
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, false, root => {
+    const carrier = path.join(root, 'Documents', 'craftsman', copyName, '.stage10-local', 'recovery', 'import-copy-source');
+    if (!fs.existsSync(carrier)) return;
+    for (const entry of fs.readdirSync(carrier, { withFileTypes: true })) {
+      assert.ok(entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name));
+      fs.chmodSync(path.join(carrier, entry.name), 0o700);
+    }
+  });
+  const a = await create('Detached story event donor');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const revision = file => 'sha256:' + hash(fs.readFileSync(file));
+  const source = { sceneId: a.source.sceneId, sceneRevision: revision(a.source.file), sceneTextHash: hashCanonicalValue(a.source.text),
+    quoteHash: hashCanonicalValue('Anna reads'), startOffset: 3, endOffset: 13 };
+  const manifestEvents = bytes => JSON.parse(bytes).atlas.storyEvents.records;
+  ok(await a.author('atlas.storyEvent.record', { operation: 'CONFIRM', eventId: 'original', label: 'The warning',
+    expectedManifestRevision: revision(a.manifest), expectedRecordHash: 'NONE', source }));
+  const original = manifestEvents(fs.readFileSync(a.manifest)).original;
+
+  const changedText = a.source.text + ' Afterwards she pauses.';
+  await a.save(a.source, changedText);
+  assert.notEqual(revision(a.source.file), source.sceneRevision);
+  const donor = a.snapshot();
+  const archive = path.join(host.root, 'detached-story-event.zip');
+  host.dialog.showSaveDialog = async () => ({ canceled: false, filePath: archive });
+  ok(await command('cmd.project.exportFullArchiveV1', { requestId: 'detached-story-copy', confirmed: true }));
+  host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [archive] });
+  const request = { requestId: 'detached-story-copy', mode: 'copy' };
+  assert.equal(ok(await command('cmd.project.importFullArchiveV1', request)).value.copyAvailable, true);
+  const copied = ok(await command('cmd.project.importFullArchiveV1', { ...request, confirmed: true,
+    openAfterImport: false, projectName: copyName })).value;
+  const copyRoot = path.join(host.documents, 'craftsman', copyName);
+  const manifest = path.join(copyRoot, 'project.craftsman.json');
+  const bytes = fs.readFileSync(manifest);
+  assert.deepEqual(manifestEvents(bytes).original, { ...original, projectId: copied.projectId, source: null });
+  assert.deepEqual(a.snapshot(), donor);
+
+  const reopen = () => JSON.parse(execFileSync(process.execPath, ['-e',
+    '(' + coldStoryOpen + ')(JSON.parse(process.argv[1])).catch(error => { console.error(error); process.exitCode = 1; })',
+    JSON.stringify({ root: host.root, projectId: copied.projectId, sceneId: source.sceneId, reportOpen: true,
+      fragment: { ...source, manifestRevision: revision(manifest), sceneRevision: revision(a.source.file),
+        sceneTextHash: hashCanonicalValue(changedText) } }),
+  ], { encoding: 'utf8', timeout: 20000 }));
+  const genuine = reopen();
+  assert.equal(genuine.opened.ok, true);
+  assert.equal(genuine.events.state, 'partial');
+  assert.equal(genuine.events.unavailable, 1);
+  assert.deepEqual(genuine.events.rows, [], 'detached history cannot produce a Locate action');
+  assert.deepEqual(fs.readFileSync(manifest), bytes, 'genuine detached history retains the original author and operation');
+
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const anchorRoot = path.join(host.root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(copied.projectId).canonicalKey);
+  const snapshot = () => Object.fromEntries([copyRoot, anchorRoot].flatMap(root =>
+    fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()
+      && !/^(?:fencing-generation\.v1\.json|lease-heartbeat\.)/.test(entry.name))
+      .map(entry => path.join(entry.parentPath, entry.name))).sort()
+    .map(file => [file.slice(host.root.length), hash(fs.readFileSync(file))]));
+
+  function assertRefused(reason) {
+    const before = snapshot();
+    const refused = reopen();
+    assert.equal(refused.opened.ok, false, 'a cold reopen must refuse the forged detached author or missing proof');
+    assert.equal(refused.opened.code, 'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+    assert.equal(refused.opened.value.code, 'E_STAGE10_APPLICATION_BOOTSTRAP_FAILED_CLOSED');
+    assert.equal(refused.opened.value.details.message, reason);
+    assert.equal(refused.events, undefined);
+    assert.deepEqual(snapshot(), before, 'a refused cold reopen changes neither manuscript, Notes, recovery, WP201 nor receipts');
+  }
+  // These string substitutions preserve record shape. The retained replay proves the original actor and operation.
+  for (const [field, value] of [['actorId', 'forged-author'], ['opId', 'forged-operation']]) {
+    const forged = JSON.parse(bytes);
+    forged.atlas.storyEvents.records.original.versions[0][field] = value;
+    fs.writeFileSync(manifest, JSON.stringify(forged));
+    try { assertRefused('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH'); }
+    finally { fs.writeFileSync(manifest, bytes); }
+  }
+  const orphan = JSON.parse(bytes);
+  delete orphan.copiedFromProjectId;
+  fs.writeFileSync(manifest, JSON.stringify(orphan));
+  try { assertRefused('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID'); }
+  finally { fs.writeFileSync(manifest, bytes); }
+
+  const carrier = path.join(copyRoot, '.stage10-local', 'recovery', 'import-copy-source');
+  const heldCarrier = carrier + '-held';
+  fs.renameSync(carrier, heldCarrier);
+  try { assertRefused('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED'); }
+  finally { fs.renameSync(heldCarrier, carrier); }
+  assert.deepEqual(reopen().events, genuine.events);
 });
 
 test('Atlas story events inherit V20 without granting the command to older profiles', () => {
