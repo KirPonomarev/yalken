@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { TextDecoder, promisify } from 'node:util';
 import { createGunzip } from 'node:zlib';
 
@@ -68,7 +69,7 @@ const SUPPLIER_HELPER_OMISSIONS = new Map([
 ]);
 
 const STOCK_UNPACKED_PRODUCER = new Map([
-  ['.github/workflows/product.yml', '4f8568ce564cd8ba8adc8f8d7a833c8fa7825e5556117a9e3943779051f9ff65'],
+  ['.github/workflows/product.yml', 'b14635f9586948b2a065fe94ea39fe6c701357a1857db3b5d6a88e39aea8b29c'],
   ['package.json', '602981807a1a8d8bebbcbe28ae600007a9969be74dcb8a8c300820ec715f0e63'],
   ['package-lock.json', '92b72220ac047d89def4ea8356edfc9462bf58bcae967bd7a82d763100396428'],
   ['scripts/electron-download-config.cjs', '75347c0f003529acef299f07eee7ac03007666576d4e3b0133e719379ecbdc7a'],
@@ -846,6 +847,26 @@ async function assertClosed(app) {
   }), 'APP_ACTOR_PRESENT');
 }
 
+// Reuse the stock physical and actor checks without opening an archive or starting an App.
+export async function inspectClosedProductApp(app, deadline) {
+  const uid = BigInt(process.getuid());
+  await assertClosed(app);
+  await apfs(app, uid);
+  const rows = await inventory(app, APP, uid, deadline);
+  await assertClosed(app);
+  requireThat(Date.now() < deadline, 'TIME_LIMIT');
+  const executable = rowFor(rows, 'Contents/MacOS/Yalken', 'file');
+  const asar = rowFor(rows, ASAR, 'file');
+  requireThat(executable.mode & 0o111 && executable.bytes > 0 && asar.bytes > 0, 'PRODUCT_APP_ROLES');
+  // Reading the bundle can change atime. All identity, bytes, flags and xattrs stay bound.
+  const stable = [...rows.values()].map(({ native: { atime, ...native }, ...role }) => ({ ...role, native }));
+  const physical = ({ native }) => native.dev + ':' + native.ino;
+  return {
+    roles: rows.size, inventory: sha(bytes(stable)), appId: physical(rows.get(APP)),
+    asar: asar.sha256, asarId: physical(asar), executable: executable.sha256, executableId: physical(executable),
+  };
+}
+
 async function fileRole(file, name) {
   const state = await lstat(file, { bigint: true });
   const meta = await nativeMetadata(file, state);
@@ -1608,23 +1629,25 @@ async function ci() {
   return { status: 'APP_TRANSFER_READBACK_PASS', ...result };
 }
 
-try {
-  const args = process.argv.slice(2);
-  requireThat(args.length === 1 && (args[0] === '--ci' || args[0] === '--self-test'), 'ARGUMENT');
-  const result = await (args[0] === '--ci' ? ci() : selfTest());
-  process.stdout.write(JSON.stringify(result) + '\n');
-} catch (error) {
-  const code = error instanceof TransferError ? error.code : 'INTERNAL_FAILURE';
-  const receipt = { status: 'APP_TRANSFER_STOP', code };
-  if (code === 'COMPOSITION_PLIST') {
-    // Only closed enum values from the first observed plist failure enter the public log.
-    const { role, stage, check } = error.plistWitness ?? {};
-    receipt.role = PLIST_ROLES.has(role) ? role : 'UNKNOWN';
-    receipt.stage = PLIST_STAGES.has(stage) ? stage : 'UNKNOWN';
-    receipt.check = PLIST_CHECKS.has(check) ? check : 'UNKNOWN';
+if (process.argv[1] && await realpath(process.argv[1]).catch(() => null) === fileURLToPath(import.meta.url)) {
+  try {
+    const args = process.argv.slice(2);
+    requireThat(args.length === 1 && (args[0] === '--ci' || args[0] === '--self-test'), 'ARGUMENT');
+    const result = await (args[0] === '--ci' ? ci() : selfTest());
+    process.stdout.write(JSON.stringify(result) + '\n');
+  } catch (error) {
+    const code = error instanceof TransferError ? error.code : 'INTERNAL_FAILURE';
+    const receipt = { status: 'APP_TRANSFER_STOP', code };
+    if (code === 'COMPOSITION_PLIST') {
+      // Only closed enum values from the first observed plist failure enter the public log.
+      const { role, stage, check } = error.plistWitness ?? {};
+      receipt.role = PLIST_ROLES.has(role) ? role : 'UNKNOWN';
+      receipt.stage = PLIST_STAGES.has(stage) ? stage : 'UNKNOWN';
+      receipt.check = PLIST_CHECKS.has(check) ? check : 'UNKNOWN';
+    }
+    const archiveVerification = archiveVerificationReceipts.get(error);
+    if (archiveVerification) receipt.archiveVerification = archiveVerification;
+    process.stdout.write(JSON.stringify(receipt) + '\n');
+    process.exitCode = 1;
   }
-  const archiveVerification = archiveVerificationReceipts.get(error);
-  if (archiveVerification) receipt.archiveVerification = archiveVerification;
-  process.stdout.write(JSON.stringify(receipt) + '\n');
-  process.exitCode = 1;
 }
