@@ -200,6 +200,7 @@ function ledgerRenderer(initial, source, model) {
   if (model.normalizeWseThreadsExplanationPresentation) functions.push('appendAtlasWseThreadsExplanation');
   const bookPort = model.bookPort;
   const pendingBookCommands = [];
+  const bookSelectionUpdates = new EventEmitter();
   if (bookPort) {
     Object.assign(env, {
       atlasBookKnowledgeProject: '', atlasBookLocateIntent: null, atlasBookLocateEpoch: bookPort.initialEpoch || 0,
@@ -207,7 +208,11 @@ function ledgerRenderer(initial, source, model) {
       currentDocumentTitle: 'Opening', isTiptapMode: true,
       currentTreeContentPublicationId: '', lastAckedGeneration: bookPort.generation, localEditGeneration: bookPort.generation,
       getAtlasJourneyEntities: () => [{ entityId: 'anna', name: 'Anna' }, { entityId: 'ben', name: 'Ben' }],
-      primaryTiptapEditor: { state: {}, isEditable: true, isDestroyed: false, setEditable(value) { this.isEditable = value; } },
+      primaryTiptapEditor: {
+        state: {}, isEditable: true, isDestroyed: false,
+        on: (event, listener) => bookSelectionUpdates.on(event, listener),
+        setEditable(value) { this.isEditable = value; },
+      },
       crypto: { randomUUID }, performance: { now: () => performance.now() },
       composeEditorSnapshot: () => ({ ...bookPort.snapshot(), projectId: env.currentProjectId, documentId: env.currentDocumentId,
         treeContentPublicationId: env.currentTreeContentPublicationId, generation: env.localEditGeneration,
@@ -229,6 +234,10 @@ function ledgerRenderer(initial, source, model) {
   }
   const run = code => vm.runInContext(code, env);
   run(functions.map(name => rendererFunction(name)).join('\n'));
+  const selectionBinding = editor.match(/^\s*primaryTiptapEditor\?\.on\('selectionUpdate', revokePendingAtlasBookLocateForSelection\);/m);
+  if (bookPort && selectionBinding) {
+    run(rendererFunction('revokePendingAtlasBookLocateForSelection') + '\n' + selectionBinding[0]);
+  }
   const ackStart = editor.indexOf('window.electronAPI.onSetDirty(');
   const ackEnd = editor.indexOf('\n  });', ackStart);
   assert.ok(ackStart >= 0 && ackEnd > ackStart);
@@ -301,6 +310,7 @@ function ledgerRenderer(initial, source, model) {
       env.currentDocumentId = payload.documentId;
       env.primaryTiptapEditor.state = {};
       text = bookPort.adopt(payload);
+      bookSelectionUpdates.emit('selectionUpdate');
       env.bookAdoption = intent;
       return run('finishAtlasBookLocateAdoption(bookAdoption)');
     },
@@ -327,7 +337,9 @@ function ledgerRenderer(initial, source, model) {
       await pending;
     },
     range(start, end) {
+      const changed = start !== selection[0] || end !== selection[1];
       selection.splice(0, 2, start, end);
+      if (bookPort && changed) bookSelectionUpdates.emit('selectionUpdate');
       run('atlasPromiseFragmentPanel?.updateSelection(); updateAtlasKnowledgeFragmentSelection()');
     },
     click(target) { env.target = target; return run('handleAtlasContinuityLedgerClick({ target })'); },
@@ -2159,6 +2171,46 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   assert.ok(targetButton());
   ui.range(3, 5);
   const original = ui.authoring();
+  const settingsIdentity = () => {
+    const { ino, mtimeNs, ctimeNs, size } = fs.statSync(settings, { bigint: true });
+    return [ino, mtimeNs, ctimeNs, size, fs.readFileSync(settings)];
+  };
+  const originSettings = settingsIdentity();
+  const ordinaryBefore = ordinaryPublication;
+  const phaseReplies = [];
+  const originalBookCommand = bookCommand;
+  bookCommand = async (id, payload) => {
+    const reply = await originalBookCommand(id, payload);
+    phaseReplies.push({ request: payload.bookKnowledgeLocate, outcome: reply.value?.bookKnowledgeLocate });
+    return reply;
+  };
+  try {
+    const existingOffers = sent.length;
+    await ui.click(targetButton());
+    assert.equal(sent.length, existingOffers + 1);
+    const selectionOffer = sent.at(-1);
+    assert.equal(phaseReplies[0].outcome?.phase, 'OFFERED');
+    assert.equal(selectionOffer.documentId, book.target.sceneId);
+    ui.range(6, 8);
+    assert.deepEqual(ui.authoring().selection, [6, 8]);
+    ui.range(3, 5);
+    assert.deepEqual(ui.authoring(), original);
+    await ui.receiveBookOffer(selectionOffer);
+    assert.equal(adoptionCount, 0, 'selection ABA invalidates the queued BOOK offer before mounted adoption');
+    assert.deepEqual(phaseReplies.map(({ request }) => request.action), ['PREPARE', 'DECLINE']);
+    assert.equal(phaseReplies[1].request.offer, selectionOffer.bookKnowledgeLocate.offer);
+    const terminal = phaseReplies[1].outcome;
+    assert.deepEqual([terminal.status, terminal.phase, terminal.opened], ['PRECOMMIT_ABORT', 'PRECOMMIT_ABORT', false]);
+    assert.deepEqual((await read({ knowledgeLocateOutcome: selectionOffer.bookKnowledgeLocate })).knowledgeLocateOutcome, terminal);
+    assert.equal(ordinaryPublication, ordinaryBefore);
+    assert.equal(host.editor.documentId, book.source.sceneId);
+    assert.deepEqual(ui.authoring(), original, 'the draft, selection and highlight history remain unchanged');
+    assert.deepEqual(settingsIdentity(), originSettings);
+    assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
+  } finally {
+    bookCommand = originalBookCommand;
+  }
+
   await ui.click(targetButton());
   const revokedOffer = sent.at(-1);
   assert.equal(revokedOffer.documentId, book.target.sceneId);

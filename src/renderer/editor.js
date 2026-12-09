@@ -23552,6 +23552,11 @@ async function locateAtlasBookKnowledge(button) {
   return sendAtlasBookLocatePhase(intent, 'PREPARE');
 }
 
+function revokePendingAtlasBookLocateForSelection() {
+  const intent = atlasBookLocateIntent;
+  if (intent && !intent.adoption) intent.revoked = true;
+}
+
 function acceptAtlasBookLocateOffer(payload) {
   const intent = atlasBookLocateIntent, token = payload.bookKnowledgeLocate;
   if (!intent || !token || intent.adoption || token.nonce !== intent.request.nonce || token.epoch !== intent.request.epoch
@@ -31749,6 +31754,7 @@ initializeFloatingToolbarStylesMenu();
 syncToolbarFormattingState();
 if (isTiptapMode) {
   setTiptapFormattingStateHandler(syncToolbarFormattingState);
+  primaryTiptapEditor?.on('selectionUpdate', revokePendingAtlasBookLocateForSelection);
 }
 initializeFloatingToolbarItemOffsetTuning();
 initializeFloatingToolbarDragFoundation();
