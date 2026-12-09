@@ -468,7 +468,8 @@ function checkAppleDouble(raw, row) {
 
 class TarReader {
   constructor(input) {
-    this.input = input[Symbol.asyncIterator]();
+    // Let the verifier and its pipeline own Gunzip teardown after readable EOF.
+    this.input = input.iterator({ destroyOnReturn: false });
     this.chunk = Buffer.alloc(0);
     this.readBytes = 0;
   }

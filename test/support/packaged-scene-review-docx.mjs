@@ -4369,229 +4369,460 @@ function mac16ReadEditor() {
   };
 }
 
-function mac16InsertionPoint(document, owner, expected, observe) {
+function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset, revision, steps }, ingress) {
+  const { document, __mac16FocusOwner: owner, __mac16Authoring: wire } = browser;
   const { view, editor } = owner || {};
-  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
-    .filter(row => row.isConnected && row.getClientRects().length);
+  const pm = editor?.view;
+  const original = pm?.state.doc;
+  const url = browser.location?.href;
   const status = document.querySelector('#status');
-  if (!view?.isConnected || document.activeElement !== view || editor?.isDestroyed !== false
-    || editor.view.dom !== view || !editor.isEditable || editor.view.composing || rows.length !== 1
-    || rows[0].dataset.documentId !== expected.sceneId || status?.ordinarySaveDocumentEpoch !== expected.epoch
-    || status.ordinarySavePending != null) return null;
-  const { doc, selection } = editor.view.state;
-  if (doc.firstChild?.type.name !== 'paragraph' || doc.childCount < 2 || doc.child(1).type.name !== 'paragraph'
-    || selection.anchor !== expected.anchor || selection.head !== expected.head || !selection.empty) return null;
-  const position = doc.firstChild.nodeSize + 1;
-  if (doc.textBetween(0, position, '\n').length !== expected.offset) return null;
-  const { left, top, bottom } = editor.view.coordsAtPos(position, 1);
-  const x = Math.ceil(left + 0.5), y = Math.round((top + bottom) / 2);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  const target = document.elementFromPoint(x, y);
-  if (!view.contains(target) || editor.view.posAtCoords({ left: x, top: y })?.pos !== position) return null;
-  const point = { x, y, position };
-  observe?.(target, point, rows[0], status);
-  return point;
-}
-
-function mac16ObservePointerPath(document, owner, expected, target, point, row, status) {
-  const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup'];
-  const { view, editor } = owner;
-  const browser = document.defaultView;
-  const pm = editor.view, revision = pm.state.doc;
-  const controller = new AbortController();
-  const options = { capture: true, passive: true, signal: controller.signal };
-  let phase = 'PRE', pointerId = null, count = 0, retained = [];
-  const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-
-  function bound() {
-    const wire = browser?.__mac16Authoring;
-    return browser?.document === document && browser.__mac16FocusDocument === document
-      && browser.__mac16FocusOwner === owner
-      && view.isConnected && view.ownerDocument === document && view.editor === editor
-      && !editor.isDestroyed && editor.view === pm && pm.dom === view && pm.state.doc === revision
-      && target.isConnected && view.contains(target) && row.isConnected && row.dataset.activeDocument === 'true'
-      && row.getAttribute('aria-current') === 'true' && row.dataset.documentId === expected.sceneId
-      && status?.isConnected && status.ordinarySaveDocumentEpoch === expected.epoch && status.ordinarySavePending == null
-      && Number.isSafeInteger(expected.serial) && wire?.serial === expected.serial && wire?.last?.documentId === expected.sceneId
-      && Number.isSafeInteger(expected.updates) && wire?.updates === expected.updates;
-  }
-
-  function observe(event) {
-    count = Math.min(Number.MAX_SAFE_INTEGER, count + 1);
-    if (retained.length >= 8) return;
-    try {
-      const owned = bound();
-      const type = events.includes(event.type) ? event.type : 'UNKNOWN';
-      const trusted = event.isTrusted === true;
-      const hit = owned ? event.target === target : null;
-      const coordinates = owned ? event.clientX === point.x && event.clientY === point.y && event.button === 0 : null;
-      const atTarget = hit && coordinates;
-      const isPointer = type === 'pointerdown' || type === 'pointerup';
-      if (type === 'pointerdown' && phase === 'PRESS' && trusted && atTarget
-        && event.pointerType === 'mouse' && event.isPrimary && Number.isSafeInteger(event.pointerId)) pointerId = event.pointerId;
-      retained.push({ type, trusted, hit, coordinates, qualified: Boolean(type !== 'UNKNOWN' && trusted && atTarget
-        && (!isPointer || (pointerId !== null && event.pointerId === pointerId && event.pointerType === 'mouse' && event.isPrimary))) });
-    } catch { retained.push({ type: 'UNKNOWN', qualified: false }); }
-  }
-
-  function sample() {
-    try {
-      const owned = bound();
-      const focus = document.hasFocus();
-      const observed = { owner: owned, count, events: [...retained], focused: typeof focus === 'boolean' ? focus : null,
-        active: document.activeElement === view, dom: null, pm: null };
-      if (!owned) return observed;
-      const pos = value => number(value) !== null && value <= revision.content.size ? value : null;
-      const positions = (anchor, head) => {
-        anchor = pos(anchor);
-        head = pos(head);
-        return anchor === null || head === null ? null : { anchor, head,
-          from: revision.textBetween(0, Math.min(anchor, head), '\n').length,
-          to: revision.textBetween(0, Math.max(anchor, head), '\n').length };
-      };
-      const selection = pm.state.selection;
-      observed.pm = positions(selection.anchor, selection.head);
-      try {
-        const native = document.getSelection();
-        if (native?.anchorNode && native.focusNode && view.contains(native.anchorNode) && view.contains(native.focusNode)
-          && number(native.anchorOffset) !== null && number(native.focusOffset) !== null) {
-          observed.dom = positions(pm.posAtDOM(native.anchorNode, native.anchorOffset), pm.posAtDOM(native.focusNode, native.focusOffset));
-        }
-      } catch { /* Native mapping is unavailable. */ }
-      return observed;
-    } catch { return null; }
-  }
-
-  try {
-    const first = sample();
-    if (!first?.owner) return first;
-    for (const type of events) document.addEventListener(type, observe, options);
-    browser.addEventListener('pagehide', () => controller.abort(), { once: true, signal: controller.signal });
-    browser.__mac16PointerWitness = final => {
-      const result = sample();
-      count = 0;
-      retained = [];
-      if (final) {
-        controller.abort();
-        delete browser.__mac16PointerWitness;
-      } else phase = 'RELEASE';
-      return result;
-    };
-    phase = 'PRESS';
-    return first;
-  } catch {
-    controller.abort();
-    return null;
-  }
-}
-
-function mac16PointerFailureWitness(stages, frameOwned, offset, position) {
-  const scalar = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const flag = value => typeof value === 'boolean' ? value : null;
-  const selection = value => {
-    const parts = [value?.anchor, value?.head, value?.from, value?.to].map(scalar);
-    return parts.includes(null) ? null : { anchor: parts[0], head: parts[1], from: parts[2], to: parts[3] };
+  const save = document.querySelector('[data-save-state]');
+  const rows = () => [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  const [row] = rows();
+  const publication = wire?.last;
+  const ack = wire?.ack;
+  const saved = () => wire.ackCount === 0 ? wire.ack === null
+    : ack?.dirty === false && ack.saved === revision && ack.latest === revision;
+  const current = (saveState = 'saved', check = (_, value) => value) => {
+    const active = rows();
+    return check('FRAME', browser.document === document && document.defaultView === browser
+      && browser.top === browser && browser.location?.href === url)
+      && check('FOCUS_OWNER', browser.__mac16FocusDocument === document && browser.__mac16FocusOwner === owner)
+      && check('MOUNTED_VIEW', view?.isConnected && view.ownerDocument === document && document.activeElement === view
+        && view.getClientRects().length && view.getAttribute('contenteditable') === 'true'
+        && document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror') === view)
+      && check('LIVE_EDITOR', owner.view === view && owner.editor === editor && view.editor === editor && editor.isDestroyed === false
+        && editor.view === pm && pm.dom === view && editor.isEditable && pm.composing === false)
+      && check('SCENE', active.length === 1 && active[0] === row && row.dataset.documentId === before.sceneId)
+      && check('STATUS_HOST', status?.isConnected && document.querySelector('#status') === status)
+      && check('SAVE_EPOCH', status.ordinarySaveDocumentEpoch === before.epoch)
+      && check('SAVE_PENDING', status.ordinarySavePending == null)
+      && check('SAVE_INDICATOR', save?.isConnected && document.querySelector('[data-save-state]') === save)
+      && check('UNSAVED', save.textContent === 'Save: ' + saveState)
+      && check('WIRE_PUBLICATION', browser.__mac16Authoring === wire && wire?.last === publication
+        && publication?.projectId === projectId && publication.documentId === before.sceneId)
+      && check('WIRE_COUNTERS', wire.serial === before.wire?.serial && wire.updates === before.wire?.updates
+        && wire.ackCount === before.wire?.ackCount)
+      && check('WIRE_ACK', wire.ack === ack && saved());
   };
-  const phases = frameOwned ? ['PRE', 'PRESS', 'FINAL'].flatMap((phase, index) => {
-    const sample = stages[index];
-    if (!sample || sample.owner !== true) return [];
-    const count = scalar(sample.count);
-    const events = Array.isArray(sample.events) ? sample.events.slice(0, 8).map(event => ({
-      type: ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].includes(event?.type) ? event.type : 'UNKNOWN',
-      trusted: flag(event?.trusted), hit: flag(event?.hit), coordinates: flag(event?.coordinates),
-      qualified: event?.qualified === true && event.trusted === true && event.hit === true && event.coordinates === true,
-    })) : [];
-    return [{ phase, count, retained: events.length, capped: (count !== null && count > events.length)
-      || (Array.isArray(sample.events) && sample.events.length > events.length),
-      focused: flag(sample.focused), active: flag(sample.active), dom: selection(sample.dom), pm: selection(sample.pm), events }];
-  }) : [];
-  const delivered = (sample, first, second) => sample.count === 2 && sample.events.length === 2
-    && sample.events[0].type === first && sample.events[1].type === second && sample.events.every(event => event.qualified);
-  const target = sample => sample.anchor === position && sample.head === position && sample.from === offset && sample.to === offset;
-  let observation = 'UNKNOWN';
-  if (phases.length === 3 && phases.every(sample => sample.dom && sample.pm)
-    && phases[0].count === 0 && phases[0].events.length === 0 && delivered(phases[1], 'pointerdown', 'mousedown') && delivered(phases[2], 'pointerup', 'mouseup')) {
-    const [before, press, final] = phases;
-    if (target(press.dom) && !target(press.pm)) observation = 'DOM_AT_TARGET_PM_ELSEWHERE_AT_PRESS';
-    else if (target(press.pm) && !target(before.pm) && Object.keys(before.pm).every(key => final.pm[key] === before.pm[key])) {
-      observation = 'PM_RETURNED_TO_PRE_BY_FINAL';
-    } else observation = target(final.dom) && target(final.pm) ? 'TARGET_AT_FINAL' : 'OTHER_OBSERVED_PATH';
-  }
-  return { frame: frameOwned ? 'BOUND' : 'UNKNOWN', expectedOffset: scalar(offset), expectedPosition: scalar(position),
-    observedPhases: stages.filter(sample => sample != null).length, retainedPhases: phases.length, observation, phases };
+  const at = (position, utf16, check = (_, value) => value) => {
+    const selection = pm.state.selection;
+    const native = document.getSelection();
+    return check('PM_CARET', selection.empty && selection.anchor === position && selection.head === position)
+      && check('DOM_RANGE', native?.rangeCount === 1 && native.isCollapsed)
+      && check('DOM_NODES', view.contains(native.anchorNode) && view.contains(native.focusNode))
+      && check('DOM_ANCHOR', pm.posAtDOM(native.anchorNode, native.anchorOffset) === position)
+      && check('DOM_FOCUS', pm.posAtDOM(native.focusNode, native.focusOffset) === position)
+      && check('UTF16', pm.state.doc.textBetween(0, position, '\n').length === utf16);
+  };
+  if (!Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(before.epoch) || before.epoch <= 0
+    || !Number.isSafeInteger(wire?.serial) || wire.serial <= 0 || !Number.isSafeInteger(wire.updates) || wire.updates < 0
+    || !Number.isSafeInteger(wire.ackCount) || wire.ackCount < 0 || !current()
+    || original.firstChild?.type.name !== 'paragraph' || original.childCount < 2 || original.child(1).type.name !== 'paragraph'
+    || original.textBetween(0, original.content.size, '\n') !== sourceText
+    || before.from !== before.to || before.anchor !== before.head || !at(before.anchor, before.from)
+    || JSON.stringify(readEditor()) !== JSON.stringify(before)) return null;
+
+  const position = original.firstChild.nodeSize + 1;
+  if (position !== 20 || !Number.isSafeInteger(offset) || offset <= 0 || offset >= sourceText.length
+    || (/[\uD800-\uDBFF]/u.test(sourceText[offset - 1]) && /[\uDC00-\uDFFF]/u.test(sourceText[offset]))
+    || new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(sourceText).containing(offset)?.index !== offset
+    || original.textBetween(0, position, '\n').length !== offset) return null;
+  if (editor.commands.focus(position, { scrollIntoView: false }) !== true) return null;
+
+  // The stock command sets PM selection synchronously. Its queued focus reads the live view.
+  const selection = pm.state.selection;
+  const read = () => current() && pm.state.doc === original && pm.state.selection === selection && at(position, offset)
+    ? structuredClone(readEditor()) : null;
+  return new Promise(resolve => browser.requestAnimationFrame(() => {
+    let initial;
+    try { initial = read(); } catch { /* The mounted snapshot could not be qualified. */ }
+    resolve(initial ? ingress(browser, editor, pm, view, current, at, read, initial,
+      { doc: original, selection, position, offset }, steps) : null);
+  }));
 }
 
-async function mac16ClickInsertionCaret({ evaluate, send }, sameFrame, before, offset, trace, frameCurrent = () => false) {
-  const { sceneId, epoch, anchor, head } = before;
-  const owner = JSON.stringify({ sceneId, epoch, anchor, head, offset, serial: before.wire?.serial, updates: before.wire?.updates });
-  const samples = [];
-  let point, frameMatched = false;
-  try {
-    await sameFrame();
-    frameMatched = true;
-    trace.at('caret-insertion-hit-test');
-    const pre = await evaluate(`(() => {
-      if (window.__mac16FocusDocument !== document) return null;
-      const owner = window.__mac16FocusOwner, expected = ${owner};
-      let sample;
-      const point = (${mac16InsertionPoint})(document, owner, expected, (target, hit, row, status) => {
-        try { sample = (${mac16ObservePointerPath})(document, owner, expected, target, hit, row, status); }
-        catch { /* A diagnostic cannot change the hit-test. */ }
-      });
-      return { point, sample };
-    })()`);
-    point = pre?.point;
-    samples[0] = pre?.sample;
-    assert.ok(point && Number.isSafeInteger(point.x) && Number.isSafeInteger(point.y) && Number.isSafeInteger(point.position),
-      'MAC-16 owned insertion point');
-    frameMatched = false;
-    await sameFrame();
-    frameMatched = true;
-    const mouse = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
-    trace.at('caret-click-press');
-    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
-    // Give Chromium one frame to deliver the native selection before releasing the pointer.
-    trace.at('caret-pointer-selection-frame');
-    const press = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
-      let sample;
-      try { sample = window.__mac16PointerWitness?.(false); } catch { /* Observe only. */ }
-      resolve({ ready: true, sample });
-    }))`);
-    samples[1] = press?.sample;
-    assert.equal(press?.ready, true);
-    frameMatched = false;
-    await sameFrame();
-    frameMatched = true;
-    trace.at('caret-click-release');
-    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
-    frameMatched = false;
-    await sameFrame();
-    frameMatched = true;
-    trace.at('caret-ordinary-selection');
-    // Read once after Chromium has published the pointer selection to the editor view.
-    const final = await evaluate(`new Promise(resolve => requestAnimationFrame(() => {
-      const owner = window.__mac16FocusOwner;
-      const after = window.__mac16FocusDocument === document && owner?.view && owner.view === document.activeElement
-        && owner.editor === owner.view.editor ? (${mac16ReadEditor})() : null;
-      let sample;
-      try { sample = window.__mac16PointerWitness?.(true); } catch { /* Observe only. */ }
-      resolve({ after, sample });
-    }))`);
-    const after = final?.after;
-    samples[2] = final?.sample;
-    receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: point.position,
-      from: after?.from, to: after?.to, anchor: after?.anchor, head: after?.head,
-      sameScene: after?.sceneId === sceneId, sameEpoch: after?.epoch === epoch });
-    assert.ok(after, 'MAC-16 retained insertion view');
-    assert.deepEqual(after, { ...before, from: offset, to: offset, anchor: point.position, head: point.position },
-      'MAC-16 exact insertion selection with unchanged authoring state');
-  } catch (error) {
-    let ownedFrame = false;
-    try { ownedFrame = frameMatched && frameCurrent() === true; } catch { /* The frame is unqualified. */ }
+function mac16InsertionIngress(browser, editor, pm, view, current, at, read, initial, token, steps) {
+  function equalJsonValues(actual, expected) {
+    const actualParents = new Set();
+    const expectedParents = new Set();
+    const comparedObjects = new Set();
+
+    function sameValue(left, right) {
+      if (typeof left !== typeof right) return false;
+      if (left === null || right === null) return left === right;
+      if (typeof left === 'string' || typeof left === 'boolean') return left === right;
+      if (typeof left === 'number') return Number.isFinite(left) && Object.is(left, right);
+      if (typeof left !== 'object' || actualParents.has(left) || expectedParents.has(right)) return false;
+
+      const array = Array.isArray(left);
+      if (array !== Array.isArray(right)) return false;
+      for (const value of [left, right]) {
+        const prototype = Object.getPrototypeOf(value);
+        if (array ? prototype !== Array.prototype : prototype !== null && prototype !== Object.prototype) return false;
+      }
+
+      const leftFields = Object.getOwnPropertyDescriptors(left);
+      const rightFields = Object.getOwnPropertyDescriptors(right);
+      const keys = Reflect.ownKeys(leftFields);
+      if (keys.length !== Reflect.ownKeys(rightFields).length) return false;
+      if (array) {
+        const length = leftFields.length.value;
+        if (length !== rightFields.length.value || keys.length !== length + 1) return false;
+        // A JSON array has only the length property and a data field at each index.
+        for (let index = 0; index < length; index++) {
+          if (!Object.hasOwn(leftFields, index)) return false;
+        }
+      }
+
+      actualParents.add(left);
+      expectedParents.add(right);
+      comparedObjects.add(left);
+      comparedObjects.add(right);
+      try {
+        return keys.every(key => {
+          if (array && key === 'length') return true;
+          if (typeof key !== 'string' || !Object.hasOwn(rightFields, key)) return false;
+          const a = leftFields[key], b = rightFields[key];
+          return a.enumerable && b.enumerable && Object.hasOwn(a, 'value') && Object.hasOwn(b, 'value')
+            && sameValue(a.value, b.value);
+        });
+      } finally {
+        actualParents.delete(left);
+        expectedParents.delete(right);
+      }
+    }
+
     try {
-      receipt('mac16-history-pointer-path', mac16PointerFailureWitness(samples, ownedFrame, offset, point?.position));
-    } catch { /* Preserve the original failure. */ }
-    throw error;
+      if (!sameValue(actual, expected)) return false;
+      if (comparedObjects.size === 0) return true;
+      // Own data descriptors establish shape. Native cloning rejects proxies and
+      // exposes built-in brands even when an object has replaced its prototype.
+      return structuredClone([...comparedObjects]).every(value => {
+        const prototype = Object.getPrototypeOf(value);
+        return prototype === (Array.isArray(value) ? Array.prototype : Object.prototype);
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  const controller = new AbortController();
+  const options = { capture: true, passive: false, signal: controller.signal };
+  let index = 0, pending, terminal, samePage = true;
+  let listening = false;
+  const settle = (status, reason) => {
+    if (!terminal) {
+      terminal = { status, reason };
+      pending?.wake();
+    }
+    return terminal;
+  };
+  const release = () => {
+    if (!listening) return;
+    listening = false;
+    controller.abort();
+    editor.off('transaction', transaction);
+    editor.off('update', updated);
+    editor.off('destroy', lost);
+  };
+  const close = (status, reason) => {
+    const result = settle(status, reason);
+    release();
+    return result;
+  };
+  // An unrelated event can stop the scenario while its only native request still has an event in flight.
+  const rejectUnattributed = reason => pending && !pending.event ? settle('UNKNOWN', reason) : close('UNKNOWN', reason);
+  const lost = () => close('UNKNOWN', 'context');
+  const moved = () => {
+    samePage = false;
+    if (!pending) lost();
+  };
+  const held = (caret, save, check = (_, value) => value) => check('PAGE', samePage) && current(save, check)
+    && check('PM_DOC', pm.state.doc === caret.doc)
+    && check('PM_SELECTION', pm.state.selection === caret.selection) && at(caret.position, caret.offset, check);
+  const knownEvent = (event, step) => event.isTrusted === true
+    && (step.kind === 'text'
+      ? event.type === 'beforeinput' && event.inputType === 'insertText' && event.data === step.text
+      : event.type === 'keydown' && event.key === 'Enter' && event.code === 'Enter' && event.keyCode === 13
+        && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey);
+  function capture(event) {
+    if (!pending) {
+      close('UNKNOWN', 'unarmed-event');
+      return;
+    }
+    // Attribution also requires the isolated single sender, one armed operation, and its original DOM path.
+    if (!knownEvent(event, pending.step) || !event.composedPath().includes(view)) {
+      rejectUnattributed('foreign-event');
+      return;
+    }
+    if (pending.event) {
+      if (!terminal) close('UNKNOWN', 'duplicate-event');
+      return;
+    }
+    pending.event = event;
+    if (event.defaultPrevented || !event.cancelable || event.isComposing || pm.composing) {
+      close('UNKNOWN', 'event-admission');
+      return;
+    }
+    if (terminal) {
+      event.preventDefault();
+      return;
+    }
+    let valid = false;
+    try { valid = held(token, index === 0 ? 'saved' : 'unsaved'); } catch { /* The owned token failed qualification. */ }
+    if (!valid) {
+      event.preventDefault();
+      close(event.defaultPrevented ? 'REFUSED' : 'UNKNOWN', 'stale-caret');
+      return;
+    }
+  }
+  function transaction({ transaction: change, appendedTransactions }) {
+    if (terminal || !change.docChanged && !appendedTransactions?.some(item => item.docChanged)) return;
+    if (!pending?.event) {
+      rejectUnattributed('unbound-edit');
+      return;
+    }
+    if (pending.effect || pending.event.defaultPrevented && pending.step.kind === 'text'
+      || pending.step.kind === 'enter' && pending.event.eventPhase === 0
+      || change.before !== token.doc || !change.docChanged || appendedTransactions?.some(item => item.docChanged)) {
+      close('UNKNOWN', 'unbound-edit');
+      return;
+    }
+    pending.effect = { change, doc: pm.state.doc, selection: pm.state.selection };
+  }
+  function updated({ transaction: change }) {
+    if (terminal) return;
+    if (!pending?.effect || pending.effect.change !== change || pending.updated) {
+      rejectUnattributed('unbound-update');
+      return;
+    }
+    pending.updated = true;
+    pending.wake();
+  }
+  function listen() {
+    listening = true;
+    browser.addEventListener('beforeinput', capture, options);
+    browser.addEventListener('keydown', capture, options);
+    browser.addEventListener('pagehide', lost, options);
+    browser.addEventListener('hashchange', moved, options);
+    browser.addEventListener('popstate', moved, options);
+    editor.on('transaction', transaction);
+    editor.on('update', updated);
+    editor.on('destroy', lost);
+  }
+  return async (action, part) => {
+    if (action === 'close') return close('UNKNOWN', 'closed');
+    const attempt = action === 'finish' && index === part ? pending : undefined;
+    const finish = result => attempt ? { ...result, observed: {
+      part, event: Boolean(attempt.event), transaction: Boolean(attempt.effect), update: attempt.updated === true,
+    } } : result;
+    if (terminal) {
+      if (action === 'finish') release();
+      return finish(terminal);
+    }
+    if (index !== part || !steps[index]) return close('UNKNOWN', 'phase');
+    if (action === 'arm' && !pending) {
+      if (!held(token, index === 0 ? 'saved' : 'unsaved')) return close('REFUSED', 'stale-caret');
+      const mounted = index === 0 ? read() : undefined;
+      if (index === 0 && !mounted) return close('REFUSED', 'stale-caret');
+      if (!listening) listen();
+      const { promise, resolve: wake } = Promise.withResolvers();
+      pending = { step: steps[index], promise, wake };
+      return { status: 'ARMED', ...(mounted ? { initial, current: mounted } : {}) };
+    }
+    if (action !== 'finish' || !pending || pending.finishing) return finish(close('UNKNOWN', 'phase'));
+    if (!pending.event) return finish(close('UNKNOWN', 'missing-event'));
+    if (pending.step.kind === 'text' && pending.event.defaultPrevented) return finish(close('UNKNOWN', 'event-admission'));
+    pending.finishing = true;
+    const { step, promise } = pending;
+    await promise;
+    if (terminal) return finish(terminal);
+    const { doc, selection } = pending.effect;
+    const next = { doc, selection, position: step.position, offset: step.offset };
+    const passed = [];
+    let firstFalse;
+    const check = (predicate, value) => {
+      if (value) passed.push(predicate);
+      else firstFalse = predicate;
+      return value;
+    };
+    if (!held(next, 'unsaved', check)
+      || !check('EDITOR_JSON', equalJsonValues(editor.getJSON(), step.doc))) {
+      return { ...finish(close('UNKNOWN', 'edit-result')), postUpdate: { part, firstFalse, passed } };
+    }
+    token = next;
+    pending = undefined;
+    index += 1;
+    return finish(index === steps.length ? close('ACCEPTED', 'complete') : { status: 'ACCEPTED' });
+  };
+}
+
+const mac16InsertionReasons = ['context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission',
+  'stale-caret', 'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result'];
+
+const mac16PostUpdateOrder = ['PAGE', 'FRAME', 'FOCUS_OWNER', 'MOUNTED_VIEW', 'LIVE_EDITOR', 'SCENE',
+  'STATUS_HOST', 'SAVE_EPOCH', 'SAVE_PENDING', 'SAVE_INDICATOR', 'UNSAVED', 'WIRE_PUBLICATION', 'WIRE_COUNTERS',
+  'WIRE_ACK', 'PM_DOC', 'PM_SELECTION', 'PM_CARET', 'DOM_RANGE', 'DOM_NODES', 'DOM_ANCHOR', 'DOM_FOCUS',
+  'UTF16', 'EDITOR_JSON'];
+
+function mac16PostUpdateWitness(value, part) {
+  if (value === undefined) return { state: 'UNAVAILABLE' };
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3
+    || !['part', 'firstFalse', 'passed'].every(key => Object.hasOwn(value, key)) || value.part !== part) {
+    return { state: 'UNKNOWN' };
+  }
+  const { firstFalse, passed } = value;
+  const index = mac16PostUpdateOrder.indexOf(firstFalse);
+  if (index < 0 || !Array.isArray(passed) || passed.length !== index || Object.keys(passed).length !== index
+    || !mac16PostUpdateOrder.slice(0, index).every((predicate, i) => Object.hasOwn(passed, i) && passed[i] === predicate)) {
+    return { state: 'UNKNOWN' };
+  }
+  return { state: 'FIRST_FALSE', firstFalse, passed: mac16PostUpdateOrder.slice(0, index),
+    remaining: index + 1 === mac16PostUpdateOrder.length ? 'NONE' : 'NOT_EVALUATED' };
+}
+
+function mac16InsertionRefusal(result, phase) {
+  const status = result?.status === 'REFUSED' ? 'REFUSED' : 'UNKNOWN';
+  const reason = mac16InsertionReasons.includes(result?.reason) ? result.reason : 'transport';
+  return Object.assign(new Error('MAC-16 insertion ' + status + ' at ' + phase + ': ' + reason),
+    { code: 'MAC16_INSERTION_' + status });
+}
+
+function mac16ObserveFinishReply({ details, type, value }, part, link) {
+  if (details) {
+    if (Number.isSafeInteger(details.exceptionId) && details.exceptionId >= 0
+      && Number.isSafeInteger(details.lineNumber) && details.lineNumber >= 0
+      && Number.isSafeInteger(details.columnNumber) && details.columnNumber >= 0
+      && typeof details.text === 'string') link.reply = 'RENDERER_EXCEPTION';
+    return;
+  }
+  if (type !== 'object' || !value || typeof value !== 'object' || Array.isArray(value)) return;
+  const { status, reason, observed } = value;
+  const hasPostUpdate = Object.hasOwn(value, 'postUpdate');
+  if (!['REFUSED', 'UNKNOWN', 'ACCEPTED'].includes(status) || !observed || observed.part !== part
+    || !Object.hasOwn(value, 'status') || !Object.hasOwn(value, 'observed')
+    || Object.keys(value).length !== (Object.hasOwn(value, 'reason') ? 3 : 2) + Number(hasPostUpdate)
+    || typeof observed !== 'object' || Array.isArray(observed) || Object.keys(observed).length !== 4
+    || !['part', 'event', 'transaction', 'update'].every(key => Object.hasOwn(observed, key))
+    || ![observed.event, observed.transaction, observed.update].every(item => typeof item === 'boolean')
+    || (observed.update && !observed.transaction) || (observed.transaction && !observed.event)) return;
+  if (status === 'ACCEPTED' ? !observed.update || reason !== (part === 1 ? 'complete' : undefined)
+    : !mac16InsertionReasons.includes(reason)) return;
+  if ((status === 'REFUSED' && (reason !== 'stale-caret' || !observed.event || observed.transaction))
+    || (reason === 'missing-event' && observed.event)
+    || (reason === 'edit-result' && !observed.update)) return;
+  link.reply = 'RENDERER_RESULT';
+  link.rendererStatus = status;
+  link.rendererReason = reason ?? null;
+  link.eventLinked = observed.event;
+  link.transactionLinked = observed.transaction;
+  link.updateLinked = observed.update;
+  link.postUpdate = reason === 'edit-result' ? mac16PostUpdateWitness(value.postUpdate, part)
+    : { state: hasPostUpdate ? 'UNKNOWN' : status === 'ACCEPTED' ? 'PASSED' : 'NOT_EVALUATED' };
+}
+
+function mac16FinishLink(link) {
+  const { part, inputAcknowledged, reply, rendererStatus, rendererReason,
+    eventLinked, transactionLinked, updateLinked, hostFrame, postUpdate = { state: 'UNAVAILABLE' } } = link;
+  const lastProven = updateLinked === true ? 'RENDERER_UPDATE'
+    : transactionLinked === true ? 'RENDERER_TRANSACTION'
+      : eventLinked === true ? 'RENDERER_EVENT'
+        : reply === 'RENDERER_RESULT' ? 'RENDERER_FINISH'
+          : inputAcknowledged ? 'INPUT_TRANSPORT' : 'NONE';
+  return { part, inputAcknowledged, reply, rendererStatus, rendererReason,
+    eventLinked, transactionLinked, updateLinked, hostFrame, lastProven, postUpdate };
+}
+
+async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, evidence, trace, proveSource) {
+  const { before, offset, steps } = evidence;
+  await sameFrame();
+  if (!frameCurrent()) throw mac16InsertionRefusal(null, 'frame');
+  trace.at('caret-stock-focus');
+  let reply;
+  try {
+    reply = await send('Runtime.evaluate', {
+      expression: '(' + mac16PrepareInsertionSelection + ')(window, ' + mac16ReadEditor + ', ' + JSON.stringify(evidence)
+        + ', ' + mac16InsertionIngress + ')',
+      awaitPromise: true, returnByValue: false,
+    });
+  } catch {
+    throw mac16InsertionRefusal(null, 'prepare');
+  }
+  const { type, objectId } = reply?.result ?? {};
+  if (reply?.exceptionDetails || type !== 'function' || typeof objectId !== 'string' || !objectId) {
+    throw mac16InsertionRefusal(null, 'prepare');
+  }
+  const command = async (action, part, link) => {
+    let response;
+    try {
+      response = await send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: 'function (action, part) { return this(action, part); }',
+        arguments: [{ value: action }, { value: part }], returnByValue: true, awaitPromise: true,
+      });
+    } catch {
+      throw mac16InsertionRefusal(null, action);
+    }
+    const details = response?.exceptionDetails;
+    const result = details ? undefined : response?.result;
+    const value = result?.value;
+    if (link) {
+      try { mac16ObserveFinishReply({ details, type: result?.type, value }, part, link); }
+      catch { /* Evidence cannot change the reply's outcome. */ }
+    }
+    if (details) throw mac16InsertionRefusal(null, action);
+    return value;
+  };
+  let completed = false;
+  try {
+    trace.at('caret-physical-source');
+    await proveSource();
+    await sameFrame();
+    for (const [part, step] of steps.entries()) {
+      if (!frameCurrent()) throw mac16InsertionRefusal(null, 'frame');
+      trace.at('caret-input-arm-' + step.kind);
+      const arm = await command('arm', part);
+      if (!frameCurrent() || arm?.status !== 'ARMED') throw mac16InsertionRefusal(frameCurrent() ? arm : null, 'arm');
+      if (part === 0) {
+        const { initial, current } = arm;
+        const expected = { ...before, from: offset, to: offset, anchor: 20, head: 20 };
+        assert.deepEqual(initial, expected, 'MAC-16 exact insertion selection with unchanged authoring state');
+        assert.deepEqual(current, expected, 'MAC-16 exact selection before ordinary input');
+        receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: 20,
+          from: current.from, to: current.to, anchor: current.anchor, head: current.head,
+          sameScene: current.sceneId === before.sceneId, sameEpoch: current.epoch === before.epoch });
+      }
+      trace.at('caret-native-dispatch-' + step.kind);
+      const link = {
+        part: part === 0 ? 'TEXT' : 'ENTER', inputAcknowledged: false, reply: 'UNKNOWN', hostFrame: 'UNKNOWN',
+        rendererStatus: 'UNKNOWN', rendererReason: null, eventLinked: null, transactionLinked: null, updateLinked: null,
+      };
+      try {
+        if (step.kind === 'text') await send('Input.insertText', { text: step.text });
+        else await markdownKey(send, 'Enter', 'Enter', 13);
+        link.inputAcknowledged = true;
+        trace.at('caret-native-accept-' + step.kind);
+        const result = await command('finish', part, link);
+        const current = frameCurrent();
+        link.hostFrame = current === true ? 'CURRENT' : current === false ? 'INVALID' : 'UNKNOWN';
+        if (!current || result?.status !== 'ACCEPTED') throw mac16InsertionRefusal(frameCurrent() ? result : null, 'finish');
+      } catch (error) {
+        try { trace.finishLink?.(mac16FinishLink(link)); } catch { /* Preserve the original failure. */ }
+        if (['MAC16_INSERTION_REFUSED', 'MAC16_INSERTION_UNKNOWN'].includes(error?.code)) throw error;
+        throw mac16InsertionRefusal(null, 'native reply');
+      }
+    }
+    completed = true;
+  } finally {
+    try {
+      if (!completed) await command('close', 0);
+    } catch { /* The owned renderer may have exited. */ }
+    try {
+      await send('Runtime.releaseObject', { objectId });
+    } catch (error) {
+      if (completed) throw error;
+    }
   }
 }
 
@@ -4881,15 +5112,17 @@ function mac16FocusFrameWitness() {
 }
 
 function mac16FirstFailure() {
-  let phaseName = 'package', checkpoint = 'preflight', operand, emitted = false;
+  let phaseName = 'package', checkpoint = 'preflight', operand, finishLink, emitted = false;
   function reset(next) {
     checkpoint = next;
     operand = undefined;
+    finishLink = undefined;
   }
   return {
     phase(name) { phaseName = name; reset('startup'); },
     checkpoint: reset,
     at(check) { operand = check; },
+    finishLink(link) { finishLink = link; },
     test(check, value) { if (!value) operand = check; return value; },
     fail(error) {
       if (emitted) return;
@@ -4897,7 +5130,7 @@ function mac16FirstFailure() {
       try {
         receipt('mac16-history-first-failure', { phaseName, checkpoint,
           failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
-          ...(operand ? { operand } : {}) });
+          ...(operand ? { operand } : {}), ...(finishLink ? { finishLink } : {}) });
       } catch {
         // A failure in the diagnostic cannot replace the original error.
       }
@@ -5419,13 +5652,32 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   const chosen = mac16AddedSnapshot(snapshots, selected.file, archived);
   mark('current-setup');
   await focusEnd(first);
+  const caretSource = await mac16ReadPreparedBook(root, prepared, trace);
+  assert.deepEqual(caretSource.transaction, readback.transaction, 'MAC-16 verified insertion source');
   const beforeCaret = await visible(first, archive);
   trace.at('caret-before-end');
   assert.equal(beforeCaret.to, archive.length);
+  assert.deepEqual(beforeCaret.doc, mac16Document(archive));
+  assert.deepEqual(beforeCaret.widgets, [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset: offset(archive) }]);
   const caretFrame = focusFrame.focusToken(frame);
-  await mac16ClickInsertionCaret(driver, sameFrame, beforeCaret, intro.length, trace,
-    () => focusFrame.focusCurrent(frame, caretFrame));
-  await typeText(insertion);
+  const [line, trailing, ...extra] = insertion.split('\n');
+  assert.ok(line && trailing === '' && extra.length === 0, 'MAC-16 exact native insertion pair');
+  const steps = [
+    { kind: 'text', text: line, position: 20 + line.length, offset: intro.length + line.length,
+      doc: mac16Document(intro + line + passage) },
+    { kind: 'enter', position: 22 + line.length, offset: intro.length + line.length + 1, doc: mac16Document(current) },
+  ];
+  const sendOwned = async (method, params) => {
+    const result = await cdp(method, params, frame.sessionId, undefined, true);
+    if (!result.qualifies()) throw mac16InsertionRefusal(null, 'session reply');
+    return result.reply;
+  };
+  await mac16InsertAtQualifiedCaret({ send: sendOwned }, sameFrame, () => focusFrame.focusCurrent(frame, caretFrame), {
+    before: beforeCaret, projectId, sourceText: archive, offset: intro.length, revision: caretSource.transaction.revision, steps,
+  }, trace, async () => {
+    const currentSource = await mac16ReadPreparedBook(root, prepared, trace);
+    assert.deepEqual(currentSource, caretSource, 'MAC-16 unchanged insertion source cohort');
+  });
   await save(first, current);
   await mac16VisibleReference(editor, first, noteText, offset(current), trace);
   trace.at('current-v2-read');
@@ -6143,174 +6395,438 @@ async function testMac16History() {
       { code: 'NOTE_REFERENCE_BOUNDARY' });
   });
 
-  await test('the insertion hit and selection refuse foreign or changed authoring state before typing', async () => {
-    const row = { isConnected: true, getClientRects: () => [1], dataset: { documentId: own.nodeId } };
-    const before = { sceneId: own.nodeId, epoch: 7, anchor: 80, head: 80, from: 77, to: 77,
-      doc: { type: 'doc' }, widgets: [{ offset: 49 }], wire: { ackCount: 3 }, pending: false };
-    const document = { querySelectorAll: () => [row], querySelector: () => ({ ordinarySaveDocumentEpoch: 7 }),
-      elementFromPoint: () => row };
-    const view = { isConnected: true, contains: element => element === row };
-    document.activeElement = view;
-    const paragraph = { type: { name: 'paragraph' }, nodeSize: 19 };
-    const editor = { isDestroyed: false, isEditable: true, view: { dom: view, state: {
-      doc: { firstChild: paragraph, childCount: 3, child: () => paragraph, textBetween: () => 'x'.repeat(18) },
-      selection: { anchor: 80, head: 80, empty: true },
-    }, coordsAtPos: () => ({ left: 40, top: 100, bottom: 124 }), posAtCoords: () => ({ pos: 20 }) } };
-    const owner = { view, editor };
-    assert.deepEqual(mac16InsertionPoint(document, owner, { ...before, offset: 18 }), { x: 41, y: 112, position: 20 });
-    for (const change of [{ sceneId: 'foreign' }, { epoch: 8 }, { offset: 19 }, { head: 79 }]) {
-      assert.equal(mac16InsertionPoint(document, owner, { ...before, offset: 18, ...change }), null);
-    }
-    assert.equal(mac16InsertionPoint(document, { ...owner, view: {} }, { ...before, offset: 18 }), null);
-    const makeClick = new Function('assert', 'mac16InsertionPoint', 'mac16ObservePointerPath', 'mac16ReadEditor',
-      'mac16PointerFailureWitness', 'receipt', 'return (' + mac16ClickInsertionCaret + ')')(
-      assert, mac16InsertionPoint, mac16ObservePointerPath, mac16ReadEditor, mac16PointerFailureWitness, () => {});
-    const expected = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
-    for (const after of [null, { ...expected, sceneId: 'foreign' }, { ...expected, epoch: 8 },
-      { ...expected, to: 19 }, { ...expected, widgets: [] }, { ...expected, wire: { ackCount: 4 } }]) {
-      const inputs = [];
-      const driver = { async evaluate(expression) {
-        if (expression.includes('mac16InsertionPoint')) return { point: { x: 41, y: 112, position: 20 } };
-        if (expression.includes('ready: true')) return { ready: true };
-        return { after };
-      }, async send(method, input) { inputs.push([method, input.type]); } };
-      await assert.rejects(() => makeClick(driver, async () => {}, before, 18, mac16FirstFailure()), /insertion (view|selection)/);
-      assert.deepEqual(inputs, [['Input.dispatchMouseEvent', 'mousePressed'], ['Input.dispatchMouseEvent', 'mouseReleased']]);
-    }
-  });
+  await test('MAC-16 qualifies stock preparation before effects and binds the live selection through both readouts', async () => {
+    const sourceText = mac16Fixture.intro + mac16Fixture.passage;
+    const projectId = own.projectId, sceneId = own.nodeId;
+    const revision = 9, offset = 18;
 
-  await test('MAC-16 observes trusted pointer and selection paths without changing the gesture', async t => {
-    const { runInNewContext } = await import('node:vm');
-    const before = { sceneId: 'virtual-scene', epoch: 5, from: 77, to: 77, anchor: 80, head: 80,
-      doc: { type: 'doc' }, pending: false, save: 'Save: saved', sameView: true, widgets: [],
-      wire: { serial: 2, updates: 3, last: { documentId: 'virtual-scene' } } };
-    const afterTarget = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
-    async function model(kind) {
-      const receipts = [], effects = [], samples = [], handlers = new Map(), frames = [];
-      const row = { isConnected: true, dataset: { documentId: before.sceneId, activeDocument: 'true' },
-        getClientRects: () => [1], getAttribute: attribute => attribute === 'aria-current' ? 'true' : null };
-      const target = { isConnected: true }, foreign = { isConnected: true };
-      const status = { isConnected: true, ordinarySaveDocumentEpoch: before.epoch };
-      const view = { isConnected: true, contains: value => value === target, getClientRects: () => [1], querySelectorAll: () => [] };
+    async function run(kind) {
+      const row = { isConnected: true, getClientRects: () => [1], dataset: { documentId: sceneId } };
+      const status = { isConnected: true, ordinarySaveDocumentEpoch: 7 };
+      const save = { isConnected: true, textContent: 'Save: saved' };
+      const wire = { serial: 3, updates: 0, ackCount: 0, ack: null, last: { projectId, documentId: sceneId } };
+      const node = {};
+      const native = { rangeCount: 1, isCollapsed: true, anchorNode: node, focusNode: node, anchorOffset: 80, focusOffset: 80 };
       const paragraph = { type: { name: 'paragraph' }, nodeSize: 19 };
-      const doc = { firstChild: paragraph, childCount: 2, child: () => paragraph, content: { size: 80 },
-        textBetween: (_, position) => 'x'.repeat(position === 20 ? 18 : 77) };
-      const pm = { dom: view, state: { doc, selection: {} }, coordsAtPos: () => ({ left: 40, top: 100, bottom: 124 }),
-        posAtCoords: () => ({ pos: 20 }), posAtDOM: (_, offset) => offset };
-      const editor = { view: pm, isDestroyed: false, isEditable: true, getJSON: () => before.doc };
-      view.editor = editor;
-      let native = 80;
-      function pmAt(position) { pm.state.selection = { anchor: position, head: position, from: position, to: position, empty: true }; }
-      pmAt(80);
-      const document = { activeElement: view, elementFromPoint: () => target,
-        querySelectorAll: () => [row], querySelector: key => key === '#status' ? status
-          : key === '[data-save-state]' ? { textContent: before.save } : view, hasFocus: () => kind !== 'blur',
-        getSelection: () => kind === 'missing' ? null : { anchorNode: target, focusNode: target,
-          anchorOffset: native, focusOffset: native },
-        addEventListener(type, fn, options) {
-          assert.deepEqual([options.capture, options.passive, options.signal.aborted], [true, true, false]);
-          handlers.set(type, { fn, signal: options.signal });
-        } };
-      view.ownerDocument = document;
-      const window = { document, __mac16FocusDocument: document, __mac16FocusOwner: { view, editor },
-        __mac16Authoring: before.wire, addEventListener() {} };
-      document.defaultView = window;
-      const driver = {
-        evaluate: async expression => {
-          effects.push('evaluate');
-          const snap = structuredClone(await runInNewContext(expression, { document, window, AbortController,
-            requestAnimationFrame: fn => { frames.push('frame'); fn(); } }));
-          if (kind === 'missing-phase' && snap?.ready) delete snap.sample;
-          samples.push(snap?.sample);
-          return snap;
-        },
-        send: async (method, input) => {
-          effects.push([method, structuredClone(input)]);
-          const press = input.type === 'mousePressed', direction = press ? 'down' : 'up';
-          const events = ['pointer' + direction, 'mouse' + direction];
-          if (kind === 'revision' && !press) pm.state.doc = { ...doc };
-          if (kind === 'foreign-doc' && !press) window.__mac16FocusDocument = {};
-          if (kind === 'epoch' && !press) status.ordinarySaveDocumentEpoch += 1;
-          if (kind !== 'no-delivery') {
-            for (const type of events) handlers.get(type).fn({ type, isTrusted: kind !== 'untrusted',
-              target: kind === 'foreign-target' ? foreign : target, clientX: input.x, clientY: input.y,
-              button: 0, pointerType: 'mouse', isPrimary: true, pointerId: 1 });
-          }
-          if (kind === 'capped' && press) {
-            for (let index = 0; index < 7; index++) handlers.get('mousedown').fn({ type: 'mousedown' });
-          }
-          if (kind === 'invalid' && press) native = 81;
-          if (kind === 'lag' && press) native = 20;
-          if (['revert', 'positive', 'blur'].includes(kind)) {
-            native = press || kind === 'positive' ? 20 : 80;
-            pmAt(native);
-          }
-        },
+      const doc = { firstChild: paragraph, childCount: 3, child: () => paragraph, content: { size: 81 },
+        textBetween: (_, position) => sourceText.slice(0, position === 20 ? offset : sourceText.length) };
+      const pm = { composing: false, state: { doc }, posAtDOM: (_, value) => value };
+      const at = (position, dom = true) => {
+        pm.state.selection = { anchor: position, head: position, empty: true };
+        if (dom) native.anchorOffset = native.focusOffset = position;
       };
-      const click = new Function('assert', 'mac16InsertionPoint', 'mac16ObservePointerPath', 'mac16ReadEditor',
-        'mac16PointerFailureWitness', 'receipt', 'return (' + mac16ClickInsertionCaret + ')')(
-        assert, mac16InsertionPoint, mac16ObservePointerPath, mac16ReadEditor, mac16PointerFailureWitness,
-        (name, value) => receipts.push([name, value]));
-      assert.equal(Object.hasOwn(window, '__mac16OwnedHistoryView'), false, 'ordinary PRE has no History pin');
-      const run = () => click(driver, async () => { effects.push('frame-check'); },
-        before, 18, mac16FirstFailure(), () => kind !== 'foreign-frame');
-      if (kind === 'positive') await run();
-      else await assert.rejects(run, /MAC-16 (?:exact insertion selection|retained insertion view)/u);
-      const mouse = { x: 41, y: 112, button: 'left', clickCount: 1 };
-      assert.deepEqual(effects, ['frame-check', 'evaluate', 'frame-check',
-        ['Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' }], 'evaluate', 'frame-check',
-        ['Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' }], 'frame-check', 'evaluate']);
-      assert.deepEqual(frames, ['frame', 'frame']);
-      assert.ok([...handlers.values()].every(handler => handler.signal.aborted));
-      assert.equal(window.__mac16PointerWitness, undefined);
-      assert.equal(Object.hasOwn(window, '__mac16OwnedHistoryView'), false, 'the caret probe does not set the History pin');
-      return { receipts, samples };
+      at(80);
+      const frames = [], calls = [];
+      const editor = { isDestroyed: false, isEditable: true, view: pm, commands: { focus(position, options) {
+        calls.push([position, options]);
+        if (kind === 'refused') return false;
+        at(position, false);
+        frames.push(() => {
+          if (kind !== 'dom-mismatch') native.anchorOffset = native.focusOffset = pm.state.selection.anchor;
+        });
+        return true;
+      } } };
+      const view = { isConnected: true, editor, getClientRects: () => [1], getAttribute: () => 'true', contains: value => value === node };
+      pm.dom = view;
+      const document = { activeElement: view, getSelection: () => native, querySelectorAll: () => [row],
+        querySelector: key => key === '#status' ? status : key === '[data-save-state]' ? save : view };
+      const browser = { document, __mac16FocusDocument: document, __mac16FocusOwner: { view, editor }, __mac16Authoring: wire,
+        requestAnimationFrame: callback => frames.push(callback) };
+      browser.top = browser;
+      document.defaultView = browser;
+      view.ownerDocument = document;
+      const readEditor = () => ({
+        sceneId, epoch: status.ordinarySaveDocumentEpoch, save: save.textContent, doc: mac16Document(sourceText),
+        pending: status.ordinarySavePending != null, sameView: true, widgets: [{ offset: 49 }],
+        from: pm.state.selection.anchor === 20 ? 18 : 77, to: pm.state.selection.head === 20 ? 18 : 77,
+        anchor: pm.state.selection.anchor, head: pm.state.selection.head, wire,
+      });
+      if (kind === 'clean-ack' || kind === 'unacked' || kind === 'unknown-ack') {
+        wire.ackCount = 1;
+        wire.ack = { dirty: false, saved: revision, latest: kind === 'unacked' ? revision + 1 : revision };
+        if (kind === 'unknown-ack') wire.ack = null;
+      }
+      const before = structuredClone(readEditor());
+      if (kind === 'dirty') save.textContent = 'Save: unsaved';
+      if (kind === 'pending') status.ordinarySavePending = {};
+      if (kind === 'ime') pm.composing = true;
+      if (kind === 'foreign-frame') browser.top = {};
+      if (kind === 'foreign-doc') browser.__mac16FocusDocument = {};
+      if (kind === 'foreign-view') browser.__mac16FocusOwner = { view: {}, editor };
+      if (kind === 'foreign-project') wire.last.projectId = 'foreign';
+      if (kind === 'foreign-scene') row.dataset.documentId = 'foreign';
+      if (kind === 'stale-epoch') status.ordinarySaveDocumentEpoch += 1;
+      if (kind === 'republished') wire.serial += 1;
+      if (kind === 'replaced-source') pm.state.doc = { ...doc, textBetween: () => 'foreign' };
+      if (kind === 'initial-selection') native.focusOffset -= 1;
+      const requested = kind === 'surrogate' ? sourceText.indexOf('🧭') + 1
+        : kind === 'grapheme' ? sourceText.indexOf('\u0301') : kind === 'wrong-offset' ? 19 : offset;
+      const pending = mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset: requested, revision },
+        (_, __, pm, ___, current, at, read, initial, token) => () => {
+          const mounted = current() && pm.state.doc === token.doc && pm.state.selection === token.selection
+            && at(token.position, token.offset) ? read() : null;
+          return mounted ? { initial, current: mounted } : null;
+        });
+      if (kind === 'frame-stale-after-command') browser.__mac16FocusDocument = {};
+      if (kind === 'rollback-before-readout') at(80);
+      if (kind === 'aba-before-readout') { at(80); at(20); }
+      for (const callback of frames) callback();
+      const handoff = await pending;
+      if (kind === 'aba-at-handoff') { at(80); at(20); }
+      if (kind === 'revision-at-handoff') pm.state.doc = { ...doc };
+      if (kind === 'dom-at-handoff') native.focusOffset = 80;
+      return { before, calls, state: readEditor(), readout: handoff?.() ?? null, original: pm.state.doc === doc };
     }
-    const checks = new Map([['no-delivery', 'UNKNOWN'], ['lag', 'DOM_AT_TARGET_PM_ELSEWHERE_AT_PRESS'],
-      ['revert', 'PM_RETURNED_TO_PRE_BY_FINAL'], ['blur', 'PM_RETURNED_TO_PRE_BY_FINAL'], ['foreign-frame', 'UNKNOWN'],
-      ['foreign-target', 'UNKNOWN'], ['untrusted', 'UNKNOWN'], ['revision', 'UNKNOWN'], ['foreign-doc', 'UNKNOWN'],
-      ['epoch', 'UNKNOWN'], ['missing', 'UNKNOWN'], ['missing-phase', 'UNKNOWN'], ['invalid', 'UNKNOWN'], ['capped', 'UNKNOWN']]);
-    for (const [kind, classification] of checks) {
-      const { receipts } = await model(kind);
-      assert.deepEqual(receipts.map(([name]) => name), ['mac16-history-caret', 'mac16-history-pointer-path'], kind);
-      const [[, legacy], [, witness]] = receipts;
-      if (['no-delivery', 'lag', 'revert'].includes(kind)) assert.deepEqual([legacy.from, legacy.anchor], [77, 80]);
-      assert.equal(witness.observation, classification, kind);
-      if (kind === 'no-delivery') assert.equal(witness.phases[1].count, 0);
-      if (kind === 'blur') assert.ok(witness.phases.every(phase => phase.focused === false));
-      if (kind === 'foreign-frame') assert.deepEqual([witness.observedPhases, witness.retainedPhases], [3, 0]);
-      if (['revision', 'foreign-doc', 'epoch'].includes(kind)) assert.deepEqual([witness.observedPhases, witness.retainedPhases], [3, 2]);
-      if (kind === 'missing-phase') assert.deepEqual([witness.observedPhases, witness.retainedPhases], [2, 2]);
-      if (kind === 'capped') assert.deepEqual([witness.phases[1].count, witness.phases[1].retained, witness.phases[1].capped], [9, 8, true]);
-      if (['no-delivery', 'lag', 'revert'].includes(kind)) t.diagnostic(JSON.stringify({ kind, legacy, witness }));
+
+    for (const kind of ['dirty', 'pending', 'unacked', 'unknown-ack', 'ime', 'foreign-frame', 'foreign-doc', 'foreign-view',
+      'foreign-project', 'foreign-scene', 'stale-epoch', 'republished', 'replaced-source', 'initial-selection',
+      'surrogate', 'grapheme', 'wrong-offset']) {
+      const result = await run(kind);
+      assert.deepEqual(result.calls, [], kind);
+      assert.equal(result.readout, null, kind);
+      assert.equal(result.state.anchor, 80, kind);
     }
-    const positive = await model('positive');
-    assert.deepEqual(positive.receipts.map(([name]) => name), ['mac16-history-caret']);
-    assert.deepEqual(positive.receipts[0][1].from, afterTarget.from);
-    assert.deepEqual(positive.receipts[0][1].anchor, afterTarget.anchor);
-    assert.equal(mac16PointerFailureWitness(positive.samples, true, 18, 20).observation, 'TARGET_AT_FINAL');
+    for (const kind of ['refused', 'dom-mismatch', 'frame-stale-after-command', 'rollback-before-readout',
+      'aba-before-readout', 'aba-at-handoff', 'revision-at-handoff', 'dom-at-handoff']) {
+      const result = await run(kind);
+      assert.deepEqual(result.calls, [[20, { scrollIntoView: false }]], kind);
+      assert.equal(result.readout, null, kind);
+    }
+    for (const kind of ['warm-without-ack', 'clean-ack']) {
+      const result = await run(kind);
+      const expected = { ...result.before, from: 18, to: 18, anchor: 20, head: 20 };
+      assert.deepEqual(result.calls, [[20, { scrollIntoView: false }]]);
+      assert.deepEqual(result.readout, { initial: expected, current: expected });
+      assert.equal(result.original, true);
+    }
   });
 
-  await test('MAC-16 publishes only bounded scalars from segmented or oversized diagnostic data', async () => {
-    const { EventEmitter } = await import('node:events');
-    const { PassThrough } = await import('node:stream');
-    const child = new EventEmitter();
-    child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
-    const secret = 'RAW_PRIVATE_SENTINEL'.repeat(800);
-    const pose = { anchor: 20, head: 20, from: 18, to: 18, raw: secret };
-    const sample = { owner: true, focused: secret, active: true, dom: pose, pm: pose, count: 11,
-      events: Array.from({ length: 11 }, () => ({ type: secret, qualified: true, raw: secret })), raw: secret };
-    const pipe = connectPipe(child);
-    const replay = pipe('Runtime.evaluate', {}, 'mac16-owned-session');
-    const packet = Buffer.from(JSON.stringify({ id: 1, sessionId: 'mac16-owned-session', result: { result: { value: sample } } }) + '\0');
-    for (let index = 0; index < packet.length; index += 113) child.stdio[4].write(packet.subarray(index, index + 113));
-    const reply = await replay;
-    const witness = mac16PointerFailureWitness([reply.result.value], true, 18, 20);
-    assert.equal(witness.observation, 'UNKNOWN');
-    assert.deepEqual([witness.phases[0].count, witness.phases[0].retained, witness.phases[0].focused], [11, 8, null]);
-    assert.ok(witness.phases[0].events.every(event => event.type === 'UNKNOWN' && !event.qualified));
-    assert.doesNotMatch(JSON.stringify(witness), /RAW_PRIVATE_SENTINEL/u);
-    child.stdio[4].end();
+  await test('MAC-16 renderer ingress consumes each owned phase once and stops on unproved input', async () => {
+    const initial = { anchor: 20 };
+    const steps = [
+      { kind: 'text', text: 'line', position: 24, offset: 22, doc: { stage: 'text' } },
+      { kind: 'enter', position: 26, offset: 23, doc: { stage: 'enter' } },
+    ];
+    function realm(initialSteps = steps, readJson = doc => doc) {
+      const native = new Map(), subscriptions = new Map();
+      const pm = { composing: false, state: { doc: { stage: 'original' }, selection: {} } };
+      const token = { doc: pm.state.doc, selection: pm.state.selection, position: 20, offset: 18 };
+      let position = 20, offset = 18, sameOwner = true, save = 'saved', effectCount = 0;
+      const view = {};
+      const browser = { addEventListener(name, fn, options) {
+        assert.equal(options.capture, true);
+        assert.equal(options.passive, false);
+        native.set(name, fn);
+        options.signal.addEventListener('abort', () => native.delete(name));
+      } };
+      const editor = { getJSON: () => readJson(pm.state.doc),
+        on(name, fn) { subscriptions.set(name, fn); },
+        off(name, fn) { assert.equal(subscriptions.get(name), fn); subscriptions.delete(name); },
+      };
+      const run = mac16InsertionIngress(browser, editor, pm, view, expected => sameOwner && save === expected,
+        (x, y) => x === position && y === offset, () => initial, initial, token, initialSteps);
+      function send(part, change, apply = true) {
+        const step = initialSteps[part];
+        const event = { type: part === 0 ? 'beforeinput' : 'keydown', isTrusted: true, cancelable: true, eventPhase: 1,
+          inputType: 'insertText', data: 'line', key: 'Enter', code: 'Enter', keyCode: 13,
+          defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, composedPath: () => [view], ...change };
+        native.get(event.type)?.(event);
+        if (!event.defaultPrevented && apply) {
+          const transaction = { before: pm.state.doc, docChanged: true };
+          pm.state = { doc: step.doc, selection: {} };
+          position = step.position; offset = step.offset; save = 'unsaved'; effectCount += 1;
+          event.eventPhase = 3;
+          subscriptions.get('transaction')?.({ transaction });
+          subscriptions.get('update')?.({ transaction });
+        }
+        return event;
+      }
+      return { run, send, pm, effects: () => effectCount, callbacks: () => native.size + subscriptions.size,
+        stale() { sameOwner = false; }, lose() { native.get('pagehide')(); }, aba() { pm.state.selection = {}; },
+        outsideEdit(doc) {
+          const transaction = { before: pm.state.doc, docChanged: true };
+          pm.state = { doc, selection: {} };
+          subscriptions.get('transaction')?.({ transaction });
+          subscriptions.get('update')?.({ transaction });
+        } };
+    }
+
+    for (const invalid of ['late-aba', 'between', 'foreign', 'untrusted', 'mismatch', 'noncancelable',
+      'composing', 'missing', 'duplicate', 'lost', 'missing-effect', 'positive']) {
+      const r = realm();
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      if (invalid === 'late-aba') {
+        r.aba();
+        assert.equal(r.send(0).defaultPrevented, true);
+        assert.equal((await r.run('finish', 0)).status, 'REFUSED');
+        assert.equal(r.effects(), 0);
+      } else if (['foreign', 'untrusted', 'mismatch', 'noncancelable', 'composing'].includes(invalid)) {
+        const changed = { foreign: { composedPath: () => [] }, untrusted: { isTrusted: false },
+          mismatch: { data: 'other' }, noncancelable: { cancelable: false }, composing: { isComposing: true } }[invalid];
+        assert.equal(r.send(0, changed, false).defaultPrevented, false);
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'missing' || invalid === 'lost') {
+        if (invalid === 'lost') r.lose();
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'duplicate') {
+        r.send(0);
+        r.send(0, {}, false);
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'missing-effect') {
+        r.send(0, {}, false);
+        const waiting = r.run('finish', 0);
+        await r.run('close', 0);
+        assert.equal((await waiting).status, 'UNKNOWN');
+      } else {
+        r.send(0);
+        assert.equal((await r.run('finish', 0)).status, 'ACCEPTED');
+        assert.equal((await r.run('arm', 1)).status, 'ARMED');
+        if (invalid === 'between') r.stale();
+        assert.equal(r.send(1).defaultPrevented, invalid === 'between');
+        assert.equal((await r.run('finish', 1)).status, invalid === 'between' ? 'REFUSED' : 'ACCEPTED');
+        assert.equal(r.effects(), invalid === 'between' ? 1 : 2);
+      }
+      assert.equal(r.callbacks(), 0, invalid);
+    }
+
+    const expectedDoc = { type: 'paragraph', content: [{ type: 'text', text: 'е\u0308' }], attrs: { indent: 0 } };
+    const reordered = { type: 'paragraph', attrs: Object.assign(Object.create(null), { indent: 0 }),
+      content: [{ text: 'е\u0308', type: 'text' }] };
+    const unicodeChanged = { ...reordered, content: [{ text: 'ё', type: 'text' }] };
+    const invalidJson = { ...expectedDoc, attrs: { indent: undefined } };
+    const withSlot = slot => ({ ...expectedDoc, attrs: { slot } });
+    const boxed = withSlot(Object.setPrototypeOf(new Boolean(true), null));
+    let proxyReads = 0;
+    const proxied = withSlot(new Proxy({ value: 5 }, {
+      get() { proxyReads++; return 6; },
+    }));
+    for (const [actual, expected, accepted] of [
+      [reordered, expectedDoc, true],
+      [unicodeChanged, expectedDoc, false],
+      [invalidJson, invalidJson, false],
+      [boxed, withSlot({}), false],
+      [boxed, boxed, false],
+      [proxied, withSlot({ value: 5 }), false],
+      [withSlot({ value: 5 }), proxied, false],
+      [proxied, proxied, false],
+    ]) {
+      let reads = 0;
+      const r = realm([{ ...steps[0], doc: expected }, steps[1]], () => { reads++; return actual; });
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      r.send(0);
+      const result = await r.run('finish', 0);
+      assert.equal(reads, 1);
+      assert.equal(result.status, accepted ? 'ACCEPTED' : 'UNKNOWN');
+      if (!accepted) {
+        assert.equal(result.postUpdate.firstFalse, 'EDITOR_JSON');
+        assert.equal((await r.run('arm', 1)).status, 'UNKNOWN');
+      }
+      assert.equal(r.effects(), 1);
+      await r.run('close', accepted ? 1 : 0);
+      assert.equal(r.callbacks(), 0);
+    }
+    assert.equal(proxyReads, 0);
+
+    for (const kind of ['text', 'enter', 'noncancelable', 'close', 'outside-edit']) {
+      const r = realm();
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      const part = kind === 'enter' ? 1 : 0;
+      if (part === 1) {
+        r.send(0);
+        assert.equal((await r.run('finish', 0)).status, 'ACCEPTED');
+        assert.equal((await r.run('arm', 1)).status, 'ARMED');
+      }
+      r.aba();
+      if (kind === 'outside-edit') r.outsideEdit({ stage: 'unrelated' });
+      else assert.equal(r.send(part, { isTrusted: false }, false).defaultPrevented, false);
+      assert.ok(r.callbacks() > 0);
+      // The stop is already visible. The same native operation still owns its capture slot.
+      assert.equal((await r.run('arm', part)).status, 'UNKNOWN');
+      if (kind === 'close') {
+        await r.run('close', part);
+      } else {
+        const cancelable = kind !== 'noncancelable';
+        assert.equal(r.send(part, { cancelable }, cancelable).defaultPrevented, cancelable);
+        assert.equal((await r.run('finish', part)).status, 'UNKNOWN');
+      }
+      assert.equal(r.effects(), part);
+      if (kind === 'outside-edit') assert.deepEqual(r.pm.state.doc, { stage: 'unrelated' });
+      assert.equal(r.callbacks(), 0, kind);
+    }
+  });
+
+  await test('MAC-16 sends the original native pair only as each owned phase is admitted', async () => {
+    const before = { sceneId: own.nodeId, from: 77, to: 77, anchor: 80, head: 80 };
+    const after = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    const evidence = { before, offset: 18, steps: [{ kind: 'text', text: 'line' }, { kind: 'enter' }] };
+    for (const kind of ['physical', 'unavailable', 'late-text', 'between', 'second', 'success']) {
+      const native = [], cleanup = [];
+      const driver = { async send(method, data) {
+        if (method.startsWith('Input.')) {
+          native.push([method, data]);
+          return {};
+        }
+        if (method === 'Runtime.evaluate') return { result: { type: 'function', objectId: 'owned' } };
+        assert.equal(data.objectId, 'owned');
+        if (method === 'Runtime.releaseObject') {
+          cleanup.push('release');
+          return {};
+        }
+        assert.equal(method, 'Runtime.callFunctionOn');
+        const [{ value: action }, { value: part }] = data.arguments;
+        if (action === 'close') {
+          cleanup.push('close');
+          return {};
+        }
+        const value = action === 'arm'
+          ? (part === 1 && kind === 'between' ? { status: 'REFUSED' } : { status: 'ARMED', initial: after, current: after })
+          : (part === 0 && kind === 'late-text' || part === 1 && kind === 'second'
+            ? { status: 'REFUSED' } : kind === 'unavailable' ? null : { status: 'ACCEPTED' });
+        return { result: { value } };
+      } };
+      const run = () => mac16InsertAtQualifiedCaret(driver, async () => {}, () => true, evidence,
+        mac16FirstFailure(), async () => { if (kind === 'physical') throw new Error('test: physical drift'); });
+      if (kind === 'success') await run();
+      else await assert.rejects(run, /MAC-16 insertion|physical drift/u);
+      const text = ['Input.insertText', { text: 'line' }];
+      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0 };
+      assert.deepEqual(native, kind === 'physical' ? [] : ['second', 'success'].includes(kind)
+        ? [text, ['Input.dispatchKeyEvent', { ...enter, type: 'rawKeyDown' }],
+          ['Input.dispatchKeyEvent', { ...enter, type: 'keyUp' }]]
+        : [text]);
+      assert.deepEqual(cleanup, kind === 'success' ? ['release'] : ['close', 'release']);
+    }
+  });
+
+  await test('MAC-16 preserves qualified finish facts without changing refusal or publishing success', async () => {
+    const sentinel = 'PRIVATE_TEST_EXCEPTION_payload_path_stack';
+    const before = { sceneId: own.nodeId, from: 77, to: 77, anchor: 80, head: 80 };
+    const atCaret = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    const steps = [{ kind: 'text', text: 'line' }, { kind: 'enter' }];
+    const observed = (event, transaction, update) => ({ part: 0, event, transaction, update });
+    const reply = (status, reason, facts, postUpdate) => ({ result: { type: 'object',
+      value: { status, reason, observed: facts, ...(postUpdate === undefined ? {} : { postUpdate }) } } });
+    const accepted = reply('ACCEPTED', undefined, observed(true, true, true));
+    const unavailable = {
+      part: 'TEXT', inputAcknowledged: true, reply: 'UNKNOWN', hostFrame: 'CURRENT',
+      rendererStatus: 'UNKNOWN', rendererReason: null, eventLinked: null, transactionLinked: null, updateLinked: null,
+      lastProven: 'INPUT_TRANSPORT', postUpdate: { state: 'UNAVAILABLE' },
+    };
+    const rendererException = { exceptionDetails: {
+      exceptionId: 1, lineNumber: 0, columnNumber: 17, text: sentinel, exception: { description: sentinel },
+    } };
+    const cases = [
+      { name: 'missing', response: {} },
+      { name: 'unavailable serialization', response: { result: { type: 'object', objectId: sentinel } } },
+      { name: 'unbound reply', response: reply('ACCEPTED', undefined, { ...observed(true, true, true), part: 1 }),
+        loseFrame: true, witness: { hostFrame: 'INVALID' } },
+      { name: 'future status', response: reply(sentinel, 'missing-event', observed(false, false, false)),
+        legacy: 'UNKNOWN at finish: missing-event' },
+      { name: 'future reason', response: reply('UNKNOWN', sentinel, observed(false, false, false)) },
+      { name: 'non-boolean link', response: reply('UNKNOWN', 'edit-result', observed(true, sentinel, true)),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'inconsistent link', response: reply('UNKNOWN', 'edit-result', observed(false, true, true)),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'extra payload', response: reply('UNKNOWN', 'edit-result', { ...observed(true, true, true), sentinel }),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'no event', response: reply('UNKNOWN', 'missing-event', observed(false, false, false)),
+        legacy: 'UNKNOWN at finish: missing-event', witness: { reply: 'RENDERER_RESULT', rendererReason: 'missing-event',
+          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH',
+          postUpdate: { state: 'NOT_EVALUATED' } } },
+      { name: 'owned refusal', response: reply('REFUSED', 'stale-caret', observed(true, false, false)),
+        legacy: 'REFUSED at finish: stale-caret', witness: { reply: 'RENDERER_RESULT', rendererStatus: 'REFUSED',
+          rendererReason: 'stale-caret', eventLinked: true, transactionLinked: false, updateLinked: false,
+          lastProven: 'RENDERER_EVENT', postUpdate: { state: 'NOT_EVALUATED' } } },
+      { name: 'edit result after linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, true)),
+        legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
+          eventLinked: true, transactionLinked: true, updateLinked: true, lastProven: 'RENDERER_UPDATE' } },
+      { name: 'unbound update after linked transaction', response: reply('UNKNOWN', 'unbound-update', observed(true, true, false)),
+        legacy: 'UNKNOWN at finish: unbound-update', witness: { reply: 'RENDERER_RESULT', rendererReason: 'unbound-update',
+          eventLinked: true, transactionLinked: true, updateLinked: false, lastProven: 'RENDERER_TRANSACTION',
+          postUpdate: { state: 'NOT_EVALUATED' } } },
+      { name: 'edit result without linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, false)),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'effect with lost host frame', response: accepted, loseFrame: true,
+        witness: { reply: 'RENDERER_RESULT', rendererStatus: 'ACCEPTED', eventLinked: true,
+          transactionLinked: true, updateLinked: true, hostFrame: 'INVALID', lastProven: 'RENDERER_UPDATE',
+          postUpdate: { state: 'PASSED' } } },
+      { name: 'reachable post-update failure',
+        response: reply('UNKNOWN', 'edit-result', observed(true, true, true), { part: 0, firstFalse: 'FRAME', passed: ['PAGE'] }),
+        legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
+          eventLinked: true, transactionLinked: true, updateLinked: true, lastProven: 'RENDERER_UPDATE',
+          postUpdate: { state: 'FIRST_FALSE', firstFalse: 'FRAME', passed: ['PAGE'], remaining: 'NOT_EVALUATED' } } },
+      { name: 'post-update evidence on a pre-update reply',
+        response: reply('UNKNOWN', 'missing-event', observed(false, false, false), { part: 0, firstFalse: 'PAGE', passed: [] }),
+        legacy: 'UNKNOWN at finish: missing-event', witness: { reply: 'RENDERER_RESULT', rendererReason: 'missing-event',
+          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH',
+          postUpdate: { state: 'UNKNOWN' } } },
+      { name: 'renderer exception', response: rendererException, witness: { reply: 'RENDERER_EXCEPTION', hostFrame: 'UNKNOWN' } },
+      { name: 'malformed exception', response: { exceptionDetails: { text: sentinel } }, witness: { hostFrame: 'UNKNOWN' } },
+      { name: 'generic finish rejection', rejectAt: 'finish', witness: { hostFrame: 'UNKNOWN' } },
+      { name: 'generic input rejection', rejectAt: 'input', legacy: 'UNKNOWN at native reply: transport',
+        witness: { inputAcknowledged: false, hostFrame: 'UNKNOWN', lastProven: 'NONE' } },
+      { name: 'success', response: accepted, success: true },
+    ];
+    for (const control of cases) {
+      let frame = true;
+      const observedFailures = [];
+      const native = [];
+      const driver = { async send(method, data) {
+        if (method.startsWith('Input.')) {
+          native.push(method);
+          if (control.rejectAt === 'input') throw new Error(sentinel);
+          return {};
+        }
+        if (method === 'Runtime.evaluate') return { result: { type: 'function', objectId: 'owned' } };
+        if (method === 'Runtime.releaseObject') return {};
+        const [{ value: action }, { value: part }] = data.arguments;
+        if (action === 'close') return {};
+        if (action === 'arm') return { result: { value: { status: 'ARMED', initial: atCaret, current: atCaret } } };
+        if (control.rejectAt === 'finish') throw new Error(sentinel);
+        if (control.loseFrame) frame = false;
+        return part === 0 ? control.response
+          : reply('ACCEPTED', 'complete', { part, event: true, transaction: true, update: true });
+      } };
+      const run = () => mac16InsertAtQualifiedCaret(driver, async () => {}, () => frame, { before, offset: 18, steps },
+        { at() {}, finishLink: link => observedFailures.push(link) }, async () => {});
+      if (control.success) {
+        await run();
+        assert.deepEqual(observedFailures, []);
+        assert.deepEqual(native, ['Input.insertText', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent']);
+        continue;
+      }
+      const legacy = control.legacy ?? 'UNKNOWN at finish: transport';
+      await assert.rejects(run, {
+        code: legacy.startsWith('REFUSED') ? 'MAC16_INSERTION_REFUSED' : 'MAC16_INSERTION_UNKNOWN',
+        message: 'MAC-16 insertion ' + legacy,
+      });
+      assert.deepEqual(observedFailures, [{ ...unavailable, ...control.witness }], control.name);
+      assert.doesNotMatch(JSON.stringify(observedFailures), new RegExp(sentinel, 'u'));
+      assert.deepEqual(native, ['Input.insertText']);
+    }
+  });
+
+  await test('MAC-16 post-update witness accepts only the visited prefix of the same native part', () => {
+    const order = ['PAGE', 'FRAME', 'FOCUS_OWNER', 'MOUNTED_VIEW', 'LIVE_EDITOR', 'SCENE', 'STATUS_HOST',
+      'SAVE_EPOCH', 'SAVE_PENDING', 'SAVE_INDICATOR', 'UNSAVED', 'WIRE_PUBLICATION', 'WIRE_COUNTERS', 'WIRE_ACK',
+      'PM_DOC', 'PM_SELECTION', 'PM_CARET', 'DOM_RANGE', 'DOM_NODES', 'DOM_ANCHOR', 'DOM_FOCUS', 'UTF16', 'EDITOR_JSON'];
+    for (const part of [0, 1]) {
+      for (const [index, firstFalse] of order.entries()) {
+        const passed = order.slice(0, index);
+        assert.deepEqual(mac16PostUpdateWitness({ part, firstFalse, passed }, part), {
+          state: 'FIRST_FALSE', firstFalse, passed, remaining: index + 1 === order.length ? 'NONE' : 'NOT_EVALUATED',
+        });
+        assert.deepEqual(mac16PostUpdateWitness({ part, firstFalse, passed }, 1 - part), { state: 'UNKNOWN' });
+      }
+    }
+    for (const value of [
+      null, { part: 0, firstFalse: 'RAW_SENTINEL', passed: [] },
+      { part: 0, firstFalse: 'FRAME', passed: [] }, { part: 0, firstFalse: 'FRAME', passed: ['FRAME'] },
+      { part: 0, firstFalse: 'FOCUS_OWNER', passed: ['FRAME', 'PAGE'] },
+      { part: 0, firstFalse: 'PAGE', passed: [], extra: 'RAW_SENTINEL' },
+      { part: 0, firstFalse: 'FRAME', passed: Array(1) },
+    ]) assert.deepEqual(mac16PostUpdateWitness(value, 0), { state: 'UNKNOWN' });
+    assert.deepEqual(mac16PostUpdateWitness(undefined, 0), { state: 'UNAVAILABLE' });
   });
 
   await test('the first startup admits empty stock directories and their exact parent stamps once', () => {
