@@ -5,7 +5,7 @@ name: Product evidence hosted negative
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened]
+    types: [opened]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     name: Diagnostic macOS Product evidence after MAC-16 profile refusal
     if: >-
       ${{ github.repository == 'KirPonomarev/yalken' && github.event.repository.private == false &&
-      github.event.pull_request.draft && github.run_attempt == '1' &&
+      github.event.action == 'opened' && github.event.pull_request.draft && github.run_attempt == '1' &&
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.sha == 'ccf6f57f83106e3255e69591314990d735f00bfd' &&
@@ -28,7 +28,7 @@ jobs:
         ${{ github.run_attempt == '1' && github.event_name == 'pull_request' &&
         github.event.pull_request.base.ref == 'main' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action) }}
+        github.event.action == 'opened' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -64,7 +64,7 @@ jobs:
           assert.equal(e.PRODUCT_ARCHIVE_REQUIRED, 'true');
           const event = JSON.parse(readFileSync(e.GITHUB_EVENT_PATH));
           const pr = event.pull_request;
-          assert.ok(['opened', 'synchronize', 'reopened'].includes(event.action));
+          assert.equal(event.action, 'opened');
           assert.ok(Number.isSafeInteger(event.number) && event.number > 0 && pr.draft === true);
           assert.equal(e.GITHUB_REF, 'refs/pull/' + event.number + '/merge');
           assert.equal(event.repository.full_name, 'KirPonomarev/yalken');
