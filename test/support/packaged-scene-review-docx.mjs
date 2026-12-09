@@ -4442,18 +4442,28 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
   const options = { capture: true, passive: false, signal: controller.signal };
   let index = 0, pending, terminal, samePage = true;
   let listening = false;
-  const close = (status, reason) => {
-    if (terminal) return terminal;
-    terminal = { status, reason };
-    controller.abort();
-    if (listening) {
-      editor.off('transaction', transaction);
-      editor.off('update', updated);
-      editor.off('destroy', lost);
+  const settle = (status, reason) => {
+    if (!terminal) {
+      terminal = { status, reason };
+      pending?.wake();
     }
-    pending?.wake();
     return terminal;
   };
+  const release = () => {
+    if (!listening) return;
+    listening = false;
+    controller.abort();
+    editor.off('transaction', transaction);
+    editor.off('update', updated);
+    editor.off('destroy', lost);
+  };
+  const close = (status, reason) => {
+    const result = settle(status, reason);
+    release();
+    return result;
+  };
+  // An unrelated event can stop the scenario while its only native request still has an event in flight.
+  const rejectUnattributed = reason => pending && !pending.event ? settle('UNKNOWN', reason) : close('UNKNOWN', reason);
   const lost = () => close('UNKNOWN', 'context');
   const moved = () => {
     samePage = false;
@@ -4473,11 +4483,20 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
     }
     // Attribution also requires the isolated single sender, one armed operation, and its original DOM path.
     if (!knownEvent(event, pending.step) || !event.composedPath().includes(view)) {
-      close('UNKNOWN', 'foreign-event');
+      rejectUnattributed('foreign-event');
       return;
     }
-    if (pending.event || event.defaultPrevented || !event.cancelable || event.isComposing || pm.composing) {
-      close('UNKNOWN', pending.event ? 'duplicate-event' : 'event-admission');
+    if (pending.event) {
+      if (!terminal) close('UNKNOWN', 'duplicate-event');
+      return;
+    }
+    pending.event = event;
+    if (event.defaultPrevented || !event.cancelable || event.isComposing || pm.composing) {
+      close('UNKNOWN', 'event-admission');
+      return;
+    }
+    if (terminal) {
+      event.preventDefault();
       return;
     }
     let valid = false;
@@ -4487,11 +4506,14 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
       close(event.defaultPrevented ? 'REFUSED' : 'UNKNOWN', 'stale-caret');
       return;
     }
-    pending.event = event;
   }
   function transaction({ transaction: change, appendedTransactions }) {
-    if (!change.docChanged && !appendedTransactions?.some(item => item.docChanged)) return;
-    if (!pending?.event || pending.effect || pending.event.defaultPrevented && pending.step.kind === 'text'
+    if (terminal || !change.docChanged && !appendedTransactions?.some(item => item.docChanged)) return;
+    if (!pending?.event) {
+      rejectUnattributed('unbound-edit');
+      return;
+    }
+    if (pending.effect || pending.event.defaultPrevented && pending.step.kind === 'text'
       || pending.step.kind === 'enter' && pending.event.eventPhase === 0
       || change.before !== token.doc || !change.docChanged || appendedTransactions?.some(item => item.docChanged)) {
       close('UNKNOWN', 'unbound-edit');
@@ -4500,8 +4522,9 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
     pending.effect = { change, doc: pm.state.doc, selection: pm.state.selection };
   }
   function updated({ transaction: change }) {
+    if (terminal) return;
     if (!pending?.effect || pending.effect.change !== change || pending.updated) {
-      close('UNKNOWN', 'unbound-update');
+      rejectUnattributed('unbound-update');
       return;
     }
     pending.updated = true;
@@ -4520,7 +4543,10 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
   }
   return async (action, part) => {
     if (action === 'close') return close('UNKNOWN', 'closed');
-    if (terminal) return terminal;
+    if (terminal) {
+      if (action === 'finish') release();
+      return terminal;
+    }
     if (index !== part || !steps[index]) return close('UNKNOWN', 'phase');
     if (action === 'arm' && !pending) {
       if (!held(token, index === 0 ? 'saved' : 'unsaved')) return close('REFUSED', 'stale-caret');
@@ -6349,7 +6375,13 @@ async function testMac16History() {
         return event;
       }
       return { run, send, pm, effects: () => effectCount, callbacks: () => native.size + subscriptions.size,
-        stale() { sameOwner = false; }, lose() { native.get('pagehide')(); }, aba() { pm.state.selection = {}; } };
+        stale() { sameOwner = false; }, lose() { native.get('pagehide')(); }, aba() { pm.state.selection = {}; },
+        outsideEdit(doc) {
+          const transaction = { before: pm.state.doc, docChanged: true };
+          pm.state = { doc, selection: {} };
+          subscriptions.get('transaction')?.({ transaction });
+          subscriptions.get('update')?.({ transaction });
+        } };
     }
 
     for (const invalid of ['late-aba', 'between', 'foreign', 'untrusted', 'mismatch', 'noncancelable',
@@ -6388,6 +6420,33 @@ async function testMac16History() {
         assert.equal(r.effects(), invalid === 'between' ? 1 : 2);
       }
       assert.equal(r.callbacks(), 0, invalid);
+    }
+
+    for (const kind of ['text', 'enter', 'noncancelable', 'close', 'outside-edit']) {
+      const r = realm();
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      const part = kind === 'enter' ? 1 : 0;
+      if (part === 1) {
+        r.send(0);
+        assert.equal((await r.run('finish', 0)).status, 'ACCEPTED');
+        assert.equal((await r.run('arm', 1)).status, 'ARMED');
+      }
+      r.aba();
+      if (kind === 'outside-edit') r.outsideEdit({ stage: 'unrelated' });
+      else assert.equal(r.send(part, { isTrusted: false }, false).defaultPrevented, false);
+      assert.ok(r.callbacks() > 0);
+      // The stop is already visible. The same native operation still owns its capture slot.
+      assert.equal((await r.run('arm', part)).status, 'UNKNOWN');
+      if (kind === 'close') {
+        await r.run('close', part);
+      } else {
+        const cancelable = kind !== 'noncancelable';
+        assert.equal(r.send(part, { cancelable }, cancelable).defaultPrevented, cancelable);
+        assert.equal((await r.run('finish', part)).status, 'UNKNOWN');
+      }
+      assert.equal(r.effects(), part);
+      if (kind === 'outside-edit') assert.deepEqual(r.pm.state.doc, { stage: 'unrelated' });
+      assert.equal(r.callbacks(), 0, kind);
     }
   });
 
