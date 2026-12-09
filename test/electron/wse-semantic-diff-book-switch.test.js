@@ -927,12 +927,15 @@ test('Atlas archive COPY retains only verified active source coordinates', async
 
 test('Atlas archive COPY verifies detached Event history on cold reopen', async t => {
   const copyName = 'Detached story event copy';
+  const secondName = 'Second generation detached copy';
   const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, false, root => {
-    const carrier = path.join(root, 'Documents', 'craftsman', copyName, '.stage10-local', 'recovery', 'import-copy-source');
-    if (!fs.existsSync(carrier)) return;
-    for (const entry of fs.readdirSync(carrier, { withFileTypes: true })) {
-      assert.ok(entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name));
-      fs.chmodSync(path.join(carrier, entry.name), 0o700);
+    for (const name of [copyName, secondName]) {
+      const carrier = path.join(root, 'Documents', 'craftsman', name, '.stage10-local', 'recovery', 'import-copy-source');
+      if (!fs.existsSync(carrier)) continue;
+      for (const entry of fs.readdirSync(carrier, { withFileTypes: true })) {
+        assert.ok(entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name));
+        fs.chmodSync(path.join(carrier, entry.name), 0o700);
+      }
     }
   });
   const a = await create('Detached story event donor');
@@ -963,10 +966,10 @@ test('Atlas archive COPY verifies detached Event history on cold reopen', async 
   assert.deepEqual(manifestEvents(bytes).original, { ...original, projectId: copied.projectId, source: null });
   assert.deepEqual(a.snapshot(), donor);
 
-  const reopen = () => JSON.parse(execFileSync(process.execPath, ['-e',
+  const reopen = (projectId = copied.projectId, manifestPath = manifest) => JSON.parse(execFileSync(process.execPath, ['-e',
     '(' + coldStoryOpen + ')(JSON.parse(process.argv[1])).catch(error => { console.error(error); process.exitCode = 1; })',
-    JSON.stringify({ root: host.root, projectId: copied.projectId, sceneId: source.sceneId, reportOpen: true,
-      fragment: { ...source, manifestRevision: revision(manifest), sceneRevision: revision(a.source.file),
+    JSON.stringify({ root: host.root, projectId, sceneId: source.sceneId, reportOpen: true,
+      fragment: { ...source, manifestRevision: revision(manifestPath), sceneRevision: revision(a.source.file),
         sceneTextHash: hashCanonicalValue(changedText) } }),
   ], { encoding: 'utf8', timeout: 20000 }));
   const genuine = reopen();
@@ -977,8 +980,8 @@ test('Atlas archive COPY verifies detached Event history on cold reopen', async 
   assert.deepEqual(fs.readFileSync(manifest), bytes, 'genuine detached history retains the original author and operation');
 
   const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
-  const anchorRoot = path.join(host.root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(copied.projectId).canonicalKey);
-  const snapshot = () => Object.fromEntries([copyRoot, anchorRoot].flatMap(root =>
+  const anchorRoot = projectId => path.join(host.root, 'userData', 'stage10-integrity-anchors', stage10ProjectPathIdentity(projectId).canonicalKey);
+  const snapshot = (rootPath = copyRoot, id = copied.projectId) => Object.fromEntries([rootPath, anchorRoot(id)].flatMap(root =>
     fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()
       && !/^(?:fencing-generation\.v1\.json|lease-heartbeat\.)/.test(entry.name))
       .map(entry => path.join(entry.parentPath, entry.name))).sort()
@@ -1014,6 +1017,124 @@ test('Atlas archive COPY verifies detached Event history on cold reopen', async 
   try { assertRefused('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED'); }
   finally { fs.renameSync(heldCarrier, carrier); }
   assert.deepEqual(reopen().events, genuine.events);
+
+  ok(await command('cmd.project.lifecycle.open', { projectId: copied.projectId }));
+  const againArchive = path.join(host.root, 'detached-story-event-second.zip');
+  host.dialog.showSaveDialog = async () => ({ canceled: false, filePath: againArchive });
+  ok(await command('cmd.project.exportFullArchiveV1', { requestId: 'detached-story-recopy', confirmed: true }));
+  const copySession = JSON.parse(fs.readFileSync(path.join(copyRoot, '.stage10-local', 'product-session.v2.json')));
+  assert.equal(copySession.coreState.data.projects[copied.projectId].atlas?.storyEvents, undefined,
+    'the immediate donor replay has no Event and the earlier COPY carrier must be used');
+  const firstCopyBefore = snapshot(), archiveBytes = fs.readFileSync(againArchive);
+  host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [againArchive] });
+  const again = { requestId: 'detached-story-recopy', mode: 'copy' };
+  assert.equal(ok(await command('cmd.project.importFullArchiveV1', again)).value.copyAvailable, true);
+  const second = ok(await command('cmd.project.importFullArchiveV1', { ...again, confirmed: true,
+    openAfterImport: false, projectName: secondName })).value;
+  assert.equal(second.publication.namePublished, true);
+  assert.equal(second.publication.readbackVerified, true);
+  const secondManifest = path.join(host.documents, 'craftsman', secondName, 'project.craftsman.json');
+  assert.deepEqual(manifestEvents(fs.readFileSync(secondManifest)).original, { ...original, projectId: second.projectId, source: null });
+  const secondOpen = reopen(second.projectId, secondManifest);
+  assert.equal(secondOpen.opened.ok, true);
+  assert.equal(secondOpen.events.state, 'partial');
+  assert.equal(secondOpen.events.unavailable, 1);
+  assert.deepEqual(secondOpen.events.rows, []);
+  assert.deepEqual(snapshot(), firstCopyBefore);
+  assert.deepEqual(a.snapshot(), donor);
+  assert.deepEqual(fs.readFileSync(againArchive), archiveBytes);
+
+  const secondRoot = path.dirname(secondManifest);
+  const carrierRelative = path.relative(copyRoot, carrier);
+  const [originDigest] = fs.readdirSync(carrier);
+  const secondAncestralCarrier = path.join(secondRoot, carrierRelative, originDigest);
+  const heldAncestralCarrier = path.join(host.root, 'held-second-ancestral-carrier');
+  fs.renameSync(secondAncestralCarrier, heldAncestralCarrier);
+  try {
+    const before = snapshot(secondRoot, second.projectId);
+    const rejected = reopen(second.projectId, secondManifest);
+    assert.equal(rejected.opened.ok, false);
+    assert.equal(rejected.opened.value.details.message, 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+    assert.deepEqual(snapshot(secondRoot, second.projectId), before);
+  } finally { fs.renameSync(heldAncestralCarrier, secondAncestralCarrier); }
+  assert.deepEqual(reopen(second.projectId, secondManifest).events, secondOpen.events);
+
+  const { readProjectArchivePayload, buildZipArchive, ARCHIVE_SCHEMA_VERSION_V2, ARCHIVE_MANIFEST_PATH_V2 } =
+    require('../../src/export/archive/projectArchiveExportHandler.js');
+  const portable = readProjectArchivePayload(archiveBytes);
+  const { atlasGraphPackageEntries, ...header } = portable.manifest;
+  const manifestName = path.basename(manifest);
+  const entry = (relativePath, buffer) => ({ type: 'file', relativePath, archivePath: 'project/' + relativePath,
+    size: buffer.length, sha256: hash(buffer), buffer });
+  const dir = relativePath => ({ type: 'directory', relativePath, archivePath: 'project/' + relativePath + '/' });
+  const provenance = portable.entries.find(row => row.relativePath === carrierRelative + '/' + originDigest + '/provenance.v1.json');
+  const recordWithForgedOp = JSON.parse(bytes);
+  recordWithForgedOp.atlas.storyEvents.records.original.versions[0].opId = 'forged-ancestor-operation';
+  const carriedSession = portable.entries.find(row => row.relativePath === carrierRelative + '/' + originDigest + '/product-session.v2.json');
+  const childIndex = JSON.parse(provenance.buffer);
+  const alternativeFiles = childIndex.files.slice(0, 2).map(row => {
+    const buffer = fs.readFileSync(path.join(secondRoot, row.relativePath));
+    return { descriptor: { ...row, bytes: buffer.length, sha256: hash(buffer) }, buffer };
+  });
+  const descriptors = alternativeFiles.map(row => row.descriptor), alternativeDigest = hashCanonicalValue(descriptors);
+  const alternate = carrierRelative + '/' + alternativeDigest;
+  const [altSession, altAuthority] = alternativeFiles.map(row => JSON.parse(row.buffer));
+  const alternativeIndex = { ...childIndex, sourceProjectId: second.projectId, rawPairDigest: alternativeDigest, files: descriptors,
+    denominator: { events: altSession.eventLog.events.length, uiEvents: altSession.uiEvents.length, receipts: altAuthority.receipts.length } };
+  const immediateDigest = hashCanonicalValue(childIndex.files.slice(0, 2).map(row => {
+    const { size, sha256 } = portable.entries.find(item => item.relativePath === row.relativePath);
+    return { ...row, bytes: size, sha256 };
+  }));
+  const faults = [
+    { name: 'reserved-carrier', expected: 'CONFLICT', directory: dir(carrierRelative + '/' + immediateDigest) },
+    { name: 'missing-edge', match: provenance.relativePath, expected: 'REQUIRED' },
+    { name: 'wrong-owner', match: provenance.relativePath, expected: 'REQUIRED',
+      buffer: Buffer.from(JSON.stringify({ ...childIndex, projectId: second.projectId }, null, 2) + '\n') },
+    { name: 'changed-replay', match: carriedSession.relativePath, expected: 'MISMATCH',
+      buffer: Buffer.concat([carriedSession.buffer, Buffer.from(' ')]) },
+    { name: 'forged-operation', match: manifestName, expected: 'MISMATCH',
+      buffer: Buffer.from(JSON.stringify(recordWithForgedOp)) },
+    { name: 'two-parents', expected: 'AMBIGUOUS', directory: dir(alternate), additions: [
+      ...alternativeFiles.map(row => entry(alternate + '/' + row.descriptor.name, row.buffer)),
+      entry(alternate + '/provenance.v1.json', Buffer.from(JSON.stringify(alternativeIndex, null, 2) + '\n')),
+    ] },
+  ];
+  const protectedRoots = [path.join(host.documents, 'craftsman'), path.join(host.root, 'userData')];
+  const protectedSnapshot = () => protectedRoots.flatMap(root => fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .map(member => {
+      const file = path.join(member.parentPath, member.name);
+      return [file, member.isFile() ? hash(fs.readFileSync(file)) : null];
+    })).sort(([left], [right]) => left.localeCompare(right));
+  for (const fault of faults) {
+    const files = portable.entries.filter(row => row.relativePath !== fault.match);
+    if (fault.buffer) files.push(entry(fault.match, fault.buffer));
+    files.push(...(fault.additions ?? []));
+    const directories = [...portable.directories, ...(fault.directory ? [fault.directory] : [])];
+    const carrierZip = { ...header, schemaVersion: ARCHIVE_SCHEMA_VERSION_V2,
+      project: { ...header.project, manifestSha256: files.find(row => row.relativePath === manifestName).sha256 },
+      entries: files.map(({ buffer, ...row }) => row), directories };
+    const input = buildZipArchive([
+      { archivePath: ARCHIVE_MANIFEST_PATH_V2, buffer: Buffer.from(JSON.stringify(carrierZip, null, 2) + '\n') },
+      ...files, ...directories.map(row => ({ ...row, buffer: Buffer.alloc(0) })),
+    ]);
+    assert.equal(readProjectArchivePayload(input).manifest.project.projectId, copied.projectId);
+    const candidate = path.join(host.root, fault.name + '.zip');
+    fs.writeFileSync(candidate, input, { flag: 'wx' });
+    host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [candidate] });
+    const checkout = { requestId: fault.name, mode: 'copy' };
+    assert.equal(ok(await command('cmd.project.importFullArchiveV1', checkout)).value.copyAvailable, true);
+    const before = protectedSnapshot();
+    const refused = await command('cmd.project.importFullArchiveV1', { ...checkout, confirmed: true, openAfterImport: false,
+      projectName: 'Refused second copy ' + fault.name });
+    assert.equal(refused.ok, false, JSON.stringify(refused));
+    assert.equal(refused.value.error.code, 'E_ATLAS_STORY_EVENT_SOURCE_STALE');
+    assert.equal(refused.value.error.reason, 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_' + fault.expected);
+    assert.deepEqual(refused.value.error.details.publication,
+      { namePublished: false, publicationOutcome: 'NOT_STARTED', directorySynced: false, readbackVerified: false });
+    assert.equal(refused.value.error.details.cleanup, 'NO_OWNED_STAGING');
+    assert.deepEqual(protectedSnapshot(), before, 'a refusal leaves the whole destination library and authority directory intact');
+    assert.deepEqual(fs.readFileSync(candidate), input);
+  }
 });
 
 test('Atlas story events inherit V20 without granting the command to older profiles', () => {

@@ -22314,24 +22314,54 @@ function atlasStoryEventSourceStale(reason) {
   return Object.assign(new Error(reason), { code: 'E_ATLAS_STORY_EVENT_SOURCE_STALE' });
 }
 
-async function readAtlasStoryEventArchiveScenes(manifest, projectId, registry, entries) {
+const ATLAS_STORY_COPY_CARRIER = '.stage10-local/recovery/import-copy-source';
+const STAGE10_COPY_HISTORY_FILES = [
+  '.stage10-local/product-session.v2.json',
+  '.stage10-local/command-receipt-authority-store.v2.json',
+  '.stage10-local/recovery/project-truth.latest.v1.json',
+];
+
+async function readAtlasStoryEventArchiveScenes(projectId, copyPayload, originalPayload) {
+  const files = new Map(copyPayload.entries.map(entry => [entry.relativePath, entry.buffer]));
+  const manifest = JSON.parse(files.get(PROJECT_MANIFEST_FILENAME).toString('utf8'));
   if (!Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')) return undefined;
+  if (manifest.projectId !== projectId) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
   const { readAtlasStoryEvents } = await loadCoreRuntimeModule();
   const saved = readAtlasStoryEvents(manifest.atlas, projectId);
+  if (!Object.keys(saved.records).length) return undefined;
+  const history = STAGE10_COPY_HISTORY_FILES.map(relativePath => originalPayload.entries.find(entry => entry.relativePath === relativePath));
+  if (!history[0] || !history[1]) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+  if (history.filter(Boolean).some(entry => !files.get(entry.relativePath)?.equals(entry.buffer))) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+  }
+  const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
+  const newDigest = hash(history.slice(0, 2).map(entry => ({
+    name: path.posix.basename(entry.relativePath), relativePath: entry.relativePath,
+    bytes: entry.buffer.length, sha256: computeHash(entry.buffer),
+  })));
+  const prefix = ATLAS_STORY_COPY_CARRIER + '/';
+  const digests = new Set(copyPayload.directories.filter(dir => path.posix.dirname(dir.relativePath) === ATLAS_STORY_COPY_CARRIER)
+    .map(dir => path.posix.basename(dir.relativePath)));
+  if (digests.has(newDigest) || files.has(prefix + newDigest)) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_CONFLICT');
+  }
+  if ([...digests].some(digest => !/^[a-f0-9]{64}$/u.test(digest))
+    || [...files.keys()].some(name => name.startsWith(prefix) && path.posix.dirname(name) === ATLAS_STORY_COPY_CARRIER)) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+  }
+  const { storyEvents } = await readAtlasStoryEventReplayHistory(history[0].buffer, history[1].buffer, projectId);
+  await assertAtlasStoryEventCopyHistory(manifest, storyEvents, async () => ({
+    digests, read: (digest, name) => files.get(prefix + digest + '/' + name),
+  }));
   const sceneIds = new Set(Object.values(saved.records).flatMap(record => record.source ? [record.source.sceneId] : []));
   if (!sceneIds.size) return undefined;
-  const files = new Map(entries.map(entry => [entry.relativePath, entry.buffer]));
-  const sessionBytes = files.get('.stage10-local/product-session.v2.json');
-  const authorityBytes = files.get('.stage10-local/command-receipt-authority-store.v2.json');
-  if (!sessionBytes || !authorityBytes) return undefined;
-  const donor = await readAtlasStoryEventReplayHistory(sessionBytes, authorityBytes, projectId);
-  if (!donor && Object.values(saved.records).every(event => event.origin.projectId !== projectId)) return undefined;
-  const hash = require('./core/browser-safe-hash.cjs').hashCanonicalValue;
-  if (hash(saved) !== hash(donor ?? null)) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_HISTORY_UNVERIFIED');
+  const { normalizeProjectTreeIdentity } = await loadProjectTreeIdentityModule();
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  if (!registry.ok) throw registry.error;
   const { parseObservablePayload } = await loadDocumentContentEnvelopeModule();
   const scenes = new Map();
   for (const id of sceneIds) {
-    const node = registry.nodes[id];
+    const node = registry.value.nodes[id];
     if (node?.present !== true || !['scene', 'chapter-file'].includes(node.kind) || !node.bindingKey.startsWith('file:')) continue;
     const bytes = files.get(node.bindingKey.slice(5));
     if (!bytes) continue;
@@ -22344,14 +22374,36 @@ async function readAtlasStoryEventArchiveScenes(manifest, projectId, registry, e
 async function readAtlasStoryEventReplayHistory(sessionBytes, authorityBytes, projectId) {
   const { validateStage10MissingAnchorRecoveryPair } = await import(
     pathToFileURL(path.join(__dirname, 'product', 'stage10ProductWiring.mjs')).href);
-  const session = JSON.parse(sessionBytes.toString('utf8')), authority = JSON.parse(authorityBytes.toString('utf8'));
-  validateStage10MissingAnchorRecoveryPair(session, authority, projectId);
-  return session.coreState.data.projects[projectId]?.atlas?.storyEvents;
+  try {
+    const session = JSON.parse(sessionBytes.toString('utf8')), authority = JSON.parse(authorityBytes.toString('utf8'));
+    validateStage10MissingAnchorRecoveryPair(session, authority, projectId);
+    return { storyEvents: session.coreState.data.projects[projectId]?.atlas?.storyEvents,
+      denominator: { events: session.eventLog.events.length, uiEvents: session.uiEvents.length, receipts: authority.receipts.length } };
+  } catch {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+  }
 }
 
 async function assertAtlasStoryEventManifestAuthority(projectRoot, manifest, session) {
+  const trusted = session?.coreState?.data?.projects?.[manifest.projectId]?.atlas?.storyEvents;
+  return assertAtlasStoryEventCopyHistory(manifest, trusted, async () => {
+    const carrier = path.join(projectRoot, ATLAS_STORY_COPY_CARRIER);
+    const entries = await fs.readdir(carrier, { withFileTypes: true });
+    const digests = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
+    const physicalRoot = await fs.realpath(projectRoot);
+    return { digests, read: async (digest, name) => {
+      const file = path.join(carrier, digest, name);
+      const resolved = await fs.realpath(file);
+      if (resolved !== path.join(physicalRoot, ATLAS_STORY_COPY_CARRIER, digest, name)) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PATH_INVALID');
+      }
+      return fs.readFile(file);
+    } };
+  });
+}
+
+async function assertAtlasStoryEventCopyHistory(manifest, trusted, readCarrier) {
   const raw = manifest.atlas?.storyEvents, projectId = manifest.projectId;
-  const trusted = session?.coreState?.data?.projects?.[projectId]?.atlas?.storyEvents;
   if (raw === undefined && trusted === undefined) return;
   const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
   const { readAtlasStoryEvents } = await loadCoreRuntimeModule();
@@ -22362,49 +22414,81 @@ async function assertAtlasStoryEventManifestAuthority(projectRoot, manifest, ses
       throw atlasStoryEventSourceStale('STORY_EVENT_MANIFEST_HISTORY_MISMATCH');
     }
   }
-  const inherited = Object.entries(saved.records).filter(([id]) => !Object.hasOwn(trusted?.records ?? {}, id));
-  if (inherited.some(([, event]) => event.origin.projectId === projectId)) {
+  const pending = new Map(Object.entries(saved.records).filter(([id]) => !Object.hasOwn(trusted?.records ?? {}, id)));
+  if ([...pending.values()].some(event => event.origin.projectId === projectId)) {
     throw atlasStoryEventSourceStale('STORY_EVENT_WITHOUT_OPERATION_AUTHORITY');
   }
-  if (!inherited.length) return;
+  if (!pending.size) return;
   const donorId = normalizeStableProjectId(manifest.copiedFromProjectId);
-  if (!donorId || donorId === projectId) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
-  const root = path.join(projectRoot, '.stage10-local', 'recovery', 'import-copy-source');
+  if (!donorId || donorId !== manifest.copiedFromProjectId || donorId === projectId) {
+    throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_OWNER_INVALID');
+  }
   try {
-    const entries = await fs.readdir(root, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !/^[a-f0-9]{64}$/u.test(entry.name)) continue;
-      const folder = path.join(root, entry.name);
-      const safeRead = async name => {
-        const file = path.join(folder, name);
-        const resolved = await fs.realpath(file);
-        if (resolved !== path.join(await fs.realpath(projectRoot), path.relative(projectRoot, file))) {
-          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PATH_INVALID');
-        }
-        return fs.readFile(file);
-      };
-      const index = JSON.parse((await safeRead('provenance.v1.json')).toString('utf8'));
+    const { digests, read } = await readCarrier();
+    const byOwner = new Map();
+    for (const digest of digests) {
+      if (!/^[a-f0-9]{64}$/u.test(digest)) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      const rawIndex = await read(digest, 'provenance.v1.json');
+      if (!rawIndex) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+      const index = JSON.parse(rawIndex.toString('utf8'));
       if (index.schemaVersion !== 'yalken.stage10.importCopySource.v1' || index.role !== 'HISTORICAL_ONLY'
-        || index.sourceProjectId !== donorId || index.projectId !== projectId || index.rawPairDigest !== entry.name
-        || !Array.isArray(index.files) || hash(index.files.slice(0, 2)) !== entry.name) continue;
-      const names = ['product-session.v2.json', 'command-receipt-authority-store.v2.json'];
-      const bytes = await Promise.all(names.map(safeRead));
-      if (!bytes.every((data, i) => index.files[i].name === names[i] && index.files[i].bytes === data.length
-        && index.files[i].sha256 === computeHash(data))) continue;
-      const donor = await readAtlasStoryEventReplayHistory(bytes[0], bytes[1], donorId);
-      if (inherited.every(([id, record]) => {
-        if (!Object.hasOwn(donor?.records ?? {}, id)) return false;
-        const original = donor.records[id];
-        // COPY may detach a quote from the current manuscript. Its original event and revisions still need proof.
-        return hash({ ...original, projectId, source: record.source === null ? null : original.source }) === hash(record);
-      })) return;
+        || !index.projectId || normalizeStableProjectId(index.projectId) !== index.projectId
+        || !index.sourceProjectId || normalizeStableProjectId(index.sourceProjectId) !== index.sourceProjectId
+        || index.projectId === index.sourceProjectId || index.rawPairDigest !== digest
+        || !Array.isArray(index.files) || index.files.length < 2 || index.files.length > STAGE10_COPY_HISTORY_FILES.length
+        || hash(index.files.slice(0, 2)) !== digest) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      }
+      if (byOwner.has(index.projectId)) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_AMBIGUOUS');
+      byOwner.set(index.projectId, { index, rawIndex });
+    }
+    const seen = new Set();
+    let owner = projectId;
+    while (pending.size) {
+      const carrier = byOwner.get(owner);
+      if (!carrier) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+      const { index, rawIndex } = carrier;
+      if ((owner === projectId && index.sourceProjectId !== donorId) || seen.has(index.sourceProjectId)) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+      }
+      seen.add(owner);
+      const bytes = await Promise.all(index.files.map(async (file, i) => {
+        const name = path.posix.basename(STAGE10_COPY_HISTORY_FILES[i]);
+        if (!isPlainObjectValue(file) || Object.keys(file).sort().join(',') !== 'bytes,name,relativePath,sha256'
+          || file.name !== name || file.relativePath !== STAGE10_COPY_HISTORY_FILES[i]
+          || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > 32 * 1024 * 1024) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+        }
+        const data = await read(index.rawPairDigest, name);
+        if (!data) throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED');
+        if (file.bytes !== data.length || file.sha256 !== computeHash(data)) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+        }
+        return data;
+      }));
+      const { storyEvents, denominator } = await readAtlasStoryEventReplayHistory(bytes[0], bytes[1], index.sourceProjectId);
+      const expectedIndex = { schemaVersion: index.schemaVersion, role: index.role, projectId: owner,
+        sourceProjectId: index.sourceProjectId, rawPairDigest: index.rawPairDigest, files: index.files, denominator };
+      if (!rawIndex.equals(Buffer.from(`${JSON.stringify(expectedIndex, null, 2)}
+`))) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
+      }
+      for (const [id, record] of pending) {
+        if (!Object.hasOwn(storyEvents?.records ?? {}, id)) continue;
+        const original = storyEvents.records[id];
+        // Match the nearest replayed version, even when COPY detached its current source.
+        if (hash({ ...original, projectId, source: record.source === null ? null : original.source }) !== hash(record)) {
+          throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
+        }
+        pending.delete(id);
+      }
+      owner = index.sourceProjectId;
     }
   } catch (error) {
     if (error?.code === 'E_ATLAS_STORY_EVENT_SOURCE_STALE') throw error;
     throw atlasStoryEventSourceStale(error?.code === 'ENOENT'
       ? 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_REQUIRED' : 'STORY_EVENT_ARCHIVE_COPY_PROVENANCE_INVALID');
   }
-  throw atlasStoryEventSourceStale('STORY_EVENT_ARCHIVE_COPY_PROVENANCE_MISMATCH');
 }
 
 async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, verifyAuthority = false) {
@@ -37822,6 +37906,21 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       return makeTypedProjectArchiveImportError(error.code, error.message);
     }
   }
+  let copyPayload = null, verifiedStoryScenes;
+  if (mode === 'copy') {
+    try {
+      copyPayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
+        || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+      // Qualify the exact bytes that stock staging and final readback will compare before acquiring destination authority.
+      verifiedStoryScenes = await readAtlasStoryEventArchiveScenes(archiveProjectId, copyPayload, archivePayload);
+    } catch (error) {
+      if (!libraryPreview || pendingProjectArchiveImportPreview === libraryPreview) pendingProjectArchiveImportPreview = null;
+      return makeTypedProjectArchiveImportError(error?.code, error?.reason || error?.message, {
+        publication: { namePublished: false, publicationOutcome: 'NOT_STARTED', directorySynced: false, readbackVerified: false },
+        cleanup: 'NO_OWNED_STAGING',
+      });
+    }
+  }
   const authority = await getMainProjectManifestAuthority();
   const sameArchiveObject = (a,b) => a && b && a.dev === b.dev && a.ino === b.ino;
   const matchesArchiveSource = (stat, realPath) => stat.isFile() && !stat.isSymbolicLink()
@@ -37943,12 +38042,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       await assertLibraryRestoreCurrent();
       assertTrustedRestoreHandoffCurrent();
-      let stagedArchivePayload = archivePayload;
-      if (mode === 'copy') {
-        stagedArchivePayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
-          || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
-        await lease.assertOwned();
-      }
+      let stagedArchivePayload = copyPayload || archivePayload;
       const startingJournal = {
         commandId: IMPORT_PROJECT_ARCHIVE_COMMAND_ID,
         projectId: newProjectId,
@@ -38011,10 +38105,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
         if (Object.keys(registry.value.nodes).length === 0) delete nextManifest.treeIdentity;
         if (Object.hasOwn(sourceManifest, 'atlas')) {
           const { rebindAtlasContinuityFactsForProjectCopy } = await loadCoreRuntimeModule();
-          const verifiedScenes = await readAtlasStoryEventArchiveScenes(
-            sourceManifest, archiveProjectId, registry.value, stagedArchivePayload.entries);
           nextManifest.atlas = rebindAtlasContinuityFactsForProjectCopy(
-            sourceManifest.atlas, archiveProjectId, newProjectId, verifiedScenes);
+            sourceManifest.atlas, archiveProjectId, newProjectId, verifiedStoryScenes);
         }
         if (routingEntry) {
           const retired = await retireCopiedProjectLocation(tempManifestPath, archiveProjectId, newProjectId,
@@ -38062,8 +38154,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       const expectedManifest = mode === 'copy' ? Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, 'utf8')
         : archivePayload.entries.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME).buffer;
       if (mode === 'copy') {
-        const historyFiles = ['.stage10-local/product-session.v2.json', '.stage10-local/command-receipt-authority-store.v2.json',
-          '.stage10-local/recovery/project-truth.latest.v1.json'].map(relative => archivePayload.entries.find(entry => entry.relativePath === relative));
+        const historyFiles = STAGE10_COPY_HISTORY_FILES.map(relative => archivePayload.entries.find(entry => entry.relativePath === relative));
         if (historyFiles.some(Boolean)) {
           if (!historyFiles[0] || !historyFiles[1]) throw Error('PROJECT_ARCHIVE_COPY_HISTORY_PAIR_REQUIRED');
           copyForkIntent = { sourceProjectId: archiveProjectId, projectId: newProjectId, manifestSha256: computeHash(expectedManifest),
