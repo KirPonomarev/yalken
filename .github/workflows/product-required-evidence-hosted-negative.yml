@@ -169,6 +169,7 @@ jobs:
           import { syncBuiltinESMExports } from 'node:module';
           import { dirname, join, resolve } from 'node:path';
           import { fileURLToPath } from 'node:url';
+          import { promisify } from 'node:util';
 
           const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
           const uid = BigInt(process.getuid());
@@ -179,6 +180,8 @@ jobs:
           const directoryStat = lstatSync(directory, { bigint: true });
           const fixture = join(directory, 'owned-not-a-directory');
           const stock = childProcess.execFile;
+          const nativePromisifier = Object.getOwnPropertyDescriptor(stock, promisify.custom);
+          assert.equal(typeof nativePromisifier?.value, 'function');
           const holder = join(runner, 'yalken-product-evidence-' + e.GITHUB_RUN_ID + '-' + e.GITHUB_RUN_ATTEMPT);
           const sealBytes = readFileSync(join(holder, 'seal.json'));
           const seal = JSON.parse(sealBytes);
@@ -214,7 +217,7 @@ jobs:
           assert.throws(() => mkdtempSync(join(fixture, 'yalken-mac16-history-')), { code: 'ENOTDIR' });
 
           let matches = 0;
-          childProcess.execFile = function (file, argv, options, callback) {
+          function scopedExecFile(file, argv, options, callback) {
             if (file !== process.execPath || !Array.isArray(argv) || argv.length !== 3 ||
                 argv[0] !== 'test/support/packaged-scene-review-docx.mjs' ||
                 argv[1] !== '--mac16-history-restore-undo' || argv[2] !== app) {
@@ -232,7 +235,9 @@ jobs:
               fixturePrimitive: 'ENOTDIR', seal: e.PRODUCT_SEAL });
             const childOptions = { ...options, env: { ...options.env, TMPDIR: fixture } };
             return Reflect.apply(stock, this, [file, argv, childOptions, callback]);
-          };
+          }
+          Object.defineProperty(scopedExecFile, promisify.custom, nativePromisifier);
+          childProcess.execFile = scopedExecFile;
           syncBuiltinESMExports();
           process.once('exit', () => {
             childProcess.execFile = stock;
