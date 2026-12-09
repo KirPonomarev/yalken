@@ -41951,15 +41951,21 @@ function observeMac05AckSend(contents, ack, observation, receipt) {
     const owner = captureMac05AckOwner();
     if (!owner || contents !== owner.contents) return;
     const producerBound = Boolean(observation?.documentId && sameMac05AckOwner(observation.owner, owner));
-    if (!mac05AckWitnessOwner && producerBound) {
-      mac05AckWitnessOwner = { owner, documentId: observation.documentId, ordinal: 0, transactions: new Map(),
-        binding: computeHash(JSON.stringify([process.pid, owner.root, owner.profile, owner.projectId, observation.documentId])) };
+    const ownerBinding = documentId => computeHash(JSON.stringify([process.pid, owner.root, owner.profile, owner.projectId, documentId]));
+    if (!mac05AckWitnessOwner) {
+      const documentId = producerBound ? observation.documentId : null;
+      mac05AckWitnessOwner = { owner, documentId, binding: ownerBinding(documentId), ordinal: 0, transactions: new Map() };
     }
     const witness = mac05AckWitnessOwner;
-    if (!witness || !sameMac05AckOwner(witness.owner, owner) || witness.ordinal > mac05AckWitnessLimit) return;
+    if (!sameMac05AckOwner(witness.owner, owner) || witness.ordinal > mac05AckWitnessLimit) return;
+    if (!witness.documentId && producerBound) {
+      witness.binding = ownerBinding(observation.documentId);
+      witness.documentId = observation.documentId;
+    }
     const ordinal = ++witness.ordinal;
     const note = fields => console.info('YALKEN_MAC05_ACK_V1 ' + JSON.stringify({ binding: witness.binding, ordinal, ...fields }));
     if (ordinal > mac05AckWitnessLimit) { note({ kind: 'CAPPED' }); return; }
+    if (!witness.documentId) { note({ kind: 'UNBOUND' }); return; }
     const bound = producerBound && observation.documentId === witness.documentId;
     const number = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
     const revision = bound && receipt?.success === true && receipt.projectTransaction === true

@@ -1743,18 +1743,21 @@ const mac05AckProfile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
 
 function observeMac05AckWitness() {
   const records = [];
-  let frame, frameChanged = false, malformed = false, remainder = '';
-  const pendingWire = () => remainder.length > 0
-    && (mac05AckWitnessLabel.startsWith(remainder) || remainder.startsWith(mac05AckWitnessLabel));
+  const lineLimit = 512;
+  let frame, frameChanged = false, malformed = false, remainder = '', lineMode = 'BUFFER';
+  const pendingWire = () => lineMode === 'DISCARD' || (remainder.length > 0
+    && (mac05AckWitnessLabel.startsWith(remainder) || remainder.startsWith(mac05AckWitnessLabel)));
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
   function accept(line) {
     try {
-      if (line.length > 512 || records.length > mac05AckWitnessLimit) throw new Error();
+      if (line.length > lineLimit || records.length > mac05AckWitnessLimit) throw new Error();
       const data = JSON.parse(line.slice(mac05AckWitnessLabel.length));
       const { binding, ordinal, kind } = data;
       if (!digest(binding) || !Number.isSafeInteger(ordinal) || ordinal !== records.length + 1) throw new Error();
-      if (kind === 'CAPPED' && ordinal === mac05AckWitnessLimit + 1 && Object.keys(data).length === 3) {
+      const earlyUnbound = kind === 'UNBOUND' && ordinal <= mac05AckWitnessLimit && records.every(record => record.kind === 'UNBOUND');
+      const capped = kind === 'CAPPED' && ordinal === mac05AckWitnessLimit + 1;
+      if ((earlyUnbound || capped) && Object.keys(data).length === 3) {
         records.push({ binding, ordinal, kind });
         return;
       }
@@ -1779,16 +1782,37 @@ function observeMac05AckWitness() {
         || (sessionId === frame.sessionId && method === 'Page.frameNavigated' && params?.frame?.id === frame.frameId)) frameChanged = true;
     },
     consume(bytes, other) {
-      const lines = (remainder + bytes.toString('utf8')).split('\n');
-      remainder = lines.pop();
-      for (const line of lines) {
-        if (line.startsWith(mac05AckWitnessLabel)) accept(line);
-        else other(line + '\n');
-      }
-      if (remainder.length > 512) {
-        if (remainder.startsWith(mac05AckWitnessLabel)) malformed = true;
-        else other(remainder);
-        remainder = '';
+      const text = bytes.toString('utf8');
+      for (let start = 0; start < text.length;) {
+        const newline = text.indexOf('\n', start);
+        const end = newline === -1 ? text.length : newline;
+        if (lineMode === 'FORWARD') {
+          other(text.slice(start, newline === -1 ? end : end + 1));
+        } else if (lineMode === 'BUFFER') {
+          const prefix = remainder + text.slice(start, Math.min(end, start + mac05AckWitnessLabel.length));
+          const witness = prefix.startsWith(mac05AckWitnessLabel);
+          if (remainder.length + end - start > lineLimit) {
+            if (witness) {
+              malformed = true;
+              // An oversized witness remains private through its final LF, across chunks.
+              lineMode = 'DISCARD';
+            } else {
+              lineMode = 'FORWARD';
+              other(remainder + text.slice(start, newline === -1 ? end : end + 1));
+            }
+            remainder = '';
+          } else {
+            remainder += text.slice(start, end);
+            if (newline !== -1) {
+              if (witness) accept(remainder);
+              else other(remainder + '\n');
+              remainder = '';
+            }
+          }
+        }
+        if (newline === -1) break;
+        lineMode = 'BUFFER';
+        start = end + 1;
       }
     },
     trailingDiagnostics() {
@@ -1797,9 +1821,13 @@ function observeMac05AckWitness() {
     summarize(proof, job) {
       const sample = proof?.ackProvenance;
       const bound = Boolean(frame && !frameChanged && sample?.profile === mac05AckProfile);
-      const binding = bound ? sha256(JSON.stringify([job.pid, job.root, mac05AckProfile, job.projectId, job.documentId])) : null;
-      const mainTrusted = binding && !malformed && !pendingWire()
-        && records.length > 0 && records.every(record => record.binding === binding);
+      const jobBasis = [job.pid, job.root, mac05AckProfile, job.projectId];
+      const sceneBinding = bound ? sha256(JSON.stringify([...jobBasis, job.documentId])) : null;
+      const provisionalBinding = bound ? sha256(JSON.stringify([...jobBasis, null])) : null;
+      const hasSceneRecord = records.some(record => record.kind === 'SAVED');
+      const mainTrusted = sceneBinding && !malformed && !pendingWire() && records.length > 0
+        && records.every(record => record.kind === 'UNBOUND' ? record.binding === provisionalBinding
+          : record.binding === sceneBinding || (record.kind === 'CAPPED' && !hasSceneRecord && record.binding === provisionalBinding));
       const mainCapped = mainTrusted && records.at(-1).kind === 'CAPPED';
       const snapshot = proof?.saves?.length === 1 ? proof.saves[0] : null;
       const request = typeof snapshot?.requestId === 'string' && /^[a-f0-9]{16}$/u.test(snapshot.requestId)
@@ -1818,22 +1846,15 @@ function observeMac05AckWitness() {
         saved: count(row?.saved), latest: count(row?.latest),
       })) : [];
       const rendererCapped = receivedCount !== null && receivedCount > rendererRows.length && bound;
-      const qualified = mainTrusted && bound && receivedCount === rendererRows.length
-        && rendererRows.every(row => row.owner === 'BOUND' && row.saved !== null && row.latest !== null)
-        && mainRows.every(row => row.saved !== null && row.latest !== null);
-      const generations = rows => rows.map(row => row.saved + ':' + row.latest).sort();
-      const matches = qualified && JSON.stringify(generations(mainRows)) === JSON.stringify(generations(rendererRows));
       return {
         owner: bound ? 'OWNED_WARM' : 'UNKNOWN',
         main: { observed: mainTrusted ? records.length : null, count: mainCapped ? 'AT_LEAST' : mainTrusted ? 'RECORDS_OBSERVED' : 'UNKNOWN',
+          unbound: mainTrusted ? records.filter(record => record.kind === 'UNBOUND').length : null,
           retained: mainRows.length, rows: mainRows },
         renderer: { observed: bound ? receivedCount : null, count: bound && receivedCount !== null ? 'CALLBACKS_OBSERVED' : 'UNKNOWN',
           retained: rendererRows.length, capped: rendererCapped, rows: rendererRows },
-        comparison: mainCapped || rendererCapped ? 'CAPPED' : !qualified ? 'UNKNOWN'
-          : mainRows.length !== rendererRows.length ? 'COUNT_DIFFERENCE'
-          : !matches ? 'GENERATION_DIFFERENCE'
-          : new Set(generations(mainRows)).size < mainRows.length ? 'AMBIGUOUS_EQUAL_GENERATIONS' : 'EQUAL_GENERATION_FIELDS',
-        deliveryLink: 'UNKNOWN',
+        // Stdout can still be in flight when the independent CDP sample arrives.
+        commonCut: 'UNPROVEN', comparison: 'UNKNOWN', deliveryLink: 'UNKNOWN',
       };
     },
   };
@@ -2676,10 +2697,11 @@ async function testMarkdownPackagedPredicates() {
     const frame = { detached: false };
     const savedAck = generation => ({ state: false, ack: { kind: 'SAVED', reason: '', savedGeneration: generation,
       latestEditGeneration: generation } });
-    function fixture(enabled = true) {
+    function fixture(enabled = true, deferWire = false) {
       const output = observeMac05AckWitness();
       output.bind(binding);
-      const callbacks = {}, effects = [];
+      const callbacks = {}, effects = [], pendingWire = [];
+      const consumeWire = text => output.consume(Buffer.from(text), () => assert.fail('wire records must not leak into logs'));
       const status = { ordinarySaveDocumentEpoch: documentEpoch };
       const document = { querySelector: key => key === '#status' ? status : { textContent: 'Save: unsaved' } };
       const window = { __PRODUCT_PROFILE: mac05AckProfile, electronAPI: Object.fromEntries(
@@ -2702,7 +2724,7 @@ async function testMarkdownPackagedPredicates() {
       const pendingSnapshotRequests = new Map();
       let serial = 0;
       const realm = runInNewContext(source + '\n({ beginMac05AckObservation, bindMac05AckSnapshot, requestEditorSnapshot,'
-        + 'acknowledgeMainOwnedSave, generation: () => lastSignaledEditGeneration, edit(value) { lastSignaledEditGeneration = value; } })', {
+        + 'setDirtyState, acknowledgeMainOwnedSave, generation: () => lastSignaledEditGeneration, edit(value) { lastSignaledEditGeneration = value; } })', {
         crypto: { randomBytes: bytes => Buffer.alloc(bytes, ++serial) }, computeHash: sha256, path, os: { tmpdir: () => '/private/tmp' },
         process: { pid, platform: 'darwin', arch: 'arm64', env: { YALKEN_AUTONOMOUS_APP_PATH_ROOT: root,
           YALKEN_AUTONOMOUS_FILE_DIALOG_ROOT: path.join(root, 'Documents', 'markdown-input'),
@@ -2719,12 +2741,20 @@ async function testMarkdownPackagedPredicates() {
         console: { info: line => {
           assert.equal(effects.at(-1)[0], 'set-dirty', 'observation follows the original send');
           assert.doesNotMatch(line, /private test text|private\.txt|owned-project/u);
-          const consume = text => output.consume(Buffer.from(text), () => assert.fail('wire records must not leak into logs'));
-          consume(line.slice(0, 12));
-          consume(line.slice(12) + '\n');
+          if (deferWire) pendingWire.push(line + '\n');
+          else {
+            consumeWire(line.slice(0, 12));
+            consumeWire(line.slice(12) + '\n');
+          }
         } },
       });
       return { evidence, effects, output, edit: realm.edit, receive: callbacks.onSetDirty, frame: webContents,
+        deliverNextWire() { consumeWire(pendingWire.shift()); },
+        sendUnbound(generation) {
+          const message = savedAck(generation);
+          realm.setDirtyState(message.state, message.ack);
+          return effects.at(-1)[1];
+        },
         async prepareSend(producer, attempt, generation, idempotent, identity = 'b') {
           const observed = realm.beginMac05AckObservation(producer, attempt);
           const pending = realm.requestEditorSnapshot(2500, null, null, false, false, attempt || 0, 'presentation', observed);
@@ -2766,7 +2796,7 @@ async function testMarkdownPackagedPredicates() {
     assert.throws(() => assertSave(same), /expected one ordinary snapshot, Save ACK and outcome/u);
     assert.deepEqual(same.witness().main.rows.map(row => [row.producer, row.transactionClass, row.idempotent]),
       [['AUTO', 1, true], ['ORDINARY', 1, false]]);
-    assert.equal(same.witness().comparison, 'AMBIGUOUS_EQUAL_GENERATIONS');
+    assert.equal(same.witness().comparison, 'UNKNOWN');
     assert.equal(same.witness().deliveryLink, 'UNKNOWN');
 
     const prior = fixture();
@@ -2788,7 +2818,31 @@ async function testMarkdownPackagedPredicates() {
     duplicate.outcome();
     assert.throws(() => assertSave(duplicate), /expected one ordinary snapshot/u);
     assert.deepEqual([duplicate.witness().main.observed, duplicate.witness().renderer.observed, duplicate.witness().comparison],
-      [1, 2, 'COUNT_DIFFERENCE']);
+      [1, 2, 'UNKNOWN']);
+    assert.equal(duplicate.witness().commonCut, 'UNPROVEN');
+
+    const delayed = fixture(true, true);
+    delayed.receive(await delayed.makeSend('ORDINARY', 9, 7, false));
+    delayed.receive(await delayed.makeSend('AUTO', null, 7, true));
+    delayed.outcome();
+    delayed.deliverNextWire();
+    assert.throws(() => assertSave(delayed), /expected one ordinary snapshot/u);
+    assert.deepEqual([delayed.witness().main.observed, delayed.witness().renderer.observed, delayed.witness().comparison],
+      [1, 2, 'UNKNOWN']);
+    delayed.deliverNextWire();
+    assert.deepEqual([delayed.witness().main.observed, delayed.witness().renderer.observed, delayed.witness().comparison],
+      [2, 2, 'UNKNOWN']);
+
+    const unbound = fixture();
+    unbound.receive(unbound.sendUnbound(7));
+    assert.deepEqual([unbound.witness().main.observed, unbound.witness().main.unbound, unbound.witness().main.retained],
+      [1, 1, 0]);
+    unbound.receive(await unbound.makeSend('ORDINARY', 9, 7, false));
+    unbound.outcome();
+    assert.throws(() => assertSave(unbound), /expected one ordinary snapshot/u);
+    const laterBound = unbound.witness();
+    assert.deepEqual([laterBound.main.observed, laterBound.main.unbound, laterBound.main.rows[0].ordinal, laterBound.comparison],
+      [2, 1, 2, 'UNKNOWN']);
 
     const two = fixture();
     two.receive(await two.makeSend('ORDINARY', 9, 7, false));
@@ -2799,7 +2853,8 @@ async function testMarkdownPackagedPredicates() {
     for (let index = 0; index < 9; index++) two.receive(await two.makeSend('AUTO', null, 7, true));
     const capped = two.witness();
     assert.deepEqual([capped.main.observed, capped.main.count, capped.main.retained, capped.renderer.observed,
-      capped.renderer.retained, capped.comparison, two.evidence.acks.length], [9, 'AT_LEAST', 8, 11, 8, 'CAPPED', 2]);
+      capped.renderer.retained, capped.renderer.capped, capped.comparison, two.evidence.acks.length],
+    [9, 'AT_LEAST', 8, 11, 8, true, 'UNKNOWN', 2]);
 
     const foreign = fixture();
     const staleSend = await foreign.prepareSend('ORDINARY', 9, 7, false);
@@ -2812,6 +2867,17 @@ async function testMarkdownPackagedPredicates() {
     const untrusted = duplicate.witness();
     assert.equal(untrusted.comparison, 'UNKNOWN');
     assert.doesNotMatch(JSON.stringify(untrusted), /private-data|private\.txt|owned-project/u);
+
+    for (const suffix of ['', '\n', '\nordinary after witness\n']) {
+      const output = observeMac05AckWitness();
+      let diagnostic = '';
+      const receive = text => output.consume(Buffer.from(text), ordinary => { diagnostic += ordinary; });
+      receive(mac05AckWitnessLabel.slice(0, 7));
+      receive(mac05AckWitnessLabel.slice(7) + 'L'.repeat(700));
+      receive('PRIVATE_WITNESS_TAIL' + suffix);
+      assert.equal(output.trailingDiagnostics(), '');
+      assert.equal(diagnostic, suffix.endsWith('ordinary after witness\n') ? 'ordinary after witness\n' : '');
+    }
   });
 }
 
