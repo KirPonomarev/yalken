@@ -1,4 +1,4 @@
-import { projectAtlasStoryEvents } from '../../core/atlas-story-events-v1.mjs';
+import { captureAtlasStoryEventSource, projectAtlasStoryEvents, validateAtlasStoryEventFragment } from '../../core/atlas-story-events-v1.mjs';
 import { buildAuthoredTimeKnowledgeInput, isContinuityId, isCurrentAuthoredContinuityFact, readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../../core/atlas-authored-time-knowledge-v1.mjs';
 import { buildAtlasAuthoredCausalContext } from '../../core/atlas-authored-associations-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState, buildAtlasAuthorDecisionProjection, ATLAS_AUTHORED_DECISION_ERROR } from '../../core/atlas-authored-decision-memory-v1.mjs';
@@ -437,11 +437,13 @@ function buildSelectedKnowledge(project, projectId, selection, rowLimit, meta, a
 function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
   const sceneId = isContinuityId(selection.selectedSceneId) ? selection.selectedSceneId : '';
   const subjectEntityId = selection.subjectEntityId ?? '';
+  const scoped = Object.hasOwn(selection, 'promiseFragment');
   const result = {
     projectId, sceneId, subjectEntityId: isContinuityId(subjectEntityId) ? subjectEntityId : '',
     sourceRevision: meta.invalidationKey, generation: 0,
     state: 'unknown', reason: 'UNKNOWN_SELECTION', totalCount: null, visibleCount: 0,
     omittedCount: 0, unknownCount: 0, rows: [],
+    ...(scoped ? { fragment: null } : {}),
   };
   if (selection.malformedPromiseSubject === true || project.id !== projectId
     || !sceneId || !Object.hasOwn(project.scenes || {}, sceneId)
@@ -450,6 +452,16 @@ function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
       || !Object.hasOwn(project.atlas?.entities || {}, subjectEntityId)
       || project.atlas.entities[subjectEntityId]?.id !== subjectEntityId))) return result;
 
+  if (scoped) {
+    const fragment = selection.promiseFragment;
+    try {
+      validateAtlasStoryEventFragment(fragment);
+      if (fragment.sceneId !== sceneId) return result;
+      captureAtlasStoryEventSource(project, fragment, isGraphemeBoundaryAligned);
+    } catch { return result; }
+    result.fragment = fragment;
+  }
+
   const ledger = project.atlas?.continuityFactLedgers?.promise;
   result.reason = 'UNKNOWN_NOT_RECORDED';
   if (!isPlainObject(ledger)) return result;
@@ -457,13 +469,17 @@ function buildSelectedPromises(project, projectId, selection, rowLimit, meta) {
   const rows = [];
   for (const [factId, fact] of Object.entries(ledger)) {
     if (fact?.sceneId !== sceneId || (subjectEntityId && fact.subjectEntityId !== subjectEntityId)) continue;
+    const anchor = fact.evidenceAnchor;
+    if (scoped && (!Number.isSafeInteger(anchor?.startOffset) || !Number.isSafeInteger(anchor?.endOffset)
+      || anchor.startOffset < result.fragment.startOffset || anchor.endOffset > result.fragment.endOffset
+      || anchor.startOffset >= anchor.endOffset)) continue;
     if (!Object.hasOwn(fact, 'source') || !isContinuityId(fact.subjectEntityId)
       || !['open', 'fulfilled', 'broken'].includes(fact.promiseState)
       || !isCurrentAuthoredContinuityFact(project, projectId, factId, fact, 'promise', isGraphemeBoundaryAligned)) {
       result.unknownCount += 1;
       continue;
     }
-    const { anchorId, quote, startOffset, endOffset, quoteHash, sceneTextHash } = fact.evidenceAnchor;
+    const { anchorId, quote, startOffset, endOffset, quoteHash, sceneTextHash } = anchor;
     rows.push({
       factId, sceneId, subjectEntityId: fact.subjectEntityId,
       factLabel: fact.factLabel, factValue: fact.factValue, promiseState: fact.promiseState,

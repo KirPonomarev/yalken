@@ -76,6 +76,7 @@ class Element {
   }
   addEventListener(name, callback) { this.listeners.set(name, callback); }
   send(name) { return this.listeners.get(name)?.({ target: this }); }
+  focus() {}
   replaceChildren(...nodes) { this.innerHTML = ''; this.append(...nodes); }
   setAttribute(key, value) { this.attributes[key] = value; }
   append(...nodes) {
@@ -129,6 +130,7 @@ function ledgerRenderer(initial, source, model) {
     atlasContinuityLedgerShell: shell,
     atlasContinuityLedgerState: initial.atlasContinuityLedgerSurface,
     atlasContinuitySelectedPromisesPublication: null,
+    atlasPromiseFragmentPanel: null,
     atlasContinuityCausalPublication: null,
     atlasSelectedKnowledgeRows: null, atlasSelectedKnowledgeStatus: null,
     atlasAuthoredStoryClockRows: null, atlasAuthoredStoryClockStatus: null,
@@ -163,6 +165,8 @@ function ledgerRenderer(initial, source, model) {
   });
   for (const name of [
     'applyAtlasResolvedSurfaceBinding', 'appendAtlasOverviewMetric', 'appendAtlasWseView',
+    'appendAtlasStoryEvents', 'appendReaderDisclosure', 'appendAuthoredAlternatives',
+    'appendWriterRevisionPass', 'appendAtlasAuthorDecisionMemory',
     'appendAtlasWseThreadsExplanation', 'appendAtlasWseSeriesMultiLayer', 'appendAtlasWseClaims',
     'appendPulseHistory', 'appendAtlasContinuityAuthorControls',
     'invalidateDocxImportAttempt', 'restoreSpatialLayoutState',
@@ -179,6 +183,8 @@ function ledgerRenderer(initial, source, model) {
     'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
     'focusAtlasContinuityLedgerEvidence', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
+    'appendAtlasSelectedPromiseRows', 'appendAtlasPromiseFragmentControls', 'readAtlasStoryEventSelection',
+    'readAtlasTemporalSceneTimeBasis', 'readAtlasQueryProjection', 'normalizeAtlasAuthoredAssociations',
     'renderAtlasContinuityLedgerState', 'refreshAtlasContinuityLedgerSurface',
   ];
   if (model.normalizeWseThreadsExplanationPresentation) functions.push('appendAtlasWseThreadsExplanation');
@@ -240,6 +246,11 @@ function ledgerRenderer(initial, source, model) {
     previewText(nextText) { text = nextText; },
     setEditorMounted(mounted) { editorSurface.isConnected = mounted; },
     useLiveLedger(read) { env.invokeWorkspaceQueryBridge = (id, args) => { assert.equal(id, ledgerQuery); return read(args); }; },
+    useQuery(read) { env.invokeWorkspaceQueryBridge = read; },
+    range(start, end) {
+      selection.splice(0, 2, start, end);
+      run('atlasPromiseFragmentPanel?.updateSelection()');
+    },
     click(target) { env.target = target; return run('handleAtlasContinuityLedgerClick({ target })'); },
     find(selector) { return host.querySelector(selector); },
     why() { return walk(host).find(node => node.id === 'atlas-wse-thread-panel-whyWhyNot'); },
@@ -1467,6 +1478,198 @@ test('MAC15 refuses changed causal sources inside the Save lease before any writ
   observer.mock.restore();
   refused(failed, 'E_ATLAS_ASSOCIATION_CAUSAL_SOURCE_STALE');
   assert.ok(drifted && leaseRead, 'the physical target changed after prepare and was reread under the real Save lease');
+});
+
+test('Atlas shows and locates only a promise contained in the saved selection', async t => {
+  const { host, create, ok, hashCanonicalValue } = await causalBook(t);
+  const book = await create('Promises at two identical quotes');
+  const text = '🧭 Мира входит. Мира входит.';
+  await book.save(book.source, text);
+  const sceneId = book.source.sceneId;
+  for (const [factId, promiseState, startOffset, endOffset] of [
+    ['promise-a', 'open', 3, 14],
+    ['promise-b', 'fulfilled', 16, 27],
+  ]) {
+    const quote = text.slice(startOffset, endOffset);
+    ok(await book.author('atlas.continuityFact.record', {
+      factId, ledgerKind: 'promise', sceneId, subjectEntityId: 'anna', factLabel: factId, factValue: 'Return the key',
+      promiseState, evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: factId + '-anchor',
+        projectId: book.projectId, sceneId, entityId: 'anna', quote, startOffset, endOffset,
+        quoteHash: hashCanonicalValue(quote), sceneTextHash: hashCanonicalValue(text) },
+    }));
+  }
+  const revision = file => 'sha256:' + createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const fragment = (startOffset, endOffset) => ({
+    manifestRevision: revision(book.manifest), sceneId, sceneRevision: revision(book.source.file),
+    sceneTextHash: hashCanonicalValue(text), startOffset, endOffset,
+    quoteHash: hashCanonicalValue(text.slice(startOffset, endOffset)),
+  });
+  const frame = { url: host.url, detached: false };
+  host.window.webContents.mainFrame = frame;
+  const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+  const read = (overrides, senderFrame = frame) => host.handlers.get('ui:workspace-query-bridge')(
+    { sender: host.window.webContents, senderFrame },
+    createEnvelope('ui:workspace-query-bridge', ledgerQuery, {
+      projectId: book.projectId, selectedSceneId: sceneId, subjectEntityId: 'anna', explicitOpen: true,
+      rowLimit: 1, ...overrides,
+    }),
+  );
+  const physical = () => [book.snapshot(), fs.readFileSync(book.target.file)];
+  const before = physical();
+  const readPromises = async (overrides, senderFrame) => (await read(overrides, senderFrame)).atlasContinuityLedgerSurface.selectedPromises;
+  const selected = await readPromises({ promiseFragment: fragment(16, 27) });
+  assert.deepEqual(selected.rows.map(row => [row.factId, row.promiseState, row.evidence.startOffset, row.evidence.endOffset]),
+    [['promise-b', 'fulfilled', 16, 27]]);
+  assert.equal(selected.totalCount, 1, 'containment is evaluated before the row count and cap');
+  assert.equal(selected.omittedCount, 0);
+  assert.equal(selected.unknownCount, 0, 'old evidence in the other occurrence does not affect counts');
+  assert.deepEqual(selected.fragment, fragment(16, 27));
+  assert.deepEqual((await readPromises({ promiseFragment: fragment(3, 14) })).rows.map(row => row.factId), ['promise-a']);
+  const partial = await readPromises({ promiseFragment: fragment(17, 27) });
+  assert.deepEqual([partial.state, partial.rows, partial.totalCount, partial.omittedCount], ['unknown', [], 0, 0]);
+  const sceneControl = await readPromises({});
+  assert.deepEqual(sceneControl.rows.map(row => row.factId), ['promise-a']);
+  assert.equal(sceneControl.fragment, undefined);
+  const wholeBook = (await read({ selectedSceneId: '', subjectEntityId: '' })).atlasContinuityLedgerSurface;
+  assert.ok(wholeBook.wseStateEvidence.views.livingEvidenceBible.rows.some(row => row.id === 'promise-a'));
+  assert.ok(wholeBook.wseStateEvidence.views.livingEvidenceBible.rows.some(row => row.id === 'promise-b'));
+  const refused = async (overrides, senderFrame) => {
+    const projection = await readPromises({ promiseFragment: fragment(16, 27), ...overrides }, senderFrame);
+    assert.deepEqual([projection.state, projection.rows, projection.fragment], ['unavailable', [], null]);
+    assert.deepEqual(physical(), before);
+  };
+  const foreign = 'sha256:' + '0'.repeat(64);
+  for (const overrides of [
+    { projectId: 'foreign-project' }, { selectedSceneId: book.target.sceneId }, { subjectEntityId: 'not-registered' },
+    { subjectEntityId: ['anna'] }, { explicitOpen: false }, { promiseFragment: null },
+    { promiseFragment: fragment(1, 4) }, { promiseFragment: fragment(27, 16) },
+    { promiseFragment: { ...fragment(16, 27), sceneId: book.target.sceneId } },
+    { promiseFragment: { ...fragment(16, 27), manifestRevision: foreign } },
+    { promiseFragment: { ...fragment(16, 27), sceneRevision: foreign } },
+    { promiseFragment: { ...fragment(16, 27), sceneTextHash: '0'.repeat(64) } },
+    { promiseFragment: { ...fragment(16, 27), quoteHash: '0'.repeat(64) } },
+  ]) await refused(overrides);
+  await refused({}, { ...frame });
+  await refused({ selectedSceneId: book.target.sceneId, promiseFragment: {
+    ...fragment(0, 3), sceneId: book.target.sceneId, sceneRevision: revision(book.target.file),
+    sceneTextHash: hashCanonicalValue(book.target.text), quoteHash: hashCanonicalValue(book.target.text.slice(0, 3)),
+  } });
+
+  const model = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
+  const source = { ...book.source, text };
+  const ui = ledgerRenderer({ atlasContinuityLedgerSurface: { state: 'empty' } }, source, {
+    ...model, hashCanonicalValue, window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
+    ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
+    composeDocumentContent: () => host.editor.content,
+    parseDocumentContent: require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload,
+  });
+  await ui.start(source)(read);
+  let hold = null;
+  const seen = [];
+  ui.useQuery(async (id, payload) => {
+    const request = structuredClone(payload);
+    if (id !== ledgerQuery) return host.invoke('ui:workspace-query-bridge', id, request);
+    seen.push(request.promiseFragment);
+    const reply = await read(request);
+    if (hold) {
+      const current = hold;
+      hold = null;
+      current.reached();
+      await current.wait;
+    }
+    return reply;
+  });
+  function holdNextReply() {
+    let reached, release;
+    const received = new Promise(resolve => { reached = resolve; });
+    const wait = new Promise(resolve => { release = resolve; });
+    hold = { reached, wait };
+    return {
+      release,
+      waitFor(pending) {
+        return Promise.race([received, pending.then(() => assert.fail('the requested scoped read never reached the reply barrier'))]);
+      },
+    };
+  }
+  const select = (...range) => ui.range(...range);
+  const query = () => ui.find('[data-atlas-promise-fragment-read]').send('click');
+  const jump = () => ui.find('[data-atlas-selected-promise-fragment-evidence]');
+  const showing = id => assert.equal(jump()?.dataset.atlasSelectedPromiseFragmentEvidence, id);
+
+  select(3, 14);
+  const oldA = holdNextReply(), readingA = query();
+  await oldA.waitFor(readingA);
+  select(16, 27);
+  await query();
+  showing('promise-b');
+  oldA.release();
+  await readingA;
+  showing('promise-b');
+  const bButton = jump();
+  const readsBeforeLocate = seen.length;
+  await ui.click(bButton);
+  assert.equal(seen.length, readsBeforeLocate + 1, 'Locate performs a new scoped read');
+  assert.deepEqual(seen.at(-1), fragment(16, 27));
+  assert.deepEqual(ui.authoring(), { text, selection: [16, 27], navigation: ['atlas-continuity-ledger'], dirty: false });
+  bButton.dataset.atlasContinuityEvidenceStart = '3';
+  bButton.dataset.atlasContinuityEvidenceEnd = '14';
+  await ui.click(bButton);
+  assert.deepEqual(ui.authoring().selection, [16, 27], 'an identical quote in the DOM cannot redirect a verified Locate');
+  assert.equal(ui.authoring().navigation.length, 1);
+  bButton.dataset.atlasContinuityEvidenceStart = '16';
+  bButton.dataset.atlasContinuityEvidenceEnd = '27';
+
+  const lateLocate = holdNextReply(), locating = ui.click(bButton);
+  await lateLocate.waitFor(locating);
+  select(3, 14);
+  select(16, 27);
+  assert.equal(jump(), null, 'changing the range revokes the old button even after returning to the same offsets');
+  lateLocate.release();
+  await locating;
+  assert.equal(ui.authoring().navigation.length, 1);
+  assert.deepEqual(ui.authoring().selection, [16, 27]);
+
+  select(3, 14);
+  const aba = holdNextReply(), readingA1 = query();
+  await aba.waitFor(readingA1);
+  select(16, 27);
+  select(3, 14);
+  aba.release();
+  await readingA1;
+  assert.equal(jump(), null, 'A1 cannot revive itself after A→B→A');
+  await query();
+  showing('promise-a');
+  select(17, 27);
+  await query();
+  assert.equal(jump(), null, 'the partial fragment never falls back to Scene promises');
+  await ui.find('[data-atlas-promise-fragment-scene]').send('click');
+  assert.equal(ui.find('[data-atlas-selected-promise-evidence]').dataset.atlasSelectedPromiseEvidence, 'promise-a');
+  select(16, text.length + 1);
+  const readsBeforeInvalid = seen.length;
+  await query();
+  assert.equal(seen.length, readsBeforeInvalid, 'a selection beyond the saved scene is rejected locally');
+  assert.equal(ui.find('[data-atlas-selected-promise-evidence]'), null, 'an invalid explicit selection clears Scene rows');
+
+  select(16, 27);
+  const beforeEdit = holdNextReply(), readingBeforeEdit = query();
+  await beforeEdit.waitFor(readingBeforeEdit);
+  ui.edit(text + ' Unsaved.');
+  const dirty = ui.authoring();
+  beforeEdit.release();
+  await readingBeforeEdit;
+  assert.equal(jump(), null);
+  assert.deepEqual(ui.authoring(), dirty);
+  const generation = host.editor.generation + 1;
+  host.editor = { ...host.editor, generation };
+  ok(await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation }));
+  await refused({});
+  assert.deepEqual(physical(), before, 'all Locate and query paths preserve manuscript, sibling and authored state');
+  const savedSelection = fragment(16, 27);
+  await book.save(book.source, text + ' Saved.');
+  const afterSave = physical();
+  const stale = await readPromises({ promiseFragment: savedSelection });
+  assert.deepEqual([stale.state, stale.rows], ['unavailable', []], 'a saved edit invalidates the old range even when its quote survives');
+  assert.deepEqual(physical(), afterSave);
 });
 
 async function selectedPromiseFixture() {
