@@ -4384,31 +4384,37 @@ function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId
   const ack = wire?.ack;
   const saved = () => wire.ackCount === 0 ? wire.ack === null
     : ack?.dirty === false && ack.saved === revision && ack.latest === revision;
-  const current = (saveState = 'saved') => {
+  const current = (saveState = 'saved', check = (_, value) => value) => {
     const active = rows();
-    return browser.document === document && document.defaultView === browser && browser.top === browser && browser.location?.href === url
-      && browser.__mac16FocusDocument === document && browser.__mac16FocusOwner === owner
-      && view?.isConnected && view.ownerDocument === document && document.activeElement === view
-      && view.getClientRects().length && view.getAttribute('contenteditable') === 'true'
-      && document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror') === view
-      && owner.view === view && owner.editor === editor && view.editor === editor && editor.isDestroyed === false
-      && editor.view === pm && pm.dom === view && editor.isEditable && pm.composing === false
-      && active.length === 1 && active[0] === row && row.dataset.documentId === before.sceneId
-      && status?.isConnected && document.querySelector('#status') === status
-      && status.ordinarySaveDocumentEpoch === before.epoch && status.ordinarySavePending == null
-      && save?.isConnected && document.querySelector('[data-save-state]') === save && save.textContent === 'Save: ' + saveState
-      && browser.__mac16Authoring === wire && wire?.last === publication && publication?.projectId === projectId
-      && publication.documentId === before.sceneId && wire.serial === before.wire?.serial
-      && wire.updates === before.wire?.updates && wire.ackCount === before.wire?.ackCount && wire.ack === ack && saved();
+    return check('FRAME', browser.document === document && document.defaultView === browser
+      && browser.top === browser && browser.location?.href === url)
+      && check('FOCUS_OWNER', browser.__mac16FocusDocument === document && browser.__mac16FocusOwner === owner)
+      && check('MOUNTED_VIEW', view?.isConnected && view.ownerDocument === document && document.activeElement === view
+        && view.getClientRects().length && view.getAttribute('contenteditable') === 'true'
+        && document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror') === view)
+      && check('LIVE_EDITOR', owner.view === view && owner.editor === editor && view.editor === editor && editor.isDestroyed === false
+        && editor.view === pm && pm.dom === view && editor.isEditable && pm.composing === false)
+      && check('SCENE', active.length === 1 && active[0] === row && row.dataset.documentId === before.sceneId)
+      && check('STATUS_HOST', status?.isConnected && document.querySelector('#status') === status)
+      && check('SAVE_EPOCH', status.ordinarySaveDocumentEpoch === before.epoch)
+      && check('SAVE_PENDING', status.ordinarySavePending == null)
+      && check('SAVE_INDICATOR', save?.isConnected && document.querySelector('[data-save-state]') === save)
+      && check('UNSAVED', save.textContent === 'Save: ' + saveState)
+      && check('WIRE_PUBLICATION', browser.__mac16Authoring === wire && wire?.last === publication
+        && publication?.projectId === projectId && publication.documentId === before.sceneId)
+      && check('WIRE_COUNTERS', wire.serial === before.wire?.serial && wire.updates === before.wire?.updates
+        && wire.ackCount === before.wire?.ackCount)
+      && check('WIRE_ACK', wire.ack === ack && saved());
   };
-  const at = (position, utf16) => {
+  const at = (position, utf16, check = (_, value) => value) => {
     const selection = pm.state.selection;
     const native = document.getSelection();
-    return selection.empty && selection.anchor === position && selection.head === position
-      && native?.rangeCount === 1 && native.isCollapsed && view.contains(native.anchorNode) && view.contains(native.focusNode)
-      && pm.posAtDOM(native.anchorNode, native.anchorOffset) === position
-      && pm.posAtDOM(native.focusNode, native.focusOffset) === position
-      && pm.state.doc.textBetween(0, position, '\n').length === utf16;
+    return check('PM_CARET', selection.empty && selection.anchor === position && selection.head === position)
+      && check('DOM_RANGE', native?.rangeCount === 1 && native.isCollapsed)
+      && check('DOM_NODES', view.contains(native.anchorNode) && view.contains(native.focusNode))
+      && check('DOM_ANCHOR', pm.posAtDOM(native.anchorNode, native.anchorOffset) === position)
+      && check('DOM_FOCUS', pm.posAtDOM(native.focusNode, native.focusOffset) === position)
+      && check('UTF16', pm.state.doc.textBetween(0, position, '\n').length === utf16);
   };
   if (!Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(before.epoch) || before.epoch <= 0
     || !Number.isSafeInteger(wire?.serial) || wire.serial <= 0 || !Number.isSafeInteger(wire.updates) || wire.updates < 0
@@ -4469,8 +4475,9 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
     samePage = false;
     if (!pending) lost();
   };
-  const held = (caret, save) => samePage && current(save) && pm.state.doc === caret.doc
-    && pm.state.selection === caret.selection && at(caret.position, caret.offset);
+  const held = (caret, save, check = (_, value) => value) => check('PAGE', samePage) && current(save, check)
+    && check('PM_DOC', pm.state.doc === caret.doc)
+    && check('PM_SELECTION', pm.state.selection === caret.selection) && at(caret.position, caret.offset, check);
   const knownEvent = (event, step) => event.isTrusted === true
     && (step.kind === 'text'
       ? event.type === 'beforeinput' && event.inputType === 'insertText' && event.data === step.text
@@ -4570,8 +4577,16 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
     if (terminal) return finish(terminal);
     const { doc, selection } = pending.effect;
     const next = { doc, selection, position: step.position, offset: step.offset };
-    if (!held(next, 'unsaved') || JSON.stringify(editor.getJSON()) !== JSON.stringify(step.doc)) {
-      return finish(close('UNKNOWN', 'edit-result'));
+    const passed = [];
+    let firstFalse;
+    const check = (predicate, value) => {
+      if (value) passed.push(predicate);
+      else firstFalse = predicate;
+      return value;
+    };
+    if (!held(next, 'unsaved', check)
+      || !check('EDITOR_JSON', JSON.stringify(editor.getJSON()) === JSON.stringify(step.doc))) {
+      return { ...finish(close('UNKNOWN', 'edit-result')), postUpdate: { part, firstFalse, passed } };
     }
     token = next;
     pending = undefined;
@@ -4582,6 +4597,27 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
 
 const mac16InsertionReasons = ['context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission',
   'stale-caret', 'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result'];
+
+const mac16PostUpdateOrder = ['PAGE', 'FRAME', 'FOCUS_OWNER', 'MOUNTED_VIEW', 'LIVE_EDITOR', 'SCENE',
+  'STATUS_HOST', 'SAVE_EPOCH', 'SAVE_PENDING', 'SAVE_INDICATOR', 'UNSAVED', 'WIRE_PUBLICATION', 'WIRE_COUNTERS',
+  'WIRE_ACK', 'PM_DOC', 'PM_SELECTION', 'PM_CARET', 'DOM_RANGE', 'DOM_NODES', 'DOM_ANCHOR', 'DOM_FOCUS',
+  'UTF16', 'EDITOR_JSON'];
+
+function mac16PostUpdateWitness(value, part) {
+  if (value === undefined) return { state: 'UNAVAILABLE' };
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3
+    || !['part', 'firstFalse', 'passed'].every(key => Object.hasOwn(value, key)) || value.part !== part) {
+    return { state: 'UNKNOWN' };
+  }
+  const { firstFalse, passed } = value;
+  const index = mac16PostUpdateOrder.indexOf(firstFalse);
+  if (index < 0 || !Array.isArray(passed) || passed.length !== index || Object.keys(passed).length !== index
+    || !mac16PostUpdateOrder.slice(0, index).every((predicate, i) => Object.hasOwn(passed, i) && passed[i] === predicate)) {
+    return { state: 'UNKNOWN' };
+  }
+  return { state: 'FIRST_FALSE', firstFalse, passed: mac16PostUpdateOrder.slice(0, index),
+    remaining: index + 1 === mac16PostUpdateOrder.length ? 'NONE' : 'NOT_EVALUATED' };
+}
 
 function mac16InsertionRefusal(result, phase) {
   const status = result?.status === 'REFUSED' ? 'REFUSED' : 'UNKNOWN';
@@ -4600,9 +4636,10 @@ function mac16ObserveFinishReply({ details, type, value }, part, link) {
   }
   if (type !== 'object' || !value || typeof value !== 'object' || Array.isArray(value)) return;
   const { status, reason, observed } = value;
+  const hasPostUpdate = Object.hasOwn(value, 'postUpdate');
   if (!['REFUSED', 'UNKNOWN', 'ACCEPTED'].includes(status) || !observed || observed.part !== part
     || !Object.hasOwn(value, 'status') || !Object.hasOwn(value, 'observed')
-    || Object.keys(value).length !== (Object.hasOwn(value, 'reason') ? 3 : 2)
+    || Object.keys(value).length !== (Object.hasOwn(value, 'reason') ? 3 : 2) + Number(hasPostUpdate)
     || typeof observed !== 'object' || Array.isArray(observed) || Object.keys(observed).length !== 4
     || !['part', 'event', 'transaction', 'update'].every(key => Object.hasOwn(observed, key))
     || ![observed.event, observed.transaction, observed.update].every(item => typeof item === 'boolean')
@@ -4618,18 +4655,20 @@ function mac16ObserveFinishReply({ details, type, value }, part, link) {
   link.eventLinked = observed.event;
   link.transactionLinked = observed.transaction;
   link.updateLinked = observed.update;
+  link.postUpdate = reason === 'edit-result' ? mac16PostUpdateWitness(value.postUpdate, part)
+    : { state: hasPostUpdate ? 'UNKNOWN' : status === 'ACCEPTED' ? 'PASSED' : 'NOT_EVALUATED' };
 }
 
 function mac16FinishLink(link) {
   const { part, inputAcknowledged, reply, rendererStatus, rendererReason,
-    eventLinked, transactionLinked, updateLinked, hostFrame } = link;
+    eventLinked, transactionLinked, updateLinked, hostFrame, postUpdate = { state: 'UNAVAILABLE' } } = link;
   const lastProven = updateLinked === true ? 'RENDERER_UPDATE'
     : transactionLinked === true ? 'RENDERER_TRANSACTION'
       : eventLinked === true ? 'RENDERER_EVENT'
         : reply === 'RENDERER_RESULT' ? 'RENDERER_FINISH'
           : inputAcknowledged ? 'INPUT_TRANSPORT' : 'NONE';
   return { part, inputAcknowledged, reply, rendererStatus, rendererReason,
-    eventLinked, transactionLinked, updateLinked, hostFrame, lastProven };
+    eventLinked, transactionLinked, updateLinked, hostFrame, lastProven, postUpdate };
 }
 
 async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, evidence, trace, proveSource) {
@@ -6563,12 +6602,13 @@ async function testMac16History() {
     const atCaret = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
     const steps = [{ kind: 'text', text: 'line' }, { kind: 'enter' }];
     const observed = (event, transaction, update) => ({ part: 0, event, transaction, update });
-    const reply = (status, reason, facts) => ({ result: { type: 'object', value: { status, reason, observed: facts } } });
+    const reply = (status, reason, facts, postUpdate) => ({ result: { type: 'object',
+      value: { status, reason, observed: facts, ...(postUpdate === undefined ? {} : { postUpdate }) } } });
     const accepted = reply('ACCEPTED', undefined, observed(true, true, true));
     const unavailable = {
       part: 'TEXT', inputAcknowledged: true, reply: 'UNKNOWN', hostFrame: 'CURRENT',
       rendererStatus: 'UNKNOWN', rendererReason: null, eventLinked: null, transactionLinked: null, updateLinked: null,
-      lastProven: 'INPUT_TRANSPORT',
+      lastProven: 'INPUT_TRANSPORT', postUpdate: { state: 'UNAVAILABLE' },
     };
     const rendererException = { exceptionDetails: {
       exceptionId: 1, lineNumber: 0, columnNumber: 17, text: sentinel, exception: { description: sentinel },
@@ -6589,22 +6629,35 @@ async function testMac16History() {
         legacy: 'UNKNOWN at finish: edit-result' },
       { name: 'no event', response: reply('UNKNOWN', 'missing-event', observed(false, false, false)),
         legacy: 'UNKNOWN at finish: missing-event', witness: { reply: 'RENDERER_RESULT', rendererReason: 'missing-event',
-          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH' } },
+          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH',
+          postUpdate: { state: 'NOT_EVALUATED' } } },
       { name: 'owned refusal', response: reply('REFUSED', 'stale-caret', observed(true, false, false)),
         legacy: 'REFUSED at finish: stale-caret', witness: { reply: 'RENDERER_RESULT', rendererStatus: 'REFUSED',
           rendererReason: 'stale-caret', eventLinked: true, transactionLinked: false, updateLinked: false,
-          lastProven: 'RENDERER_EVENT' } },
+          lastProven: 'RENDERER_EVENT', postUpdate: { state: 'NOT_EVALUATED' } } },
       { name: 'edit result after linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, true)),
         legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
           eventLinked: true, transactionLinked: true, updateLinked: true, lastProven: 'RENDERER_UPDATE' } },
       { name: 'unbound update after linked transaction', response: reply('UNKNOWN', 'unbound-update', observed(true, true, false)),
         legacy: 'UNKNOWN at finish: unbound-update', witness: { reply: 'RENDERER_RESULT', rendererReason: 'unbound-update',
-          eventLinked: true, transactionLinked: true, updateLinked: false, lastProven: 'RENDERER_TRANSACTION' } },
+          eventLinked: true, transactionLinked: true, updateLinked: false, lastProven: 'RENDERER_TRANSACTION',
+          postUpdate: { state: 'NOT_EVALUATED' } } },
       { name: 'edit result without linked update', response: reply('UNKNOWN', 'edit-result', observed(true, true, false)),
         legacy: 'UNKNOWN at finish: edit-result' },
       { name: 'effect with lost host frame', response: accepted, loseFrame: true,
         witness: { reply: 'RENDERER_RESULT', rendererStatus: 'ACCEPTED', eventLinked: true,
-          transactionLinked: true, updateLinked: true, hostFrame: 'INVALID', lastProven: 'RENDERER_UPDATE' } },
+          transactionLinked: true, updateLinked: true, hostFrame: 'INVALID', lastProven: 'RENDERER_UPDATE',
+          postUpdate: { state: 'PASSED' } } },
+      { name: 'reachable post-update failure',
+        response: reply('UNKNOWN', 'edit-result', observed(true, true, true), { part: 0, firstFalse: 'FRAME', passed: ['PAGE'] }),
+        legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
+          eventLinked: true, transactionLinked: true, updateLinked: true, lastProven: 'RENDERER_UPDATE',
+          postUpdate: { state: 'FIRST_FALSE', firstFalse: 'FRAME', passed: ['PAGE'], remaining: 'NOT_EVALUATED' } } },
+      { name: 'post-update evidence on a pre-update reply',
+        response: reply('UNKNOWN', 'missing-event', observed(false, false, false), { part: 0, firstFalse: 'PAGE', passed: [] }),
+        legacy: 'UNKNOWN at finish: missing-event', witness: { reply: 'RENDERER_RESULT', rendererReason: 'missing-event',
+          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH',
+          postUpdate: { state: 'UNKNOWN' } } },
       { name: 'renderer exception', response: rendererException, witness: { reply: 'RENDERER_EXCEPTION', hostFrame: 'UNKNOWN' } },
       { name: 'malformed exception', response: { exceptionDetails: { text: sentinel } }, witness: { hostFrame: 'UNKNOWN' } },
       { name: 'generic finish rejection', rejectAt: 'finish', witness: { hostFrame: 'UNKNOWN' } },
@@ -6649,6 +6702,29 @@ async function testMac16History() {
       assert.doesNotMatch(JSON.stringify(observedFailures), new RegExp(sentinel, 'u'));
       assert.deepEqual(native, ['Input.insertText']);
     }
+  });
+
+  await test('MAC-16 post-update witness accepts only the visited prefix of the same native part', () => {
+    const order = ['PAGE', 'FRAME', 'FOCUS_OWNER', 'MOUNTED_VIEW', 'LIVE_EDITOR', 'SCENE', 'STATUS_HOST',
+      'SAVE_EPOCH', 'SAVE_PENDING', 'SAVE_INDICATOR', 'UNSAVED', 'WIRE_PUBLICATION', 'WIRE_COUNTERS', 'WIRE_ACK',
+      'PM_DOC', 'PM_SELECTION', 'PM_CARET', 'DOM_RANGE', 'DOM_NODES', 'DOM_ANCHOR', 'DOM_FOCUS', 'UTF16', 'EDITOR_JSON'];
+    for (const part of [0, 1]) {
+      for (const [index, firstFalse] of order.entries()) {
+        const passed = order.slice(0, index);
+        assert.deepEqual(mac16PostUpdateWitness({ part, firstFalse, passed }, part), {
+          state: 'FIRST_FALSE', firstFalse, passed, remaining: index + 1 === order.length ? 'NONE' : 'NOT_EVALUATED',
+        });
+        assert.deepEqual(mac16PostUpdateWitness({ part, firstFalse, passed }, 1 - part), { state: 'UNKNOWN' });
+      }
+    }
+    for (const value of [
+      null, { part: 0, firstFalse: 'RAW_SENTINEL', passed: [] },
+      { part: 0, firstFalse: 'FRAME', passed: [] }, { part: 0, firstFalse: 'FRAME', passed: ['FRAME'] },
+      { part: 0, firstFalse: 'FOCUS_OWNER', passed: ['FRAME', 'PAGE'] },
+      { part: 0, firstFalse: 'PAGE', passed: [], extra: 'RAW_SENTINEL' },
+      { part: 0, firstFalse: 'FRAME', passed: Array(1) },
+    ]) assert.deepEqual(mac16PostUpdateWitness(value, 0), { state: 'UNKNOWN' });
+    assert.deepEqual(mac16PostUpdateWitness(undefined, 0), { state: 'UNAVAILABLE' });
   });
 
   await test('the first startup admits empty stock directories and their exact parent stamps once', () => {
