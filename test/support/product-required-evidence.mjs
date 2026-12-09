@@ -25,6 +25,9 @@ const digest = data => createHash('sha256').update(data).digest('hex');
 const json = value => JSON.stringify(value);
 const emit = value => console.log(json(value));
 const count = value => Number.isSafeInteger(value) && value > 0;
+const nonNegativeCount = value => Number.isSafeInteger(value) && value >= 0;
+const hash = value => typeof value === 'string' && SHA.test(value);
+const identifier = value => typeof value === 'string' && TOKEN.test(value);
 const same = (left, right) => json(left) === json(right);
 const check = (condition, code) => {
   if (!condition) throw Object.assign(new Error(code), { code });
@@ -123,7 +126,7 @@ async function snapshot({ root, runner, runnerTemp, holder, binding }, verifyPac
 
 const terminal = {
   mac16: ['mac16-history-package', 'mac16-history-eof', 'mac16-history-closed-readback'],
-  mac05: ['mac05-markdown-complete', 'mac05-markdown-exit'],
+  mac05: ['mac05-markdown-warm-saved', 'mac05-markdown-warm-closed', 'mac05-markdown-complete', 'mac05-markdown-exit'],
   mac07: ['mac07-owned-docx-preview-visible', 'mac07-owned-docx-eof', 'mac07-owned-docx-draft-at-eof'],
 };
 const diagnostics = new Set([
@@ -145,36 +148,159 @@ function ordinaryEof(row) {
   return row.alreadyExited === false && row.outcome?.code === 0 && row.outcome?.signal === null;
 }
 
+// Physical witnesses may carry paths and product bytes alongside these fixed stat roles.
+function physicalRole(role, fields) {
+  const result = {};
+  for (const field of fields) {
+    const value = role?.[field];
+    if (typeof value !== 'string' || !/^(?:0|[1-9][0-9]{0,20})$/u.test(value)) return null;
+    result[field] = value;
+  }
+  return result;
+}
+
+const statFields = ['dev', 'ino', 'uid', 'gid', 'mode', 'nlink'];
+const stamps = ['mtimeNs', 'ctimeNs'];
+
+function historyEvidence(unique, readbacks) {
+  const cancel = unique('mac16-history-cancel');
+  const restored = unique('mac16-history-restored');
+  const undone = unique('mac16-history-undone');
+  const cold = unique('mac16-history-cold');
+  const recovery = unique('mac16-history-cold-recovery-stamps');
+  const [warmClosed, coldClosed] = readbacks;
+  if (!cancel || !restored || !undone || !cold || !recovery || readbacks.length !== 2 ||
+      warmClosed.stage !== 'raw-warm-eof' || coldClosed.stage !== 'qualified-cold-eof' ||
+      !identifier(cancel.sceneId) || !identifier(cancel.snapshotId) || cancel.snapshotId !== restored.snapshotId ||
+      ![restored, undone, cold].every(row => row.sceneId === cancel.sceneId) || cold.wireObserved !== false ||
+      ![cancel, restored, undone].every(row => hash(row.transactionId)) ||
+      new Set([cancel.transactionId, restored.transactionId, undone.transactionId]).size !== 3 ||
+      ![warmClosed, cold, coldClosed].every(row => row.transactionId === undone.transactionId) ||
+      !count(restored.revision) || !count(undone.revision) ||
+      restored.noteOffsetUtf16 !== 49 || undone.noteOffsetUtf16 !== 82) return null;
+  const before = physicalRole(recovery.raw, statFields);
+  const after = physicalRole(recovery.qualified, statFields);
+  const rawTime = physicalRole(recovery.raw, stamps);
+  const qualifiedTime = physicalRole(recovery.qualified, stamps);
+  if (!before || !after || !rawTime || !qualifiedTime || before.nlink !== '2' || !same(before, after) ||
+      stamps.some(key => BigInt(qualifiedTime[key]) < BigInt(rawTime[key]))) return null;
+  const raw = { ...before, ...rawTime };
+  const qualified = { ...after, ...qualifiedTime };
+  const fields = [...statFields, ...stamps];
+  if (!same(physicalRole(warmClosed.recovery, fields), raw) ||
+      !same(physicalRole(coldClosed.recovery, fields), qualified)) return null;
+  const sceneSha256 = digest(cancel.sceneId);
+  const snapshotSha256 = digest(cancel.snapshotId);
+  return new Map([
+    [cancel, { transactionId: cancel.transactionId, sceneSha256, snapshotSha256 }],
+    [restored, { transactionId: restored.transactionId, noteOffsetUtf16: restored.noteOffsetUtf16, sceneSha256, snapshotSha256 }],
+    [undone, { transactionId: undone.transactionId, noteOffsetUtf16: undone.noteOffsetUtf16, sceneSha256 }],
+    [warmClosed, { transactionId: warmClosed.transactionId, recovery: raw }],
+    [recovery, { raw, qualified }],
+    [cold, { transactionId: cold.transactionId, sceneSha256, wireObserved: false }],
+    [coldClosed, { transactionId: coldClosed.transactionId, recovery: qualified }],
+  ]);
+}
+
+function wp201(value) {
+  if (!value || !hash(value.transactionId) || !count(value.revision)) return null;
+  const result = { revision: value.revision, transactionId: value.transactionId };
+  for (const name of ['manifest', 'scene', 'marker']) {
+    const role = physicalRole(value[name], [...statFields, 'size', ...stamps]);
+    if (!role || role.nlink !== '1' || !hash(value[name].sha256)) return null;
+    result[name] = { ...role, sha256: value[name].sha256 };
+  }
+  return result;
+}
+
+function markdownEvidence(unique, complete) {
+  const saved = unique('mac05-markdown-warm-saved');
+  const closed = unique('mac05-markdown-warm-closed');
+  const physical = wp201(saved?.physical);
+  if (!saved || !closed || !physical || !identifier(saved.requestId) || !identifier(saved.projectId) ||
+      !identifier(saved.documentId) || !count(saved.attempt) || !count(saved.documentEpoch) ||
+      saved.projectId !== complete.projectId || saved.documentId !== complete.documentId ||
+      saved.generation !== physical.revision || saved.ack?.kind !== 'SAVED' ||
+      saved.ack.savedGeneration !== saved.generation || saved.ack.latestEditGeneration !== saved.generation ||
+      !same(wp201(closed.physical), physical) || !same(wp201(complete.physical), physical) ||
+      closed.pid !== complete.warmPid || complete.wireObserved !== false) return null;
+  const wireId = saved.physical.wireId;
+  const witnesses = [[saved.physical, saved.continuity], [closed.physical, closed.continuity],
+    [complete.physical, complete.continuation]];
+  if (typeof wireId !== 'string' || !/^roman\/Imported\/[^\r\n/]+\.txt$/u.test(wireId) ||
+      !count(saved.continuity?.revision) ||
+      !witnesses.every(([wp, continuity]) => wp.wireId === wireId && continuity?.wireId === wireId &&
+        continuity.projectId === saved.projectId && count(continuity.revision) &&
+        continuity.revision >= saved.continuity.revision)) return null;
+  const ack = { kind: 'SAVED', savedGeneration: saved.ack.savedGeneration, latestEditGeneration: saved.ack.latestEditGeneration };
+  if (hash(saved.ack.commentEditIntentsSha256)) ack.commentEditIntentsSha256 = saved.ack.commentEditIntentsSha256;
+  const ownerSha256 = digest(json([saved.projectId, saved.documentId]));
+  // The stock warm-saved row follows assertMarkdownSave's exact 1/1/1 and the physical WP201 read.
+  return new Map([
+    [saved, { strictCounts: [1, 1, 1], attempt: saved.attempt, documentEpoch: saved.documentEpoch,
+      generation: saved.generation, requestSha256: digest(saved.requestId), ownerSha256, ack, physical }],
+    [closed, { ownerSha256, physical, continuityRevision: closed.continuity.revision }],
+    [complete, { ownerSha256, physical, continuityRevision: complete.continuation.revision, wireObserved: false }],
+  ]);
+}
+
+function docxEvidence(row) {
+  if (!row || row.positive !== true || row.over !== true || row.noWrite !== true ||
+      !Array.isArray(row.traces) || row.traces.length !== 2) return null;
+  const [positive, over] = row.traces;
+  const bound = (trace, ordinal) => trace?.ordinal === ordinal && trace.receipts === 1 &&
+    count(trace.receiptOrdinal) && count(trace.receiptLine) &&
+    hash(trace.requestSha256) && hash(trace.correlationSha256);
+  if (!bound(positive, 0) || !bound(over, 1) ||
+      positive.receiptLine !== over.receiptLine ||
+      positive.requestSha256 === over.requestSha256 || positive.correlationSha256 === over.correlationSha256 ||
+      positive.phase !== 'preview' || positive.distinctRefs !== true || positive.correlations !== 3 ||
+      positive.writeEffects !== false || positive.paragraphCount !== 5 ||
+      !hash(positive.sourceSha256) || !hash(positive.paragraphSha256) ||
+      !count(positive.readOrdinal) || positive.receiptOrdinal >= positive.readOrdinal ||
+      !count(positive.firstBytes) || !count(positive.readCalls) ||
+      over.phase !== 'over-limit' || over.correlations !== 1 || over.maxBytes !== 16 * 1024 ** 2 ||
+      over.readOrdinal !== null || over.readCalls !== 0 || over.firstBytes !== 0) return null;
+  const common = ['phase', 'ordinal', 'receiptOrdinal', 'receiptLine', 'receipts', 'readOrdinal',
+    'readCalls', 'firstBytes', 'correlations', 'requestSha256', 'correlationSha256'];
+  const pick = (trace, extra) => Object.fromEntries([...common, ...extra].map(key => [key, trace[key]]));
+  return new Map([[row, { traces: [
+    pick(positive, ['sourceSha256', 'paragraphSha256', 'paragraphCount', 'writeEffects', 'distinctRefs']),
+    pick(over, ['maxBytes']),
+  ] }]]);
+}
+
 function readStockEvidence(name, rows, seal) {
   const by = (phase, predicate = () => true) =>
     rows.filter(row => row.phase === phase && predicate(row));
   const one = (phase, predicate) => by(phase).length === 1 && by(phase, predicate).length === 1;
+  const unique = phase => one(phase) ? by(phase)[0] : null;
   const sameBuild = row => row.head === seal.head && row.tree === seal.tree &&
     [seal.bundle.asar, 'sha256:' + seal.bundle.asar].includes(row.asarSha256);
   const eof = (phase, key, stages) => by(phase).length === stages.length &&
     stages.every(stage => by(phase, row => row[key] === stage && ordinaryEof(row)).length === 1);
   switch (name) {
     case 'mac16': {
-      const readbacks = by('mac16-history-closed-readback');
       return one('mac16-history-package', sameBuild) &&
         eof('mac16-history-eof', 'phaseName', ['prep', 'warm', 'cold']) &&
-        readbacks.length === 2 && readbacks[0].stage === 'raw-warm-eof' && readbacks[1].stage === 'qualified-cold-eof' &&
-        SHA.test(readbacks[0].transactionId) && readbacks[0].transactionId === readbacks[1].transactionId;
+        historyEvidence(unique, by('mac16-history-closed-readback'));
     }
     case 'mac05':
       return one('mac05-markdown-complete', row => sameBuild(row) && count(row.warmPid) &&
         count(row.coldPid) && row.warmPid !== row.coldPid) &&
-        eof('mac05-markdown-exit', 'name', ['warm', 'cold']);
+        eof('mac05-markdown-exit', 'name', ['warm', 'cold']) &&
+        markdownEvidence(unique, unique('mac05-markdown-complete'));
     case 'mac07':
-      return one('mac07-owned-docx-preview-visible', row => row.positive === true && row.over === true && row.noWrite === true) &&
-        one('mac07-owned-docx-eof', ordinaryEof) &&
-        one('mac07-owned-docx-draft-at-eof', row => row.saved === true && count(row.revision));
+      return one('mac07-owned-docx-eof', ordinaryEof) &&
+        one('mac07-owned-docx-draft-at-eof', row => row.saved === true && count(row.revision)) &&
+        docxEvidence(unique('mac07-owned-docx-preview-visible'));
     case 'archive': {
       const row = rows[0];
-      return rows.length === 1 && row.status === 'APP_TRANSFER_READBACK_PASS' &&
+      const verified = rows.length === 1 && row.status === 'APP_TRANSFER_READBACK_PASS' &&
         row.members === seal.bundle.roles + 1 && row.nativeChanges?.inode === row.members &&
-        count(row.archiveBytes) && count(row.metadataCompanions) &&
-        SHA.test(row.archiveSha256) && SHA.test(row.manifestSha256) && row.asarSha256 === seal.bundle.asar;
+        count(row.archiveBytes) && nonNegativeCount(row.metadataCompanions) &&
+        hash(row.archiveSha256) && hash(row.manifestSha256) && row.asarSha256 === seal.bundle.asar;
+      return verified ? new Map() : null;
     }
   }
 }
@@ -198,16 +324,19 @@ function archiveBoundary({ capped, tar, delivery, caught, localDestroy, streams,
   };
 }
 
-function technicalReceipts(name, rows) {
+function technicalReceipts(name, rows, evidence) {
   const keys = ['phaseName', 'checkpoint', 'operand', 'failure', 'failurePhase', 'step', 'stage',
     'name', 'pid', 'warmPid', 'coldPid', 'revision', 'positive', 'over', 'noWrite', 'saved',
     'head', 'tree', 'asarSha256', 'members', 'metadataCompanions', 'archiveBytes', 'archiveSha256',
     'manifestSha256', 'packedMembers', 'supplierMembers', 'lockedRuntimePackages', 'nestedNoticeCount',
     'mainSha256', 'supplierCreditsSha256', 'looseSupplierCredits', 'code', 'role', 'check',
     'expectedOffset', 'expectedPosition', 'from', 'to', 'anchor', 'sameScene', 'sameEpoch'];
-  const scenarioPhase = row => terminal[name]?.includes(row.phase) || diagnostics.has(row.phase);
-  return rows.filter(row => scenarioPhase(row) || (name === 'archive' &&
-    ['APP_TRANSFER_READBACK_PASS', 'APP_TRANSFER_STOP'].includes(row.status))).slice(0, 40).map(row => {
+  const scenarioPhase = row => terminal[name]?.includes(row.phase) ||
+    (diagnostics.has(row.phase) && row.phase.startsWith(name + '-'));
+  let diagnosticsEmitted = 0;
+  return rows.filter(row => (evidence && (evidence.has(row) || terminal[name]?.includes(row.phase))) ||
+    ((scenarioPhase(row) || (name === 'archive' &&
+    ['APP_TRANSFER_READBACK_PASS', 'APP_TRANSFER_STOP'].includes(row.status))) && diagnosticsEmitted++ < 40)).map(row => {
     const selected = scenarioPhase(row) ? { phase: row.phase } : { status: row.status };
     for (const key of keys) {
       const value = row[key];
@@ -230,7 +359,7 @@ function technicalReceipts(name, rows) {
         ...(boundary && typeof boundary === 'object' ? { boundary: archiveBoundary(boundary) } : {}),
       };
     }
-    return selected;
+    return { ...selected, ...evidence?.get(row) };
   });
 }
 
@@ -263,15 +392,16 @@ export async function runProductConsumer(name, sealed, observe, run) {
     return { status: 'BLOCKED', original: false, code: reason(error), started: false, receipts: [] };
   }
   const rows = records(child.stdout).filter(row => row && typeof row === 'object' && !Array.isArray(row));
-  const receipts = technicalReceipts(name, rows);
   const started = count(child.pid);
   const completed = started && child.code === 0 && child.signal === null;
   try {
     check(same(await observe(), sealed), 'PRODUCT_IDENTITY_DRIFT');
   } catch (error) {
-    return { status: 'BLOCKED', original: false, code: reason(error), started, completed, receipts };
+    return { status: 'BLOCKED', original: false, code: reason(error), started, completed, receipts: technicalReceipts(name, rows) };
   }
-  const status = started && !completed ? 'FAIL' : completed && readStockEvidence(name, rows, sealed) ? 'PASS' : 'MISSING';
+  const evidence = completed && readStockEvidence(name, rows, sealed);
+  const receipts = technicalReceipts(name, rows, evidence || undefined);
+  const status = started && !completed ? 'FAIL' : evidence ? 'PASS' : 'MISSING';
   const failure = completed ? {} : {
     exit: Number.isSafeInteger(child.code) ? child.code : null,
     signal: typeof child.signal === 'string' && /^SIG[A-Z0-9]+$/u.test(child.signal) ? child.signal : null,

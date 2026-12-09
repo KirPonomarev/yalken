@@ -90,37 +90,71 @@ const processResult = (rows, code = 0) => ({
   pid: 123, code, signal: null, stdout: rows.map(value => JSON.stringify(value)).join('\n') + '\n',
 });
 const archiveReceipt = {
-  status: 'APP_TRANSFER_READBACK_PASS', members: 535, metadataCompanions: 1, archiveBytes: 1234,
+  status: 'APP_TRANSFER_READBACK_PASS', members: 535, metadataCompanions: 0, archiveBytes: 1234,
   nativeChanges: { inode: 535 }, archiveSha256: 'd'.repeat(64), manifestSha256: 'e'.repeat(64), asarSha256: asar,
 };
+const recovery = {
+  dev: '1', ino: '2', uid: '3', gid: '4', mode: '16832', nlink: '2', mtimeNs: '100', ctimeNs: '101',
+};
+const qualifiedRecovery = { ...recovery, mtimeNs: '103', ctimeNs: '104' };
+const physical = {
+  revision: 2, transactionId: '1'.repeat(64), wireId: 'roman/Imported/inert.txt',
+  scenePath: '/private/inert-scene.txt', manifestPath: '/private/inert-manifest.json',
+  ...Object.fromEntries(['manifest', 'scene', 'marker'].map((role, index) => [role, {
+    ...recovery, nlink: '1', size: '20', sha256: String(index + 2).repeat(64),
+  }])),
+};
+const continuity = { projectId: 'inert-project', wireId: physical.wireId, revision: 2 };
 const markdownReceipts = [
+  { phase: 'mac05-markdown-warm-saved', requestId: 'inert-request', attempt: 1, projectId: continuity.projectId,
+    documentId: 'inert-document', documentEpoch: 2, generation: 2, ack: {
+      kind: 'SAVED', reason: 'private-ack-value', savedGeneration: 2, latestEditGeneration: 2,
+    }, physical, continuity },
   { phase: 'mac05-markdown-exit', name: 'warm', ...eof },
+  { phase: 'mac05-markdown-warm-closed', pid: 7, physical, continuity },
   { phase: 'mac05-markdown-exit', name: 'cold', ...eof },
-  { phase: 'mac05-markdown-complete', head, tree, asarSha256: 'sha256:' + asar, warmPid: 7, coldPid: 8 },
+  { phase: 'mac05-markdown-complete', head, tree, asarSha256: 'sha256:' + asar, warmPid: 7, coldPid: 8,
+    projectId: continuity.projectId, documentId: 'inert-document', physical, continuation: continuity, wireObserved: false },
+];
+const docxTraces = [
+  { phase: 'preview', ordinal: 0, correlationSha256: '1'.repeat(64), requestSha256: '2'.repeat(64),
+    receipts: 1, receiptOrdinal: 1, receiptLine: 220, readOrdinal: 2, readCalls: 2, firstBytes: 16777216,
+    distinctRefs: true, correlations: 3, sourceSha256: '3'.repeat(64), paragraphSha256: '4'.repeat(64),
+    paragraphCount: 5, writeEffects: false, contents: 'private-docx-value' },
+  { phase: 'over-limit', ordinal: 1, correlationSha256: '5'.repeat(64), requestSha256: '6'.repeat(64),
+    receipts: 1, receiptOrdinal: 1, receiptLine: 220, readOrdinal: null, readCalls: 0, firstBytes: 0,
+    correlations: 1, maxBytes: 16777216 },
 ];
 const docxReceipts = [
-  { phase: 'mac07-owned-docx-preview-visible', positive: true, over: true, noWrite: true },
+  { phase: 'mac07-owned-docx-preview-visible', positive: true, over: true, noWrite: true, traces: docxTraces },
   { phase: 'mac07-owned-docx-eof', ...eof },
   { phase: 'mac07-owned-docx-draft-at-eof', saved: true, revision: 1 },
 ];
 const historyReceipts = [
   { phase: 'mac16-history-package', head, tree, asarSha256: asar },
   { phase: 'mac16-history-eof', phaseName: 'prep', ...eof },
+  { phase: 'mac16-history-cancel', sceneId: 'inert-scene', snapshotId: 'inert-snapshot', transactionId: '1'.repeat(64) },
+  { phase: 'mac16-history-restored', sceneId: 'inert-scene', snapshotId: 'inert-snapshot',
+    revision: 2, transactionId: '2'.repeat(64), noteOffsetUtf16: 49 },
+  { phase: 'mac16-history-undone', sceneId: 'inert-scene', revision: 2, transactionId: 'd'.repeat(64), noteOffsetUtf16: 82 },
   { phase: 'mac16-history-eof', phaseName: 'warm', ...eof },
-  { phase: 'mac16-history-closed-readback', stage: 'raw-warm-eof', transactionId: 'd'.repeat(64) },
+  { phase: 'mac16-history-closed-readback', stage: 'raw-warm-eof', transactionId: 'd'.repeat(64), recovery },
+  { phase: 'mac16-history-cold-recovery-stamps', role: '/private/recovery', raw: recovery, qualified: qualifiedRecovery },
+  { phase: 'mac16-history-cold', sceneId: 'inert-scene', transactionId: 'd'.repeat(64), wireObserved: false },
   { phase: 'mac16-history-eof', phaseName: 'cold', ...eof },
-  { phase: 'mac16-history-closed-readback', stage: 'qualified-cold-eof', transactionId: 'd'.repeat(64) },
+  { phase: 'mac16-history-closed-readback', stage: 'qualified-cold-eof', transactionId: 'd'.repeat(64), recovery: qualifiedRecovery },
 ];
 
 test('Product accepts completed stock evidence and allows a later compatible consumer after isolated failure', async () => {
   const { runProductConsumer } = await productEvidence();
   const queue = [
-    ['mac16', historyReceipts, 0, 'PASS'],
     ['mac16', [{ phase: 'mac16-history-first-failure', operand: 'profile-create', detail: 'private' }], 1, 'FAIL'],
     ['archive', [archiveReceipt], 0, 'PASS'],
+    ['archive', [{ ...archiveReceipt, metadataCompanions: 1 }], 0, 'PASS'],
     ['archive', [{ status: 'APP_TRANSFER_STOP', code: 'ARCHIVE_GZIP' }], 1, 'FAIL'],
     ['mac05', markdownReceipts, 0, 'PASS'],
     ['mac07', docxReceipts, 0, 'PASS'],
+    ['mac16', [...Array(45).fill({ phase: 'mac16-history-caret' }), ...historyReceipts], 0, 'PASS'],
   ];
   for (const [name, rows, exit, expected] of queue) {
     const calls = [];
@@ -129,7 +163,29 @@ test('Product accepts completed stock evidence and allows a later compatible con
     assert.deepEqual(calls, ['guard', 'stock', 'guard']);
     assert.deepEqual([result.status, result.original, result.started, result.completed], [expected, true, true, exit === 0]);
     assert.ok(!JSON.stringify(result).includes('private'));
-    if (expected === 'PASS' && name === 'archive') assert.equal(result.receipts[0].physicalRoles, 535);
+    if (expected !== 'PASS') continue;
+    const receipt = phase => result.receipts.find(row => row.phase === phase);
+    if (name === 'archive') {
+      assert.equal(result.receipts[0].physicalRoles, 535);
+      assert.equal(result.receipts[0].metadataCompanions, rows[0].metadataCompanions);
+    } else if (name === 'mac16') {
+      assert.deepEqual(result.receipts.flatMap(row => row.noteOffsetUtf16 ?? []), [49, 82]);
+      assert.equal(result.receipts.filter(row => row.phase === 'mac16-history-eof').length, 3);
+      const undone = receipt('mac16-history-undone').transactionId;
+      assert.equal(receipt('mac16-history-cold').transactionId, undone);
+      assert.deepEqual(result.receipts.filter(row => row.phase === 'mac16-history-closed-readback')
+        .map(row => row.transactionId), [undone, undone]);
+    } else if (name === 'mac05') {
+      const saved = receipt('mac05-markdown-warm-saved');
+      assert.deepEqual(saved.strictCounts, [1, 1, 1]);
+      assert.equal(saved.physical.marker.sha256, physical.marker.sha256);
+      assert.deepEqual(saved.physical, receipt('mac05-markdown-complete').physical);
+      assert.ok(!Object.hasOwn(saved.physical, 'wireId'));
+    } else {
+      const [positive, over] = receipt('mac07-owned-docx-preview-visible').traces;
+      assert.ok(positive.receiptOrdinal < positive.readOrdinal);
+      assert.deepEqual([over.readOrdinal, over.readCalls, over.firstBytes], [null, 0, 0]);
+    }
   }
 });
 
@@ -148,7 +204,9 @@ test('Product blocks unknown actors and drift, and a zero exit cannot replace a 
   const after = await runProductConsumer('archive', sealed, async () => visits++ ? drift : sealed,
     async () => processResult([archiveReceipt]));
   assert.deepEqual([after.status, after.code, after.started], ['BLOCKED', 'PRODUCT_IDENTITY_DRIFT', true]);
-  for (const row of [{ ...archiveReceipt, members: 534 }, { ...archiveReceipt, nativeChanges: { inode: 0 } }]) {
+  for (const row of [{ ...archiveReceipt, members: 534 }, { ...archiveReceipt, nativeChanges: { inode: 0 } },
+    ...[undefined, -1, 0.5, '0', false, null, Number.MAX_SAFE_INTEGER + 1].map(metadataCompanions =>
+      ({ ...archiveReceipt, metadataCompanions }))]) {
     const result = await runProductConsumer('archive', sealed, async () => sealed, async () => processResult([row]));
     assert.equal(result.status, 'MISSING');
   }
@@ -160,6 +218,22 @@ test('Product blocks unknown actors and drift, and a zero exit cannot replace a 
   const unbound = await runProductConsumer('mac16', sealed, async () => sealed,
     async () => processResult(foreignUndo));
   assert.equal(unbound.status, 'MISSING');
+  const foreignMarker = markdownReceipts.map(row => row.phase === 'mac05-markdown-complete'
+    ? { ...row, physical: { ...physical, marker: { ...physical.marker, sha256: 'f'.repeat(64) } } } : row);
+  const wrongAck = markdownReceipts.map(row => row.phase === 'mac05-markdown-warm-saved'
+    ? { ...row, ack: { ...row.ack, savedGeneration: 1 } } : row);
+  const foreignTrace = docxReceipts.map(row => row.traces
+    ? { ...row, traces: [row.traces[0], { ...row.traces[1], requestSha256: row.traces[0].requestSha256 }] } : row);
+  const wrongReadOrder = docxReceipts.map(row => row.traces
+    ? { ...row, traces: [{ ...row.traces[0], readOrdinal: row.traces[0].receiptOrdinal }, row.traces[1]] } : row);
+  const overRead = docxReceipts.map(row => row.traces
+    ? { ...row, traces: [row.traces[0], { ...row.traces[1], readCalls: 1 }] } : row);
+  for (const [name, rows] of [['mac05', foreignMarker], ['mac05', wrongAck], ['mac07', foreignTrace],
+    ['mac07', wrongReadOrder], ['mac07', overRead]]) {
+    const result = await runProductConsumer(name, sealed, async () => sealed, async () => processResult(rows));
+    assert.equal(result.status, 'MISSING');
+    assert.ok(!result.receipts.some(row => row.strictCounts || row.traces));
+  }
 });
 
 test('Product stays red for mandatory failure, skipped, missing or different seal, and preserves cancellation', async () => {
