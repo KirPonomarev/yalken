@@ -28248,6 +28248,100 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
   }
 }
 
+async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
+  if (archivePayload.manifest.schemaVersion !== 'yalken-project-archive.v3') return null;
+  const { entries, directories } = archivePayload;
+  const key = name => name.normalize('NFC').toLowerCase();
+  const suffix = '.wp201-commit.json';
+  const receipts = entries.filter(row => key(row.relativePath).endsWith(suffix));
+  const receiptDirectory = directories.some(row => key(row.relativePath).endsWith(suffix));
+  if (!receipts.length && !receiptDirectory) return null;
+  const byPath = new Map(entries.map(row => [row.relativePath, row]));
+  const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
+  const source = decodeArchiveCopyLocalJson(donor.buffer);
+  if (Object.hasOwn(source.atlas ?? {}, 'storyEvents')) return null;
+  const records = receipts.map(row => {
+    if (row.size > ARCHIVE_COPY_REVIEW_MARKER_BYTES) return null;
+    try { return decodeArchiveCopyLocalJson(row.buffer); } catch { return null; }
+  });
+  // Notes and mixed transaction cohorts have their own Copy contracts.
+  if (byPath.has('notes.craftsman.json') || records.some(record =>
+    /^yalken\.project-transaction\.commit\.v[2-7]$/u.test(record?.schemaVersion))) return null;
+
+  const invalid = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+  const identity = await loadProjectTreeIdentityModule();
+  const registry = identity.normalizeProjectTreeIdentity(source.treeIdentity);
+  if (!registry.ok) throw invalid();
+  const scenes = Object.values(registry.value.nodes)
+    .filter(node => node.present && ['scene', 'chapter-file'].includes(node.kind))
+    .map(node => node.bindingKey.slice('file:'.length));
+  // Preserve the existing single-scene owner/portable routes.
+  if (scenes.length < 2 && receipts.length === 1 && !receiptDirectory) return null;
+  if (source.projectId !== sourceProjectId || source.schemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION
+    || source.treeIdentity?.schemaVersion !== 1 || scenes.length < 2
+    || scenes.some(name => !/^roman\/.+\.txt$/u.test(name))
+    || new Set(scenes.map(key)).size !== scenes.length) throw invalid();
+
+  const names = [...entries, ...directories].map(row => key(row.relativePath));
+  const { buildTransactionIntentPath } = await loadMarkdownIoModule();
+  const prohibited = new Set([journalPathFor(PROJECT_MANIFEST_FILENAME), treeCommitPathFor(PROJECT_MANIFEST_FILENAME),
+    locationPathFor(PROJECT_MANIFEST_FILENAME), ...scenes.map(buildTransactionIntentPath)].map(key));
+  const activePaths = new Set(scenes.map(commitPathFor));
+  if (receiptDirectory || new Set(names).size !== names.length || names.some(name => prohibited.has(name)
+    || name === '.yalken-recovery' || name.startsWith('.yalken-recovery/')
+    || name.endsWith('.tx.intent.json'))
+    || receipts.some(row => !activePaths.has(row.relativePath))) throw invalid();
+
+  const { parseObservablePayload } = await loadDocumentContentEnvelopeModule();
+  const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  for (const name of scenes) {
+    const scene = byPath.get(name);
+    if (!scene || scene.size > ARCHIVE_COPY_REVIEW_SCENE_BYTES) throw invalid();
+    const text = utf8.decode(scene.buffer);
+    if (!scene.buffer.equals(Buffer.from(text)) || parseObservablePayload(text).issue) throw invalid();
+  }
+  // The codec verified every member's size and digest. Prove the receipt's
+  // role and binding inside that snapshot, without accessing its old path.
+  const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
+  if (!logicalManifestPath) throw invalid();
+  for (const [index, record] of records.entries()) {
+    if (record?.schemaVersion !== COMMIT_SCHEMA_VERSION
+      || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
+      || !receipts[index].buffer.equals(Buffer.from(JSON.stringify(record) + '\n'))) throw invalid();
+  }
+
+  const stageRoot = STAGE10_LOCAL_STATE_DIRNAME + '/';
+  const stageFiles = entries.filter(row => key(row.relativePath).startsWith(stageRoot));
+  if (stageFiles.some(row => !STAGE10_COPY_HISTORY_FILES.includes(row.relativePath))
+    || directories.some(row => {
+      const name = key(row.relativePath);
+      return (name === STAGE10_LOCAL_STATE_DIRNAME || name.startsWith(stageRoot))
+        && row.relativePath !== STAGE10_LOCAL_STATE_DIRNAME && row.relativePath !== stageRoot + 'recovery';
+    })) throw invalid();
+  if (stageFiles.length) {
+    const history = readArchiveRestoreHistoryMembers(archivePayload);
+    if (!history?.canonical) throw invalid();
+    const { validateStage10MissingAnchorRecoveryPair } = await import('./product/stage10ProductWiring.mjs');
+    validateStage10MissingAnchorRecoveryPair(decodeArchiveCopyLocalJson(history.session.buffer),
+      decodeArchiveCopyLocalJson(history.authority.buffer), sourceProjectId);
+  }
+  // No archived marker authorizes recovery or a write in the new book.
+  // An earlier manifest digest stays in the unchanged historical bytes.
+  const payload = retireArchiveCopyReceipts(archivePayload, receipts);
+  const library = await inspectArchiveCopyLibrary(fileManager.getDocumentsPath(), sourceProjectId);
+  return {
+    payload,
+    assertCurrent: library.assertCurrent,
+    projectIds: library.projectIds,
+    localOwner: Boolean(library.owner),
+    witness: {
+      archiveSha256: archivePayload.archiveSha256,
+      archiveManifestSha256: donor.sha256,
+      markers: receipts.map(row => ({ path: row.relativePath, sha256: row.sha256 })),
+    },
+  };
+}
+
 async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
@@ -37824,8 +37918,17 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       return makeTypedProjectArchiveImportError(error.code, error.message);
     }
   }
-  const earlierReceipt = mode === 'copy' && !reviewedCopy ? findArchiveCopyEarlierReceipt(archivePayload) : null;
   let sameHostCopy = null, sameHostRefusal = null, historicalCopy = false, portableCopy = null, portableRefusal = null;
+  if (mode === 'copy' && !reviewedCopy) {
+    try {
+      portableCopy = await planPlainArchiveCopyBasis(archivePayload, archiveProjectId);
+    } catch (error) {
+      portableRefusal = error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION' ? error
+        : projectLocationFailure('E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+    }
+  }
+  const plainCopy = portableCopy || portableRefusal;
+  const earlierReceipt = mode === 'copy' && !reviewedCopy && !plainCopy ? findArchiveCopyEarlierReceipt(archivePayload) : null;
   if (earlierReceipt) {
     let registry;
     try {
@@ -37872,7 +37975,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
   } else if (portableRefusal && payload.confirmed) {
     return makeTypedProjectArchiveImportError(portableRefusal.code, portableRefusal.message);
-  } else if (!earlierReceipt && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
+  } else if (!plainCopy && !earlierReceipt && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
     const recoveryFailure = await recoverImportJournal();
     if (recoveryFailure) return recoveryFailure;
   }
@@ -37889,8 +37992,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
     if (sameHostRefusal) return makeTypedProjectArchiveImportError(sameHostRefusal.code, sameHostRefusal.message);
   }
-  const existingBinding = earlierReceipt ? null : await findProjectBindingByProjectId(archiveProjectId);
-  const collision = Boolean(sameHostCopy || sameHostRefusal || historicalCopy || existingBinding?.projectRoot);
+  const existingBinding = earlierReceipt || plainCopy ? null : await findProjectBindingByProjectId(archiveProjectId);
+  const collision = Boolean(portableCopy?.localOwner || sameHostCopy || sameHostRefusal || historicalCopy || existingBinding?.projectRoot);
   let isRestoreTrustCurrent;
   const assertRestoreTrustCurrent = () => {
     if (isRestoreTrustCurrent && !isRestoreTrustCurrent()) throw archiveRestoreIntegrityRequired();
