@@ -22837,8 +22837,47 @@ async function readAtlasBookKnowledgeSubset(safe, current, originFile) {
   return { ok: true, atlasContinuityLedgerSurface: result.value };
 }
 
+async function readAtlasKnowledgeFragment(safe, request, descriptor, caller) {
+  const unavailable = reason => ({ ok: true, atlasContinuityLedgerSurface: {
+    ...makeAtlasContinuityLedgerSurfaceFallback(safe.projectId, reason),
+    selectedKnowledge: { scope: 'FRAGMENT', state: 'unavailable', reason, fragment: null, rows: [],
+      totalCount: null, visibleCount: 0, omittedCount: 0, unknownCount: null, temporalState: 'UNKNOWN' },
+  } });
+  if (!isPlainObjectValue(request) || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')
+    || !safe.explicitOpen || !safe.projectId || !safe.selectedSceneId || !safe.subjectEntityId
+    || request.projectId !== safe.projectId || request.selectedSceneId !== safe.selectedSceneId
+    || request.subjectEntityId !== safe.subjectEntityId
+    || ['knowledgeScope', 'knowledgeLocateOutcome', 'promiseFragment', 'storyEventFragment',
+      'causalAssociationChoices'].some(key => Object.hasOwn(request, key))) return unavailable('UNKNOWN_SELECTION');
+
+  const { current } = captureAtlasBookKnowledgeOwner(safe.projectId, caller);
+  const fragment = descriptor.value;
+  try {
+    current();
+    const { validateAtlasStoryEventFragment } = await loadCoreRuntimeModule();
+    validateAtlasStoryEventFragment(fragment);
+    if (fragment.sceneId !== safe.selectedSceneId) return unavailable('UNKNOWN_SELECTION');
+    current();
+    const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true });
+    if (binding.projectId !== safe.projectId) return unavailable('UNKNOWN_SELECTION');
+    const module = await loadAtlasContinuityLedgerSurfaceModule();
+    await readAtlasStoryEventSavedSource(binding, fragment, current, false);
+    current();
+    const result = module.deriveAtlasContinuityLedgerSurface({ coreState: binding.coreState, suppressAuthoredCausality: true,
+      params: { projectId: safe.projectId, selectedSceneId: safe.selectedSceneId, subjectEntityId: safe.subjectEntityId,
+        rowLimit: safe.rowLimit, knowledgeFragment: fragment } });
+    if (!result.ok || !result.value.selectedKnowledge?.fragment) return unavailable('UNKNOWN_SELECTION');
+    const { projectId, state, summary, selectedKnowledge } = result.value;
+    return { ok: true, atlasContinuityLedgerSurface: { projectId, state, summary, selectedKnowledge } };
+  } catch (error) {
+    return unavailable(error?.code === 'E_ATLAS_STORY_EVENT_INVALID' ? 'UNKNOWN_SELECTION' : 'UNKNOWN_STALE_SOURCE');
+  }
+}
+
 async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pulseSnapshot = null, caller = null) {
   const safePayload = normalizeAtlasContinuityLedgerSurfacePayload(payload);
+  const knowledgeFragment = Object.getOwnPropertyDescriptor(payload, 'knowledgeFragment');
+  if (knowledgeFragment) return readAtlasKnowledgeFragment(safePayload, payload, knowledgeFragment, caller);
   if (Object.hasOwn(payload, 'knowledgeLocateOutcome')) return readAtlasBookLocateOutcome(payload, caller);
   if (Object.hasOwn(payload, 'knowledgeScope')) return readAtlasBookKnowledge(safePayload, payload, caller);
   const promiseSelection = Object.getOwnPropertyDescriptor(payload, 'promiseFragment');
@@ -42418,7 +42457,7 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
 
   if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID
     && (Object.hasOwn(payload, 'promiseFragment') || Object.hasOwn(payload, 'knowledgeScope')
-      || Object.hasOwn(payload, 'knowledgeLocateOutcome'))) {
+      || Object.hasOwn(payload, 'knowledgeLocateOutcome') || Object.hasOwn(payload, 'knowledgeFragment'))) {
     return handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload, null, _);
   }
 
