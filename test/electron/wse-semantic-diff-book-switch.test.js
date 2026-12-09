@@ -131,6 +131,7 @@ function ledgerRenderer(initial, source, model) {
     atlasContinuityLedgerState: initial.atlasContinuityLedgerSurface,
     atlasContinuitySelectedPromisesPublication: null,
     atlasPromiseFragmentPanel: null,
+    atlasPromiseFragmentScope: null,
     atlasContinuityCausalPublication: null,
     atlasSelectedKnowledgeRows: null, atlasSelectedKnowledgeStatus: null,
     atlasAuthoredStoryClockRows: null, atlasAuthoredStoryClockStatus: null,
@@ -180,6 +181,7 @@ function ledgerRenderer(initial, source, model) {
     'isOrdinarySaveViewCurrent', 'clearOrdinarySaveFailureStatus', 'resetOrdinarySavePresentation',
     'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication',
     'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface', 'invalidateAtlasSelectedKnowledge',
+    'setAtlasContinuityDraftField',
     'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
     'focusAtlasContinuityLedgerEvidence', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
@@ -241,7 +243,8 @@ function ledgerRenderer(initial, source, model) {
       env.currentTreeContentPublicationId += 1;
       run('invalidateAtlasPublications(); renderAtlasContinuityLedgerState()');
     },
-    edit(nextText) { text = nextText; run('markAsModified()'); },
+    edit(nextText) { text = nextText; run('markAsModified()'); return env.localEditGeneration; },
+    subject(entityId) { env.setAtlasContinuityDraftField('entityId', entityId); },
     acknowledge(generation) { acknowledge({ ack: { kind: 'SAVED', savedGeneration: generation } }); },
     previewText(nextText) { text = nextText; },
     setEditorMounted(mounted) { editorSurface.isConnected = mounted; },
@@ -1566,7 +1569,7 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   await ui.start(source)(read);
   let hold = null;
   const seen = [];
-  ui.useQuery(async (id, payload) => {
+  const liveQuery = async (id, payload) => {
     const request = structuredClone(payload);
     if (id !== ledgerQuery) return host.invoke('ui:workspace-query-bridge', id, request);
     seen.push(request.promiseFragment);
@@ -1578,7 +1581,8 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
       await current.wait;
     }
     return reply;
-  });
+  };
+  ui.useQuery(liveQuery);
   function holdNextReply() {
     let reached, release;
     const received = new Promise(resolve => { reached = resolve; });
@@ -1594,7 +1598,13 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   const select = (...range) => ui.range(...range);
   const query = () => ui.find('[data-atlas-promise-fragment-read]').send('click');
   const jump = () => ui.find('[data-atlas-selected-promise-fragment-evidence]');
+  const sceneJump = () => ui.find('[data-atlas-selected-promise-evidence]');
+  const sceneControlButton = () => ui.find('[data-atlas-promise-fragment-scene]');
   const showing = id => assert.equal(jump()?.dataset.atlasSelectedPromiseFragmentEvidence, id);
+  const refresh = async trigger => {
+    await ui.start(source, trigger)(read);
+    ui.useQuery(liveQuery);
+  };
 
   select(3, 14);
   const oldA = holdNextReply(), readingA = query();
@@ -1642,8 +1652,46 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   select(17, 27);
   await query();
   assert.equal(jump(), null, 'the partial fragment never falls back to Scene promises');
-  await ui.find('[data-atlas-promise-fragment-scene]').send('click');
-  assert.equal(ui.find('[data-atlas-selected-promise-evidence]').dataset.atlasSelectedPromiseEvidence, 'promise-a');
+  const beforeRefresh = ui.authoring();
+  await refresh();
+  assert.equal(sceneJump()?.dataset.atlasSelectedPromiseEvidence, undefined,
+    'ordinary refresh cannot put a Scene fact in the explicit empty Fragment view');
+  assert.equal(jump(), null);
+  assert.deepEqual(ui.authoring(), beforeRefresh);
+  assert.deepEqual(physical(), before);
+  assert.equal(sceneControlButton().hidden, false, 'the Scene transition is still available in Fragment');
+  await sceneControlButton().send('click');
+  assert.equal(sceneJump().dataset.atlasSelectedPromiseEvidence, 'promise-a');
+
+  select(16, 27);
+  const lateRead = holdNextReply(), readingDuringRefresh = query();
+  await lateRead.waitFor(readingDuringRefresh);
+  const beforeLateRead = ui.authoring();
+  await refresh();
+  lateRead.release();
+  await readingDuringRefresh;
+  assert.deepEqual([jump(), sceneJump()], [null, null], 'a pending Fragment read cannot publish through refresh');
+  assert.deepEqual(ui.authoring(), beforeLateRead);
+  await query();
+  showing('promise-b');
+  const lateRefreshLocate = holdNextReply(), locatingDuringRefresh = ui.click(jump());
+  await lateRefreshLocate.waitFor(locatingDuringRefresh);
+  await refresh();
+  lateRefreshLocate.release();
+  await locatingDuringRefresh;
+  assert.deepEqual([jump(), sceneJump()], [null, null], 'refresh revokes both the row and its pending Locate');
+  assert.deepEqual(ui.authoring(), beforeLateRead);
+  await query();
+  showing('promise-b');
+  await ui.click(jump());
+  assert.deepEqual(seen.at(-1), fragment(16, 27));
+  assert.deepEqual(ui.authoring().selection, [16, 27]);
+  assert.equal(ui.authoring().navigation.length, beforeLateRead.navigation.length + 1);
+
+  ui.subject('another-subject');
+  ui.subject('anna');
+  await refresh();
+  assert.equal(sceneJump().dataset.atlasSelectedPromiseEvidence, 'promise-a', 'a real subject switch clears the old Fragment scope');
   select(16, text.length + 1);
   const readsBeforeInvalid = seen.length;
   await query();
@@ -1653,7 +1701,7 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   select(16, 27);
   const beforeEdit = holdNextReply(), readingBeforeEdit = query();
   await beforeEdit.waitFor(readingBeforeEdit);
-  ui.edit(text + ' Unsaved.');
+  const rendererGeneration = ui.edit(text + ' Unsaved.');
   const dirty = ui.authoring();
   beforeEdit.release();
   await readingBeforeEdit;
@@ -1669,6 +1717,12 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   const afterSave = physical();
   const stale = await readPromises({ promiseFragment: savedSelection });
   assert.deepEqual([stale.state, stale.rows], ['unavailable', []], 'a saved edit invalidates the old range even when its quote survives');
+  assert.deepEqual(physical(), afterSave);
+  ui.previewText(text + ' Saved.');
+  await refresh(acknowledge => acknowledge({ state: false, ack: { kind: 'SAVED', savedGeneration: rendererGeneration } }));
+  assert.equal(sceneControlButton().hidden, false, 'the SAVED refresh retains the explicit Fragment choice');
+  assert.deepEqual([jump(), sceneJump()], [null, null]);
+  assert.deepEqual(ui.authoring(), { ...dirty, text: text + ' Saved.', dirty: false });
   assert.deepEqual(physical(), afterSave);
 });
 

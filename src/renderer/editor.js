@@ -1050,6 +1050,8 @@ let atlasContinuityClaimsView = 'userJobs';
 let atlasContinuityRequestEpoch = 0;
 let atlasContinuitySelectedPromisesPublication = null;
 let atlasPromiseFragmentPanel = null;
+// The user's scope survives panel rebuilds. Scoped rows and their Locate proofs do not.
+let atlasPromiseFragmentScope = null;
 let atlasContinuityCausalPublication = null;
 let atlasContinuityLedgerState = {
   state: 'empty',
@@ -10733,11 +10735,12 @@ async function openDocumentNode(node, options = {}) {
       if (value.cancelled === true) onCancelled?.();
       return false;
     }
-    invalidateAtlasPublications();
     const openedDocumentId = value && typeof value.documentId === 'string' ? value.documentId : documentId;
+    const openedDocumentKind = getEffectiveDocumentKind(node);
+    invalidateAtlasPublications(openedDocumentId !== currentDocumentId || openedDocumentKind !== currentDocumentKind);
     if (openedDocumentId !== currentDocumentId) clearPeriodicBackupStatus();
     currentDocumentId = openedDocumentId;
-    currentDocumentKind = getEffectiveDocumentKind(node);
+    currentDocumentKind = openedDocumentKind;
     metaEnabled = currentDocumentKind === 'scene' || currentDocumentKind === 'chapter-file';
     updateMetaVisibility();
     updateInspectorSnapshot();
@@ -11659,7 +11662,7 @@ async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsS
     if (typeof result.projectId === 'string' && result.projectId.trim()) {
       const nextProjectId = normalizeProjectId(result.projectId);
       if (nextProjectId !== currentProjectId) {
-        invalidateAtlasPublications();
+        invalidateAtlasPublications(true);
         invalidateDocxImportAttempt(nextProjectId);
         clearPeriodicBackupStatus();
         currentProjectId = nextProjectId;
@@ -15753,8 +15756,9 @@ function manualMapText(value, fallback = '') {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
 }
 
-function invalidateAtlasPublications() {
+function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
+  if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
@@ -19357,7 +19361,10 @@ function formatAtlasJourneyMentionOption(mention) {
 }
 
 function setAtlasContinuityDraftField(fieldName, value) {
-  if (fieldName === 'entityId' && value !== atlasContinuityAuthorDraft.entityId) invalidateAtlasSelectedKnowledge();
+  if (fieldName === 'entityId' && value !== atlasContinuityAuthorDraft.entityId) {
+    atlasPromiseFragmentScope = null;
+    invalidateAtlasSelectedKnowledge();
+  }
   atlasContinuityAuthorDraft = {
     ...atlasContinuityAuthorDraft,
     [fieldName]: value,
@@ -23117,7 +23124,12 @@ function appendAtlasSelectedPromiseRows(body, projection, scoped = false) {
 }
 
 function appendAtlasPromiseFragmentControls(body) {
-  const projectId = currentProjectId, sceneId = currentDocumentId, subjectEntityId = atlasContinuityAuthorDraft.entityId || '';
+  const projectId = currentProjectId, sceneId = currentDocumentId, documentKind = currentDocumentKind;
+  const subjectEntityId = atlasContinuityAuthorDraft.entityId || '';
+  const scope = { projectId, sceneId, documentKind, subjectEntityId };
+  const inFragmentScope = () => atlasPromiseFragmentScope?.projectId === projectId
+    && atlasPromiseFragmentScope.sceneId === sceneId && atlasPromiseFragmentScope.documentKind === documentKind
+    && atlasPromiseFragmentScope.subjectEntityId === subjectEntityId;
   const section = body.parentElement;
   const control = (label, dataKey) => {
     const button = document.createElement('button');
@@ -23130,18 +23142,19 @@ function appendAtlasPromiseFragmentControls(body) {
   };
   const read = control('Promises in selection', 'atlasPromiseFragmentRead');
   const scene = control('Scene promises', 'atlasPromiseFragmentScene');
-  scene.hidden = true;
+  scene.hidden = !inFragmentScope();
   const status = document.createElement('div');
   status.className = 'right-rail-atlas-state';
   status.setAttribute('role', 'status');
   const rows = document.createElement('div');
   body.append(read, scene, status, rows);
-  appendAtlasSelectedPromiseRows(rows, getAtlasSelectedPromises(atlasContinuityLedgerState));
+  if (inFragmentScope()) status.textContent = 'Select saved text and read its promises.';
+  else appendAtlasSelectedPromiseRows(rows, getAtlasSelectedPromises(atlasContinuityLedgerState));
 
   let rangeKey = '', epoch = 0, locateEpoch = 0, pending = false, presented = null;
   const context = () => atlasPromiseFragmentPanel === panel && atlasContinuityLedgerExplicitOpen
     && currentRightTab === 'atlas' && isAtlasSurfaceActive('continuity')
-    && currentProjectId === projectId && currentDocumentId === sceneId
+    && currentProjectId === projectId && currentDocumentId === sceneId && currentDocumentKind === documentKind
     && (atlasContinuityAuthorDraft.entityId || '') === subjectEntityId
     && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
   const owner = () => context() && section.isConnected && !section.hidden;
@@ -23157,7 +23170,7 @@ function appendAtlasPromiseFragmentControls(body) {
       epoch++;
       pending = false;
       presented = null;
-      if (!scene.hidden) {
+      if (inFragmentScope()) {
         rows.replaceChildren();
         status.textContent = 'Select saved text and read its promises.';
       }
@@ -23176,7 +23189,7 @@ function appendAtlasPromiseFragmentControls(body) {
   };
   const panel = {
     section,
-    keep: () => !scene.hidden && context(),
+    keep: () => inFragmentScope() && context(),
     updateSelection,
     async locate(button) {
       updateSelection();
@@ -23212,6 +23225,7 @@ function appendAtlasPromiseFragmentControls(body) {
     if (!owner() || !rangeKey || pending) return;
     const version = ++epoch;
     presented = null;
+    atlasPromiseFragmentScope = scope;
     scene.hidden = false;
     rows.replaceChildren();
     const selection = readAtlasStoryEventSelection();
@@ -23250,10 +23264,11 @@ function appendAtlasPromiseFragmentControls(body) {
     }
   });
   scene.addEventListener('click', () => {
-    if (!owner()) return;
+    if (!owner() || !inFragmentScope()) return;
     epoch++;
     pending = false;
     presented = null;
+    atlasPromiseFragmentScope = null;
     scene.hidden = true;
     status.textContent = '';
     rows.replaceChildren();
@@ -25257,6 +25272,7 @@ function renderAtlasContinuityLedgerState() {
 function closeAtlasContinuityLedgerSurface() {
   atlasContinuityRequestEpoch += 1;
   atlasContinuityLedgerExplicitOpen = false;
+  atlasPromiseFragmentPanel = null;
   atlasStoryEventPanel = null;
   setCurrentAtlasSurface('matrices', { refresh: true });
   renderAtlasContinuityLedgerState();
@@ -32300,7 +32316,7 @@ function applyTreeDetachedPublication(payload) {
     || composeDocumentContent() !== payload.expectedContent) return false;
   // A committed Undo removed this copy before a late edit arrived. Main has
   // detached its save target; preserve the live buffer for the existing Save As.
-  invalidateAtlasPublications();
+  invalidateAtlasPublications(true);
   treeDetachedOrigin = { projectId: currentProjectId, documentId: currentDocumentId };
   clearPeriodicBackupStatus();
   currentDocumentId = '';
@@ -32484,7 +32500,7 @@ if (window.electronAPI) {
     } : null;
     clearProjectSearchSaveFailureStatus('Готово');
     resetOrdinarySavePresentation(true);
-    invalidateAtlasPublications();
+    invalidateAtlasPublications(nextDocumentId !== currentDocumentId || nextProjectId !== currentProjectId);
     projectSearchState = { ...projectSearchState,
       state: leftSearchInput?.value.trim() ? 'loading' : 'empty', results: [],
       counts: { total: 0, returned: 0, sources: 0 }, sequence: projectSearchState.sequence + 1,
@@ -32502,6 +32518,9 @@ if (window.electronAPI) {
       currentDocumentId = null;
     }
     if (hasKind) {
+      if (typeof atlasPromiseFragmentScope !== 'undefined' && (kind || null) !== currentDocumentKind) {
+        atlasPromiseFragmentScope = null;
+      }
       currentDocumentKind = kind || null;
     }
     if (hasProjectId) {
