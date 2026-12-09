@@ -4543,9 +4543,13 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
   }
   return async (action, part) => {
     if (action === 'close') return close('UNKNOWN', 'closed');
+    const attempt = action === 'finish' && index === part ? pending : undefined;
+    const finish = result => attempt ? { ...result, observed: {
+      part, event: Boolean(attempt.event), transaction: Boolean(attempt.effect), update: attempt.updated === true,
+    } } : result;
     if (terminal) {
       if (action === 'finish') release();
-      return terminal;
+      return finish(terminal);
     }
     if (index !== part || !steps[index]) return close('UNKNOWN', 'phase');
     if (action === 'arm' && !pending) {
@@ -4557,32 +4561,74 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
       pending = { step: steps[index], promise, wake };
       return { status: 'ARMED', ...(mounted ? { initial, current: mounted } : {}) };
     }
-    if (action !== 'finish' || !pending || pending.finishing) return close('UNKNOWN', 'phase');
-    if (!pending.event) return close('UNKNOWN', 'missing-event');
-    if (pending.step.kind === 'text' && pending.event.defaultPrevented) return close('UNKNOWN', 'event-admission');
+    if (action !== 'finish' || !pending || pending.finishing) return finish(close('UNKNOWN', 'phase'));
+    if (!pending.event) return finish(close('UNKNOWN', 'missing-event'));
+    if (pending.step.kind === 'text' && pending.event.defaultPrevented) return finish(close('UNKNOWN', 'event-admission'));
     pending.finishing = true;
     const { step, promise } = pending;
     await promise;
-    if (terminal) return terminal;
+    if (terminal) return finish(terminal);
     const { doc, selection } = pending.effect;
     const next = { doc, selection, position: step.position, offset: step.offset };
     if (!held(next, 'unsaved') || JSON.stringify(editor.getJSON()) !== JSON.stringify(step.doc)) {
-      return close('UNKNOWN', 'edit-result');
+      return finish(close('UNKNOWN', 'edit-result'));
     }
     token = next;
     pending = undefined;
     index += 1;
-    return index === steps.length ? close('ACCEPTED', 'complete') : { status: 'ACCEPTED' };
+    return finish(index === steps.length ? close('ACCEPTED', 'complete') : { status: 'ACCEPTED' });
   };
 }
 
+const mac16InsertionReasons = ['context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission',
+  'stale-caret', 'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result'];
+
 function mac16InsertionRefusal(result, phase) {
   const status = result?.status === 'REFUSED' ? 'REFUSED' : 'UNKNOWN';
-  const reasons = ['context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission', 'stale-caret',
-    'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result'];
-  const reason = reasons.includes(result?.reason) ? result.reason : 'transport';
+  const reason = mac16InsertionReasons.includes(result?.reason) ? result.reason : 'transport';
   return Object.assign(new Error('MAC-16 insertion ' + status + ' at ' + phase + ': ' + reason),
     { code: 'MAC16_INSERTION_' + status });
+}
+
+function mac16ObserveFinishReply({ details, type, value }, part, link) {
+  if (details) {
+    if (Number.isSafeInteger(details.exceptionId) && details.exceptionId >= 0
+      && Number.isSafeInteger(details.lineNumber) && details.lineNumber >= 0
+      && Number.isSafeInteger(details.columnNumber) && details.columnNumber >= 0
+      && typeof details.text === 'string') link.reply = 'RENDERER_EXCEPTION';
+    return;
+  }
+  if (type !== 'object' || !value || typeof value !== 'object' || Array.isArray(value)) return;
+  const { status, reason, observed } = value;
+  if (!['REFUSED', 'UNKNOWN', 'ACCEPTED'].includes(status) || !observed || observed.part !== part
+    || !Object.hasOwn(value, 'status') || !Object.hasOwn(value, 'observed')
+    || Object.keys(value).length !== (Object.hasOwn(value, 'reason') ? 3 : 2)
+    || typeof observed !== 'object' || Array.isArray(observed) || Object.keys(observed).length !== 4
+    || !['part', 'event', 'transaction', 'update'].every(key => Object.hasOwn(observed, key))
+    || ![observed.event, observed.transaction, observed.update].every(item => typeof item === 'boolean')
+    || (observed.update && !observed.transaction) || (observed.transaction && !observed.event)) return;
+  if (status === 'ACCEPTED' ? !observed.update || reason !== (part === 1 ? 'complete' : undefined)
+    : !mac16InsertionReasons.includes(reason)) return;
+  if ((status === 'REFUSED' && (reason !== 'stale-caret' || !observed.event || observed.transaction))
+    || (reason === 'missing-event' && observed.event)) return;
+  link.reply = 'RENDERER_RESULT';
+  link.rendererStatus = status;
+  link.rendererReason = reason ?? null;
+  link.eventLinked = observed.event;
+  link.transactionLinked = observed.transaction;
+  link.updateLinked = observed.update;
+}
+
+function mac16FinishLink(link) {
+  const { part, inputAcknowledged, reply, rendererStatus, rendererReason,
+    eventLinked, transactionLinked, updateLinked, hostFrame } = link;
+  const lastProven = updateLinked === true ? 'RENDERER_UPDATE'
+    : transactionLinked === true ? 'RENDERER_TRANSACTION'
+      : eventLinked === true ? 'RENDERER_EVENT'
+        : reply === 'RENDERER_RESULT' ? 'RENDERER_FINISH'
+          : inputAcknowledged ? 'INPUT_TRANSPORT' : 'NONE';
+  return { part, inputAcknowledged, reply, rendererStatus, rendererReason,
+    eventLinked, transactionLinked, updateLinked, hostFrame, lastProven };
 }
 
 async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, evidence, trace, proveSource) {
@@ -4604,7 +4650,7 @@ async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, ev
   if (reply?.exceptionDetails || type !== 'function' || typeof objectId !== 'string' || !objectId) {
     throw mac16InsertionRefusal(null, 'prepare');
   }
-  const command = async (action, part) => {
+  const command = async (action, part, link) => {
     let response;
     try {
       response = await send('Runtime.callFunctionOn', {
@@ -4614,8 +4660,15 @@ async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, ev
     } catch {
       throw mac16InsertionRefusal(null, action);
     }
-    if (response?.exceptionDetails) throw mac16InsertionRefusal(null, action);
-    return response?.result?.value;
+    const details = response?.exceptionDetails;
+    const result = details ? undefined : response?.result;
+    const value = result?.value;
+    if (link) {
+      try { mac16ObserveFinishReply({ details, type: result?.type, value }, part, link); }
+      catch { /* Evidence cannot change the reply's outcome. */ }
+    }
+    if (details) throw mac16InsertionRefusal(null, action);
+    return value;
   };
   let completed = false;
   try {
@@ -4637,13 +4690,21 @@ async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, ev
           sameScene: current.sceneId === before.sceneId, sameEpoch: current.epoch === before.epoch });
       }
       trace.at('caret-native-dispatch-' + step.kind);
+      const link = {
+        part: part === 0 ? 'TEXT' : 'ENTER', inputAcknowledged: false, reply: 'UNKNOWN', hostFrame: 'UNKNOWN',
+        rendererStatus: 'UNKNOWN', rendererReason: null, eventLinked: null, transactionLinked: null, updateLinked: null,
+      };
       try {
         if (step.kind === 'text') await send('Input.insertText', { text: step.text });
         else await markdownKey(send, 'Enter', 'Enter', 13);
+        link.inputAcknowledged = true;
         trace.at('caret-native-accept-' + step.kind);
-        const result = await command('finish', part);
-        if (!frameCurrent() || result?.status !== 'ACCEPTED') throw mac16InsertionRefusal(frameCurrent() ? result : null, 'finish');
+        const result = await command('finish', part, link);
+        const current = frameCurrent();
+        link.hostFrame = current === true ? 'CURRENT' : current === false ? 'INVALID' : 'UNKNOWN';
+        if (!current || result?.status !== 'ACCEPTED') throw mac16InsertionRefusal(frameCurrent() ? result : null, 'finish');
       } catch (error) {
+        try { trace.finishLink?.(mac16FinishLink(link)); } catch { /* Preserve the original failure. */ }
         if (['MAC16_INSERTION_REFUSED', 'MAC16_INSERTION_UNKNOWN'].includes(error?.code)) throw error;
         throw mac16InsertionRefusal(null, 'native reply');
       }
@@ -4947,15 +5008,17 @@ function mac16FocusFrameWitness() {
 }
 
 function mac16FirstFailure() {
-  let phaseName = 'package', checkpoint = 'preflight', operand, emitted = false;
+  let phaseName = 'package', checkpoint = 'preflight', operand, finishLink, emitted = false;
   function reset(next) {
     checkpoint = next;
     operand = undefined;
+    finishLink = undefined;
   }
   return {
     phase(name) { phaseName = name; reset('startup'); },
     checkpoint: reset,
     at(check) { operand = check; },
+    finishLink(link) { finishLink = link; },
     test(check, value) { if (!value) operand = check; return value; },
     fail(error) {
       if (emitted) return;
@@ -4963,7 +5026,7 @@ function mac16FirstFailure() {
       try {
         receipt('mac16-history-first-failure', { phaseName, checkpoint,
           failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
-          ...(operand ? { operand } : {}) });
+          ...(operand ? { operand } : {}), ...(finishLink ? { finishLink } : {}) });
       } catch {
         // A failure in the diagnostic cannot replace the original error.
       }
@@ -6490,6 +6553,95 @@ async function testMac16History() {
           ['Input.dispatchKeyEvent', { ...enter, type: 'keyUp' }]]
         : [text]);
       assert.deepEqual(cleanup, kind === 'success' ? ['release'] : ['close', 'release']);
+    }
+  });
+
+  await test('MAC-16 preserves qualified finish facts without changing refusal or publishing success', async () => {
+    const sentinel = 'PRIVATE_TEST_EXCEPTION_payload_path_stack';
+    const before = { sceneId: own.nodeId, from: 77, to: 77, anchor: 80, head: 80 };
+    const atCaret = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    const steps = [{ kind: 'text', text: 'line' }, { kind: 'enter' }];
+    const observed = (event, transaction, update) => ({ part: 0, event, transaction, update });
+    const reply = (status, reason, facts) => ({ result: { type: 'object', value: { status, reason, observed: facts } } });
+    const accepted = reply('ACCEPTED', undefined, observed(true, true, true));
+    const unavailable = {
+      part: 'TEXT', inputAcknowledged: true, reply: 'UNKNOWN', hostFrame: 'CURRENT',
+      rendererStatus: 'UNKNOWN', rendererReason: null, eventLinked: null, transactionLinked: null, updateLinked: null,
+      lastProven: 'INPUT_TRANSPORT',
+    };
+    const rendererException = { exceptionDetails: {
+      exceptionId: 1, lineNumber: 0, columnNumber: 17, text: sentinel, exception: { description: sentinel },
+    } };
+    const cases = [
+      { name: 'missing', response: {} },
+      { name: 'unavailable serialization', response: { result: { type: 'object', objectId: sentinel } } },
+      { name: 'unbound reply', response: reply('ACCEPTED', undefined, { ...observed(true, true, true), part: 1 }),
+        loseFrame: true, witness: { hostFrame: 'INVALID' } },
+      { name: 'future status', response: reply(sentinel, 'missing-event', observed(false, false, false)),
+        legacy: 'UNKNOWN at finish: missing-event' },
+      { name: 'future reason', response: reply('UNKNOWN', sentinel, observed(false, false, false)) },
+      { name: 'non-boolean link', response: reply('UNKNOWN', 'edit-result', observed(true, sentinel, true)),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'inconsistent link', response: reply('UNKNOWN', 'edit-result', observed(false, true, true)),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'extra payload', response: reply('UNKNOWN', 'edit-result', { ...observed(true, true, true), sentinel }),
+        legacy: 'UNKNOWN at finish: edit-result' },
+      { name: 'no event', response: reply('UNKNOWN', 'missing-event', observed(false, false, false)),
+        legacy: 'UNKNOWN at finish: missing-event', witness: { reply: 'RENDERER_RESULT', rendererReason: 'missing-event',
+          eventLinked: false, transactionLinked: false, updateLinked: false, lastProven: 'RENDERER_FINISH' } },
+      { name: 'owned refusal', response: reply('REFUSED', 'stale-caret', observed(true, false, false)),
+        legacy: 'REFUSED at finish: stale-caret', witness: { reply: 'RENDERER_RESULT', rendererStatus: 'REFUSED',
+          rendererReason: 'stale-caret', eventLinked: true, transactionLinked: false, updateLinked: false,
+          lastProven: 'RENDERER_EVENT' } },
+      { name: 'effect without accepted finish', response: reply('UNKNOWN', 'edit-result', observed(true, true, false)),
+        legacy: 'UNKNOWN at finish: edit-result', witness: { reply: 'RENDERER_RESULT', rendererReason: 'edit-result',
+          eventLinked: true, transactionLinked: true, updateLinked: false, lastProven: 'RENDERER_TRANSACTION' } },
+      { name: 'effect with lost host frame', response: accepted, loseFrame: true,
+        witness: { reply: 'RENDERER_RESULT', rendererStatus: 'ACCEPTED', eventLinked: true,
+          transactionLinked: true, updateLinked: true, hostFrame: 'INVALID', lastProven: 'RENDERER_UPDATE' } },
+      { name: 'renderer exception', response: rendererException, witness: { reply: 'RENDERER_EXCEPTION', hostFrame: 'UNKNOWN' } },
+      { name: 'malformed exception', response: { exceptionDetails: { text: sentinel } }, witness: { hostFrame: 'UNKNOWN' } },
+      { name: 'generic finish rejection', rejectAt: 'finish', witness: { hostFrame: 'UNKNOWN' } },
+      { name: 'generic input rejection', rejectAt: 'input', legacy: 'UNKNOWN at native reply: transport',
+        witness: { inputAcknowledged: false, hostFrame: 'UNKNOWN', lastProven: 'NONE' } },
+      { name: 'success', response: accepted, success: true },
+    ];
+    for (const control of cases) {
+      let frame = true;
+      const observedFailures = [];
+      const native = [];
+      const driver = { async send(method, data) {
+        if (method.startsWith('Input.')) {
+          native.push(method);
+          if (control.rejectAt === 'input') throw new Error(sentinel);
+          return {};
+        }
+        if (method === 'Runtime.evaluate') return { result: { type: 'function', objectId: 'owned' } };
+        if (method === 'Runtime.releaseObject') return {};
+        const [{ value: action }, { value: part }] = data.arguments;
+        if (action === 'close') return {};
+        if (action === 'arm') return { result: { value: { status: 'ARMED', initial: atCaret, current: atCaret } } };
+        if (control.rejectAt === 'finish') throw new Error(sentinel);
+        if (control.loseFrame) frame = false;
+        return part === 0 ? control.response
+          : reply('ACCEPTED', 'complete', { part, event: true, transaction: true, update: true });
+      } };
+      const run = () => mac16InsertAtQualifiedCaret(driver, async () => {}, () => frame, { before, offset: 18, steps },
+        { at() {}, finishLink: link => observedFailures.push(link) }, async () => {});
+      if (control.success) {
+        await run();
+        assert.deepEqual(observedFailures, []);
+        assert.deepEqual(native, ['Input.insertText', 'Input.dispatchKeyEvent', 'Input.dispatchKeyEvent']);
+        continue;
+      }
+      const legacy = control.legacy ?? 'UNKNOWN at finish: transport';
+      await assert.rejects(run, {
+        code: legacy.startsWith('REFUSED') ? 'MAC16_INSERTION_REFUSED' : 'MAC16_INSERTION_UNKNOWN',
+        message: 'MAC-16 insertion ' + legacy,
+      });
+      assert.deepEqual(observedFailures, [{ ...unavailable, ...control.witness }], control.name);
+      assert.doesNotMatch(JSON.stringify(observedFailures), new RegExp(sentinel, 'u'));
+      assert.deepEqual(native, ['Input.insertText']);
     }
   });
 
