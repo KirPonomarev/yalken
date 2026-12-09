@@ -4369,11 +4369,12 @@ function mac16ReadEditor() {
   };
 }
 
-function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset, revision }) {
+function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset, revision, steps }, ingress) {
   const { document, __mac16FocusOwner: owner, __mac16Authoring: wire } = browser;
   const { view, editor } = owner || {};
   const pm = editor?.view;
   const original = pm?.state.doc;
+  const url = browser.location?.href;
   const status = document.querySelector('#status');
   const save = document.querySelector('[data-save-state]');
   const rows = () => [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
@@ -4383,19 +4384,19 @@ function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId
   const ack = wire?.ack;
   const saved = () => wire.ackCount === 0 ? wire.ack === null
     : ack?.dirty === false && ack.saved === revision && ack.latest === revision;
-  const current = () => {
+  const current = (saveState = 'saved') => {
     const active = rows();
-    return browser.document === document && document.defaultView === browser && browser.top === browser
+    return browser.document === document && document.defaultView === browser && browser.top === browser && browser.location?.href === url
       && browser.__mac16FocusDocument === document && browser.__mac16FocusOwner === owner
       && view?.isConnected && view.ownerDocument === document && document.activeElement === view
       && view.getClientRects().length && view.getAttribute('contenteditable') === 'true'
       && document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror') === view
       && owner.view === view && owner.editor === editor && view.editor === editor && editor.isDestroyed === false
       && editor.view === pm && pm.dom === view && editor.isEditable && pm.composing === false
-      && pm.state.doc === original && active.length === 1 && active[0] === row && row.dataset.documentId === before.sceneId
+      && active.length === 1 && active[0] === row && row.dataset.documentId === before.sceneId
       && status?.isConnected && document.querySelector('#status') === status
       && status.ordinarySaveDocumentEpoch === before.epoch && status.ordinarySavePending == null
-      && save?.isConnected && document.querySelector('[data-save-state]') === save && save.textContent === 'Save: saved'
+      && save?.isConnected && document.querySelector('[data-save-state]') === save && save.textContent === 'Save: ' + saveState
       && browser.__mac16Authoring === wire && wire?.last === publication && publication?.projectId === projectId
       && publication.documentId === before.sceneId && wire.serial === before.wire?.serial
       && wire.updates === before.wire?.updates && wire.ackCount === before.wire?.ackCount && wire.ack === ack && saved();
@@ -4407,7 +4408,7 @@ function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId
       && native?.rangeCount === 1 && native.isCollapsed && view.contains(native.anchorNode) && view.contains(native.focusNode)
       && pm.posAtDOM(native.anchorNode, native.anchorOffset) === position
       && pm.posAtDOM(native.focusNode, native.focusOffset) === position
-      && original.textBetween(0, position, '\n').length === utf16;
+      && pm.state.doc.textBetween(0, position, '\n').length === utf16;
   };
   if (!Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(before.epoch) || before.epoch <= 0
     || !Number.isSafeInteger(wire?.serial) || wire.serial <= 0 || !Number.isSafeInteger(wire.updates) || wire.updates < 0
@@ -4426,55 +4427,210 @@ function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId
 
   // The stock command sets PM selection synchronously. Its queued focus reads the live view.
   const selection = pm.state.selection;
-  const read = () => current() && pm.state.selection === selection && at(position, offset)
+  const read = () => current() && pm.state.doc === original && pm.state.selection === selection && at(position, offset)
     ? structuredClone(readEditor()) : null;
   return new Promise(resolve => browser.requestAnimationFrame(() => {
-    const initial = read();
-    resolve(initial ? () => {
-      const current = read();
-      return current ? { initial, current } : null;
-    } : null);
+    let initial;
+    try { initial = read(); } catch { /* The mounted snapshot could not be qualified. */ }
+    resolve(initial ? ingress(browser, editor, pm, view, current, at, read, initial,
+      { doc: original, selection, position, offset }, steps) : null);
   }));
 }
 
-async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, evidence, trace, proveSource, insert) {
-  const { before, offset } = evidence;
+function mac16InsertionIngress(browser, editor, pm, view, current, at, read, initial, token, steps) {
+  const controller = new AbortController();
+  const options = { capture: true, passive: false, signal: controller.signal };
+  let index = 0, pending, terminal, samePage = true;
+  let listening = false;
+  const close = (status, reason) => {
+    if (terminal) return terminal;
+    terminal = { status, reason };
+    controller.abort();
+    if (listening) {
+      editor.off('transaction', transaction);
+      editor.off('update', updated);
+      editor.off('destroy', lost);
+    }
+    pending?.wake();
+    return terminal;
+  };
+  const lost = () => close('UNKNOWN', 'context');
+  const moved = () => {
+    samePage = false;
+    if (!pending) lost();
+  };
+  const held = (caret, save) => samePage && current(save) && pm.state.doc === caret.doc
+    && pm.state.selection === caret.selection && at(caret.position, caret.offset);
+  const knownEvent = (event, step) => event.isTrusted === true
+    && (step.kind === 'text'
+      ? event.type === 'beforeinput' && event.inputType === 'insertText' && event.data === step.text
+      : event.type === 'keydown' && event.key === 'Enter' && event.code === 'Enter' && event.keyCode === 13
+        && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey);
+  function capture(event) {
+    if (!pending) {
+      close('UNKNOWN', 'unarmed-event');
+      return;
+    }
+    // Attribution also requires the isolated single sender, one armed operation, and its original DOM path.
+    if (!knownEvent(event, pending.step) || !event.composedPath().includes(view)) {
+      close('UNKNOWN', 'foreign-event');
+      return;
+    }
+    if (pending.event || event.defaultPrevented || !event.cancelable || event.isComposing || pm.composing) {
+      close('UNKNOWN', pending.event ? 'duplicate-event' : 'event-admission');
+      return;
+    }
+    let valid = false;
+    try { valid = held(token, index === 0 ? 'saved' : 'unsaved'); } catch { /* The owned token failed qualification. */ }
+    if (!valid) {
+      event.preventDefault();
+      close(event.defaultPrevented ? 'REFUSED' : 'UNKNOWN', 'stale-caret');
+      return;
+    }
+    pending.event = event;
+  }
+  function transaction({ transaction: change, appendedTransactions }) {
+    if (!change.docChanged && !appendedTransactions?.some(item => item.docChanged)) return;
+    if (!pending?.event || pending.effect || pending.event.defaultPrevented && pending.step.kind === 'text'
+      || pending.step.kind === 'enter' && pending.event.eventPhase === 0
+      || change.before !== token.doc || !change.docChanged || appendedTransactions?.some(item => item.docChanged)) {
+      close('UNKNOWN', 'unbound-edit');
+      return;
+    }
+    pending.effect = { change, doc: pm.state.doc, selection: pm.state.selection };
+  }
+  function updated({ transaction: change }) {
+    if (!pending?.effect || pending.effect.change !== change || pending.updated) {
+      close('UNKNOWN', 'unbound-update');
+      return;
+    }
+    pending.updated = true;
+    pending.wake();
+  }
+  function listen() {
+    listening = true;
+    browser.addEventListener('beforeinput', capture, options);
+    browser.addEventListener('keydown', capture, options);
+    browser.addEventListener('pagehide', lost, options);
+    browser.addEventListener('hashchange', moved, options);
+    browser.addEventListener('popstate', moved, options);
+    editor.on('transaction', transaction);
+    editor.on('update', updated);
+    editor.on('destroy', lost);
+  }
+  return async (action, part) => {
+    if (action === 'close') return close('UNKNOWN', 'closed');
+    if (terminal) return terminal;
+    if (index !== part || !steps[index]) return close('UNKNOWN', 'phase');
+    if (action === 'arm' && !pending) {
+      if (!held(token, index === 0 ? 'saved' : 'unsaved')) return close('REFUSED', 'stale-caret');
+      const mounted = index === 0 ? read() : undefined;
+      if (index === 0 && !mounted) return close('REFUSED', 'stale-caret');
+      if (!listening) listen();
+      const { promise, resolve: wake } = Promise.withResolvers();
+      pending = { step: steps[index], promise, wake };
+      return { status: 'ARMED', ...(mounted ? { initial, current: mounted } : {}) };
+    }
+    if (action !== 'finish' || !pending || pending.finishing) return close('UNKNOWN', 'phase');
+    if (!pending.event) return close('UNKNOWN', 'missing-event');
+    if (pending.step.kind === 'text' && pending.event.defaultPrevented) return close('UNKNOWN', 'event-admission');
+    pending.finishing = true;
+    const { step, promise } = pending;
+    await promise;
+    if (terminal) return terminal;
+    const { doc, selection } = pending.effect;
+    const next = { doc, selection, position: step.position, offset: step.offset };
+    if (!held(next, 'unsaved') || JSON.stringify(editor.getJSON()) !== JSON.stringify(step.doc)) {
+      return close('UNKNOWN', 'edit-result');
+    }
+    token = next;
+    pending = undefined;
+    index += 1;
+    return index === steps.length ? close('ACCEPTED', 'complete') : { status: 'ACCEPTED' };
+  };
+}
+
+function mac16InsertionRefusal(result, phase) {
+  const status = result?.status === 'REFUSED' ? 'REFUSED' : 'UNKNOWN';
+  const reasons = ['context', 'unarmed-event', 'foreign-event', 'duplicate-event', 'event-admission', 'stale-caret',
+    'unbound-edit', 'unbound-update', 'closed', 'phase', 'missing-event', 'edit-result'];
+  const reason = reasons.includes(result?.reason) ? result.reason : 'transport';
+  return Object.assign(new Error('MAC-16 insertion ' + status + ' at ' + phase + ': ' + reason),
+    { code: 'MAC16_INSERTION_' + status });
+}
+
+async function mac16InsertAtQualifiedCaret({ send }, sameFrame, frameCurrent, evidence, trace, proveSource) {
+  const { before, offset, steps } = evidence;
   await sameFrame();
-  assert.equal(frameCurrent(), true, 'MAC-16 insertion frame');
+  if (!frameCurrent()) throw mac16InsertionRefusal(null, 'frame');
   trace.at('caret-stock-focus');
-  const reply = await send('Runtime.evaluate', {
-    expression: '(' + mac16PrepareInsertionSelection + ')(window, ' + mac16ReadEditor + ', ' + JSON.stringify(evidence) + ')',
-    awaitPromise: true, returnByValue: false,
-  });
+  let reply;
+  try {
+    reply = await send('Runtime.evaluate', {
+      expression: '(' + mac16PrepareInsertionSelection + ')(window, ' + mac16ReadEditor + ', ' + JSON.stringify(evidence)
+        + ', ' + mac16InsertionIngress + ')',
+      awaitPromise: true, returnByValue: false,
+    });
+  } catch {
+    throw mac16InsertionRefusal(null, 'prepare');
+  }
   const { type, objectId } = reply?.result ?? {};
-  assert.ok(!reply?.exceptionDetails && type === 'function' && typeof objectId === 'string' && objectId,
-    'MAC-16 qualified stock insertion selection');
-  let inserted = false;
+  if (reply?.exceptionDetails || type !== 'function' || typeof objectId !== 'string' || !objectId) {
+    throw mac16InsertionRefusal(null, 'prepare');
+  }
+  const command = async (action, part) => {
+    let response;
+    try {
+      response = await send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: 'function (action, part) { return this(action, part); }',
+        arguments: [{ value: action }, { value: part }], returnByValue: true, awaitPromise: true,
+      });
+    } catch {
+      throw mac16InsertionRefusal(null, action);
+    }
+    if (response?.exceptionDetails) throw mac16InsertionRefusal(null, action);
+    return response?.result?.value;
+  };
+  let completed = false;
   try {
     trace.at('caret-physical-source');
     await proveSource();
     await sameFrame();
-    assert.equal(frameCurrent(), true, 'MAC-16 retained insertion frame');
-    trace.at('caret-input-handoff');
-    const readback = await send('Runtime.callFunctionOn', {
-      objectId, functionDeclaration: 'function () { return this(); }', returnByValue: true,
-    });
-    assert.equal(frameCurrent(), true, 'MAC-16 insertion handoff frame');
-    assert.ok(!readback?.exceptionDetails && readback?.result?.value, 'MAC-16 retained insertion selection');
-    const { initial, current } = readback.result.value;
-    const expected = { ...before, from: offset, to: offset, anchor: 20, head: 20 };
-    assert.deepEqual(initial, expected, 'MAC-16 exact insertion selection with unchanged authoring state');
-    assert.deepEqual(current, expected, 'MAC-16 exact selection at ordinary input handoff');
-    receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: 20,
-      from: current.from, to: current.to, anchor: current.anchor, head: current.head,
-      sameScene: current.sceneId === before.sceneId, sameEpoch: current.epoch === before.epoch });
-    await insert();
-    inserted = true;
+    for (const [part, step] of steps.entries()) {
+      if (!frameCurrent()) throw mac16InsertionRefusal(null, 'frame');
+      trace.at('caret-input-arm-' + step.kind);
+      const arm = await command('arm', part);
+      if (!frameCurrent() || arm?.status !== 'ARMED') throw mac16InsertionRefusal(frameCurrent() ? arm : null, 'arm');
+      if (part === 0) {
+        const { initial, current } = arm;
+        const expected = { ...before, from: offset, to: offset, anchor: 20, head: 20 };
+        assert.deepEqual(initial, expected, 'MAC-16 exact insertion selection with unchanged authoring state');
+        assert.deepEqual(current, expected, 'MAC-16 exact selection before ordinary input');
+        receipt('mac16-history-caret', { expectedOffset: offset, expectedPosition: 20,
+          from: current.from, to: current.to, anchor: current.anchor, head: current.head,
+          sameScene: current.sceneId === before.sceneId, sameEpoch: current.epoch === before.epoch });
+      }
+      trace.at('caret-native-dispatch-' + step.kind);
+      try {
+        if (step.kind === 'text') await send('Input.insertText', { text: step.text });
+        else await markdownKey(send, 'Enter', 'Enter', 13);
+        trace.at('caret-native-accept-' + step.kind);
+        const result = await command('finish', part);
+        if (!frameCurrent() || result?.status !== 'ACCEPTED') throw mac16InsertionRefusal(frameCurrent() ? result : null, 'finish');
+      } catch (error) {
+        if (['MAC16_INSERTION_REFUSED', 'MAC16_INSERTION_UNKNOWN'].includes(error?.code)) throw error;
+        throw mac16InsertionRefusal(null, 'native reply');
+      }
+    }
+    completed = true;
   } finally {
     try {
-      if (frameCurrent()) await send('Runtime.releaseObject', { objectId });
+      if (!completed) await command('close', 0);
+    } catch { /* The owned renderer may have exited. */ }
+    try {
+      await send('Runtime.releaseObject', { objectId });
     } catch (error) {
-      if (inserted) throw error;
+      if (completed) throw error;
     }
   }
 }
@@ -5311,12 +5467,24 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   assert.deepEqual(beforeCaret.doc, mac16Document(archive));
   assert.deepEqual(beforeCaret.widgets, [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset: offset(archive) }]);
   const caretFrame = focusFrame.focusToken(frame);
-  await mac16InsertAtQualifiedCaret(driver, sameFrame, () => focusFrame.focusCurrent(frame, caretFrame), {
-    before: beforeCaret, projectId, sourceText: archive, offset: intro.length, revision: caretSource.transaction.revision,
+  const [line, trailing, ...extra] = insertion.split('\n');
+  assert.ok(line && trailing === '' && extra.length === 0, 'MAC-16 exact native insertion pair');
+  const steps = [
+    { kind: 'text', text: line, position: 20 + line.length, offset: intro.length + line.length,
+      doc: mac16Document(intro + line + passage) },
+    { kind: 'enter', position: 22 + line.length, offset: intro.length + line.length + 1, doc: mac16Document(current) },
+  ];
+  const sendOwned = async (method, params) => {
+    const result = await cdp(method, params, frame.sessionId, undefined, true);
+    if (!result.qualifies()) throw mac16InsertionRefusal(null, 'session reply');
+    return result.reply;
+  };
+  await mac16InsertAtQualifiedCaret({ send: sendOwned }, sameFrame, () => focusFrame.focusCurrent(frame, caretFrame), {
+    before: beforeCaret, projectId, sourceText: archive, offset: intro.length, revision: caretSource.transaction.revision, steps,
   }, trace, async () => {
     const currentSource = await mac16ReadPreparedBook(root, prepared, trace);
     assert.deepEqual(currentSource, caretSource, 'MAC-16 unchanged insertion source cohort');
-  }, () => typeText(insertion));
+  });
   await save(first, current);
   await mac16VisibleReference(editor, first, noteText, offset(current), trace);
   trace.at('current-v2-read');
@@ -6100,7 +6268,12 @@ async function testMac16History() {
       if (kind === 'initial-selection') native.focusOffset -= 1;
       const requested = kind === 'surrogate' ? sourceText.indexOf('🧭') + 1
         : kind === 'grapheme' ? sourceText.indexOf('\u0301') : kind === 'wrong-offset' ? 19 : offset;
-      const pending = mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset: requested, revision });
+      const pending = mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset: requested, revision },
+        (_, __, pm, ___, current, at, read, initial, token) => () => {
+          const mounted = current() && pm.state.doc === token.doc && pm.state.selection === token.selection
+            && at(token.position, token.offset) ? read() : null;
+          return mounted ? { initial, current: mounted } : null;
+        });
       if (kind === 'frame-stale-after-command') browser.__mac16FocusDocument = {};
       if (kind === 'rollback-before-readout') at(80);
       if (kind === 'aba-before-readout') { at(80); at(20); }
@@ -6135,43 +6308,129 @@ async function testMac16History() {
     }
   });
 
-  await test('MAC-16 uses one frame-bound handle and hands off only after physical and mounted qualification', async () => {
-    const before = { sceneId: own.nodeId, from: 77, to: 77, anchor: 80, head: 80 };
-    const evidence = { before, offset: 18 };
-    const after = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
-    for (const kind of ['frame-before', 'wrong-handle', 'physical', 'frame-after-source', 'mount-stale', 'frame-at-handoff',
-      'readout-stale', 'readout-mismatch', 'positive']) {
-      const effects = [];
-      let current = kind !== 'frame-before';
-      const driver = { async send(method, params) {
-        effects.push(method);
-        if (method === 'Runtime.evaluate') {
-          assert.equal(params.returnByValue, false);
-          assert.equal(params.awaitPromise, true);
-          return { result: kind === 'wrong-handle' ? { type: 'object', objectId: 'other' } : { type: 'function', objectId: 'owned' } };
+  await test('MAC-16 renderer ingress consumes each owned phase once and stops on unproved input', async () => {
+    const initial = { anchor: 20 };
+    const steps = [
+      { kind: 'text', text: 'line', position: 24, offset: 22, doc: { stage: 'text' } },
+      { kind: 'enter', position: 26, offset: 23, doc: { stage: 'enter' } },
+    ];
+    function realm() {
+      const native = new Map(), subscriptions = new Map();
+      const pm = { composing: false, state: { doc: { stage: 'original' }, selection: {} } };
+      const token = { doc: pm.state.doc, selection: pm.state.selection, position: 20, offset: 18 };
+      let position = 20, offset = 18, sameOwner = true, save = 'saved', effectCount = 0;
+      const view = {};
+      const browser = { addEventListener(name, fn, options) {
+        assert.equal(options.capture, true);
+        assert.equal(options.passive, false);
+        native.set(name, fn);
+        options.signal.addEventListener('abort', () => native.delete(name));
+      } };
+      const editor = { getJSON: () => pm.state.doc,
+        on(name, fn) { subscriptions.set(name, fn); },
+        off(name, fn) { assert.equal(subscriptions.get(name), fn); subscriptions.delete(name); },
+      };
+      const run = mac16InsertionIngress(browser, editor, pm, view, expected => sameOwner && save === expected,
+        (x, y) => x === position && y === offset, () => initial, initial, token, steps);
+      function send(part, change, apply = true) {
+        const step = steps[part];
+        const event = { type: part === 0 ? 'beforeinput' : 'keydown', isTrusted: true, cancelable: true, eventPhase: 1,
+          inputType: 'insertText', data: 'line', key: 'Enter', code: 'Enter', keyCode: 13,
+          defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, composedPath: () => [view], ...change };
+        native.get(event.type)?.(event);
+        if (!event.defaultPrevented && apply) {
+          const transaction = { before: pm.state.doc, docChanged: true };
+          pm.state = { doc: step.doc, selection: {} };
+          position = step.position; offset = step.offset; save = 'unsaved'; effectCount += 1;
+          event.eventPhase = 3;
+          subscriptions.get('transaction')?.({ transaction });
+          subscriptions.get('update')?.({ transaction });
         }
-        assert.equal(params.objectId, 'owned');
-        if (method === 'Runtime.releaseObject') return {};
+        return event;
+      }
+      return { run, send, pm, effects: () => effectCount, callbacks: () => native.size + subscriptions.size,
+        stale() { sameOwner = false; }, lose() { native.get('pagehide')(); }, aba() { pm.state.selection = {}; } };
+    }
+
+    for (const invalid of ['late-aba', 'between', 'foreign', 'untrusted', 'mismatch', 'noncancelable',
+      'composing', 'missing', 'duplicate', 'lost', 'missing-effect', 'positive']) {
+      const r = realm();
+      assert.equal((await r.run('arm', 0)).status, 'ARMED');
+      if (invalid === 'late-aba') {
+        r.aba();
+        assert.equal(r.send(0).defaultPrevented, true);
+        assert.equal((await r.run('finish', 0)).status, 'REFUSED');
+        assert.equal(r.effects(), 0);
+      } else if (['foreign', 'untrusted', 'mismatch', 'noncancelable', 'composing'].includes(invalid)) {
+        const changed = { foreign: { composedPath: () => [] }, untrusted: { isTrusted: false },
+          mismatch: { data: 'other' }, noncancelable: { cancelable: false }, composing: { isComposing: true } }[invalid];
+        assert.equal(r.send(0, changed, false).defaultPrevented, false);
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'missing' || invalid === 'lost') {
+        if (invalid === 'lost') r.lose();
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'duplicate') {
+        r.send(0);
+        r.send(0, {}, false);
+        assert.equal((await r.run('finish', 0)).status, 'UNKNOWN');
+      } else if (invalid === 'missing-effect') {
+        r.send(0, {}, false);
+        const waiting = r.run('finish', 0);
+        await r.run('close', 0);
+        assert.equal((await waiting).status, 'UNKNOWN');
+      } else {
+        r.send(0);
+        assert.equal((await r.run('finish', 0)).status, 'ACCEPTED');
+        assert.equal((await r.run('arm', 1)).status, 'ARMED');
+        if (invalid === 'between') r.stale();
+        assert.equal(r.send(1).defaultPrevented, invalid === 'between');
+        assert.equal((await r.run('finish', 1)).status, invalid === 'between' ? 'REFUSED' : 'ACCEPTED');
+        assert.equal(r.effects(), invalid === 'between' ? 1 : 2);
+      }
+      assert.equal(r.callbacks(), 0, invalid);
+    }
+  });
+
+  await test('MAC-16 sends the original native pair only as each owned phase is admitted', async () => {
+    const before = { sceneId: own.nodeId, from: 77, to: 77, anchor: 80, head: 80 };
+    const after = { ...before, from: 18, to: 18, anchor: 20, head: 20 };
+    const evidence = { before, offset: 18, steps: [{ kind: 'text', text: 'line' }, { kind: 'enter' }] };
+    for (const kind of ['physical', 'unavailable', 'late-text', 'between', 'second', 'success']) {
+      const native = [], cleanup = [];
+      const driver = { async send(method, data) {
+        if (method.startsWith('Input.')) {
+          native.push([method, data]);
+          return {};
+        }
+        if (method === 'Runtime.evaluate') return { result: { type: 'function', objectId: 'owned' } };
+        assert.equal(data.objectId, 'owned');
+        if (method === 'Runtime.releaseObject') {
+          cleanup.push('release');
+          return {};
+        }
         assert.equal(method, 'Runtime.callFunctionOn');
-        if (kind === 'frame-at-handoff') current = false;
-        if (kind === 'mount-stale') return { exceptionDetails: {} };
-        const value = kind === 'readout-stale' ? null : { initial: after, current: kind === 'readout-mismatch' ? before : after };
+        const [{ value: action }, { value: part }] = data.arguments;
+        if (action === 'close') {
+          cleanup.push('close');
+          return {};
+        }
+        const value = action === 'arm'
+          ? (part === 1 && kind === 'between' ? { status: 'REFUSED' } : { status: 'ARMED', initial: after, current: after })
+          : (part === 0 && kind === 'late-text' || part === 1 && kind === 'second'
+            ? { status: 'REFUSED' } : kind === 'unavailable' ? null : { status: 'ACCEPTED' });
         return { result: { value } };
       } };
-      const run = () => mac16InsertAtQualifiedCaret(driver, async () => { effects.push('frame'); }, () => current, evidence,
-        mac16FirstFailure(), async () => {
-          effects.push('physical');
-          if (kind === 'physical') throw new Error('test: physical drift');
-          if (kind === 'frame-after-source') current = false;
-        }, async () => { effects.push('input'); });
-      if (kind === 'positive') {
-        await run();
-        assert.deepEqual(effects, ['frame', 'Runtime.evaluate', 'physical', 'frame', 'Runtime.callFunctionOn',
-          'input', 'Runtime.releaseObject']);
-      } else {
-        await assert.rejects(run, /MAC-16|physical drift/u);
-        assert.equal(effects.includes('input'), false, kind);
-      }
+      const run = () => mac16InsertAtQualifiedCaret(driver, async () => {}, () => true, evidence,
+        mac16FirstFailure(), async () => { if (kind === 'physical') throw new Error('test: physical drift'); });
+      if (kind === 'success') await run();
+      else await assert.rejects(run, /MAC-16 insertion|physical drift/u);
+      const text = ['Input.insertText', { text: 'line' }];
+      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, modifiers: 0 };
+      assert.deepEqual(native, kind === 'physical' ? [] : ['second', 'success'].includes(kind)
+        ? [text, ['Input.dispatchKeyEvent', { ...enter, type: 'rawKeyDown' }],
+          ['Input.dispatchKeyEvent', { ...enter, type: 'keyUp' }]]
+        : [text]);
+      assert.deepEqual(cleanup, kind === 'success' ? ['release'] : ['close', 'release']);
     }
   });
 
