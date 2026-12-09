@@ -656,15 +656,25 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
   const gzip = createGunzip();
   const bounded = boundedStream(LIMIT.compressed, 'ARCHIVE_COMPRESSED_LIMIT', digest);
   const streamErrors = [], rejections = [];
-  let afterDestroy = false, explicitClose = false, deliveryComplete = false;
+  let afterDestroy = false, upstreamClosedEarly = false, localGunzipClose = false, deliveryComplete = false;
   for (const [stream, role] of [[input, 'INPUT'], [bounded, 'COMPRESSED_BOUND'], [gzip, 'GUNZIP']]) {
-    stream.once('error', error => { streamErrors.push({ role, error, afterDestroy }); });
+    stream.once('error', error => { streamErrors.push({ role, error }); });
   }
-  gzip.once('close', () => { explicitClose = afterDestroy && !signal.aborted; });
+  input.once('close', () => { upstreamClosedEarly ||= !input.readableEnded; });
+  bounded.once('close', () => { upstreamClosedEarly ||= !bounded.readableEnded || !bounded.writableFinished; });
+  gzip.once('close', () => {
+    // An upstream destroy can already be in progress while its close is still pending.
+    localGunzipClose = afterDestroy && !signal.aborted && !upstreamClosedEarly && streamErrors.length === 0
+      && (!input.destroyed || input.readableEnded)
+      && (!bounded.destroyed || (bounded.readableEnded && bounded.writableFinished))
+      && (!gzip.writableFinished || !bounded.readableEnded);
+  });
   const reading = inspectTar(gzip, rows);
   const delivery = pipeline(input, bounded, gzip, { signal });
   void reading.catch(error => { rejections.push({ branch: 'TAR_READER', error, afterDestroy, aborted: signal.aborted }); });
-  void delivery.catch(error => { rejections.push({ branch: 'DELIVERY_PIPELINE', error, afterDestroy, aborted: signal.aborted }); });
+  void delivery.catch(error => {
+    rejections.push({ branch: 'DELIVERY_PIPELINE', error, afterDestroy, aborted: signal.aborted, localGunzipClose });
+  });
   try {
     const [result] = await Promise.all([reading, delivery]);
     deliveryComplete = true;
@@ -686,11 +696,8 @@ async function verifyArchive(file, size, expectedDigest, rows, deadline) {
     if (other) {
       const code = archiveNativeCode(other.error);
       const same = error && typeof error === 'object' && other.error === error;
-      // A reported close is a teardown witness only when this destroy initiated
-      // it and the delivery branch observed the resulting closure code.
-      const teardown = other.afterDestroy && initiatedClose && explicitClose && !other.aborted
-        && other.branch === 'DELIVERY_PIPELINE' && code === 'ERR_STREAM_PREMATURE_CLOSE'
-        && !streamErrors.some(item => !item.afterDestroy && Object.is(item.error, other.error));
+      const teardown = other.afterDestroy && initiatedClose && other.localGunzipClose && !other.aborted
+        && other.branch === 'DELIVERY_PIPELINE' && code === 'ERR_STREAM_PREMATURE_CLOSE';
       const distinct = !other.afterDestroy && error && other.error
         && typeof error === 'object' && typeof other.error === 'object';
       secondary = { relation: same ? 'SAME' : teardown ? 'TEARDOWN' : distinct ? 'DISTINCT' : 'UNKNOWN',
