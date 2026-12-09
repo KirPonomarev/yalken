@@ -306,7 +306,19 @@ function ledgerRenderer(initial, source, model) {
       return true;
     },
     bookOutcome() { return run('atlasBookLocateIntent?.status'); },
+    statusText() { return env.statusElement.textContent; },
     reconcileBook() { return run('reconcileAtlasBookLocate(atlasBookLocateIntent)'); },
+    async checkBookOutcome() {
+      const check = walk(host).find(node => node.tagName === 'button' && node.textContent === 'Check Locate outcome');
+      assert.ok(check);
+      const reconcile = env.reconcileAtlasBookLocate;
+      let pending;
+      env.reconcileAtlasBookLocate = (...args) => { pending = reconcile(...args); return pending; };
+      try { await check.send('click'); }
+      finally { env.reconcileAtlasBookLocate = reconcile; }
+      assert.ok(pending);
+      await pending;
+    },
     range(start, end) {
       selection.splice(0, 2, start, end);
       run('atlasPromiseFragmentPanel?.updateSelection()');
@@ -1954,9 +1966,13 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
         return targetText;
       } },
   });
+  let loseOutcomeRead = false;
+  let useForeignOutcomeFrame = false;
   ui.useQuery(async (id, args) => {
     assert.equal(id, ledgerQuery);
-    return { ok: true, atlasContinuityLedgerSurface: await read(args) };
+    if (args.knowledgeLocateOutcome && loseOutcomeRead) throw Object.assign(new Error('synthetic outcome transport loss'), { code: 'E_BRIDGE_TIMEOUT' });
+    const queryFrame = args.knowledgeLocateOutcome && useForeignOutcomeFrame ? { ...frame } : frame;
+    return { ok: true, atlasContinuityLedgerSurface: await read(args, queryFrame) };
   });
   const targetButton = () => ui.find('[data-atlas-book-knowledge-fact="target-belief"]');
   await ui.refreshLive();
@@ -2103,8 +2119,81 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   assert.equal(ui.authoring().navigation.length, navigationCount, 'a late release cannot select a superseded quote');
   assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
 
+  for (const lost of ['request', 'reply']) {
+    bookCommand = (id, payload) => command(payload);
+    const [, libraryAtRelease] = await restart();
+    let renames = 0;
+    const observeSettings = t.mock.method(fs.promises, 'rename', async (from, to) => {
+      await rename(from, to);
+      if (to === settings) renames++;
+    });
+    const beforeOffer = sent.length;
+    const releases = [];
+    let deliveredRelease;
+    const neverReplies = () => new Promise(() => {});
+    bookCommand = async (id, payload) => {
+      const request = payload.bookKnowledgeLocate;
+      if (request.action !== 'RELEASE') return command(payload);
+      releases.push(structuredClone(request));
+      if (releases.length > 1) return command(payload);
+      if (lost === 'reply') {
+        deliveredRelease = ok(await command(payload)).value.bookKnowledgeLocate;
+        loseOutcomeRead = true;
+      }
+      return withTimeoutBudget(neverReplies, { timeoutMs: 5 });
+    };
+    const beforeNavigation = ui.authoring().navigation.length;
+    await ui.click(targetButton());
+    const offer = sent.at(-1);
+    await ui.receiveBookOffer(offer);
+    assert.equal(releases.length, 1, 'a transport loss cannot automatically repeat RELEASE');
+    assert.equal(renames, 1);
+    const committedSettings = fs.readFileSync(settings);
+    if (lost === 'request') {
+      assert.equal((await read({ knowledgeLocateOutcome: offer.bookKnowledgeLocate })).knowledgeLocateOutcome.phase, 'COMMITTED');
+      assert.equal((await command({ projectId: book.projectId, nodeId: book.source.sceneId })).reason, 'E_ATLAS_BOOK_LOCATE_HELD');
+      await ui.reconcileBook();
+      assert.equal(releases.length, 1, 'an automatic/read-only check cannot resend RELEASE');
+      useForeignOutcomeFrame = true;
+      await ui.checkBookOutcome();
+      assert.equal(releases.length, 1, 'an unchecked owner cannot resend RELEASE');
+      assert.equal((await command({ projectId: book.projectId, nodeId: book.source.sceneId })).reason, 'E_ATLAS_BOOK_LOCATE_HELD');
+      useForeignOutcomeFrame = false;
+      await ui.checkBookOutcome();
+      assert.equal(releases.length, 2, 'explicit Check resends the same RELEASE after verifying that Main still has B');
+      assert.deepEqual(releases[1], releases[0]);
+      assert.equal((await read({ knowledgeLocateOutcome: offer.bookKnowledgeLocate })).knowledgeLocateOutcome.phase, 'RELEASED');
+      assert.deepEqual(ui.authoring().selection, [16, 27]);
+      assert.deepEqual(fs.readFileSync(settings), committedSettings);
+    } else {
+      assert.equal(deliveredRelease.phase, 'RELEASED');
+      const otherSettings = Buffer.from(JSON.stringify({ ...JSON.parse(committedSettings), unrelatedPreference: 'preserve' }));
+      fs.writeFileSync(settings, otherSettings);
+      loseOutcomeRead = false;
+      const readback = (await read({ knowledgeLocateOutcome: offer.bookKnowledgeLocate })).knowledgeLocateOutcome;
+      assert.deepEqual([readback.phase, readback.status, readback.opened], ['RELEASED', 'OUTCOME_UNKNOWN', false]);
+      await ui.checkBookOutcome();
+      assert.equal(releases.length, 1);
+      assert.equal(ui.authoring().navigation.length, beforeNavigation, 'an uncertain old outcome cannot select a quote');
+      assert.match(ui.statusText(), /OUTCOME_UNKNOWN/);
+      assert.deepEqual(fs.readFileSync(settings), otherSettings);
+    }
+    assert.equal(ui.bookOutcome(), undefined, 'the confirmed RELEASED phase clears the publication gate');
+    assert.equal(renames, 1, 'reconciling RELEASE cannot publish settings again');
+    assert.equal(sent.length, beforeOffer + 1, 'reconciling RELEASE cannot send another offer');
+    assert.deepEqual(fs.readFileSync(library), libraryAtRelease);
+    observeSettings.mock.restore();
+    ok(await command({ projectId: book.projectId, nodeId: book.source.sceneId }));
+    assert.equal(ordinaryPublication.documentId, book.source.sceneId);
+    assert.equal(ui.receiveOrdinaryPublication(ordinaryPublication), true);
+    assert.equal(ui.authoring().text, book.source.text);
+    assert.equal(JSON.parse(fs.readFileSync(settings)).lastProjectRelativePath, path.relative(book.book, book.source.file));
+    assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
+  }
+
   bookCommand = (id, payload) => command(payload);
   const [, libraryBeforeFailure] = await restart();
+  const beforeFailureNavigation = ui.authoring().navigation.length;
   const open = fs.promises.open;
   let renamed = false;
   const failedRename = t.mock.method(fs.promises, 'rename', async (from, to) => {
@@ -2135,7 +2224,7 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   assert.equal(ordinaryOpen.reason, 'E_ATLAS_BOOK_LOCATE_HELD');
   await ui.reconcileBook();
   assert.equal(ui.bookOutcome(), 'RECOVERY_REQUIRED');
-  assert.equal(ui.authoring().navigation.length, navigationCount);
+  assert.equal(ui.authoring().navigation.length, beforeFailureNavigation);
   assert.deepEqual(fs.readFileSync(settings), uncertainSettings, 'outcome reads do not repeat or roll back the possible publication');
   const foreignSettings = Buffer.from(JSON.stringify({ ...JSON.parse(uncertainSettings), anotherSettingsWriter: true }));
   fs.writeFileSync(settings, foreignSettings);

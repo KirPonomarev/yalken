@@ -23403,33 +23403,37 @@ function atlasBookLocateQuoteCurrent(evidence, text) {
     && hashCanonicalValue(evidence.quote) === evidence.quoteHash && hashCanonicalValue(text) === evidence.sceneTextHash;
 }
 
-function publishAtlasBookLocateOutcome(intent, outcome) {
+function publishAtlasBookLocateOutcome(intent, outcome, explicitCheck = false) {
   if (intent !== atlasBookLocateIntent || outcome?.nonce !== intent.request.nonce || outcome.epoch !== intent.request.epoch
     || outcome.projectId !== intent.projectId || outcome.subjectEntityId !== intent.request.subjectEntityId
     || outcome.documentId !== intent.nodeId) return;
   intent.status = outcome.status;
-  if (outcome.status === 'COMMITTED' && outcome.opened === true && intent.adoption) {
-    const mounted = intent.adoption.editor === primaryTiptapEditor && !primaryTiptapEditor.isDestroyed && editor?.isConnected
+  const destinationVerified = outcome.status === 'COMMITTED' && outcome.opened === true;
+  const released = outcome.phase === 'RELEASED';
+  if (intent.adoption && (destinationVerified || (released && outcome.status === 'OUTCOME_UNKNOWN'))) {
+    const mounted = destinationVerified && intent.adoption.editor === primaryTiptapEditor && !primaryTiptapEditor.isDestroyed && editor?.isConnected
       && currentProjectId === intent.projectId && currentDocumentId === intent.nodeId
       && localEditGeneration === intent.request.generation && !localDirty
+      && sha256Hex(composeDocumentContent()) === intent.adoption.contentDigest
       && atlasBookLocateQuoteCurrent(outcome.evidence, getPlainText())
       && hashCanonicalValue(outcome.evidence) === intent.request.anchorHash;
-    if (!mounted && outcome.phase !== 'RELEASED') {
+    if (!mounted && !released) {
       intent.releaseReady = false;
       intent.status = 'RECOVERY_REQUIRED';
       return;
     }
     if (outcome.phase === 'COMMITTED') {
       intent.status = 'RECONCILING';
-      if (intent.releaseReady) return;
+      if (intent.releaseInFlight || (intent.releaseReady && !explicitCheck)) return;
       // Stop suppressing a later ordinary publication before acknowledging
       // the outcome. Main retains the command fence until it verifies RELEASE.
       intent.releaseReady = true;
+      intent.releaseInFlight = true;
       return sendAtlasBookLocatePhase(intent, 'RELEASE', {
         offer: intent.adoption.offer, contentDigest: intent.adoption.contentDigest,
-      });
+      }).finally(() => { intent.releaseInFlight = false; });
     }
-    if (outcome.phase !== 'RELEASED' || !intent.releaseReady) return;
+    if (!released) return;
     const eligible = mounted && !intent.revoked && currentRightTab === 'atlas' && atlasContinuityWseView === 'knowledgeMatrix'
       && atlasBookKnowledgeProject === intent.projectId && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
       && atlasContinuityAuthorDraft.entityId === intent.request.subjectEntityId;
@@ -23437,6 +23441,10 @@ function publishAtlasBookLocateOutcome(intent, outcome) {
     if (primaryTiptapEditor === intent.adoption.editor) primaryTiptapEditor.setEditable(intent.adoption.editable, false);
     if (eligible && focusEditorSurface('atlas-continuity-ledger', { immediate: true })?.performed) {
       setSelectionRange(outcome.evidence.startOffset, outcome.evidence.endOffset);
+    }
+    if (outcome.status === 'OUTCOME_UNKNOWN') updateStatusText('Atlas Locate: OUTCOME_UNKNOWN', { visible: true });
+    else if (['Atlas Locate: RECONCILING', 'Atlas Locate: OUTCOME_UNKNOWN'].includes(statusElement?.textContent)) {
+      updateStatusText('Готово', { clear: true });
     }
     renderAtlasContinuityLedgerState();
     void refreshManuscriptNoteReferences();
@@ -23452,7 +23460,7 @@ function publishAtlasBookLocateOutcome(intent, outcome) {
   }
 }
 
-async function reconcileAtlasBookLocate(intent) {
+async function reconcileAtlasBookLocate(intent, explicitCheck = false) {
   if (!intent || intent !== atlasBookLocateIntent || intent.reconciling) return;
   intent.reconciling = true;
   try {
@@ -23462,7 +23470,7 @@ async function reconcileAtlasBookLocate(intent) {
     });
     if (intent !== atlasBookLocateIntent) return;
     const result = reply?.atlasContinuityLedgerSurface?.knowledgeLocateOutcome;
-    if (result?.nonce === nonce) await publishAtlasBookLocateOutcome(intent, result);
+    if (result?.nonce === nonce) await publishAtlasBookLocateOutcome(intent, result, explicitCheck);
     else {
       intent.status = 'OUTCOME_UNKNOWN';
       updateStatusText('Atlas Locate: OUTCOME_UNKNOWN', { visible: true });
@@ -23790,7 +23798,7 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
       check.type = 'button';
       check.className = 'right-rail-atlas-action';
       check.textContent = 'Check Locate outcome';
-      check.addEventListener('click', () => void reconcileAtlasBookLocate(atlasBookLocateIntent));
+      check.addEventListener('click', () => void reconcileAtlasBookLocate(atlasBookLocateIntent, true));
       section.appendChild(check);
     }
   }
