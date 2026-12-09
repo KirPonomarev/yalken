@@ -1052,6 +1052,8 @@ let atlasContinuitySelectedPromisesPublication = null;
 let atlasPromiseFragmentPanel = null;
 // The user's scope survives panel rebuilds. Scoped rows and their Locate proofs do not.
 let atlasPromiseFragmentScope = null;
+let atlasBookKnowledgeProject = '';
+let atlasBookLocateIntent = null;
 let atlasContinuityCausalPublication = null;
 let atlasContinuityLedgerState = {
   state: 'empty',
@@ -14932,6 +14934,9 @@ function refreshActiveAtlasSurface(options = {}) {
 function setCurrentAtlasSurface(surfaceId, options = {}) {
   const previous = currentAtlasSurface;
   currentAtlasSurface = normalizeAtlasSurface(surfaceId);
+  if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
+    atlasBookLocateIntent.revoked = true;
+  }
   if (previous === 'continuity' && currentAtlasSurface !== previous) atlasStoryEventPanel?.invalidate();
   if (ATLAS_DEFERRED_SURFACE_IDS.includes(currentAtlasSurface)) {
     if (currentAtlasSurface === 'heatmap') atlasHeatmapExplicitOpen = true;
@@ -15020,6 +15025,7 @@ function applyRightTab(tab) {
   const environmentChanged = currentRightTab !== tab;
   const hideAuthoredWorkspace = environmentChanged && tab !== 'atlas' && isAtlasWorkspaceAuthoredVisible();
   currentRightTab = tab;
+  if (environmentChanged && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   if (environmentChanged && tab !== 'atlas') atlasStoryEventPanel?.invalidate();
   if (hideAuthoredWorkspace) {
     atlasWorkspaceAssociationPublication = null;
@@ -19362,6 +19368,10 @@ function formatAtlasJourneyMentionOption(mention) {
 
 function setAtlasContinuityDraftField(fieldName, value) {
   if (fieldName === 'entityId' && value !== atlasContinuityAuthorDraft.entityId) {
+    if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
+      atlasBookLocateIntent.revoked = true;
+      if (atlasBookLocateIntent.adoption) return;
+    }
     atlasPromiseFragmentScope = null;
     invalidateAtlasSelectedKnowledge();
   }
@@ -19376,6 +19386,7 @@ function invalidateAtlasSelectedKnowledge() {
   atlasContinuityRequestEpoch += 1;
   invalidateAtlasSelectedPromises();
   atlasContinuityLedgerState.selectedKnowledge = null;
+  atlasContinuityLedgerState.bookKnowledge = null;
   atlasContinuityLedgerState.authoredTimeKnowledge = null;
   atlasContinuityLedgerState.revisionPass = null;
   atlasContinuityLedgerState.readerState = null;
@@ -23383,6 +23394,166 @@ function focusAtlasContinuityAuthorRoute(button) {
   updateStatusText(`Atlas author controls ready for ${commandId}`);
 }
 
+function atlasBookLocateQuoteCurrent(evidence, text) {
+  return evidence && typeof text === 'string' && Number.isSafeInteger(evidence.startOffset)
+    && Number.isSafeInteger(evidence.endOffset) && evidence.startOffset >= 0 && evidence.endOffset > evidence.startOffset
+    && evidence.endOffset <= text.length
+    && text.slice(evidence.startOffset, evidence.endOffset) === evidence.quote
+    && hashCanonicalValue(evidence.quote) === evidence.quoteHash && hashCanonicalValue(text) === evidence.sceneTextHash;
+}
+
+function publishAtlasBookLocateOutcome(intent, outcome) {
+  if (intent !== atlasBookLocateIntent || outcome?.nonce !== intent.request.nonce || outcome.epoch !== intent.request.epoch
+    || outcome.projectId !== intent.projectId || outcome.subjectEntityId !== intent.request.subjectEntityId
+    || outcome.documentId !== intent.nodeId) return;
+  intent.status = outcome.status;
+  if (outcome.status === 'COMMITTED' && outcome.opened === true && intent.adoption) {
+    const mounted = intent.adoption.editor === primaryTiptapEditor && !primaryTiptapEditor.isDestroyed && editor?.isConnected
+      && currentProjectId === intent.projectId && currentDocumentId === intent.nodeId
+      && localEditGeneration === intent.request.generation && !localDirty
+      && atlasBookLocateQuoteCurrent(outcome.evidence, getPlainText())
+      && hashCanonicalValue(outcome.evidence) === intent.request.anchorHash;
+    if (!mounted) { intent.status = 'RECOVERY_REQUIRED'; return; }
+    const eligible = !intent.revoked && currentRightTab === 'atlas' && atlasContinuityWseView === 'knowledgeMatrix'
+      && atlasBookKnowledgeProject === intent.projectId && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
+      && atlasContinuityAuthorDraft.entityId === intent.request.subjectEntityId;
+    atlasBookLocateIntent = null;
+    primaryTiptapEditor.setEditable(intent.adoption.editable, false);
+    if (eligible && focusEditorSurface('atlas-continuity-ledger', { immediate: true })?.performed) {
+      setSelectionRange(outcome.evidence.startOffset, outcome.evidence.endOffset);
+    }
+    renderAtlasContinuityLedgerState();
+    void refreshManuscriptNoteReferences();
+    void refreshVisibleCommentProjection();
+    void refreshActiveAtlasSurface();
+  } else if (outcome.status === 'PRECOMMIT_ABORT' && !intent.adoption) {
+    atlasBookLocateIntent = null;
+    renderAtlasContinuityLedgerState();
+  } else if (outcome.status !== 'RECONCILING') {
+    updateStatusText('Atlas Locate: ' + outcome.status, { visible: true });
+    renderAtlasContinuityLedgerState();
+  }
+}
+
+async function reconcileAtlasBookLocate(intent) {
+  if (!intent || intent !== atlasBookLocateIntent || intent.reconciling) return;
+  intent.reconciling = true;
+  try {
+    const { nonce, epoch, subjectEntityId } = intent.request;
+    const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+      projectId: intent.projectId, explicitOpen: true, knowledgeLocateOutcome: { nonce, epoch, subjectEntityId },
+    });
+    if (intent !== atlasBookLocateIntent) return;
+    const result = reply?.atlasContinuityLedgerSurface?.knowledgeLocateOutcome;
+    if (result?.nonce === nonce) publishAtlasBookLocateOutcome(intent, result);
+    else {
+      intent.status = 'OUTCOME_UNKNOWN';
+      updateStatusText('Atlas Locate: OUTCOME_UNKNOWN', { visible: true });
+    }
+  } catch {
+    if (intent === atlasBookLocateIntent) {
+      intent.status = 'OUTCOME_UNKNOWN';
+      updateStatusText('Atlas Locate: OUTCOME_UNKNOWN', { visible: true });
+    }
+  } finally {
+    intent.reconciling = false;
+  }
+}
+
+async function sendAtlasBookLocatePhase(intent, action, receipt = {}) {
+  try {
+    const reply = await invokePreloadUiCommandBridge('cmd.project.document.open', { projectId: intent.projectId,
+      nodeId: intent.nodeId, bookKnowledgeLocate: { ...intent.request, action, ...receipt } });
+    if (intent !== atlasBookLocateIntent) return;
+    if (reply?.ok === true) {
+      const outcome = reply.value?.bookKnowledgeLocate;
+      if (action !== 'PREPARE' || !intent.adoption || outcome?.status !== 'RECONCILING') publishAtlasBookLocateOutcome(intent, outcome);
+    } else if (action === 'PREPARE' && !intent.adoption) {
+      atlasBookLocateIntent = null;
+      updateStatusText('Atlas Locate: ' + (reply?.reason || 'OUTCOME_UNKNOWN'), { visible: true });
+      renderAtlasContinuityLedgerState();
+    } else await reconcileAtlasBookLocate(intent);
+  } catch {
+    if (intent !== atlasBookLocateIntent) return;
+    if (action === 'PREPARE' && !intent.adoption) intent.revoked = true;
+    intent.status = 'RECONCILING';
+    updateStatusText('Atlas Locate: RECONCILING', { visible: true });
+    await reconcileAtlasBookLocate(intent);
+  }
+}
+
+async function locateAtlasBookKnowledge(button) {
+  if (atlasBookLocateIntent) return reconcileAtlasBookLocate(atlasBookLocateIntent);
+  const view = atlasContinuityLedgerState.bookKnowledge;
+  const row = view?.projection.rows.find(value => value.id === button.dataset.atlasBookKnowledgeFact);
+  if (!view?.current() || !row || !button.isConnected || !editor?.isConnected || !isTiptapMode
+    || !primaryTiptapEditor || primaryTiptapEditor.isDestroyed || primaryTiptapEditor.isEditable === false) return;
+  const origin = composeEditorSnapshot();
+  if (origin.commentAuthoringPending || origin.manuscriptNoteAuthoringPending || origin.flowModeActive) return;
+  const { factId, evidenceState, ...anchor } = row.evidence;
+  if (factId !== row.id || evidenceState !== 'current') return;
+  const nodeId = anchor.sceneId, projectId = origin.projectId;
+  if (nodeId === origin.documentId) {
+    const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+      projectId, explicitOpen: true, selectedSceneId: origin.documentId, subjectEntityId: view.projection.subjectEntityId,
+      rowLimit: 16, knowledgeScope: 'BOOK',
+    });
+    const selected = reply?.ok && reply.atlasContinuityLedgerSurface?.selectedKnowledge;
+    const currentRow = selected?.rows?.find(item => item.id === row.id);
+    if (view.current() && button.isConnected && selected?.sourceRevision === view.projection.sourceRevision
+      && currentRow && hashCanonicalValue(currentRow) === hashCanonicalValue(row)) {
+      focusAtlasContinuityLedgerEvidence(button, getPlainText(), anchor);
+    }
+    return;
+  }
+  const request = { nonce: globalThis.crypto.randomUUID(), epoch: atlasContinuityRequestEpoch,
+    generation: origin.generation, originId: origin.documentId, subjectEntityId: view.projection.subjectEntityId,
+    factId: row.id, factSourceHash: row.factSourceHash, manifestRevision: row.manifestRevision,
+    sceneRevision: row.sceneRevision, anchorHash: hashCanonicalValue(anchor), contentDigest: sha256Hex(origin.content) };
+  const intent = { projectId, nodeId, request, anchor, current: view.current, originSelection: origin.selectionRange,
+    deadline: performance.now() + 120000, status: 'RECONCILING', revoked: false, adoption: null };
+  atlasBookLocateIntent = intent;
+  renderAtlasContinuityLedgerState();
+  return sendAtlasBookLocatePhase(intent, 'PREPARE');
+}
+
+function acceptAtlasBookLocateOffer(payload) {
+  const intent = atlasBookLocateIntent, token = payload.bookKnowledgeLocate;
+  if (!intent || !token || intent.adoption || token.nonce !== intent.request.nonce || token.epoch !== intent.request.epoch
+    || token.originId !== intent.request.originId || token.subjectEntityId !== intent.request.subjectEntityId
+    || token.originDigest !== intent.request.contentDigest || token.generation !== intent.request.generation
+    || token.sceneRevision !== intent.request.sceneRevision || payload.documentId !== intent.nodeId
+    || payload.projectId !== intent.projectId || typeof token.offer !== 'string') return null;
+  const snapshot = composeEditorSnapshot();
+  const parsed = typeof payload.content === 'string' ? parseDocumentContent(payload.content) : null;
+  if (intent.revoked || performance.now() >= intent.deadline || !intent.current()
+    || currentDocumentId !== token.originId || snapshot.generation !== token.generation
+    || snapshot.treeContentPublicationId !== token.treeContentPublicationId || snapshot.flowModeActive
+    || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending || localDirty
+    || hashCanonicalValue(snapshot.selectionRange) !== hashCanonicalValue(intent.originSelection)
+    || sha256Hex(snapshot.content) !== token.originDigest || !parsed || parsed.issue
+    || `sha256:${sha256Hex(payload.content)}` !== token.sceneRevision || !atlasBookLocateQuoteCurrent(intent.anchor, parsed.text)) {
+    void sendAtlasBookLocatePhase(intent, 'DECLINE', { offer: token.offer });
+    return null;
+  }
+  intent.adoption = { editor: primaryTiptapEditor, state: primaryTiptapEditor.state, editable: primaryTiptapEditor.isEditable,
+    source: snapshot, offer: token.offer };
+  primaryTiptapEditor.setEditable(false, false);
+  return intent;
+}
+
+function finishAtlasBookLocateAdoption(intent) {
+  if (intent !== atlasBookLocateIntent || !intent.adoption) return;
+  if (currentProjectId !== intent.projectId || currentDocumentId !== intent.nodeId || !editor?.isConnected
+    || primaryTiptapEditor !== intent.adoption.editor || localEditGeneration !== intent.request.generation
+    || localDirty || !atlasBookLocateQuoteCurrent(intent.anchor, getPlainText())) {
+    intent.status = 'RECOVERY_REQUIRED';
+    updateStatusText('Atlas Locate: RECOVERY_REQUIRED', { visible: true });
+    return;
+  }
+  return sendAtlasBookLocatePhase(intent, 'ADOPTED', { offer: intent.adoption.offer, contentDigest: sha256Hex(composeDocumentContent()) });
+}
+
 function handleAtlasContinuityLedgerClick(event) {
   const close = event.target instanceof Element ? event.target.closest('[data-atlas-continuity-ledger-close]') : null;
   if (close instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(close)) {
@@ -23391,7 +23562,16 @@ function handleAtlasContinuityLedgerClick(event) {
   }
   const view = event.target instanceof Element ? event.target.closest('[data-atlas-wse-view]') : null;
   if (view instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(view)) {
-    atlasContinuityWseView = view.dataset.atlasWseView || 'storyStateDebugger';
+    const next = view.dataset.atlasWseView || 'storyStateDebugger';
+    if (next !== atlasContinuityWseView && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
+      atlasBookLocateIntent.revoked = true;
+    }
+    atlasContinuityWseView = next;
+    if (next === 'knowledgeMatrix' && typeof atlasBookKnowledgeProject !== 'undefined'
+      && atlasBookKnowledgeProject && atlasBookKnowledgeProject === currentProjectId) {
+      void refreshAtlasContinuityLedgerSurface();
+      return;
+    }
     renderAtlasContinuityLedgerState();
     return;
   }
@@ -23423,6 +23603,7 @@ function handleAtlasContinuityLedgerClick(event) {
   if (jump instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(jump)) {
     if (jump.dataset.atlasCausalEvidence) return focusAtlasCausalWhyEvidence(jump);
     if (jump.dataset.atlasSelectedPromiseFragmentEvidence) return atlasPromiseFragmentPanel?.locate(jump);
+    if (jump.dataset.atlasBookKnowledgeFact) return locateAtlasBookKnowledge(jump);
     focusAtlasContinuityLedgerEvidence(jump);
     return;
   }
@@ -23527,7 +23708,12 @@ function appendAtlasWseEvidenceButton(parent, evidence) {
 
 function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   let presentation = normalizeWseStateEvidencePresentation(source, atlasContinuityWseView);
-  const selected = isAtlasSelectedKnowledgeCurrent(selectedKnowledge, atlasContinuityLedgerState.summary?.invalidationKey) ? selectedKnowledge : null;
+  const book = typeof atlasBookKnowledgeProject !== 'undefined' && typeof window !== 'undefined' && Boolean(currentProjectId)
+    && atlasBookKnowledgeProject === currentProjectId && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
+  const scoped = book ? atlasContinuityLedgerState.bookKnowledge : null;
+  const sceneSelection = isAtlasSelectedKnowledgeCurrent(selectedKnowledge, atlasContinuityLedgerState.summary?.invalidationKey)
+    ? selectedKnowledge : null;
+  const selected = book ? (scoped?.current() ? scoped.projection : null) : sceneSelection;
   if (presentation.viewId === 'knowledgeMatrix') presentation = { ...presentation, view: { ...presentation.view,
     rows: selected?.rows || [], totalCount: selected?.totalCount, visibleCount: selected?.rows?.length || 0,
     omittedCount: selected?.omittedCount || 0 } };
@@ -23555,6 +23741,32 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   section.setAttribute('role', 'tabpanel');
   section.setAttribute('aria-label', presentation.view.label);
   section.setAttribute('aria-labelledby', 'atlas-wse-tab-' + presentation.viewId);
+  if (presentation.viewId === 'knowledgeMatrix' && typeof atlasBookKnowledgeProject !== 'undefined'
+    && typeof window !== 'undefined' && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21') {
+    const scope = document.createElement('button');
+    scope.type = 'button';
+    scope.className = 'right-rail-atlas-action';
+    scope.textContent = book ? 'Scene knowledge' : 'Book knowledge';
+    scope.dataset.atlasKnowledgeBookScope = 'true';
+    scope.addEventListener('click', () => {
+      if (!scope.isConnected) return;
+      if (atlasBookLocateIntent) {
+        atlasBookLocateIntent.revoked = true;
+        if (atlasBookLocateIntent.adoption) return;
+      }
+      atlasBookKnowledgeProject = book ? '' : currentProjectId;
+      void refreshAtlasContinuityLedgerSurface();
+    });
+    section.appendChild(scope);
+    if (atlasBookLocateIntent) {
+      const check = document.createElement('button');
+      check.type = 'button';
+      check.className = 'right-rail-atlas-action';
+      check.textContent = 'Check Locate outcome';
+      check.addEventListener('click', () => void reconcileAtlasBookLocate(atlasBookLocateIntent));
+      section.appendChild(check);
+    }
+  }
   const status = document.createElement('div');
   status.className = 'right-rail-atlas-wse-status';
   status.textContent = presentation.view.visibleCount + ' of ' + presentation.view.totalCount + ' · missing = ' + presentation.openWorldLabel;
@@ -23562,8 +23774,8 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     const subject = getAtlasJourneyEntities().find(entity => entity.entityId === selected?.subjectEntityId);
     const sceneName = typeof currentDocumentTitle === 'string' ? currentDocumentTitle.trim() : '';
     const subjectName = typeof subject?.name === 'string' ? subject.name.trim() : '';
-    status.textContent = 'Author statements for current scene and selected Subject · '
-      + (selected ? (sceneName && sceneName !== selected.sceneId ? sceneName : 'Scene name unavailable') + ' · '
+    status.textContent = (book ? 'Author statements for selected Subject in this book · ' : 'Author statements for current scene and selected Subject · ')
+      + (selected ? (book ? '' : (sceneName && sceneName !== selected.sceneId ? sceneName : 'Scene name unavailable') + ' · ')
         + (subjectName && subjectName !== selected.subjectEntityId ? subjectName : 'Subject name unavailable')
         + ' · ' + selected.visibleCount + ' current · ' + selected.unknownCount + ' UNKNOWN' : 'UNKNOWN')
       + (selected?.temporalState === 'READY' || selected?.temporalState === 'PARTIAL'
@@ -23573,6 +23785,8 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
       ? 'Source evidence could not be confirmed for the current scene. Check the source.'
       : selected?.reason === 'UNKNOWN_NOT_RECORDED' ? 'No author statement recorded for this scene and Subject.' : '';
     if (reason) status.textContent += ' · ' + reason;
+    if (book && selected?.state === 'partial') status.textContent += ' · PARTIAL';
+    if (book && atlasBookLocateIntent?.status) status.textContent += ' · Locate: ' + atlasBookLocateIntent.status;
   }
   if (presentation.viewId === 'knowledgeMatrix') status.setAttribute('role', 'status');
   section.appendChild(status);
@@ -23607,10 +23821,22 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     } else {
       title.textContent = row.label || row.subjectEntityId || 'Author statement';
       detail.textContent = (row.claim || 'UNKNOWN') + ' · ' + (row.evidenceState || 'unknown')
-        + (row.epistemicState ? ' · ' + row.epistemicState + ' · ' + row.modality : '');
+        + (row.epistemicState ? ' · ' + row.epistemicState + ' · ' + row.modality : book ? ' · Knowledge state UNKNOWN' : '');
     }
     item.append(title, detail);
-    appendAtlasWseEvidenceButton(item, wseRowEvidence(row));
+    if (presentation.viewId === 'knowledgeMatrix' && book) {
+      const scene = document.createElement('p');
+      scene.textContent = row.sceneTitle || 'Scene name unavailable';
+      const coordinate = value => Number.isSafeInteger(value?.ordinal) ? `${value.ordinal} (${value.certainty})` : 'UNKNOWN';
+      const timeline = document.createElement('p');
+      timeline.textContent = `Narrative ${coordinate(row.narrativeTime)} · Story ${coordinate(row.storyTime)} · Knowledge ${coordinate(row.knowledgeTime)}`;
+      item.append(scene, timeline);
+      const locate = appendAtlasWseEvidenceButton(item, row.evidence);
+      if (locate) {
+        locate.dataset.atlasBookKnowledgeFact = row.id;
+        locate.addEventListener('mousedown', event => event.preventDefault());
+      }
+    } else appendAtlasWseEvidenceButton(item, wseRowEvidence(row));
     rowsHost.appendChild(item);
   }
   if (presentation.view.omittedCount > 0) {
@@ -25272,6 +25498,7 @@ function renderAtlasContinuityLedgerState() {
 function closeAtlasContinuityLedgerSurface() {
   atlasContinuityRequestEpoch += 1;
   atlasContinuityLedgerExplicitOpen = false;
+  if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   atlasPromiseFragmentPanel = null;
   atlasStoryEventPanel = null;
   setCurrentAtlasSurface('matrices', { refresh: true });
@@ -25295,6 +25522,8 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   const alternativeFactOffset = atlasContinuityLedgerState.projectId === requestProject ? atlasContinuityLedgerState.alternativeFactOffset : 0;
   const requestSubject = atlasContinuityAuthorDraft.entityId || '', requestKind = currentDocumentKind;
   const requestedSavedScene = !localDirty && localEditGeneration === lastAckedGeneration;
+  const bookRequested = typeof atlasBookKnowledgeProject !== 'undefined' && Boolean(requestScene && requestSubject)
+    && requestedSavedScene && atlasBookKnowledgeProject === requestProject && atlasContinuityWseView === 'knowledgeMatrix';
   atlasContinuityCausalPublication = null;
   atlasContinuitySelectedPromisesPublication = null;
   atlasPromiseFragmentPanel = null;
@@ -25305,13 +25534,14 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     authoredAlternatives: null,
     revisionPass: null,
     selectedKnowledge: null,
+    bookKnowledge: null,
     selectedPromises: null,
     authoredTimeKnowledge: null,
   };
   renderAtlasContinuityLedgerState();
   const requestProjectId = currentProjectId || '';
   const requestEpoch = ++atlasContinuityRequestEpoch;
-  const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+  const request = {
     projectId: requestProjectId,
     explicitOpen: atlasContinuityLedgerExplicitOpen === true,
     rowLimit: 16,
@@ -25319,7 +25549,11 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     subjectEntityId: requestSubject,
     ...(Number.isSafeInteger(alternativeOffset) && alternativeOffset > 0 ? { alternativeOffset } : {}),
     ...(Number.isSafeInteger(alternativeFactOffset) && alternativeFactOffset > 0 ? { alternativeFactOffset } : {}),
-  });
+  };
+  const bookRead = bookRequested ? invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
+    { ...request, knowledgeScope: 'BOOK' }).catch(() => null) : null;
+  const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
+  const bookReply = bookRead ? await bookRead : null;
   if (!current()) return;
   if (requestEpoch !== atlasContinuityRequestEpoch || atlasContinuityLedgerExplicitOpen !== true
     || currentRightTab !== 'atlas' || currentProjectId !== requestProjectId) return;
@@ -25347,6 +25581,16 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
     && atlasContinuityLedgerState.selectedPromises) {
     atlasContinuitySelectedPromisesPublication = () => current() && requestEpoch === atlasContinuityRequestEpoch
       && requestKind === currentDocumentKind && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
+  }
+  const bookValue = bookReply?.ok === true && bookReply.atlasContinuityLedgerSurface;
+  const bookProjection = bookValue?.selectedKnowledge;
+  if (bookValue?.projectId === requestProjectId && bookProjection?.scope === 'BOOK' && Array.isArray(bookProjection.rows)
+    && isAtlasSelectedKnowledgeCurrent(bookProjection, bookValue.summary?.invalidationKey)) {
+    atlasContinuityLedgerState.bookKnowledge = { projection: bookProjection,
+      current: () => current() && atlasContinuityRequestEpoch === requestEpoch && !localDirty
+        && lastAckedGeneration === localEditGeneration && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity')
+        && currentRightTab === 'atlas' && currentDocumentKind === requestKind && atlasBookKnowledgeProject === requestProjectId
+        && atlasContinuityWseView === 'knowledgeMatrix' && requestSubject === (atlasContinuityAuthorDraft.entityId || '') };
   }
   renderAtlasContinuityLedgerState();
 }
@@ -32360,6 +32604,11 @@ function applyTreeContextPublication(payload) {
 if (window.electronAPI) {
   window.electronAPI.onEditorSetText((payload) => {
     if (isTiptapMode && (!primaryTiptapEditor || primaryTiptapEditor.isDestroyed || !editor.isConnected)) return;
+    let bookLocateAdoption = null;
+    if (payload?.bookKnowledgeLocate) {
+      bookLocateAdoption = acceptAtlasBookLocateOffer(payload);
+      if (!bookLocateAdoption) return;
+    } else if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent?.adoption) return;
     if (payload?.treeTrashClear) {
       const target = payload.treeTrashClear;
       if (target.projectId !== currentProjectId || target.documentId !== currentDocumentId) return;
@@ -32487,6 +32736,17 @@ if (window.electronAPI) {
       text: parsed.text || '',
       resetHistory: nextDocumentId !== currentDocumentId || nextProjectId !== currentProjectId,
     })) {
+      if (typeof bookLocateAdoption !== 'undefined' && bookLocateAdoption) {
+        const { editor, state, editable, offer } = bookLocateAdoption.adoption;
+        if (editor.state === state) {
+          bookLocateAdoption.adoption = null;
+          editor.setEditable(editable, false);
+          void sendAtlasBookLocatePhase(bookLocateAdoption, 'DECLINE', { offer });
+        } else {
+          bookLocateAdoption.status = 'RECOVERY_REQUIRED';
+        }
+        return;
+      }
       const message = 'Сцена не открыта. Предыдущий документ сохранён в редакторе.';
       if (!initialDocumentAdopted) holdInitialDocumentFailure(message);
       else updateStatusText(message, { visible: true });
@@ -32590,6 +32850,7 @@ if (window.electronAPI) {
     }
 
     const resolvedTitle = title || '';
+    const bookAdoptionPending = typeof bookLocateAdoption !== 'undefined' && Boolean(bookLocateAdoption);
     if (resolvedTitle) {
       showEditorPanelFor(resolvedTitle, { moveCaretToEnd: incomingSelectionRange === null });
     }
@@ -32598,20 +32859,22 @@ if (window.electronAPI) {
       : { found: false };
     renderTree({
       revealActive: revealResult.found,
-      restoreEditorFocus: revealResult.found && Boolean(resolvedTitle),
+      restoreEditorFocus: !bookAdoptionPending && revealResult.found && Boolean(resolvedTitle),
     });
     if (replaceSearch) projectSearchReplacePending.observePublication(replaceSearch, nextProjectId, nextDocumentId, content);
     activeDocumentRevealRequested = shouldRevealActiveDocument && !revealResult.found;
     updateSaveStateText('loaded');
-    void refreshManuscriptNoteReferences();
-    void refreshVisibleCommentProjection();
+    if (!bookAdoptionPending) {
+      void refreshManuscriptNoteReferences();
+      void refreshVisibleCommentProjection();
+    }
     updatePerfHintText('normal');
     updateInspectorSnapshot();
     refreshMetadataInspector();
     if (currentRightTab === 'history') {
       refreshSceneHistory('');
     }
-    if (currentRightTab === 'atlas') {
+    if (currentRightTab === 'atlas' && !bookAdoptionPending) {
       if (['WRITER_LOCAL_ATLAS_READ_SURFACES_V8', 'WRITER_LOCAL_ATLAS_TEMPORAL_AUTHORING_V9', 'WRITER_LOCAL_ATLAS_ENTITY_CORRECTIONS_V10', 'WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)) {
         const evidenceRequest = typeof atlasDossierEvidenceRequest === 'undefined' ? null : atlasDossierEvidenceRequest;
         const refresh = refreshActiveAtlasSurface();
@@ -32655,6 +32918,7 @@ if (window.electronAPI) {
       }
       refreshEditorPasteFocusState();
     }
+    if (typeof bookLocateAdoption !== 'undefined' && bookLocateAdoption) void finishAtlasBookLocateAdoption(bookLocateAdoption);
     void hydrateFullEnvironmentForProject(currentProjectId);
   });
 
