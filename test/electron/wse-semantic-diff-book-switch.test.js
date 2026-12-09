@@ -85,6 +85,11 @@ class Element {
     this.children.push(...nodes);
   }
   appendChild(node) { this.append(node); }
+  remove() {
+    if (!this.parentElement) return;
+    this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+    this.parentElement = null;
+  }
   set innerHTML(value) {
     assert.equal(value, '');
     for (const child of this.children) child.parentElement = null;
@@ -149,6 +154,7 @@ function ledgerRenderer(initial, source, model) {
     currentProjectId: source.projectId,
     currentDocumentId: source.sceneId,
     currentDocumentKind: 'scene',
+    metaEnabled: false,
     currentTreeContentPublicationId: 1,
     currentRightTab: 'atlas',
     currentAtlasSurface: 'continuity',
@@ -179,19 +185,20 @@ function ledgerRenderer(initial, source, model) {
     'clearProjectSearchSaveFailureStatus', 'invokeSaveLifecycleSignalBridge', 'updateSaveStateText',
     'updatePerfHintText', 'updateInspectorSnapshot', 'syncVisibleAuthoringSurfacesSurface', 'scheduleAutoSave',
     'clearAcknowledgedSaveStatuses', 'loadTree', 'refreshManuscriptNoteReferences', 'refreshVisibleCommentProjection',
-    'refreshActiveAtlasSurface',
+    'refreshActiveAtlasSurface', 'refreshMetadataInspector',
   ]) env[name] = () => {};
 
   const functions = [
     'updateStatusText', 'clearPeriodicBackupStatus',
     'isOrdinarySaveViewCurrent', 'clearOrdinarySaveFailureStatus', 'resetOrdinarySavePresentation',
-    'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication',
+    'invalidateAtlasPublications', 'captureAtlasPublication', 'beginAtlasQueryPublication', 'applyTreeContextPublication',
     'isAtlasSelectedKnowledgeCurrent', 'normalizeAtlasContinuityLedgerSurface', 'invalidateAtlasSelectedKnowledge',
     'setAtlasContinuityDraftField', 'currentAtlasKnowledgeFragmentScope', 'updateAtlasKnowledgeFragmentSelection',
     'readAtlasKnowledgeFragment', 'locateAtlasFragmentKnowledge',
     'currentAtlasStoryClockFragmentScope', 'updateAtlasStoryClockFragmentSelection',
     'readAtlasStoryClockFragment', 'locateAtlasFragmentStoryClock', 'revokePendingAtlasBookLocateForSelection',
-    'currentAtlasCausalFragmentScope', 'updateAtlasCausalFragmentSelection', 'readAtlasCausalFragment', 'locateAtlasFragmentCausality',
+    'currentAtlasCausalFragmentScope', 'invalidateAtlasCausalFragmentView', 'updateAtlasCausalFragmentSelection',
+    'readAtlasCausalFragment', 'locateAtlasFragmentCausality',
     'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
     'focusAtlasContinuityLedgerEvidence', 'setAtlasContinuityWseView', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
@@ -300,6 +307,10 @@ function ledgerRenderer(initial, source, model) {
     useLiveLedger(read) { env.invokeWorkspaceQueryBridge = (id, args) => { assert.equal(id, ledgerQuery); return read(args); }; },
     useQuery(read) { env.invokeWorkspaceQueryBridge = read; },
     refreshLive() { return run('refreshAtlasContinuityLedgerSurface()'); },
+    receiveTreeContextPublication(payload) {
+      env.treePublication = payload;
+      return run('applyTreeContextPublication(treePublication)');
+    },
     async selectBook() {
       let pending;
       const refresh = env.refreshAtlasContinuityLedgerSurface;
@@ -1692,7 +1703,46 @@ test('Atlas causal fragment uses the admitted target before the Ledger row limit
   await select();
   assert.equal(visible(), 'edge-b');
   assert.match(jump().parentElement.children[1].textContent, /CAUSES.*TARGET/);
-  await tab('dependencyDag');
+  const status = () => ui.find('[data-atlas-fragment-causal-status]');
+  for (const view of ['whyWhyNot', 'dependencyDag']) {
+    await tab(view);
+    assert.equal(visible(), 'edge-b');
+    assert.match(status().textContent, /1 of 1 authored causal links/);
+    const staleButton = jump(), staleStatus = status(), unchanged = ui.authoring();
+    const content = host.editor.content;
+    await delayed(() => ui.click(staleButton), async () => {
+      assert.equal(ui.receiveTreeContextPublication({
+        treePublication: true, projectId: book.projectId, documentId: book.target.sceneId, kind: 'scene',
+        metaEnabled: false, expectedGeneration: 1, title: 'Target renamed in ' + view, expectedContent: content, content,
+      }), true);
+      assert.equal(visible(), null, 'the accepted path-only update invalidates the connected fragment row');
+      assert.doesNotMatch(staleStatus.textContent, /1 of 1|authored causal links in selection/);
+      const requests = reads.length;
+      await ui.click(staleButton);
+      assert.equal(reads.length, requests, 'the invalidated Locate cannot issue a query');
+      assert.deepEqual(ui.authoring(), unchanged);
+    });
+    assert.equal(visible(), null);
+    assert.deepEqual(ui.authoring(), unchanged);
+    assert.deepEqual([book.snapshot(), fs.readFileSync(book.target.file)], before);
+    await ui.refreshLive();
+    assert.equal(visible(), 'edge-b', 'an ordinary refresh requalifies the same explicit scope');
+    assert.match(status().textContent, /1 of 1 authored causal links/);
+  }
+  ui.range(3, 27);
+  await select();
+  assert.equal(visible(), 'edge-a');
+  assert.match(status().textContent, /1 of 2 authored causal links/);
+  assert.match(ui.find('[data-atlas-fragment-causal-omitted]').textContent, /1 thread rows omitted/);
+  const renameContent = host.editor.content;
+  assert.equal(ui.receiveTreeContextPublication({
+    treePublication: true, projectId: book.projectId, documentId: book.target.sceneId, kind: 'scene',
+    metaEnabled: false, expectedGeneration: 1, title: 'Target renamed once more', expectedContent: renameContent, content: renameContent,
+  }), true);
+  assert.equal(visible(), null);
+  assert.equal(ui.find('[data-atlas-fragment-causal-omitted]'), null, 'the obsolete omitted count disappears too');
+  ui.range(15, 27);
+  await ui.refreshLive();
   assert.equal(visible(), 'edge-b');
   const beforeLocate = reads.length;
   await ui.click(jump());

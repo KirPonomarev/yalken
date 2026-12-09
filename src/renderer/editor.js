@@ -15781,7 +15781,10 @@ function invalidateAtlasPublications(contextChanged = false) {
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
-  if (contextChanged && typeof atlasCausalFragmentScope !== 'undefined') atlasCausalFragmentScope = null;
+  if (typeof atlasCausalFragmentScope !== 'undefined') {
+    invalidateAtlasCausalFragmentView();
+    if (contextChanged) atlasCausalFragmentScope = null;
+  }
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
@@ -24032,6 +24035,14 @@ function currentAtlasCausalFragmentScope() {
   return scope;
 }
 
+function invalidateAtlasCausalFragmentView(message = 'Causal links unavailable for the current saved selection.') {
+  if (atlasCausalFragmentScope) atlasCausalFragmentScope.view = null;
+  atlasContinuityLedgerHost?.querySelectorAll('[data-atlas-fragment-causal-row]').forEach(row => row.remove());
+  atlasContinuityLedgerHost?.querySelector('[data-atlas-fragment-causal-omitted]')?.remove();
+  const status = atlasContinuityLedgerHost?.querySelector('[data-atlas-fragment-causal-status]');
+  if (status) status.textContent = message;
+}
+
 function updateAtlasCausalFragmentSelection() {
   const scope = currentAtlasCausalFragmentScope();
   if (!scope) return '';
@@ -24043,10 +24054,7 @@ function updateAtlasCausalFragmentSelection() {
   if (range !== scope.range) {
     scope.range = range;
     scope.selectionEpoch += 1;
-    scope.view = null;
-    atlasContinuityLedgerHost?.querySelectorAll('[data-atlas-fragment-causal-row]').forEach(row => { row.hidden = true; });
-    const status = atlasContinuityLedgerHost?.querySelector('[data-atlas-fragment-causal-status]');
-    if (status) status.textContent = 'Select saved text and read its causal links.';
+    invalidateAtlasCausalFragmentView('Select saved text and read its causal links.');
   }
   return range;
 }
@@ -24197,6 +24205,7 @@ function appendAtlasWseThreadsExplanation(parent, source) {
     if (projection?.omittedCount > 0) {
       const omitted = document.createElement('div');
       omitted.className = 'right-rail-atlas-state';
+      omitted.dataset.atlasFragmentCausalOmitted = 'true';
       omitted.textContent = projection.omittedCount + ' thread rows omitted by the bounded view.';
       section.appendChild(omitted);
     }
