@@ -4447,6 +4447,7 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
   function equalJsonValues(actual, expected) {
     const actualParents = new Set();
     const expectedParents = new Set();
+    const comparedObjects = new Set();
 
     function sameValue(left, right) {
       if (typeof left !== typeof right) return false;
@@ -4477,6 +4478,8 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
 
       actualParents.add(left);
       expectedParents.add(right);
+      comparedObjects.add(left);
+      comparedObjects.add(right);
       try {
         return keys.every(key => {
           if (array && key === 'length') return true;
@@ -4492,7 +4495,14 @@ function mac16InsertionIngress(browser, editor, pm, view, current, at, read, ini
     }
 
     try {
-      return sameValue(actual, expected);
+      if (!sameValue(actual, expected)) return false;
+      if (comparedObjects.size === 0) return true;
+      // Own data descriptors establish shape. Native cloning rejects proxies and
+      // exposes built-in brands even when an object has replaced its prototype.
+      return structuredClone([...comparedObjects]).every(value => {
+        const prototype = Object.getPrototypeOf(value);
+        return prototype === (Array.isArray(value) ? Array.prototype : Object.prototype);
+      });
     } catch {
       return false;
     }
@@ -6584,10 +6594,21 @@ async function testMac16History() {
       content: [{ text: 'е\u0308', type: 'text' }] };
     const unicodeChanged = { ...reordered, content: [{ text: 'ё', type: 'text' }] };
     const invalidJson = { ...expectedDoc, attrs: { indent: undefined } };
+    const withSlot = slot => ({ ...expectedDoc, attrs: { slot } });
+    const boxed = withSlot(Object.setPrototypeOf(new Boolean(true), null));
+    let proxyReads = 0;
+    const proxied = withSlot(new Proxy({ value: 5 }, {
+      get() { proxyReads++; return 6; },
+    }));
     for (const [actual, expected, accepted] of [
       [reordered, expectedDoc, true],
       [unicodeChanged, expectedDoc, false],
       [invalidJson, invalidJson, false],
+      [boxed, withSlot({}), false],
+      [boxed, boxed, false],
+      [proxied, withSlot({ value: 5 }), false],
+      [withSlot({ value: 5 }), proxied, false],
+      [proxied, proxied, false],
     ]) {
       let reads = 0;
       const r = realm([{ ...steps[0], doc: expected }, steps[1]], () => { reads++; return actual; });
@@ -6604,6 +6625,7 @@ async function testMac16History() {
       await r.run('close', accepted ? 1 : 0);
       assert.equal(r.callbacks(), 0);
     }
+    assert.equal(proxyReads, 0);
 
     for (const kind of ['text', 'enter', 'noncancelable', 'close', 'outside-edit']) {
       const r = realm();
