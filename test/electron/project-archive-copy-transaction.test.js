@@ -2700,8 +2700,17 @@ async function portableArchiveWithChangedRecovery(root, donor, label, patch) {
   const previous = archive.entries.find(row => row.relativePath === recoveryPath);
   const buffer = Buffer.from(JSON.stringify({ ...JSON.parse(previous.buffer), ...patch }));
   const files = archive.entries.map(row => row === previous ? { ...row, buffer, size: buffer.length, sha256: sha(buffer) } : row);
-  const manifest = { ...archive.manifest, entries: files.map(({ buffer, ...row }) => row) };
+  const bytes = await resealGraphArchive(archive, files);
+  assert.equal(readProjectArchivePayload(bytes).manifest.project.projectId, donor.projectId);
+  const file = archiveAt(root, label);
+  fs.writeFileSync(file, bytes, { flag: 'wx' });
+  return file;
+}
+
+async function resealGraphArchive(archive, files) {
   const sourceManifest = files.find(row => row.relativePath === manifestName);
+  const manifest = { ...archive.manifest, project: { ...archive.manifest.project, manifestSha256: sourceManifest.sha256 },
+    entries: files.map(({ buffer, ...row }) => row), directories: archive.directories };
   const source = JSON.parse(sourceManifest.buffer);
   const { hashCanonicalValue } = await import('../../src/derived/deriveView.mjs');
   const { buildAtlasGraphPackage } = await import('../../src/export/atlas/v1/atlasGraphPackageV1.mjs');
@@ -2711,15 +2720,12 @@ async function portableArchiveWithChangedRecovery(root, donor, label, patch) {
     files: files.map(row => [row.relativePath, row.size, row.sha256])
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
     directories: archive.directories.map(row => row.relativePath).sort() });
-  const project = { id: donor.projectId, title: source.projectName, atlas: source.atlas, snapshotRevision,
+  const projectId = source.projectId;
+  const project = { id: projectId, title: source.projectName, atlas: source.atlas, snapshotRevision,
     ...(Object.hasOwn(source, 'unknownFields') ? { unknownFields: source.unknownFields } : {}) };
-  const graph = buildAtlasGraphPackage({ projectId: donor.projectId, coreState: { data: { projects: { [donor.projectId]: project } } } });
+  const graph = buildAtlasGraphPackage({ projectId, coreState: { data: { projects: { [projectId]: project } } } });
   assert.equal(graph.ok, true, JSON.stringify(graph));
-  const bytes = graphArchiveWithAttachments({ ...archive, manifest, entries: files }, serializeAtlasGraphArchiveEntries(graph.value));
-  assert.equal(readProjectArchivePayload(bytes).manifest.project.projectId, donor.projectId);
-  const file = archiveAt(root, label);
-  fs.writeFileSync(file, bytes, { flag: 'wx' });
-  return file;
+  return graphArchiveWithAttachments({ ...archive, manifest, entries: files }, serializeAtlasGraphArchiveEntries(graph.value));
 }
 
 async function rejectUnverifiedPortableReceipt(root, h, donor) {
@@ -2916,9 +2922,410 @@ async function verifyInterruptedPortablePublication(root, h, donor, phase, held)
   fs.writeFileSync(sameHostEvidence(root, phase), JSON.stringify({ pid: process.pid, originalPid: held.pid }), { flag: 'wx' });
 }
 
+const plainBasisPhaseFile = (root, phase) => path.join(root, phase + '.json');
+const plainBasisCarrier = stateDir + '/recovery/import-copy-source/';
+
+function plainBasisInput(root) {
+  const file = archiveAt(root, 'plain-basis');
+  const bytes = fs.readFileSync(file);
+  const archive = readProjectArchivePayload(bytes);
+  const entries = new Map(archive.entries.map(row => [row.relativePath, row]));
+  const manifest = JSON.parse(entries.get(manifestName).buffer);
+  const scenes = Object.entries(manifest.treeIdentity.nodes)
+    .filter(([, node]) => node.present && ['scene', 'chapter-file'].includes(node.kind))
+    .map(([id, node]) => ({ id, relative: node.bindingKey.slice('file:'.length) }))
+    .map(scene => ({ ...scene, source: entries.get(scene.relative).buffer,
+      marker: entries.get(scene.relative + suffix)?.buffer }));
+  assert.ok(scenes.length >= 2);
+  const inherited = archive.entries.filter(row => row.relativePath.startsWith('.yalken-wp201.inherited-'));
+  return { file, bytes, archive, manifest, scenes, inherited };
+}
+
+async function exportPlainBasisDonor(root, h) {
+  const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry.cjs');
+  const { createDefaultBookProfile } = await import('../../src/core/bookProfile.mjs');
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
+  const tree = await h.host.invoke('ui:workspace-query-bridge', WORKSPACE_QUERY_IDS.PROJECT_TREE, { projectId, tab: 'roman' });
+  assert.equal(tree.ok, true);
+  const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
+  const ids = [documentId];
+  for (const name of ['Basis B', 'Basis C']) {
+    const node = await h.command('cmd.project.tree.createNode', { projectId, parentNodeId: chapter.nodeId, kind: 'scene', name });
+    ids.push(node.nodeId);
+  }
+  // The ordinary V3 exporter includes Graph when the book has an Atlas
+  // author domain. Create it before any Save, with no facts or later author receipt.
+  await h.command('atlas.entity.create', { projectId, editorMode: 'tiptap',
+    entityId: 'basis-entity', name: 'Базовый персонаж', entityKind: 'character' });
+  for (const [index, nodeId] of ids.entries()) {
+    await h.command('cmd.project.document.open', { projectId, nodeId });
+    h.host.editor.bookProfile = createDefaultBookProfile({ formatId: ['A4', 'A5', 'LETTER'][index] });
+    await h.save(beforeText + ' ' + (index + 1));
+  }
+  const file = archiveAt(root, 'plain-basis');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: file });
+  await h.command('cmd.project.exportFullArchiveV1', { requestId: 'plain-basis-export', confirmed: true });
+  const input = plainBasisInput(root);
+  assert.equal(input.archive.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.equal(input.scenes.length, 3);
+  assert.equal(input.scenes.filter(scene => JSON.parse(scene.marker).manifestDigest
+    !== input.archive.manifest.project.manifestSha256).length, 2);
+  const atlas = input.manifest.atlas;
+  assert.ok(Object.values(atlas.continuityFactLedgers ?? {}).every(ledger => Object.keys(ledger).length === 0));
+  assert.deepEqual(Object.keys(atlas.storyEvents?.records ?? {}), []);
+  const session = JSON.parse(input.archive.entries.find(row => row.relativePath === stateDir + '/' + sessionName).buffer);
+  const oldDigests = new Set(input.scenes.map(scene => JSON.parse(scene.marker).manifestDigest));
+  assert.ok(session.eventLog.events.every(event => !oldDigests.has(event.operationEnvelope?.recoveryProvenance?.sourceHash)));
+
+  fs.writeFileSync(plainBasisPhaseFile(root, 'plain-basis-donor'), JSON.stringify({ root: h.root, projectId }), { flag: 'wx' });
+}
+
+function assertPlainBasisHistory(book, input, activeId = null) {
+  const expected = new Set(input.inherited.map(row => row.relativePath));
+  for (const row of input.inherited) assert.deepEqual(fs.readFileSync(path.join(book, row.relativePath)), row.buffer);
+  for (const scene of input.scenes) {
+    if (scene.marker) {
+      const name = archiveHistoryName(sha(scene.marker));
+      expected.add(name);
+      assert.deepEqual(fs.readFileSync(path.join(book, name)), scene.marker);
+    }
+    assert.equal(fs.existsSync(path.join(book, scene.relative + suffix)), scene.id === activeId);
+  }
+  const files = fs.readdirSync(book);
+  assert.deepEqual(files.filter(name => name.startsWith('.yalken-wp201.inherited-')).sort(), [...expected].sort());
+  assert.equal(fs.existsSync(path.join(book, pendingName)), false);
+  assert.equal(fs.existsSync(path.join(book, '.yalken-location.v1.json')), false);
+}
+
+function assertPlainBasisProvenance(book, input, projectId, requireLive = true) {
+  const manifest = json(manifestAt(book));
+  assert.equal(manifest.projectId, projectId);
+  assert.equal(manifest.copiedFromProjectId, input.manifest.projectId);
+  for (const { id, relative } of input.scenes) assert.equal(manifest.treeIdentity.nodes[id].bindingKey, 'file:' + relative);
+  for (const row of input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier))) {
+    assert.deepEqual(fs.readFileSync(path.join(book, row.relativePath)), row.buffer);
+  }
+  const pair = [sessionName, authorityName].map(name => input.archive.entries.find(row => row.relativePath === stateDir + '/' + name));
+  const livePath = path.join(book, stateDir, sessionName);
+  if (requireLive || pair.every(Boolean)) {
+    const live = json(livePath);
+    assert.equal(live.projectId, projectId);
+    assert.deepEqual(Object.keys(live.coreState.data.projects), [projectId]);
+  }
+  if (pair.every(Boolean)) {
+    const parent = path.join(book, stateDir, 'recovery/import-copy-source');
+    const [carrier] = fs.readdirSync(parent).filter(name => {
+      const record = json(path.join(parent, name, 'provenance.v1.json'));
+      return record.sourceProjectId === input.manifest.projectId && record.projectId === projectId;
+    });
+    const historical = path.join(parent, carrier);
+    const provenance = json(path.join(historical, 'provenance.v1.json'));
+    assert.equal(provenance.role, 'HISTORICAL_ONLY');
+    for (const row of pair) assert.deepEqual(fs.readFileSync(path.join(historical, path.basename(row.relativePath))), row.buffer);
+  }
+}
+
+async function copyPlainBasisAndSave(root, h, phase, donorBook = null) {
+  const input = plainBasisInput(root);
+  const sourceProject = input.manifest.projectId;
+  assert.equal(fs.readdirSync(h.library).some(name => {
+    const file = manifestAt(path.join(h.library, name));
+    return fs.existsSync(file) && json(file).projectId === sourceProject;
+  }), Boolean(donorBook));
+  const donorUnchanged = donorBook ? inputGuard({ book: donorBook }, input.file) : null;
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [input.file] });
+  const request = { requestId: phase, mode: 'copy' };
+  const preview = await h.command(portableImportCommand, request);
+  assert.deepEqual([preview.copyAvailable, preview.collision], [true, Boolean(donorBook)]);
+  const copied = await h.command(portableImportCommand, { ...request, confirmed: true, openAfterImport: false,
+    projectName: 'Plain V3 ' + phase });
+  assert.notEqual(copied.projectId, sourceProject);
+  assert.equal(copied.publication.readbackVerified, true);
+  const book = projectById(h.library, copied.projectId);
+  const scene = input.scenes.find(row => row.marker
+    && JSON.parse(row.marker).manifestDigest === input.archive.manifest.project.manifestSha256);
+  assert.ok(scene);
+  for (const row of input.scenes) assert.deepEqual(fs.readFileSync(path.join(book, row.relative)), row.source);
+  assertPlainBasisProvenance(book, input, copied.projectId, false);
+  await h.command('cmd.project.lifecycle.open', { projectId: copied.projectId });
+  await h.command('cmd.project.document.open', { projectId: copied.projectId, nodeId: scene.id });
+  const activeBefore = input.scenes.filter(row => fs.existsSync(path.join(book, row.relative + suffix)));
+  const journalBefore = fs.existsSync(path.join(book, pendingName));
+  const { composeDocumentContentFromBase, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  const plainText = parseObservablePayload(scene.source.toString('utf8')).text + ' Получатель добавил новую строку.';
+  const edit = composeDocumentContentFromBase({ baseContent: h.host.editor.content, nextVisibleText: plainText });
+  assert.equal(edit.ok, true);
+  const contents = h.host.window.webContents, send = contents.send, events = [];
+  contents.send = function(channel, payload) { events.push({ channel, payload }); return send.call(this, channel, payload); };
+  try { assert.deepEqual(await h.save(edit.content, plainText), { ok: true }); } finally { contents.send = send; }
+  assert.equal(activeBefore.length, 0);
+  assert.equal(journalBefore, false);
+  assert.equal(events.filter(row => row.channel === 'editor:snapshot-request').length, 1);
+  assert.deepEqual(events.filter(row => row.channel === 'set-dirty' && row.payload.ack?.kind === 'SAVED')
+    .map(row => row.payload.ack.savedGeneration), [h.host.editor.generation]);
+  const scenePath = path.join(book, scene.relative), manifestPath = manifestAt(book);
+  const marker = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.deepEqual([marker.scenePath, marker.manifestPath, marker.revision, marker.sceneDigest, marker.manifestDigest],
+    [scenePath, manifestPath, h.host.editor.generation, sha(edit.content), sha(fs.readFileSync(manifestPath))]);
+  assertPlainBasisHistory(book, input, scene.id);
+  for (const sibling of input.scenes.filter(row => row !== scene)) {
+    assert.deepEqual(fs.readFileSync(path.join(book, sibling.relative)), sibling.source);
+  }
+  assertPlainBasisProvenance(book, input, copied.projectId);
+  assert.deepEqual(fs.readFileSync(input.file), input.bytes);
+  donorUnchanged?.();
+  fs.writeFileSync(plainBasisPhaseFile(root, phase), JSON.stringify({ pid: process.pid, root: h.root, book,
+    projectId: copied.projectId, sceneId: scene.id, relative: scene.relative,
+    sceneSha: sha(edit.content), markerSha: sha(fs.readFileSync(scenePath + suffix)) }), { flag: 'wx' });
+}
+
+async function reopenPlainBasis(root, saved, h, phase) {
+  const input = plainBasisInput(root);
+  const before = archiveFixtureRoster(saved.book);
+  assert.notEqual(process.pid, saved.pid);
+  await h.command('cmd.project.lifecycle.open', { projectId: saved.projectId });
+  await h.command('cmd.project.document.open', { projectId: saved.projectId, nodeId: saved.sceneId });
+  assert.deepEqual([h.host.editor.projectId, h.host.editor.documentId, sha(h.host.editor.content)],
+    [saved.projectId, saved.sceneId, saved.sceneSha]);
+  const scenePath = path.join(saved.book, saved.relative);
+  const marker = await readVerifiedProjectTransaction({ manifestPath: manifestAt(saved.book), scenePath });
+  assert.equal(marker.sceneDigest, saved.sceneSha);
+  assert.equal(sha(fs.readFileSync(scenePath + suffix)), saved.markerSha);
+  for (const sibling of input.scenes.filter(row => row.id !== saved.sceneId)) {
+    assert.deepEqual(fs.readFileSync(path.join(saved.book, sibling.relative)), sibling.source);
+  }
+  assertPlainBasisHistory(saved.book, input, saved.sceneId);
+  assertPlainBasisProvenance(saved.book, input, saved.projectId);
+  assert.deepEqual(archiveFixtureRoster(saved.book), before);
+  fs.writeFileSync(plainBasisPhaseFile(root, phase), JSON.stringify({ pid: process.pid, savePid: saved.pid,
+    projectId: saved.projectId, sceneId: saved.sceneId, markerSha: saved.markerSha, sceneSha: saved.sceneSha }), { flag: 'wx' });
+}
+
+async function exportPlainBasisRecopy(root, first, h) {
+  await h.command('cmd.project.lifecycle.open', { projectId: first.projectId });
+  await h.command('cmd.project.document.open', { projectId: first.projectId, nodeId: first.sceneId });
+  assert.equal(sha(h.host.editor.content), first.sceneSha);
+  fs.mkdirSync(root);
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: archiveAt(root, 'plain-basis') });
+  await h.command('cmd.project.exportFullArchiveV1', { requestId: 'plain-basis-recopy-export', confirmed: true });
+  const input = plainBasisInput(root);
+  assert.equal(input.archive.manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.equal(input.manifest.projectId, first.projectId);
+  assert.equal(input.scenes.length, 3);
+  assert.deepEqual(input.scenes.filter(row => row.marker).map(row => sha(row.marker)), [first.markerSha]);
+  assert.equal(input.inherited.length, 3);
+  assert.equal(input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier)
+    && row.relativePath.endsWith('/provenance.v1.json')).length, 1);
+  fs.writeFileSync(plainBasisPhaseFile(root, 'first-copy-roster'), JSON.stringify(archiveFixtureRoster(first.book)), { flag: 'wx' });
+}
+
+async function rejectUnverifiedPlainBasisCarrier(root, h) {
+  const input = plainBasisInput(root);
+  const members = input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier));
+  const index = members.find(row => row.relativePath.endsWith('/provenance.v1.json'));
+  const session = members.find(row => row.relativePath.endsWith('/' + sessionName));
+  assert.ok(index && session);
+  const libraryBefore = archiveFixtureRoster(h.root);
+  const record = JSON.parse(index.buffer);
+  const directory = path.posix.dirname(index.relativePath);
+  const unexpected = directory + '/unknown.json';
+  const cases = [
+    ['role', index, { ...record, role: 'LIVE_AUTHORITY' }],
+    ['foreign-owner', index, { ...record, projectId: 'project-foreign-archive-owner' }],
+    ['pair-bytes', session, { ...JSON.parse(session.buffer), newAuthority: true }],
+    ['extra-member', { relativePath: unexpected, archivePath: 'project/' + unexpected, type: 'file' }, {}],
+  ];
+  for (const [label, changed, value] of cases) {
+    const buffer = Buffer.from(JSON.stringify(value, null, 2) + '\n');
+    const file = archiveAt(root, 'plain-basis-invalid-carrier-' + label);
+    const rows = [...input.archive.entries.filter(row => row !== changed),
+      { ...changed, buffer, size: buffer.length, sha256: sha(buffer) }];
+    fs.writeFileSync(file, await resealGraphArchive(input.archive, rows), { flag: 'wx' });
+    const before = fs.readFileSync(file);
+    h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+    const request = { requestId: 'plain-basis-carrier-' + label, mode: 'copy' };
+    assert.equal((await h.command(portableImportCommand, request)).copyAvailable, false, label);
+    const reply = await h.call(portableImportCommand, { ...request, confirmed: true, openAfterImport: false });
+    assert.equal(reply.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED', JSON.stringify(reply));
+    assert.deepEqual(archiveFixtureRoster(h.root), libraryBefore);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+  assert.deepEqual(fs.readFileSync(input.file), input.bytes);
+}
+
+async function rejectUnverifiedPlainBasis(root, h) {
+  const { projectId } = await h.command('cmd.project.lifecycle.create', { projectName: 'Blocked Copy draft' });
+  const input = plainBasisInput(root);
+  const scene = input.scenes[1];
+  const markerName = scene.relative + suffix;
+  const marker = JSON.parse(scene.marker);
+  const rewrite = (relativePath, buffer) => ({ relativePath, archivePath: 'project/' + relativePath,
+    type: 'file', buffer, size: buffer.length, sha256: sha(buffer) });
+  const marked = (record, name = markerName) => input.archive.entries.map(row => row.relativePath === markerName
+    ? rewrite(name, Buffer.from(JSON.stringify(record) + '\n')) : row);
+  const markerPaths = input.scenes.map(row => row.relative + suffix);
+  const wrongRole = { ...input.archive, directories: [...input.archive.directories, ...markerPaths.map(relativePath => ({
+    relativePath, archivePath: 'project/' + relativePath + '/', type: 'directory',
+  }))] };
+  const cases = [
+    ['foreign', marked({ ...marker, manifestPath: '/foreign-book/' + manifestName,
+      scenePath: '/foreign-book/' + scene.relative })],
+    ['digest', marked({ ...marker, sceneDigest: 'f'.repeat(64) })],
+    ['unknown-shape', marked({ ...marker, extraAuthority: true })],
+    ['orphan', marked(marker, path.posix.join(path.posix.dirname(scene.relative), 'Orphan.txt' + suffix))],
+    ['pending', [...input.archive.entries, rewrite(pendingName, Buffer.from('{}'))]],
+    ['partial-stage10', input.archive.entries.filter(row => row.relativePath !== stateDir + '/' + authorityName)],
+    ['collision', [...input.archive.entries, rewrite(archiveHistoryName(sha(scene.marker)).toUpperCase(), scene.marker)],
+      'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION'],
+    ['marker-directories', input.archive.entries.filter(row => !markerPaths.includes(row.relativePath)), undefined, wrongRole],
+  ];
+  const initial = archiveFixtureRoster(h.root);
+  const choose = file => { h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); };
+  async function refuse(request, code) {
+    const reply = await h.call(portableImportCommand, { ...request, confirmed: true, openAfterImport: false });
+    assert.equal(reply.value?.error?.code, code, JSON.stringify(reply));
+  }
+  for (const [label, entries, code = 'E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED', archive = input.archive] of cases) {
+    const file = archiveAt(root, 'plain-basis-invalid-' + label);
+    fs.writeFileSync(file, await resealGraphArchive(archive, entries), { flag: 'wx' });
+    choose(file);
+    const request = { requestId: label, mode: 'copy' };
+    assert.equal((await h.command(portableImportCommand, request)).copyAvailable, false, label);
+    await refuse(request, code);
+    assert.deepEqual(archiveFixtureRoster(h.root), initial);
+  }
+
+  const pending = makeRecoverableDuplicatePending(h, 'Blocked Plain V3');
+  choose(input.file);
+  const request = { requestId: 'plain-basis-journal', mode: 'copy' };
+  assert.equal((await h.command(portableImportCommand, request)).copyAvailable, true);
+  pending.publishJournal();
+  const prior = readArchiveTestTree(h.root);
+  await refuse(request, 'E_PROJECT_ARCHIVE_IMPORT_JOURNAL_STALE');
+  assert.deepEqual(readArchiveTestTree(h.root), prior);
+
+  const pick = archiveAt(root, 'plain-basis-current');
+  fs.copyFileSync(input.file, pick, fs.constants.COPYFILE_EXCL);
+  choose(pick);
+  const drift = { requestId: 'plain-basis-drift', mode: 'copy' };
+  await h.command(portableImportCommand, drift);
+  const replacement = archiveAt(root, 'plain-basis-same-bytes-new-inode');
+  fs.copyFileSync(pick, replacement, fs.constants.COPYFILE_EXCL);
+  fs.renameSync(replacement, pick);
+  await refuse(drift, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+  assert.deepEqual(readArchiveTestTree(h.root), prior);
+
+  choose(input.file);
+  const dirtyRequest = { requestId: 'plain-basis-dirty', mode: 'copy' };
+  assert.equal((await h.command(portableImportCommand, dirtyRequest)).copyAvailable, true);
+  assert.equal(h.host.editor.projectId, projectId);
+  const generation = h.host.editor.generation + 1;
+  const { composeDocumentContentFromBase } = require('../../src/core/document-content-envelope-v1.cjs');
+  const plainText = 'Новая строка, которую ещё не сохранили.';
+  const edit = composeDocumentContentFromBase({ baseContent: h.host.editor.content, nextVisibleText: plainText });
+  assert.equal(edit.ok, true);
+  h.host.editor = { ...h.host.editor, generation, plainText, content: edit.content };
+  assert.equal((await h.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+  const draft = structuredClone(h.host.editor);
+  await refuse(dirtyRequest, 'E_PROJECT_ARCHIVE_COPY_SOURCE_STALE');
+  assert.deepEqual(h.host.editor, draft);
+  assert.deepEqual(readArchiveTestTree(h.root), prior);
+  assert.deepEqual(fs.readFileSync(input.file), input.bytes);
+}
+
+async function rejectForeignActivePlainBasis(root, saved, h) {
+  const input = plainBasisInput(root);
+  await h.command('cmd.project.lifecycle.open', { projectId: saved.projectId });
+  await h.command('cmd.project.document.open', { projectId: saved.projectId, nodeId: saved.sceneId });
+  const scenePath = path.join(saved.book, saved.relative);
+  const active = scenePath + suffix;
+  const ownMarker = fs.readFileSync(active);
+  const original = JSON.parse(input.scenes.find(row => row.id === saved.sceneId).marker);
+  const foreign = { ...JSON.parse(ownMarker), scenePath: original.scenePath, manifestPath: original.manifestPath };
+  fs.writeFileSync(active, JSON.stringify(foreign) + '\n');
+
+  const generation = h.host.editor.generation + 1;
+  const { composeDocumentContentFromBase, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+  const plainText = parseObservablePayload(h.host.editor.content).text + ' Незавершённое продолжение.';
+  const edit = composeDocumentContentFromBase({ baseContent: h.host.editor.content, nextVisibleText: plainText });
+  assert.equal(edit.ok, true);
+  h.host.editor = { ...h.host.editor, generation, plainText, content: edit.content };
+  assert.equal((await h.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+  const before = archiveFixtureRoster(saved.book);
+  const draft = structuredClone(h.host.editor);
+  const contents = h.host.window.webContents, send = contents.send, events = [];
+  contents.send = function(channel, payload) { events.push({ channel, payload }); return send.call(this, channel, payload); };
+  let reply;
+  try { reply = await h.call('cmd.project.save', {}); } finally { contents.send = send; }
+  assert.deepEqual(reply.value?.error?.details, { causeCode: 'E_PROJECT_COMMIT_CORRUPT', causePhase: 'RECOVER' });
+  assert.equal(events.filter(row => row.payload?.ack?.kind === 'SAVED' || row.channel === 'editor:set-text').length, 0);
+  assert.deepEqual(h.host.editor, draft);
+  const after = archiveFixtureRoster(saved.book);
+  const diagnostics = Object.keys(after).filter(name => !Object.hasOwn(before, name)
+    && /^\.yalken-recovery\/wp201-[a-f0-9]{64}\.json$/u.test(name));
+  assert.equal(diagnostics.length, 1);
+  const packet = json(path.join(saved.book, diagnostics[0]));
+  assert.equal(packet.binding.reasonCode, 'COMMIT_RECORD_BINDING');
+  assert.equal(packet.repairContract.automaticRepairForbidden, true);
+  assert.equal(packet.artifacts.find(row => row.role === 'TRANSACTION_JOURNAL').present, false);
+  delete after[diagnostics[0]];
+  if (!Object.hasOwn(before, '.yalken-recovery')) delete after['.yalken-recovery'];
+  assert.deepEqual(after, before);
+  assert.deepEqual(fs.readFileSync(input.file), input.bytes);
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
+    if (phase === 'plain-basis-donor') return exportPlainBasisDonor(root, await openHost('', true));
+    if (phase === 'plain-basis-local') {
+      const donor = json(plainBasisPhaseFile(root, 'plain-basis-donor'));
+      const h = await openHost(donor.root, true);
+      return copyPlainBasisAndSave(root, h, phase, projectById(h.library, donor.projectId));
+    }
+    if (phase === 'plain-basis-portable') return copyPlainBasisAndSave(root, await openHost('', true), phase);
+    if (phase.startsWith('plain-basis-recopy-')) {
+      const recopy = path.join(root, 'recopy');
+      const first = json(plainBasisPhaseFile(root, 'plain-basis-portable'));
+      if (phase === 'plain-basis-recopy-export') {
+        return exportPlainBasisRecopy(recopy, first, await openHost(first.root, true));
+      }
+      if (phase === 'plain-basis-recopy-copy') {
+        await copyPlainBasisAndSave(recopy, await openHost('', true), phase);
+      } else if (phase === 'plain-basis-recopy-cold') {
+        const second = json(plainBasisPhaseFile(recopy, 'plain-basis-recopy-copy'));
+        assert.notEqual(second.projectId, first.projectId);
+        assert.notEqual(second.sceneSha, first.sceneSha);
+        await reopenPlainBasis(recopy, second, await openHost(second.root, true), phase);
+      } else if (phase === 'plain-basis-recopy-invalid') {
+        await rejectUnverifiedPlainBasisCarrier(recopy, await openHost('', true));
+      } else {
+        throw Error('Unknown plain V3 Archive Copy phase: ' + phase);
+      }
+      assert.deepEqual(archiveFixtureRoster(first.book), json(plainBasisPhaseFile(recopy, 'first-copy-roster')));
+      return;
+    }
+    if (phase === 'plain-basis-without-pair' || phase === 'plain-basis-without-pair-cold') {
+      const withoutPair = path.join(root, 'without-pair');
+      if (phase.endsWith('-cold')) {
+        const saved = json(plainBasisPhaseFile(withoutPair, 'plain-basis-without-pair'));
+        return reopenPlainBasis(withoutPair, saved, await openHost(saved.root, true), phase);
+      }
+      const { archive } = plainBasisInput(root);
+      fs.mkdirSync(withoutPair);
+      const files = archive.entries.filter(row => !row.relativePath.startsWith(stateDir + '/'));
+      fs.writeFileSync(archiveAt(withoutPair, 'plain-basis'), await resealGraphArchive(archive, files), { flag: 'wx' });
+      return copyPlainBasisAndSave(withoutPair, await openHost('', true), phase);
+    }
+    if (phase === 'plain-basis-invalid') return rejectUnverifiedPlainBasis(root, await openHost('', true));
+    if (phase === 'plain-basis-foreign-active') {
+      const saved = json(plainBasisPhaseFile(root, 'plain-basis-portable'));
+      return rejectForeignActivePlainBasis(root, saved, await openHost(saved.root, true));
+    }
+    if (phase === 'plain-basis-local-cold' || phase === 'plain-basis-portable-cold') {
+      const saved = json(plainBasisPhaseFile(root, phase.slice(0, -'-cold'.length)));
+      return reopenPlainBasis(root, saved, await openHost(saved.root, true), phase);
+    }
     if (phase === 'same-host-donor') return createSameHostReceiptDonor(root, await openHost());
     if (phase.startsWith('same-host-')) {
       const donor = json(sameHostEvidence(root, 'donor'));
@@ -3004,6 +3411,11 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
   });
+  archiveTest('Plain V3 Copy gives a multi-scene archived book its own first Save and cold Open',
+    ['plain-basis-donor', 'plain-basis-local', 'plain-basis-local-cold', 'plain-basis-portable', 'plain-basis-portable-cold',
+      'plain-basis-without-pair', 'plain-basis-without-pair-cold', 'plain-basis-invalid',
+      'plain-basis-recopy-export', 'plain-basis-recopy-copy', 'plain-basis-recopy-cold', 'plain-basis-recopy-invalid',
+      'plain-basis-foreign-active']);
   archiveTest('Registered Native V3 Archive Copy admits only owned annotations and saves in the recipient',
     ['native-archive-copy-registered']);
   archiveTest('Registered Native V3 Archive Copy preserves the first annotated Move across Save and cold Open',
