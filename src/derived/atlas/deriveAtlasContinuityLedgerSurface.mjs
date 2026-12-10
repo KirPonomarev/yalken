@@ -1,4 +1,4 @@
-import { captureAtlasStoryEventSource, projectAtlasStoryEvents, validateAtlasStoryEventFragment } from '../../core/atlas-story-events-v1.mjs';
+import { captureAtlasStoryEventSource, projectAtlasStoryEventCalendarChoices, projectAtlasStoryEvents, validateAtlasStoryEventFragment } from '../../core/atlas-story-events-v1.mjs';
 import { buildAuthoredTimeKnowledgeInput, isContinuityId, isCurrentAuthoredContinuityFact, readAtlasAuthoredTimeKnowledgeOwnData, assertAtlasAuthoredTimeKnowledgeCoreState, assertAtlasAuthoredTimeKnowledgeDataCarrier } from '../../core/atlas-authored-time-knowledge-v1.mjs';
 import { buildAtlasAuthoredCausalContext, readAtlasAuthoredAssociationRecords } from '../../core/atlas-authored-associations-v1.mjs';
 import { assertAtlasAuthoredDecisionCoreState, buildAtlasAuthorDecisionProjection, ATLAS_AUTHORED_DECISION_ERROR } from '../../core/atlas-authored-decision-memory-v1.mjs';
@@ -749,8 +749,10 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
   const revisionPass = projectRevisionPass(project, selectedSceneId, coreState.data.lastCommandId, rowLimit, projectId);
   const readerState = projectReaderState(project, selectedSceneId, isGraphemeBoundaryAligned, rowLimit);
   const readerDisclosureAuthoring = projectReaderDisclosureAuthoring(project, selectedSceneId, authorDecisionMemory, rowLimit);
-  const storyEvents = selection.storyEventFragment
+  const eventRows = selection.storyEventFragment
     ? projectAtlasStoryEvents(project, selection.storyEventFragment, rowLimit, isGraphemeBoundaryAligned) : null;
+  const storyEvents = eventRows?.fragment
+    ? { ...eventRows, calendarOptions: projectAtlasStoryEventCalendarChoices(project.atlas) } : eventRows;
   const surfaceHash = hashCanonicalValue({
     ...(storyEvents ? { storyEvents } : {}),
     readerState,

@@ -1,3 +1,4 @@
+import { gregorianDayIndex } from '../../core/atlas-story-events-v1.mjs';
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
 import { deriveAtlasRelationSegmentsPerspective } from './deriveAtlasRelationSegmentsPerspective.mjs';
 import { deriveAtlasSceneTemporalAnchors } from './deriveAtlasSceneTemporalAnchors.mjs';
@@ -23,7 +24,6 @@ const DEFAULT_SCENE_LIMIT = 48;
 const MAX_SCENE_LIMIT = 120;
 const DEFAULT_SEGMENT_LIMIT = 32;
 const MAX_SEGMENT_LIMIT = 96;
-const GREGORIAN_MONTH_STARTS = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -133,23 +133,6 @@ function rangeTimeValue(range) {
   const points = [range.start, range.end].filter(isPlainObject);
   if (points.length < 1 || points.some((point) => pointValue(point) === null)) return null;
   return pointValue(points[0]);
-}
-
-function gregorianDayIndex(value) {
-  if (typeof value !== 'string' || value.length !== 10) return null;
-  const date = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/u.exec(value);
-  if (!date) return null;
-  const [, yearText, monthText, dayText] = date;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  if (year < 1 || month < 1 || month > 12 || day < 1) return null;
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const monthLength = GREGORIAN_MONTH_STARTS[month] - GREGORIAN_MONTH_STARTS[month - 1] + (leap && month === 2 ? 1 : 0);
-  if (day > monthLength) return null;
-  const previousYears = year - 1;
-  return 365 * previousYears + Math.floor(previousYears / 4) - Math.floor(previousYears / 100) + Math.floor(previousYears / 400)
-    + GREGORIAN_MONTH_STARTS[month - 1] + (leap && month > 2 ? 1 : 0) + day - 1;
 }
 
 function ownRecord(records, key) {
