@@ -200,7 +200,7 @@ function ledgerRenderer(initial, source, model) {
     'currentAtlasCausalFragmentScope', 'invalidateAtlasCausalFragmentView', 'updateAtlasCausalFragmentSelection',
     'readAtlasCausalFragment', 'locateAtlasFragmentCausality',
     'appendAtlasOverviewSection', 'appendAtlasContinuityLedgerRows', 'markAsModified',
-    'focusAtlasContinuityLedgerEvidence', 'setAtlasContinuityWseView', 'handleAtlasContinuityLedgerClick',
+    'focusAtlasContinuityLedgerEvidence', 'setAtlasContinuityWseView', 'setAtlasContinuityRevisionView', 'handleAtlasContinuityLedgerClick',
     'appendAtlasWseEvidenceButton', 'appendAtlasWseRevisionTimeObject',
     'appendAtlasSelectedPromiseRows', 'appendAtlasPromiseFragmentControls', 'readAtlasStoryEventSelection',
     'readAtlasTemporalSceneTimeBasis', 'readAtlasQueryProjection', 'normalizeAtlasAuthoredAssociations',
@@ -622,13 +622,27 @@ async function causalBook(t, inspectCausalAuthority = false, beforeRemove = () =
 function storyEventRenderer(host, book, text, hashCanonicalValue) {
   const panel = new Element('root'), focus = [], sent = [], ids = ['event-a', 'event-b'];
   const offsets = [3, 14];
+  const clockHost = new Element('section');
+  const revisionTabs = ['semanticDiff', 'storyClock'].map(id => {
+    const tab = new Element('button');
+    tab.dataset.atlasWseRevisionView = id;
+    tab.hasAttribute = attribute => attribute === 'data-atlas-wse-revision-view';
+    tab.closest = selector => selector.split(',').some(value => tab.matches(value.trim())) ? tab : null;
+    return tab;
+  });
+  panel.append(...revisionTabs, clockHost);
   let hold = null;
   const env = vm.createContext({
     Element, HTMLElement: Element,
     window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21', crypto: { randomUUID: () => ids.shift() } },
     document: { createElement: tag => Object.assign(new Element(tag), { value: '', focus() {} }) },
     editor: { isConnected: true }, atlasStoryEventPanel: null, atlasContinuityLedgerExplicitOpen: true,
-    atlasBookLocateIntent: null,
+    atlasBookLocateIntent: null, atlasContinuityLedgerHost: panel, atlasContinuityRevisionView: 'storyClock',
+    atlasStoryClockFragmentScope: null,
+    renderAtlasContinuityLedgerState() {
+      clockHost.replaceChildren();
+      if (env.atlasContinuityRevisionView === 'storyClock') env.atlasStoryEventPanel.mountClock(clockHost);
+    },
     atlasPublicationEpoch: 0, atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0, manualMapDraftOwnership: null,
     currentProjectId: book.projectId, currentDocumentId: book.source.sceneId, currentDocumentKind: 'scene',
     currentRightTab: 'atlas', currentAtlasSurface: 'continuity', currentTreeContentPublicationId: 1,
@@ -660,19 +674,24 @@ function storyEventRenderer(host, book, text, hashCanonicalValue) {
   });
   const names = ['captureAtlasPublication', 'readAtlasQueryProjection', 'normalizeAtlasAuthoredAssociations',
     'readAtlasTemporalSceneTimeBasis', 'readAtlasStoryEventSelection', 'appendAtlasStoryEvents', 'focusAtlasContinuityLedgerEvidence',
-    'revokePendingAtlasBookLocateForSelection'];
+    'revokePendingAtlasBookLocateForSelection', 'handleAtlasContinuityLedgerClick', 'handleAtlasContinuityLedgerKeydown',
+    'setAtlasContinuityRevisionView'];
   vm.runInContext(names.map(name => rendererFunction(name)).join('\n'), env);
   env.appendAtlasStoryEvents(panel);
   const control = label => walk(panel).find(node => node.tagName === 'button' && node.textContent === label);
   const input = walk(panel).find(node => node.tagName === 'input');
   const field = key => walk(panel).find(node => node.dataset.atlasEventField === key);
-  env.atlasStoryEventPanel.mountClock(panel);
+  env.renderAtlasContinuityLedgerState();
+  const clockConnected = () => clockHost.contains(control('Время событий выделения'));
   const select = (...range) => {
     offsets.splice(0, 2, ...range);
     env.atlasStoryEventPanel.updateSelection();
   };
   return {
-    control, input, field, select, focus, offsets, sent, panel, env,
+    control, input, field, select, focus, offsets, sent, panel, env, clockConnected,
+    clickRevision(index) { env.handleAtlasContinuityLedgerClick({ target: revisionTabs[index] }); },
+    keyRevision(index, key) { env.handleAtlasContinuityLedgerKeydown({ target: revisionTabs[index], key, preventDefault() {} }); },
+    redraw: env.renderAtlasContinuityLedgerState,
     titles: () => walk(panel).filter(node => node.tagName === 'strong').map(node => node.textContent),
     holdNextQuery() {
       let release, reached;
@@ -958,6 +977,45 @@ test('Event Clock keeps its own time and calendar through the registered author 
   assert.deepEqual(ui.focus, [['atlas-continuity-ledger', true]]);
   assert.deepEqual(book.snapshot(), before, 'Clock and Locate have no author or storage effect');
 
+  await t.test('a departed Clock visit cannot publish its read or finish Locate after a re-entry', async () => {
+    const clockButton = ui.control('Время событий выделения');
+    const beforeFocus = ui.focus.slice();
+    const heldRead = ui.holdNextQuery();
+    const oldRead = clock();
+    await heldRead.ready;
+    ui.clickRevision(0);
+    assert.equal(clockButton.isConnected, false);
+    ui.clickRevision(1);
+    assert.equal(clockButton.isConnected, true);
+    heldRead.release();
+    await oldRead;
+    assert.deepEqual(ui.titles(), [], 'the read from the previous Clock visit cannot publish in the new visit');
+    assert.equal(hasText('Проверяем сохранённое выделение…'), false);
+    const sameVisit = ui.holdNextQuery();
+    const currentRead = clock();
+    await sameVisit.ready;
+    ui.redraw();
+    sameVisit.release();
+    await currentRead;
+    assert.deepEqual(ui.titles(), ['Arrival B'], 'an ordinary rerender retains the current visit');
+    const earlierLocate = ui.control('Locate'), heldLocate = ui.holdNextQuery();
+    const oldLocate = earlierLocate.send('click');
+    await heldLocate.ready;
+    ui.keyRevision(1, 'Home');
+    assert.equal(clockButton.isConnected, false);
+    ui.keyRevision(0, 'End');
+    assert.equal(clockButton.isConnected, true);
+    assert.deepEqual(ui.titles(), [], 'leaving via keyboard clears the confirmed row synchronously');
+    heldLocate.release();
+    await oldLocate;
+    assert.deepEqual(ui.focus, beforeFocus);
+    assert.deepEqual(ui.offsets, [16, 27]);
+    assert.deepEqual(book.snapshot(), before);
+    await clock();
+    assert.deepEqual(ui.titles(), ['Arrival B']);
+  });
+
+
   await ui.control('События выделения').send('click');
   ui.control('Исправить название').send('click');
   for (const [field, value] of [['time', 'exact'], ['ordinal', '12'], ['calendar', 'set'], ['date', date], ['rule', '0']]) {
@@ -976,12 +1034,34 @@ test('Event Clock keeps its own time and calendar through the registered author 
   const [relabeled] = (await read()).rows;
   assert.deepEqual([relabeled.timeVersion, relabeled.calendar], [corrected.timeVersion, corrected.calendar]);
 
+  const previousDefinition = manifest().atlas.calendarDefinitions[calendar.calendarId];
   ok(await define('Updated calendar', [
     { id: 'authored-iso', ruleKind: 'identity', sourceScale: 'iso-date', targetScale: 'iso-date', precision: 'exact' },
     { id: 'competing', ruleKind: 'identity', sourceScale: 'iso-date', targetScale: 'iso-date', precision: 'exact' },
   ]));
   const [staleRule] = (await read()).rows;
   assert.deepEqual([staleRule.storyTime, staleRule.calendar.state, staleRule.evidence.anchorId], [ordinal(12), 'UNKNOWN', firstB.evidence.anchorId]);
+  await t.test('the historical saved definition cannot supersede the current authorized rule', async () => {
+    const genuine = fs.readFileSync(book.manifest);
+    const stale = JSON.parse(genuine);
+    stale.atlas.calendarDefinitions[calendar.calendarId] = previousDefinition;
+    fs.writeFileSync(book.manifest, JSON.stringify(stale));
+    try {
+      const beforeRead = book.snapshot();
+      const offered = await read();
+      const [row] = offered.rows;
+      assert.deepEqual([row.eventId, row.storyTime, row.calendar.state], ['event-b', ordinal(12), 'UNKNOWN']);
+      assert.deepEqual(row.evidence, firstB.evidence);
+      assert.deepEqual(offered.calendarOptions.choices, []);
+      await clock();
+      assert.ok(hasText('День истории 12') && hasText('Календарная дата неизвестна'));
+      const priorFocus = ui.focus.length;
+      await ui.control('Locate').send('click');
+      assert.deepEqual(ui.offsets, [16, 27]);
+      assert.equal(ui.focus.length, priorFocus + 1);
+      assert.deepEqual(book.snapshot(), beforeRead);
+    } finally { fs.writeFileSync(book.manifest, genuine); }
+  });
   ok(await define('Current calendar'));
   ok(await author('event-b', { calendar }));
   assert.equal((await read()).rows[0].calendar.state, 'EXACT');

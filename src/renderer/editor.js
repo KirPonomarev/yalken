@@ -23626,6 +23626,13 @@ function setAtlasContinuityWseView(next) {
   atlasContinuityWseView = next;
 }
 
+function setAtlasContinuityRevisionView(next) {
+  if (next !== atlasContinuityRevisionView && (next === 'storyClock' || atlasContinuityRevisionView === 'storyClock')
+    && typeof atlasStoryEventPanel !== 'undefined') atlasStoryEventPanel?.invalidateClock();
+  atlasContinuityRevisionView = next;
+  if (next !== 'storyClock') atlasStoryClockFragmentScope = null;
+}
+
 function handleAtlasContinuityLedgerClick(event) {
   const close = event.target instanceof Element ? event.target.closest('[data-atlas-continuity-ledger-close]') : null;
   if (close instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(close)) {
@@ -23652,8 +23659,7 @@ function handleAtlasContinuityLedgerClick(event) {
   }
   const revisionView = event.target instanceof Element ? event.target.closest('[data-atlas-wse-revision-view]') : null;
   if (revisionView instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(revisionView)) {
-    atlasContinuityRevisionView = revisionView.dataset.atlasWseRevisionView || 'semanticDiff';
-    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
+    setAtlasContinuityRevisionView(revisionView.dataset.atlasWseRevisionView || 'semanticDiff');
     renderAtlasContinuityLedgerState();
     return;
   }
@@ -24879,8 +24885,7 @@ function handleAtlasContinuityLedgerKeydown(event) {
   if (isClaimsView) atlasContinuityClaimsView = tabs[nextIndex].dataset.atlasWseClaimsView || 'userJobs';
   else if (isSeriesView) atlasContinuitySeriesView = tabs[nextIndex].dataset.atlasWseSeriesView || 'seriesCanon';
   else if (isRevisionView) {
-    atlasContinuityRevisionView = tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff';
-    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
+    setAtlasContinuityRevisionView(tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff');
   }
   else if (isThreadView) atlasContinuityThreadView = tabs[nextIndex].dataset.atlasWseThreadView || 'setupPayoffBoard';
   else setAtlasContinuityWseView(tabs[nextIndex].dataset.atlasWseView || 'storyStateDebugger');
@@ -25687,6 +25692,7 @@ function appendAtlasStoryEvents(parent) {
   const eligibleSelection = () => !localDirty && localEditGeneration === lastAckedGeneration && !flowModeState.active
     && ['scene', 'chapter-file'].includes(currentDocumentKind);
   let selected = '', epoch = 0, pending = false, locating = false, presented = null, correction = null;
+  let clockVisit = 0, readingClock = false;
   const removeRows = () => { rows.replaceChildren(); clockRows.replaceChildren(); };
   const bookLocate = () => typeof atlasBookLocateIntent === 'undefined' ? null : atlasBookLocateIntent;
   const resetTime = row => {
@@ -25717,12 +25723,22 @@ function appendAtlasStoryEvents(parent) {
   const invalidate = () => {
     selected = '';
     epoch++;
-    pending = locating = false;
+    pending = locating = readingClock = false;
     presented = null;
     correction = null;
     resetTime();
     removeRows();
     status.textContent = clockStatus.textContent = '';
+    enableControls();
+  };
+  const invalidateClock = () => {
+    clockVisit++;
+    if (readingClock || presented?.clock) {
+      pending = locating = readingClock = false;
+      presented = null;
+    }
+    clockRows.replaceChildren();
+    clockStatus.textContent = '';
     enableControls();
   };
   const updateSelection = () => {
@@ -25734,7 +25750,7 @@ function appendAtlasStoryEvents(parent) {
     if (selected !== next) {
       selected = next;
       epoch++;
-      pending = locating = false;
+      pending = locating = readingClock = false;
       presented = null;
       correction = null;
       resetTime();
@@ -25756,7 +25772,7 @@ function appendAtlasStoryEvents(parent) {
       && events.fragment && hashCanonicalValue(events.fragment) === hashCanonicalValue(fragment) && Array.isArray(events.rows)
       ? events : null;
   };
-  const showRows = (events, fragment, context, version, selection, clock) => {
+  const showRows = (events, fragment, isCurrent, selection, clock) => {
     removeRows();
     const list = clock ? clockRows : rows;
     const notice = clock ? clockStatus : status;
@@ -25781,7 +25797,7 @@ function appendAtlasStoryEvents(parent) {
       }
       item.append(locate);
       list.append(item);
-      const current = () => sourceCurrent(context, version, selection) && presented?.fragment === fragment && item.isConnected;
+      const current = () => isCurrent() && presented?.fragment === fragment && item.isConnected;
       edit.addEventListener('click', () => {
         if (!current() || pending) return;
         correction = row;
@@ -25828,9 +25844,10 @@ function appendAtlasStoryEvents(parent) {
       notice.textContent = 'Для события выделите от 1 до 4096 знаков сохранённого текста.';
       return;
     }
-    const context = captureAtlasPublication(null, false), version = ++epoch;
-    const current = () => sourceCurrent(context, version, selection);
+    const context = captureAtlasPublication(null, false), version = ++epoch, visit = clockVisit;
+    const current = () => (!clock || visit === clockVisit) && sourceCurrent(context, version, selection);
     pending = true;
+    readingClock = clock;
     locating = false;
     presented = null;
     removeRows();
@@ -25853,7 +25870,7 @@ function appendAtlasStoryEvents(parent) {
         [String(index), rule.label + ' · ' + rule.ruleId])]);
       if (correction) correction = result.rows.find(row => row.eventId === correction.eventId
         && row.recordHash === correction.recordHash) || null;
-      showRows(result, fragment, context, version, selection, clock);
+      showRows(result, fragment, current, selection, clock);
       const count = result.totalCount > result.rows.length ? `Показано ${result.rows.length} из ${result.totalCount}.` : '';
       const state = result.state === 'partial' ? 'Источник части событий не подтверждён.'
         : result.rows.length ? '' : 'В этом выделении пока нет подтверждённых событий.';
@@ -25861,7 +25878,7 @@ function appendAtlasStoryEvents(parent) {
     } catch {
       if (current()) notice.textContent = 'Сохранённое выделение недоступно. Проверьте сцену и повторите.';
     } finally {
-      if (current()) { pending = false; enableControls(); }
+      if (current()) { pending = readingClock = false; enableControls(); }
     }
   };
   read.addEventListener('click', () => readSelection());
@@ -25919,7 +25936,7 @@ function appendAtlasStoryEvents(parent) {
     resetTime();
     await readSelection('Событие сохранено.');
   });
-  atlasStoryEventPanel = { projectId, sceneId, section, label, updateSelection, invalidate,
+  atlasStoryEventPanel = { projectId, sceneId, section, label, updateSelection, invalidate, invalidateClock,
     mountClock(parent) { parent.append(clockSection); } };
   parent.append(section);
   updateSelection();

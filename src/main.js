@@ -22596,13 +22596,17 @@ async function assertAtlasStoryEventCopyHistory(manifest, trusted, readCarrier) 
   }
 }
 
-async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, verifyAuthority = false) {
+function isCurrentAtlasStoryEventCalendar(saved, trusted, id) {
+  const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
+  return Object.hasOwn(saved ?? {}, id) && Object.hasOwn(trusted ?? {}, id) && hash(saved[id]) === hash(trusted[id]);
+}
+
+async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, authoritySession = null) {
   checkCurrent();
   const { captureAtlasStoryEventSource, isGraphemeBoundaryAligned } = await loadCoreRuntimeModule();
   const project = binding.coreState.data.projects[binding.projectId];
   const manifest = await readProjectManifestRawAtPath(binding.manifestPath);
-  if (verifyAuthority) await assertAtlasStoryEventManifestAuthority(binding.projectRoot, manifest.manifest,
-    activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession());
+  if (authoritySession) await assertAtlasStoryEventManifestAuthority(binding.projectRoot, manifest.manifest, authoritySession);
   const node = await resolveProjectTreeNodeIdentity(fragment.sceneId, binding.projectId, { ...binding, ...manifest });
   const target = ['scene', 'chapter-file'].includes(node.kind) ? getResolvedTreeDocumentTarget(node) : null;
   const paths = target && sanitizePathFieldsWithinRoot({ source: target.filePath, current: currentFilePath },
@@ -23024,6 +23028,23 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     if (owner && owner.getProjectId() !== projectId) {
       throw makeAtlasProductSceneProjectionError('E_WSE_BASELINE_PROJECT_MISMATCH', 'WSE_BASELINE_PROJECT_MISMATCH');
     }
+    const storyAuthorityHead = storyFragment && runtime?.getCommandReceiptAuthorityHead()?.authorityHeadDigest;
+    const storySession = storyFragment && runtime?.getSession();
+    const checkStoryAuthority = () => {
+      checkStoryPublication();
+      if (!storyAuthorityHead || storySession?.projectId !== projectId || runtime !== owner.getRuntime()
+        || storyAuthorityHead !== runtime.getCommandReceiptAuthorityHead()?.authorityHeadDigest) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_AUTHORITY_STALE');
+      }
+    };
+    let storyEventCalendarDefinitions;
+    if (storyFragment) {
+      checkStoryAuthority();
+      const saved = coreState.data.projects[projectId].atlas?.calendarDefinitions ?? {};
+      const trusted = storySession.coreState.data.projects[projectId]?.atlas?.calendarDefinitions;
+      storyEventCalendarDefinitions = Object.fromEntries(Object.entries(saved)
+        .filter(([id]) => isCurrentAtlasStoryEventCalendar(saved, trusted, id)));
+    }
     const previous = runtime?.getPreviousCoreRevision?.() || null;
     let previousSnapshot = null;
     if (previous) {
@@ -23052,7 +23073,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         alternativeOffset: safePayload.alternativeOffset,
         alternativeFactOffset: safePayload.alternativeFactOffset,
         previousSnapshot,
-        ...(storyFragment ? { storyEventFragment: storyFragment } : {}),
+        ...(storyFragment ? { storyEventFragment: storyFragment, storyEventCalendarDefinitions } : {}),
         selectedSceneId: safePayload.selectedSceneId,
         subjectEntityId: safePayload.subjectEntityId,
         ...(safePayload.selectedSceneId && safePayload.malformedPromiseSubject ? { malformedPromiseSubject: true } : {}),
@@ -23097,7 +23118,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     let storyEvents = continuityLedger.value.storyEvents;
     if (storySelection) {
       try {
-        await readAtlasStoryEventSavedSource(binding, storyFragment, checkStoryPublication, true);
+        await readAtlasStoryEventSavedSource(binding, storyFragment, checkStoryAuthority, storySession);
       } catch { storyEvents = storyUnavailable; }
     }
     return {
@@ -48910,8 +48931,7 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
       if (!Object.hasOwn(saved || {}, calendarId)) return;
       const session = activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession();
       const trusted = session?.coreState?.data?.projects?.[binding.projectId]?.atlas?.calendarDefinitions;
-      const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
-      if (!Object.hasOwn(trusted || {}, calendarId) || hash(saved[calendarId]) !== hash(trusted[calendarId])) {
+      if (!isCurrentAtlasStoryEventCalendar(saved, trusted, calendarId)) {
         throw atlasStoryEventSourceStale('STORY_EVENT_CALENDAR_AUTHORITY_STALE');
       }
     };

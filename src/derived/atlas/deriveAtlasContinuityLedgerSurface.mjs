@@ -749,10 +749,14 @@ function buildState({ coreState, project, projectId, findingsResult, factLedgers
   const revisionPass = projectRevisionPass(project, selectedSceneId, coreState.data.lastCommandId, rowLimit, projectId);
   const readerState = projectReaderState(project, selectedSceneId, isGraphemeBoundaryAligned, rowLimit);
   const readerDisclosureAuthoring = projectReaderDisclosureAuthoring(project, selectedSceneId, authorDecisionMemory, rowLimit);
+  // The registered Event read supplies the intersection of saved and replayed definitions.
+  const eventProject = Object.hasOwn(selection, 'storyEventCalendarDefinitions')
+    ? { ...project, atlas: { ...project.atlas, calendarDefinitions: selection.storyEventCalendarDefinitions } }
+    : project;
   const eventRows = selection.storyEventFragment
-    ? projectAtlasStoryEvents(project, selection.storyEventFragment, rowLimit, isGraphemeBoundaryAligned) : null;
+    ? projectAtlasStoryEvents(eventProject, selection.storyEventFragment, rowLimit, isGraphemeBoundaryAligned) : null;
   const storyEvents = eventRows?.fragment
-    ? { ...eventRows, calendarOptions: projectAtlasStoryEventCalendarChoices(project.atlas) } : eventRows;
+    ? { ...eventRows, calendarOptions: projectAtlasStoryEventCalendarChoices(eventProject.atlas) } : eventRows;
   const surfaceHash = hashCanonicalValue({
     ...(storyEvents ? { storyEvents } : {}),
     readerState,
