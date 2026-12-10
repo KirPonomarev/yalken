@@ -15788,6 +15788,7 @@ function invalidateAtlasPublications(contextChanged = false) {
   if ((typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
     || typeof atlasContinuitySelectedPromisesPublication === 'function') invalidateAtlasSelectedPromises();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
+  if (typeof atlasStoryEventPanel !== 'undefined') atlasStoryEventPanel?.invalidate();
   if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
 }
 
@@ -23625,6 +23626,13 @@ function setAtlasContinuityWseView(next) {
   atlasContinuityWseView = next;
 }
 
+function setAtlasContinuityRevisionView(next) {
+  if (next !== atlasContinuityRevisionView && (next === 'storyClock' || atlasContinuityRevisionView === 'storyClock')
+    && typeof atlasStoryEventPanel !== 'undefined') atlasStoryEventPanel?.invalidateClock();
+  atlasContinuityRevisionView = next;
+  if (next !== 'storyClock') atlasStoryClockFragmentScope = null;
+}
+
 function handleAtlasContinuityLedgerClick(event) {
   const close = event.target instanceof Element ? event.target.closest('[data-atlas-continuity-ledger-close]') : null;
   if (close instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(close)) {
@@ -23651,8 +23659,7 @@ function handleAtlasContinuityLedgerClick(event) {
   }
   const revisionView = event.target instanceof Element ? event.target.closest('[data-atlas-wse-revision-view]') : null;
   if (revisionView instanceof HTMLElement && atlasContinuityLedgerHost instanceof HTMLElement && atlasContinuityLedgerHost.contains(revisionView)) {
-    atlasContinuityRevisionView = revisionView.dataset.atlasWseRevisionView || 'semanticDiff';
-    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
+    setAtlasContinuityRevisionView(revisionView.dataset.atlasWseRevisionView || 'semanticDiff');
     renderAtlasContinuityLedgerState();
     return;
   }
@@ -24404,6 +24411,7 @@ function appendAtlasWseRevisionTimeObject(parent, source) {
       return refreshAtlasContinuityLedgerSurface();
     });
     section.appendChild(read);
+    if (typeof atlasStoryEventPanel !== 'undefined') atlasStoryEventPanel?.mountClock(section);
     if (fragment) {
       const project = document.createElement('button');
       project.type = 'button';
@@ -24877,8 +24885,7 @@ function handleAtlasContinuityLedgerKeydown(event) {
   if (isClaimsView) atlasContinuityClaimsView = tabs[nextIndex].dataset.atlasWseClaimsView || 'userJobs';
   else if (isSeriesView) atlasContinuitySeriesView = tabs[nextIndex].dataset.atlasWseSeriesView || 'seriesCanon';
   else if (isRevisionView) {
-    atlasContinuityRevisionView = tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff';
-    if (atlasContinuityRevisionView !== 'storyClock') atlasStoryClockFragmentScope = null;
+    setAtlasContinuityRevisionView(tabs[nextIndex].dataset.atlasWseRevisionView || 'semanticDiff');
   }
   else if (isThreadView) atlasContinuityThreadView = tabs[nextIndex].dataset.atlasWseThreadView || 'setupPayoffBoard';
   else setAtlasContinuityWseView(tabs[nextIndex].dataset.atlasWseView || 'storyStateDebugger');
@@ -25628,11 +25635,55 @@ function appendAtlasStoryEvents(parent) {
   label.type = 'text';
   label.maxLength = 200;
   field.append(label);
+  const timeFields = document.createElement('fieldset');
+  const legend = document.createElement('legend');
+  legend.textContent = 'Собственное время события';
+  timeFields.append(legend);
+  const eventField = (tag, name, key) => {
+    const field = document.createElement('label');
+    field.textContent = name;
+    const input = document.createElement(tag);
+    input.dataset.atlasEventField = key;
+    field.append(input);
+    timeFields.append(field);
+    return input;
+  };
+  const setOptions = (select, options) => {
+    select.replaceChildren(...options.map(([value, name]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = name;
+      return option;
+    }));
+    select.value = options[0][0];
+  };
+  const timeMode = eventField('select', 'Правка времени', 'time');
+  setOptions(timeMode, [['keep', 'Без изменения'], ['exact', 'Точный день'], ['unknown', 'Неизвестно']]);
+  const ordinal = eventField('input', 'День истории', 'ordinal');
+  ordinal.type = 'number';
+  ordinal.min = '0';
+  ordinal.max = '10000000';
+  ordinal.step = '1';
+  const dateMode = eventField('select', 'Правка календарной даты', 'calendar');
+  setOptions(dateMode, [['keep', 'Без изменения'], ['set', 'Указать дату и правило'], ['clear', 'Убрать дату']]);
+  const date = eventField('input', 'Дата события', 'date');
+  date.type = 'date';
+  const calendarRule = eventField('select', 'Календарное правило', 'rule');
+  setOptions(calendarRule, [['', 'Выберите правило']]);
+  const clockSection = document.createElement('section');
+  clockSection.setAttribute('aria-label', 'Время событий выделения');
+  const readClock = getButton('Время событий выделения');
+  readClock.dataset.atlasStoryEventClockRead = 'true';
+  const clockStatus = document.createElement('div');
+  clockStatus.className = 'right-rail-atlas-state';
+  clockStatus.setAttribute('role', 'status');
+  const clockRows = document.createElement('div');
+  clockSection.append(readClock, clockStatus, clockRows);
   const status = document.createElement('div');
   status.className = 'right-rail-atlas-state';
   status.setAttribute('role', 'status');
   const rows = document.createElement('div');
-  section.append(read, status, rows, field, submit, cancel);
+  section.append(read, status, rows, field, timeFields, submit, cancel);
   const owner = () => atlasStoryEventPanel?.section === section && section.isConnected && !section.closest('[hidden]')
     && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' && currentRightTab === 'atlas'
     && currentAtlasSurface === 'continuity' && atlasContinuityLedgerExplicitOpen
@@ -25640,22 +25691,54 @@ function appendAtlasStoryEvents(parent) {
   const selectionKey = selection => selection && selection.end > selection.start ? selection.start + ':' + selection.end : '';
   const eligibleSelection = () => !localDirty && localEditGeneration === lastAckedGeneration && !flowModeState.active
     && ['scene', 'chapter-file'].includes(currentDocumentKind);
-  let selected = '', epoch = 0, pending = false, presented = null, correction = null;
-  const removeRows = () => rows.replaceChildren();
+  let selected = '', epoch = 0, pending = false, locating = false, presented = null, correction = null;
+  let clockVisit = 0, readingClock = false;
+  const removeRows = () => { rows.replaceChildren(); clockRows.replaceChildren(); };
+  const bookLocate = () => typeof atlasBookLocateIntent === 'undefined' ? null : atlasBookLocateIntent;
+  const resetTime = row => {
+    timeMode.value = dateMode.value = 'keep';
+    ordinal.value = row?.storyTime?.certainty === 'EXACT' ? String(row.storyTime.ordinal) : '';
+    date.value = row?.calendar?.state === 'EXACT' ? row.calendar.date : '';
+    calendarRule.value = '';
+    if (row?.calendar?.state === 'EXACT') {
+      const index = presented?.rules.findIndex(rule => rule.calendarId === row.calendar.calendarId && rule.ruleId === row.calendar.ruleId);
+      if (index >= 0) calendarRule.value = String(index);
+    }
+  };
   const enableControls = () => {
-    read.disabled = pending || !selected;
-    field.hidden = submit.hidden = !presented;
-    cancel.hidden = !correction || !presented;
-    submit.disabled = pending || !label.value.trim() || !presented;
+    read.disabled = readClock.disabled = pending || !selected;
+    field.hidden = submit.hidden = !presented || presented.clock;
+    timeFields.hidden = field.hidden || correction?.timeEditable === false;
+    timeFields.disabled = pending;
+    ordinal.parentElement.hidden = timeMode.value !== 'exact';
+    date.parentElement.hidden = calendarRule.parentElement.hidden = dateMode.value !== 'set';
+    cancel.hidden = !correction || field.hidden;
+    submit.disabled = pending || !label.value.trim() || field.hidden
+      || timeMode.value === 'exact' && (!/^[0-9]{1,8}$/u.test(ordinal.value) || Number(ordinal.value) > Number(ordinal.max))
+      || dateMode.value === 'set' && (!date.value || calendarRule.value === '');
     label.readOnly = pending;
-    submit.textContent = correction ? 'Сохранить название' : 'Подтвердить событие';
+    submit.textContent = !correction ? 'Подтвердить событие'
+      : timeMode.value === 'keep' && dateMode.value === 'keep' ? 'Сохранить название' : 'Сохранить событие';
   };
   const invalidate = () => {
     selected = '';
     epoch++;
-    pending = false;
+    pending = locating = readingClock = false;
     presented = null;
+    correction = null;
+    resetTime();
     removeRows();
+    status.textContent = clockStatus.textContent = '';
+    enableControls();
+  };
+  const invalidateClock = () => {
+    clockVisit++;
+    if (readingClock || presented?.clock) {
+      pending = locating = readingClock = false;
+      presented = null;
+    }
+    clockRows.replaceChildren();
+    clockStatus.textContent = '';
     enableControls();
   };
   const updateSelection = () => {
@@ -25667,10 +25750,12 @@ function appendAtlasStoryEvents(parent) {
     if (selected !== next) {
       selected = next;
       epoch++;
-      pending = false;
+      pending = locating = readingClock = false;
       presented = null;
+      correction = null;
+      resetTime();
       removeRows();
-      status.textContent = next ? '' : 'Выделите фрагмент сохранённой сцены.';
+      status.textContent = clockStatus.textContent = next ? '' : 'Выделите фрагмент сохранённой сцены.';
     }
     enableControls();
   };
@@ -25687,8 +25772,10 @@ function appendAtlasStoryEvents(parent) {
       && events.fragment && hashCanonicalValue(events.fragment) === hashCanonicalValue(fragment) && Array.isArray(events.rows)
       ? events : null;
   };
-  const showRows = (events, fragment, context, version, selection) => {
+  const showRows = (events, fragment, isCurrent, selection, clock) => {
     removeRows();
+    const list = clock ? clockRows : rows;
+    const notice = clock ? clockStatus : status;
     for (const row of events.rows) {
       const item = document.createElement('div');
       item.className = 'right-rail-atlas-continuity-row';
@@ -25698,27 +25785,44 @@ function appendAtlasStoryEvents(parent) {
       locate.setAttribute('aria-label', 'Locate: ' + row.label);
       const edit = getButton('Исправить название');
       edit.setAttribute('aria-label', 'Исправить название: ' + row.label);
-      item.append(title, locate, edit);
-      rows.append(item);
-      const current = () => sourceCurrent(context, version, selection) && presented?.fragment === fragment && item.isConnected;
+      item.append(title);
+      if (clock) {
+        const time = document.createElement('span');
+        time.textContent = row.storyTime?.certainty === 'EXACT' ? 'День истории ' + row.storyTime.ordinal : 'Время неизвестно';
+        const calendar = document.createElement('span');
+        calendar.textContent = row.calendar?.state === 'EXACT' ? 'Дата: ' + row.calendar.date : 'Календарная дата неизвестна';
+        item.append(time, calendar);
+      } else {
+        item.append(edit);
+      }
+      item.append(locate);
+      list.append(item);
+      const current = () => isCurrent() && presented?.fragment === fragment && item.isConnected;
       edit.addEventListener('click', () => {
         if (!current() || pending) return;
         correction = row;
         label.value = row.label;
+        resetTime(row);
         enableControls();
         label.focus();
       });
       locate.addEventListener('click', async () => {
-        if (!current() || pending) return;
+        if (!current() || pending || locating || bookLocate()) return;
+        locating = true;
         let fresh;
         try { fresh = resultRows(await requestEvents(fragment), fragment); } catch { fresh = null; }
         if (!current()) return;
-        const evidence = fresh?.rows.find(value => value.eventId === row.eventId && value.recordHash === row.recordHash)?.evidence;
+        locating = false;
+        if (bookLocate()) return;
+        const confirmed = fresh?.rows.find(value => value.eventId === row.eventId
+          && value.recordHash === row.recordHash && value.timeVersion === row.timeVersion);
+        const evidence = confirmed?.evidence;
         if (!evidence || evidence.evidenceState !== 'current' || evidence.sceneId !== sceneId
-          || evidence.anchorId !== row.evidence.anchorId || evidence.sceneRevision !== fragment.sceneRevision
+          || hashCanonicalValue(evidence) !== hashCanonicalValue(row.evidence)
+          || evidence.sceneRevision !== fragment.sceneRevision || evidence.sceneTextHash !== fragment.sceneTextHash
           || !locate.isConnected || !editor?.isConnected
           || evidence.startOffset < fragment.startOffset || evidence.endOffset > fragment.endOffset) {
-          status.textContent = 'Источник изменился. Обновите события выделения.';
+          notice.textContent = 'Источник изменился. Обновите события выделения.';
           return;
         }
         Object.assign(locate.dataset, {
@@ -25730,20 +25834,25 @@ function appendAtlasStoryEvents(parent) {
       });
     }
   };
-  const readSelection = async successMessage => {
+  const readSelection = async (successMessage, clock = false) => {
     updateSelection();
-    if (!owner() || pending) return;
+    if (!owner() || pending || bookLocate()?.adoption || (clock && !clockSection.isConnected)) return;
+    if (bookLocate()) revokePendingAtlasBookLocateForSelection();
+    const notice = clock ? clockStatus : status;
     const selection = readAtlasStoryEventSelection();
     if (!selection) {
-      status.textContent = 'Для события выделите от 1 до 4096 знаков сохранённого текста.';
+      notice.textContent = 'Для события выделите от 1 до 4096 знаков сохранённого текста.';
       return;
     }
-    const context = captureAtlasPublication(null, false), version = ++epoch;
-    const current = () => sourceCurrent(context, version, selection);
+    const context = captureAtlasPublication(null, false), version = ++epoch, visit = clockVisit;
+    const current = () => (!clock || visit === clockVisit) && sourceCurrent(context, version, selection);
     pending = true;
+    readingClock = clock;
+    locating = false;
     presented = null;
     removeRows();
-    status.textContent = 'Проверяем сохранённое выделение…';
+    status.textContent = clockStatus.textContent = '';
+    notice.textContent = 'Проверяем сохранённое выделение…';
     enableControls();
     try {
       const basis = await readAtlasTemporalSceneTimeBasis(projectId, sceneId, current);
@@ -25752,40 +25861,62 @@ function appendAtlasStoryEvents(parent) {
       const fragment = { ...basis.selection, startOffset: selection.start, endOffset: selection.end,
         sceneTextHash: hashCanonicalValue(selection.text), quoteHash: hashCanonicalValue(selection.text.slice(selection.start, selection.end)) };
       const result = resultRows(await requestEvents(fragment), fragment);
-      if (!current()) return;
+      if (!current() || bookLocate()?.adoption || (clock && !clockSection.isConnected)) return;
       if (!result) throw new Error('STORY_EVENT_FRAGMENT_UNAVAILABLE');
-      presented = { fragment, current };
+      const rules = result.calendarOptions?.state === 'ready' && Array.isArray(result.calendarOptions.choices)
+        ? result.calendarOptions.choices : [];
+      presented = { fragment, current, clock, rules };
+      setOptions(calendarRule, [['', 'Выберите правило'], ...rules.map((rule, index) =>
+        [String(index), rule.label + ' · ' + rule.ruleId])]);
       if (correction) correction = result.rows.find(row => row.eventId === correction.eventId
         && row.recordHash === correction.recordHash) || null;
-      showRows(result, fragment, context, version, selection);
+      showRows(result, fragment, current, selection, clock);
       const count = result.totalCount > result.rows.length ? `Показано ${result.rows.length} из ${result.totalCount}.` : '';
       const state = result.state === 'partial' ? 'Источник части событий не подтверждён.'
         : result.rows.length ? '' : 'В этом выделении пока нет подтверждённых событий.';
-      status.textContent = [successMessage, count, state].filter(Boolean).join(' ');
+      notice.textContent = [successMessage, count, state].filter(Boolean).join(' ');
     } catch {
-      if (current()) status.textContent = 'Сохранённое выделение недоступно. Проверьте сцену и повторите.';
+      if (current()) notice.textContent = 'Сохранённое выделение недоступно. Проверьте сцену и повторите.';
     } finally {
-      if (current()) { pending = false; enableControls(); }
+      if (current()) { pending = readingClock = false; enableControls(); }
     }
   };
   read.addEventListener('click', () => readSelection());
-  label.addEventListener('input', enableControls);
+  readClock.addEventListener('click', () => readSelection('', true));
+  for (const input of [label, timeMode, ordinal, dateMode, date, calendarRule]) input.addEventListener('input', enableControls);
   cancel.addEventListener('click', () => {
     correction = null;
     label.value = '';
+    resetTime();
     enableControls();
     label.focus();
   });
   submit.addEventListener('click', async () => {
     const active = presented, title = label.value.trim();
-    if (pending || !title || !active?.current()) return;
+    if (pending || !title || !active?.current() || active.clock || submit.disabled || bookLocate()) return;
     const { manifestRevision, ...selectedSource } = active.fragment;
     const { quote, anchorId, evidenceState, ...correctedSource } = correction?.evidence || {};
     const eventId = correction?.eventId || window.crypto?.randomUUID?.();
     if (!eventId) return;
     const payload = { projectId, eventId, operation: correction ? 'CORRECT' : 'CONFIRM',
       expectedRecordHash: correction?.recordHash || 'NONE', expectedManifestRevision: manifestRevision,
-      label: title, source: correction ? correctedSource : selectedSource };
+      source: correction ? correctedSource : selectedSource };
+    const patch = correction?.label === title ? {} : { label: title };
+    if (timeMode.value === 'unknown') patch.storyTime = { certainty: 'UNKNOWN' };
+    if (timeMode.value === 'exact') patch.storyTime = { certainty: 'EXACT', ordinal: Number(ordinal.value) };
+    if (dateMode.value === 'clear') patch.calendar = null;
+    if (dateMode.value === 'set') {
+      const rule = calendarRule.value !== '' && active.rules[Number(calendarRule.value)];
+      if (!rule || !date.value) return;
+      patch.calendar = { date: date.value, calendarId: rule.calendarId, ruleId: rule.ruleId };
+    }
+    if (patch.storyTime || Object.hasOwn(patch, 'calendar')) {
+      if (correction?.timeEditable === false) return;
+      payload.schemaVersion = 'atlas.storyEventIntent.v2';
+      payload.patch = patch;
+    } else {
+      payload.label = title;
+    }
     pending = true;
     enableControls();
     let result;
@@ -25797,14 +25928,16 @@ function appendAtlasStoryEvents(parent) {
     pending = false;
     enableControls();
     if (result?.ok !== true) {
-      status.textContent = 'Событие не сохранено. Название сохранено в поле ввода.';
+      status.textContent = 'Событие не сохранено. Правки остались в форме.';
       return;
     }
     if (label.value.trim() === title) label.value = '';
     correction = null;
+    resetTime();
     await readSelection('Событие сохранено.');
   });
-  atlasStoryEventPanel = { projectId, sceneId, section, label, updateSelection, invalidate };
+  atlasStoryEventPanel = { projectId, sceneId, section, label, updateSelection, invalidate, invalidateClock,
+    mountClock(parent) { parent.append(clockSection); } };
   parent.append(section);
   updateSelection();
 }

@@ -22596,13 +22596,17 @@ async function assertAtlasStoryEventCopyHistory(manifest, trusted, readCarrier) 
   }
 }
 
-async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, verifyAuthority = false) {
+function isCurrentAtlasStoryEventCalendar(saved, trusted, id) {
+  const { hashCanonicalValue: hash } = require('./core/browser-safe-hash.cjs');
+  return Object.hasOwn(saved ?? {}, id) && Object.hasOwn(trusted ?? {}, id) && hash(saved[id]) === hash(trusted[id]);
+}
+
+async function readAtlasStoryEventSavedSource(binding, fragment, checkCurrent, authoritySession = null) {
   checkCurrent();
   const { captureAtlasStoryEventSource, isGraphemeBoundaryAligned } = await loadCoreRuntimeModule();
   const project = binding.coreState.data.projects[binding.projectId];
   const manifest = await readProjectManifestRawAtPath(binding.manifestPath);
-  if (verifyAuthority) await assertAtlasStoryEventManifestAuthority(binding.projectRoot, manifest.manifest,
-    activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession());
+  if (authoritySession) await assertAtlasStoryEventManifestAuthority(binding.projectRoot, manifest.manifest, authoritySession);
   const node = await resolveProjectTreeNodeIdentity(fragment.sceneId, binding.projectId, { ...binding, ...manifest });
   const target = ['scene', 'chapter-file'].includes(node.kind) ? getResolvedTreeDocumentTarget(node) : null;
   const paths = target && sanitizePathFieldsWithinRoot({ source: target.filePath, current: currentFilePath },
@@ -22979,37 +22983,41 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       Object.getOwnPropertyDescriptor(payload, 'causalAssociationChoices'));
   }
   const storySelection = Object.getOwnPropertyDescriptor(payload, 'storyEventFragment');
+  const storyOwner = storySelection ? captureAtlasBookKnowledgeOwner(safePayload.projectId, caller) : null;
   const requestOwner = activeStage10ApplicationBootstrap, window = requestOwner ? mainWindow : null;
   const file = window ? currentFilePath : null, session = window ? commentAuthoringSessionId : null;
   const generation = window ? lastSignaledEditGeneration : null;
   const publicationCurrent = () => window && window === mainWindow && !window.isDestroyed() && !window.webContents.isDestroyed()
     && requestOwner === activeStage10ApplicationBootstrap && file === currentFilePath
     && session === commentAuthoringSessionId && generation === lastSignaledEditGeneration && !isDirty;
-  const continuityLedgerModule = await loadAtlasContinuityLedgerSurfaceModule();
+  let storyFragment = null;
+  const storyUnavailable = { state: 'unavailable', projectId: safePayload.projectId, fragment: null, rows: [], totalCount: null };
+  const checkStoryPublication = () => {
+    storyOwner.current();
+    if (!publicationCurrent()) throw atlasStoryEventSourceStale('STORY_EVENT_PRESENTATION_STALE');
+  };
+  if (storySelection && requestOwner?.getProjectId() !== safePayload.projectId) {
+    return { ok: true, atlasContinuityLedgerSurface: makeAtlasContinuityLedgerSurfaceFallback(
+      safePayload.projectId, 'ATLAS_PROJECT_MISMATCH') };
+  }
   try {
+    if (storySelection) {
+      checkStoryPublication();
+      if (!storySelection.enumerable || !Object.hasOwn(storySelection, 'value')) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_SELECTOR_INVALID');
+      }
+      const { validateAtlasStoryEventFragment } = await loadCoreRuntimeModule();
+      validateAtlasStoryEventFragment(storySelection.value);
+      if (safePayload.selectedSceneId !== storySelection.value.sceneId) throw atlasStoryEventSourceStale('STORY_EVENT_SCENE_MISMATCH');
+      checkStoryPublication();
+      storyFragment = storySelection.value;
+    }
+    const continuityLedgerModule = await loadAtlasContinuityLedgerSurfaceModule();
     const binding = await buildProductCoreStateForCurrentProject({
-      requireRegisteredSceneCoverage: Boolean(storySelection) || !safePayload.selectedSceneId && !safePayload.subjectEntityId,
+      requireRegisteredSceneCoverage: Boolean(storyFragment) || !safePayload.selectedSceneId && !safePayload.subjectEntityId,
     });
     const { projectId, coreState } = binding;
-    let storyFragment = null;
-    const storyUnavailable = { state: 'unavailable', projectId, fragment: null, rows: [], totalCount: null };
-    const checkStoryPublication = () => {
-      if (!publicationCurrent() || getWriterLocalRuntimeProfile().profileId !== 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21') {
-        throw atlasStoryEventSourceStale('STORY_EVENT_PRESENTATION_STALE');
-      }
-    };
-    if (storySelection) {
-      try {
-        checkStoryPublication();
-        if (!storySelection.enumerable || !Object.hasOwn(storySelection, 'value') || safePayload.projectId !== projectId) {
-          throw atlasStoryEventSourceStale('STORY_EVENT_SELECTOR_INVALID');
-        }
-        const { validateAtlasStoryEventFragment } = await loadCoreRuntimeModule();
-        validateAtlasStoryEventFragment(storySelection.value);
-        if (safePayload.selectedSceneId !== storySelection.value.sceneId) throw atlasStoryEventSourceStale('STORY_EVENT_SCENE_MISMATCH');
-        storyFragment = storySelection.value;
-      } catch { storyFragment = null; }
-    }
+    if (storyFragment) checkStoryPublication();
     if (safePayload.projectId && safePayload.projectId !== projectId) {
       return {
         ok: true,
@@ -23019,6 +23027,23 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     const owner = activeStage10ApplicationBootstrap, runtime = owner?.getRuntime?.();
     if (owner && owner.getProjectId() !== projectId) {
       throw makeAtlasProductSceneProjectionError('E_WSE_BASELINE_PROJECT_MISMATCH', 'WSE_BASELINE_PROJECT_MISMATCH');
+    }
+    const storyAuthorityHead = storyFragment && runtime?.getCommandReceiptAuthorityHead()?.authorityHeadDigest;
+    const storySession = storyFragment && runtime?.getSession();
+    const checkStoryAuthority = () => {
+      checkStoryPublication();
+      if (!storyAuthorityHead || storySession?.projectId !== projectId || runtime !== owner.getRuntime()
+        || storyAuthorityHead !== runtime.getCommandReceiptAuthorityHead()?.authorityHeadDigest) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_AUTHORITY_STALE');
+      }
+    };
+    let storyEventCalendarDefinitions;
+    if (storyFragment) {
+      checkStoryAuthority();
+      const saved = coreState.data.projects[projectId].atlas?.calendarDefinitions ?? {};
+      const trusted = storySession.coreState.data.projects[projectId]?.atlas?.calendarDefinitions;
+      storyEventCalendarDefinitions = Object.fromEntries(Object.entries(saved)
+        .filter(([id]) => isCurrentAtlasStoryEventCalendar(saved, trusted, id)));
     }
     const previous = runtime?.getPreviousCoreRevision?.() || null;
     let previousSnapshot = null;
@@ -23048,7 +23073,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
         alternativeOffset: safePayload.alternativeOffset,
         alternativeFactOffset: safePayload.alternativeFactOffset,
         previousSnapshot,
-        ...(storyFragment ? { storyEventFragment: storyFragment } : {}),
+        ...(storyFragment ? { storyEventFragment: storyFragment, storyEventCalendarDefinitions } : {}),
         selectedSceneId: safePayload.selectedSceneId,
         subjectEntityId: safePayload.subjectEntityId,
         ...(safePayload.selectedSceneId && safePayload.malformedPromiseSubject ? { malformedPromiseSubject: true } : {}),
@@ -23093,8 +23118,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
     let storyEvents = continuityLedger.value.storyEvents;
     if (storySelection) {
       try {
-        if (!storyFragment) throw atlasStoryEventSourceStale('STORY_EVENT_SELECTOR_UNAVAILABLE');
-        await readAtlasStoryEventSavedSource(binding, storyFragment, checkStoryPublication, true);
+        await readAtlasStoryEventSavedSource(binding, storyFragment, checkStoryAuthority, storySession);
       } catch { storyEvents = storyUnavailable; }
     }
     return {
@@ -23108,6 +23132,7 @@ async function handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload = {}, pu
       atlasContinuityLedgerSurface: makeAtlasContinuityLedgerSurfaceFallback(
         safePayload.projectId,
         error && typeof error.code === 'string' ? error.code : 'ATLAS_CONTINUITY_LEDGER_READ_FAILED',
+        storySelection ? { storyEvents: storyUnavailable } : {},
       ),
     };
   }
@@ -42456,10 +42481,10 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
   }
   try {
     const bookKnowledgeCaller = commandId === 'cmd.project.document.open' && Object.hasOwn(payload, 'bookKnowledgeLocate') ? _ : null;
+    const storyEventCaller = commandId === 'atlas.storyEvent.record' ? _ : null;
     const result = PRODUCT_COMMAND_ID_SET.has(commandId)
-      ? await (nativeDialogWaitPort
-        ? dispatchProductCommandBridge(commandId, payload, { nativeDialogWaitPort })
-        : dispatchProductCommandBridge(commandId, payload))
+      ? await dispatchProductCommandBridge(commandId, payload,
+        { ...(nativeDialogWaitPort ? { nativeDialogWaitPort } : {}), ...(storyEventCaller ? { storyEventCaller } : {}) })
       : await dispatchMenuCommand(commandId, payload, { route: COMMAND_BUS_ROUTE, invocationSource: 'ui-command-bridge',
         ...(nativeDialogWaitPort ? { nativeDialogWaitPort } : {}), ...(bookKnowledgeCaller ? { bookKnowledgeCaller } : {}) });
     const response = result && result.ok === true
@@ -42549,8 +42574,12 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
   }
 
   if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && Object.hasOwn(payload, 'storyEventFragment')) {
-    if (_?.sender !== mainWindow?.webContents) return { ok: false, error: 'E_ATLAS_STORY_EVENT_OWNER' };
-    return handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload);
+    if (_?.sender !== mainWindow?.webContents || !_?.senderFrame
+      || _.senderFrame !== _.sender.mainFrame || _.senderFrame.detached) {
+      return { ok: false, error: 'E_ATLAS_STORY_EVENT_OWNER' };
+    }
+    if (Object.hasOwn(payload, 'causalAssociationChoices')) return { ok: false, error: 'E_ATLAS_STORY_EVENT_SELECTOR' };
+    return handleWorkspaceAtlasContinuityLedgerSurfaceQuery(payload, null, _);
   }
 
   if (queryId === MANUAL_MAP_WORKBENCH_QUERY_ID && Object.hasOwn(payload, 'groupCopyPreview')) {
@@ -48367,13 +48396,14 @@ function captureAtlasAssociationPreparationGuard(commandId, record) {
   return (binding, hash) => { check(); const result = base(binding, hash); return result?.then ? result.then(check) : result; };
 }
 
-function captureAtlasStoryEventPreparationGuard(commandId, record) {
+function captureAtlasStoryEventPreparationGuard(commandId, record, owner = null) {
   const base = captureManualMapPreparationGuard(commandId, record, 'ATLAS_STORY_EVENT');
   return (binding, hash) => {
     try {
+      owner?.current();
       if (isDirty) throw new Error('STORY_EVENT_SOURCE_UNSAVED');
       const result = base(binding, hash);
-      return result?.catch(error => { throw atlasStoryEventSourceStale(error.message); }) ?? result;
+      return result?.then(() => owner?.current()).catch(error => { throw atlasStoryEventSourceStale(error.message); }) ?? result;
     } catch (error) {
       throw atlasStoryEventSourceStale(error.message);
     }
@@ -48817,7 +48847,13 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
     causal.validateAtlasAssociationPayload(payload);
     captureCausalBasis = causal.captureAtlasCausalAssociationBasis;
   }
-  const guard = storyEvent ? captureAtlasStoryEventPreparationGuard(commandId, record)
+  // The trusted bridge revalidates the caller immediately before the synchronous
+  // Stage10 dispatch. Keep that top-frame lifetime bound across prepare and Save.
+  const storySender = storyEvent && payload.schemaVersion ? mainWindow?.webContents : null;
+  const storyOwner = storySender ? captureAtlasBookKnowledgeOwner(payload.projectId,
+    { sender: storySender, senderFrame: storySender.mainFrame }) : null;
+  if (storyEvent && payload.schemaVersion && !storyOwner) throw atlasStoryEventSourceStale('STORY_EVENT_OWNER_STALE');
+  const guard = storyEvent ? captureAtlasStoryEventPreparationGuard(commandId, record, storyOwner)
     : bookAuthorCommand ? captureManualMapPreparationGuard(commandId, record, 'ATLAS_AUTHOR_DECISION')
     : commandId === 'atlas.association.record' ? captureAtlasAssociationPreparationGuard(commandId, record)
     : record.domain === 'manualMap' ? captureManualMapPreparationGuard(commandId, record)
@@ -48888,12 +48924,25 @@ async function prepareCanonicalProjectTruthCommand(commandId, payload, hostEffec
   let checkStorySource = null;
   if (storyEvent) {
     const fragment = { manifestRevision: payload.expectedManifestRevision, ...payload.source };
+    const calendarId = payload.patch?.calendar?.calendarId;
+    const assertCalendarAuthority = () => {
+      if (!calendarId) return;
+      const saved = binding.coreState.data.projects[binding.projectId].atlas.calendarDefinitions;
+      if (!Object.hasOwn(saved || {}, calendarId)) return;
+      const session = activeStage10ApplicationBootstrap?.getRuntime?.()?.getSession();
+      const trusted = session?.coreState?.data?.projects?.[binding.projectId]?.atlas?.calendarDefinitions;
+      if (!isCurrentAtlasStoryEventCalendar(saved, trusted, calendarId)) {
+        throw atlasStoryEventSourceStale('STORY_EVENT_CALENDAR_AUTHORITY_STALE');
+      }
+    };
+    assertCalendarAuthority();
     const admitted = await readAtlasStoryEventSavedSource(binding, fragment, guard);
     checkStorySource = async () => {
       try {
         await guard(binding, previousHash);
         const current = await readAtlasStoryEventSavedSource(binding, fragment, guard);
         if (current.file !== admitted.file) throw atlasStoryEventSourceStale('STORY_EVENT_SAVED_TARGET_CHANGED');
+        assertCalendarAuthority();
         return current.source;
       } catch (error) {
         throw atlasStoryEventSourceStale(error.message);
@@ -49323,6 +49372,11 @@ async function dispatchProductCommandBridgeOperation(commandId, payload, hostEff
       const { validateAtlasStoryEventIntent } = await loadCoreRuntimeModule();
       storyEventGuard();
       validateAtlasStoryEventIntent(raw);
+      if (raw.schemaVersion) {
+        const owner = captureAtlasBookKnowledgeOwner(raw.projectId, hostEffectPorts.storyEventCaller);
+        storyEventGuard = captureAtlasStoryEventPreparationGuard(commandId, record, owner);
+        storyEventGuard();
+      }
       payload = cloneJsonSafe(raw);
     } catch (error) {
       return makeProductCommandBridgeError(commandId, error.code || 'E_ATLAS_STORY_EVENT_INVALID', error.message,
