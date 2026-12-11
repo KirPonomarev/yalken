@@ -27744,6 +27744,28 @@ function makeArchiveReceiptReadPort(files, directories, manifestPath) {
   };
 }
 
+function isArchiveOrderedCreateReceipt(entry) {
+  if (!entry || entry.size > ARCHIVE_COPY_REVIEW_MARKER_BYTES) return false;
+  try { return decodeArchiveCopyLocalJson(entry.buffer).kind === 'legacy-create-and-order-scene'; }
+  catch { return false; }
+}
+
+async function readArchiveOrderedCreateHistory({ entries, directories, byPath, projectId, manifestPath, invalid }) {
+  if (!manifestPath) throw invalid();
+  const { verifyArchivedLegacySceneCreate } = require('./core/project-transaction-v1.cjs');
+  const history = await verifyArchivedLegacySceneCreate({
+    manifestPath, projectId, fsAdapter: makeArchiveReceiptReadPort(byPath, directories, manifestPath),
+  });
+  const isRecoveryRole = name => {
+    const key = name.normalize('NFC').toLowerCase();
+    return key === history.receipt || key === history.directory || key.startsWith(history.directory + '/');
+  };
+  const owns = [history.receipt, history.packet];
+  if (entries.some(row => isRecoveryRole(row.relativePath) && !owns.includes(row.relativePath))
+    || directories.some(row => isRecoveryRole(row.relativePath) && row.relativePath !== history.directory)) throw invalid();
+  return { entries: owns.map(name => byPath.get(name)), directory: history.directory, treeMarkers: history.treeMarkers };
+}
+
 function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64) {
   const before = JSON.parse(plan.beforeManifestText).treeIdentity?.nodes || {};
   const after = JSON.parse(plan.manifestText).treeIdentity?.nodes || {};
@@ -28535,8 +28557,11 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
     replaced.set(comments, withEntry(comments, comments.relativePath, Buffer.from(commentText)));
 
     const receipts = entries.filter(entry => pathKey(entry.relativePath).endsWith('.wp201-commit.json'));
+    const createHistory = isArchiveOrderedCreateReceipt(treeReceipt)
+      ? await readArchiveOrderedCreateHistory({ entries, directories, byPath, projectId: sourceProjectId,
+        manifestPath: inferArchiveRestoreManifestPath(entries), invalid: unsupported }) : null;
     let inherited = receipts;
-    if (treeReceipt) {
+    if (treeReceipt && !createHistory) {
       inherited = await verifyArchiveCopyNativeMove({ byPath, directories, names, donor, sourceProjectId, scenes,
         markers: receipts, treeReceipt, chapterIds, decode: parse, pathKey, requireSupported });
     } else if (receipts.length) {
@@ -28544,6 +28569,9 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
       const boundMarkerPaths = new Map([...scenes].map(([name, scene]) => [commitPathFor(name), scene]));
       requireSupported(logicalManifestPath);
       for (const receipt of receipts) {
+        // Core already qualified these exact retained tree markers against
+        // the transaction and the matching saved bytes.
+        if (createHistory?.treeMarkers.includes(receipt.relativePath)) continue;
         const scene = boundMarkerPaths.get(receipt.relativePath);
         requireSupported(scene && receipt.buffer.length <= ARCHIVE_COPY_REVIEW_MARKER_BYTES);
         const record = parse(receipt);
@@ -28586,6 +28614,7 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
         }
       }
     }
+    if (createHistory) inherited = [...inherited, ...createHistory.entries];
     for (const receipt of inherited) {
       const historicalName = reserveHistory('.yalken-wp201.inherited-' + receipt.sha256 + '.json');
       replaced.set(receipt, withEntry(receipt, historicalName));
@@ -28594,7 +28623,8 @@ async function planArchiveCopyNativeAnnotations(archivePayload, sourceProjectId,
     const prepared = [...entries.map(entry => replaced.get(entry) || entry), ...historical];
     requireSupported(prepared.length + directories.length < 0xffff
       && prepared.reduce((size, entry) => size + entry.buffer.length, 0) <= PROJECT_ARCHIVE_IMPORT_MAX_BYTES);
-    return { ...archivePayload, entries: prepared };
+    return { ...archivePayload, entries: prepared,
+      directories: createHistory ? directories.filter(row => row.relativePath !== createHistory.directory) : directories };
   } catch (error) {
     if (error.code === 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION') throw error;
     throw unsupported();
@@ -28665,15 +28695,19 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
   const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
   const source = decodeArchiveCopyLocalJson(donor.buffer);
   if (Object.hasOwn(source.atlas ?? {}, 'storyEvents')) return null;
+  const treeReceiptPath = treeCommitPathFor(PROJECT_MANIFEST_FILENAME);
+  const treeReceipt = byPath.get(treeReceiptPath);
+  const orderedCreate = isArchiveOrderedCreateReceipt(treeReceipt);
   const records = receipts.map(row => {
     if (row.size > ARCHIVE_COPY_REVIEW_MARKER_BYTES) return null;
     try { return decodeArchiveCopyLocalJson(row.buffer); } catch { return null; }
   });
   // Notes and mixed transaction cohorts have their own Copy contracts.
-  if (byPath.has('notes.craftsman.json') || records.some(record =>
+  if (byPath.has('notes.craftsman.json') || !orderedCreate && records.some(record =>
     /^yalken\.project-transaction\.commit\.v[2-7]$/u.test(record?.schemaVersion))) return null;
 
   const invalid = () => projectLocationFailure('E_PROJECT_ARCHIVE_COPY_PORTABLE_HISTORY_UNVERIFIED');
+  if (orderedCreate && records.some(record => /^yalken\.project-transaction\.commit\.v[2-6]$/u.test(record?.schemaVersion))) throw invalid();
   const identity = await loadProjectTreeIdentityModule();
   const registry = identity.normalizeProjectTreeIdentity(source.treeIdentity);
   if (!registry.ok) throw invalid();
@@ -28689,12 +28723,11 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
 
   const names = [...entries, ...directories].map(row => key(row.relativePath));
   const { buildTransactionIntentPath } = await loadMarkdownIoModule();
-  const prohibited = new Set([journalPathFor(PROJECT_MANIFEST_FILENAME), treeCommitPathFor(PROJECT_MANIFEST_FILENAME),
+  const prohibited = new Set([journalPathFor(PROJECT_MANIFEST_FILENAME),
     locationPathFor(PROJECT_MANIFEST_FILENAME), ...scenes.map(buildTransactionIntentPath)].map(key));
   const activePaths = new Set(scenes.map(commitPathFor));
-  if (receiptDirectory || new Set(names).size !== names.length || names.some(name => prohibited.has(name)
-    || name === '.yalken-recovery' || name.startsWith('.yalken-recovery/')
-    || name.endsWith('.tx.intent.json'))
+  if (receiptDirectory || new Set(names).size !== names.length
+    || names.some(name => prohibited.has(name) || name.endsWith('.tx.intent.json'))
     || receipts.some(row => !activePaths.has(row.relativePath))) throw invalid();
 
   const { parseObservablePayload } = await loadDocumentContentEnvelopeModule();
@@ -28709,16 +28742,25 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
   // role and binding inside that snapshot, without accessing its old path.
   const logicalManifestPath = inferArchiveRestoreManifestPath(entries);
   if (!logicalManifestPath) throw invalid();
-  for (const [index, record] of records.entries()) {
-    if (record?.schemaVersion !== COMMIT_SCHEMA_VERSION
-      || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
-      || !receipts[index].buffer.equals(Buffer.from(JSON.stringify(record) + '\n'))) throw invalid();
+  let createHistory;
+  if (orderedCreate) {
+    createHistory = await readArchiveOrderedCreateHistory({ entries, directories, byPath, projectId: sourceProjectId,
+      manifestPath: logicalManifestPath, invalid });
+  } else {
+    if (names.some(name => name === key(treeReceiptPath) || name === '.yalken-recovery' || name.startsWith('.yalken-recovery/'))) throw invalid();
+    for (const [index, record] of records.entries()) {
+      if (record?.schemaVersion !== COMMIT_SCHEMA_VERSION
+        || Object.keys(record).sort().join(',') !== 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
+        || !receipts[index].buffer.equals(Buffer.from(JSON.stringify(record) + '\n'))) throw invalid();
+    }
   }
-
   await assertPlainArchiveCopyHistory(archivePayload, source, byPath, key, invalid);
   // No archived marker authorizes recovery or a write in the new book.
   // An earlier manifest digest stays in the unchanged historical bytes.
-  const payload = retireArchiveCopyReceipts(archivePayload, receipts);
+  const historical = [...receipts, ...(createHistory?.entries ?? [])];
+  const payload = retireArchiveCopyReceipts(createHistory
+    ? { ...archivePayload, directories: directories.filter(row => row.relativePath !== createHistory.directory) }
+    : archivePayload, historical);
   const library = await inspectArchiveCopyLibrary(fileManager.getDocumentsPath(), sourceProjectId);
   return {
     payload,
@@ -28728,7 +28770,7 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
     witness: {
       archiveSha256: archivePayload.archiveSha256,
       archiveManifestSha256: donor.sha256,
-      markers: receipts.map(row => ({ path: row.relativePath, sha256: row.sha256 })),
+      markers: historical.map(row => ({ path: row.relativePath, sha256: row.sha256 })),
     },
   };
 }
@@ -29229,7 +29271,19 @@ async function verifyProjectArchiveDirectoryRoster(snapshot, directories, owners
   for (const relative of ['', ...expected]) {
     const own = ownership.directories.get(path.join(tempRoot, relative));
     const named = await fs.lstat(path.join(actualRoot, relative), { bigint: true });
-    if (!own || own.dev !== named.dev || own.ino !== named.ino || !named.isDirectory() || named.isSymbolicLink()) {
+    if (!own || own.dev !== named.dev || own.ino !== named.ino || own.mode !== named.mode
+      || !named.isDirectory() || named.isSymbolicLink()) {
+      throw Error('PROJECT_ARCHIVE_IMPORT_STAGING_CHANGED');
+    }
+  }
+}
+
+async function verifyPublishedArchiveCopyFiles(entries, ownership, root) {
+  if (ownership.files.size !== entries.length) throw Error('PROJECT_ARCHIVE_IMPORT_ROSTER_MISMATCH');
+  for (const { relativePath } of entries) {
+    const expected = ownership.files.get(relativePath)?.identity;
+    const actual = await fs.lstat(path.join(root, relativePath), { bigint: true });
+    if (!expected || !actual.isFile() || actual.isSymbolicLink() || !sameArchiveCopyLocalStamp(expected, actual)) {
       throw Error('PROJECT_ARCHIVE_IMPORT_STAGING_CHANGED');
     }
   }
@@ -38813,8 +38867,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       if (normalizeStableProjectId(publishedManifestRecord.manifest?.projectId) !== newProjectId) {
         throw new Error('PROJECT_ARCHIVE_IMPORT_MANIFEST_READBACK_MISMATCH');
       }
+      if (mode === 'copy') await verifyPublishedArchiveCopyFiles(stagedArchivePayload.entries, ownership, targetRoot);
       const published = await collectProjectArchiveSourceEntries(targetRoot);
-      await verifyProjectArchiveDirectoryRoster(published, archivePayload.directories, ownership, tempRoot, targetRoot);
+      await verifyProjectArchiveDirectoryRoster(published, stagedArchivePayload.directories, ownership, tempRoot, targetRoot);
       if (published.files.length !== stagedArchivePayload.entries.length) throw Error('PROJECT_ARCHIVE_IMPORT_ROSTER_MISMATCH');
       for (const entry of stagedArchivePayload.entries) {
         const actual = published.files.find(row => row.relativePath === entry.relativePath);
@@ -38824,6 +38879,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       }
       await getProjectLocation({ manifestPath, projectId: newProjectId });
       assertRestoreTrustCurrent();
+      if (mode === 'copy') await verifyPublishedArchiveCopyFiles(stagedArchivePayload.entries, ownership, targetRoot);
       publication.readbackVerified = true;
       await lease.assertOwned();
       const normalizedManifest = await normalizeProjectManifest(nextManifest, preferredName);
@@ -41134,7 +41190,7 @@ function getTreeNodeIdsForOrderedEntries(parentPath, entries, manifest) {
     .filter((nodeId) => typeof nodeId === 'string' && nodeId.trim());
 }
 
-async function buildImportedRomanTree(romanPath) {
+async function buildImportedRomanTree(romanPath, kinds) {
   const importedPath = joinPathSegmentsWithinRoot(romanPath, ['Imported'], {
     resolveSymlinks: false,
   });
@@ -41142,13 +41198,14 @@ async function buildImportedRomanTree(romanPath) {
     return null;
   }
 
+  const projectRoot = path.dirname(romanPath);
   const entries = await readDirectoryEntries(importedPath);
   const children = entries
     .filter((entry) => entry.isFile && entry.name.toLowerCase().endsWith('.txt'))
     .map((entry) => buildNode({
       name: entry.baseName,
       label: entry.baseName,
-      kind: 'scene',
+      kind: kinds.get(toProjectTreeBindingKey(projectRoot, entry.path)) === 'chapter-file' ? 'chapter-file' : 'scene',
       nodePath: entry.path,
       children: [],
     }));
@@ -41167,13 +41224,7 @@ async function buildImportedRomanTree(romanPath) {
   });
 }
 
-async function buildAuthoredRomanTree(romanPath, projectName) {
-  const record = await readProjectManifest(projectName);
-  const nodes = record?.manifest?.treeIdentity?.nodes || {};
-  const kinds = new Map();
-  for (const node of Object.values(nodes)) {
-    if (node?.present !== false && typeof node?.bindingKey === 'string') kinds.set(node.bindingKey, node.kind);
-  }
+async function buildAuthoredRomanTree(romanPath, kinds) {
   const projectRoot = path.dirname(romanPath);
   let count = 0;
   const visit = async (directory, depth) => {
@@ -41196,6 +41247,12 @@ async function buildAuthoredRomanTree(romanPath, projectName) {
 
 async function buildRomanTree(projectName = DEFAULT_PROJECT_NAME) {
   const romanPath = getProjectSectionPath('roman', projectName);
+  const record = await readProjectManifest(projectName);
+  const nodes = record?.manifest?.treeIdentity?.nodes || {};
+  const kinds = new Map();
+  for (const node of Object.values(nodes)) {
+    if (node?.present !== false && typeof node?.bindingKey === 'string') kinds.set(node.bindingKey, node.kind);
+  }
   const childNodes = ROMAN_SECTION_LABELS.map((label) =>
     buildNode({
       name: label,
@@ -41207,8 +41264,8 @@ async function buildRomanTree(projectName = DEFAULT_PROJECT_NAME) {
       children: []
     })
   );
-  childNodes.push(...await buildAuthoredRomanTree(romanPath, projectName));
-  const importedNode = await buildImportedRomanTree(romanPath);
+  childNodes.push(...await buildAuthoredRomanTree(romanPath, kinds));
+  const importedNode = await buildImportedRomanTree(romanPath, kinds);
   if (importedNode) {
     childNodes.push(importedNode);
   }
@@ -42702,11 +42759,14 @@ async function handleWorkspaceProjectTreeQuery(payload) {
     const projectRoot = getProjectRootPath(), projectName = currentProjectName || DEFAULT_PROJECT_NAME;
     // Project-wide tree reads survive same-project document/session replacement.
     const owner = activeStage10ApplicationBootstrap;
+    const createEpoch = legacySceneCreateEpoch;
+    if (legacySceneCreateRoot === projectRoot) throw treeCohortError('E_TREE_QUERY_STALE');
     const projectTree = await buildProjectTreeRootsWithIdentitiesReadOnly();
     const { projectId, roots } = projectTree;
     const mutation = await require('./main/projectTreeReadPort.cjs').readVerifiedProjectTreeProjection({ manifestPath: projectTree.manifestPath, projectId });
     if (projectRoot !== getProjectRootPath() || projectName !== (currentProjectName || DEFAULT_PROJECT_NAME)
       || owner !== activeStage10ApplicationBootstrap
+      || createEpoch !== legacySceneCreateEpoch
       || fsSync.readFileSync(projectTree.manifestPath, 'utf8') !== projectTree.manifestRaw) throw treeCohortError('E_TREE_QUERY_STALE');
     return {
       ok: true,
@@ -44064,6 +44124,8 @@ async function handleUiCreateNodeCommand(payload) {
   if (typeof safePayload.kind !== 'string') {
     return { ok: false, error: 'Invalid payload' };
   }
+  const owner = activeStage10ApplicationBootstrap, window = mainWindow;
+  const activeFile = currentFilePath, subject = currentLifecycleSubjectId(), session = commentAuthoringSessionId;
   let parentNode;
   try {
     parentNode = await resolveProjectTreeNodeIdentity(safePayload.parentNodeId, safePayload.projectId);
@@ -44080,12 +44142,27 @@ async function handleUiCreateNodeCommand(payload) {
   const name = typeof safePayload.name === 'string' ? safePayload.name : '';
   const safeName = sanitizeFilename(name);
 
-  const owner = activeStage10ApplicationBootstrap, window = mainWindow;
   const assertCurrent = () => {
-    if (getProjectRootPath() !== parentNode.projectRoot || owner !== activeStage10ApplicationBootstrap || window !== mainWindow) {
+    if (getProjectRootPath() !== parentNode.projectRoot || owner !== activeStage10ApplicationBootstrap
+      || window !== mainWindow || window?.isDestroyed() || activeFile !== currentFilePath
+      || subject !== currentLifecycleSubjectId() || session !== commentAuthoringSessionId) {
       throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
     }
   };
+  if (kind === 'scene' && parentNode.kind === 'chapter-folder'
+    && parentPath === path.join(parentNode.projectRoot, 'roman', 'Imported')) {
+    try {
+      assertCurrent();
+      const physicalParent = fsSync.lstatSync(parentPath, { bigint: true });
+      if (await readTreeCohortPath(parentNode.projectRoot, 'roman/Imported/01 Начало.txt', false, true)) {
+        return await handleLegacyOrderedSceneCreate(parentNode, safeName || 'Новая сцена', assertCurrent, physicalParent);
+      }
+      assertCurrent();
+    } catch (error) {
+      return makeTreeMoveError(error.code || 'E_TREE_LEGACY_CREATE_FAILED', 'LEGACY_CREATE_REFUSED');
+    }
+  }
+
   const createTarget = async (baseName, isFile, usePrefix) => {
     const entries = usePrefix ? await readDirectoryEntries(parentPath) : [];
     const prefix = usePrefix ? formatPrefixedName(baseName, entries.length + 1) : baseName;
@@ -44351,7 +44428,8 @@ async function refuseCleanLedgerSplit(context, payload, disk) {
   throw treeCohortError('E_TREE_TOPOLOGY_PENDING_UNSUPPORTED');
 }
 
-async function captureTreeMutationContext(commandId, payload, { requireClean = false, compareEmptyRenameUndoScene = false } = {}) {
+async function captureTreeMutationContext(commandId, payload, { requireClean = false, compareEmptyRenameUndoScene = false, createOwner } = {}) {
+  createOwner?.();
   userBookmarkCapability(commandId);
   const projectRoot = getProjectRootPath(), projectName = currentProjectName || DEFAULT_PROJECT_NAME;
   const owner = activeStage10ApplicationBootstrap, subject = currentLifecycleSubjectId();
@@ -44416,8 +44494,22 @@ async function captureTreeMutationContext(commandId, payload, { requireClean = f
     // Avoid rewriting an unchanged scene commit: exact tree Undo binds it too.
     if (isDirty || !cleanSame) {
       if (requireClean) throw treeCohortError('E_MAP_PROMOTION_WORKING_TEXT');
+      createOwner?.();
       const saved = await handleSave();
-      if (saved !== true) throw treeCohortError('E_TREE_SAVE_SCENE_FIRST');
+      if (saved !== true) {
+        if (createOwner) {
+          createOwner();
+          let pending;
+          try { pending = await readPendingProjectTransactionBinding({ manifestPath }); }
+          catch {
+            createOwner();
+            throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+          }
+          createOwner();
+          if (pending.pending) throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+        }
+        throw treeCohortError('E_TREE_SAVE_SCENE_FIRST');
+      }
       snapshot = await requestEditorSnapshot();
       if (subject !== currentLifecycleSubjectId() || session !== commentAuthoringSessionId
         || owner !== activeStage10ApplicationBootstrap || filePath !== currentFilePath
@@ -44441,12 +44533,42 @@ async function captureTreeMutationContext(commandId, payload, { requireClean = f
     && session === commentAuthoringSessionId && filePath === currentFilePath;
   const guard = () => {
     userBookmarkCapability(commandId);
+    createOwner?.();
     if (!identityCurrent() || generation !== lastSignaledEditGeneration
       || isDirty || autoSaveInProgress || activePendingRecording) throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
   };
   guard();
   return { projectRoot, projectName, manifestPath, manifest: raw.manifest, beforeManifestText: raw.raw,
     filePath, generation, guard, identityCurrent, editorSnapshotContent, editorSnapshotGeneration, editorSnapshot };
+}
+
+async function handleLegacyOrderedSceneCreate(parent, name, assertCurrent, physicalParent) {
+  const commandId = 'cmd.project.tree.createNode';
+  userBookmarkCapability(commandId);
+  const projectId = parent.projectId;
+  const assertParent = () => {
+    const now = fsSync.lstatSync(parent.nodePath, { bigint: true });
+    if (!physicalParent.isDirectory() || !now.isDirectory() || now.dev !== physicalParent.dev || now.ino !== physicalParent.ino) {
+      throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+    }
+  };
+  const createOwner = () => { assertCurrent(); assertParent(); };
+  createOwner();
+  let before;
+  try { before = await readVerifiedProjectTreeMutation({ manifestPath: getProjectManifestPath(), projectId }); }
+  catch (error) {
+    createOwner();
+    if (error.code === 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED') throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+    throw error;
+  }
+  createOwner();
+  return runTreeCohortIntent(commandId, { projectId, expectedTreeRevision: before.treeRevision }, async context => {
+    const currentParent = await resolveTreeCohortNode(parent.nodeId, projectId, context);
+    if (currentParent.kind !== 'chapter-folder' || currentParent.nodePath !== parent.nodePath) {
+      throw treeCohortError('E_TREE_COHORT_CONTEXT_STALE');
+    }
+    return { parentNodeId: parent.nodeId, name };
+  }, { orderedCreate: true, createOwner, assertParent, compareEmptyRenameUndoScene: true });
 }
 
 async function assertTreeTopologySelection(context, payload, node, split) {
@@ -44540,6 +44662,7 @@ async function publishTreeCohortActiveContext(bound) {
     userBookmarkCapability(bound.commandId);
     if (getProjectRootPath() !== bound.projectRoot || currentFilePath !== bound.filePath
       || activeStage10ApplicationBootstrap !== bound.owner || commentAuthoringSessionId !== bound.session
+      || bound.transactionId && (mainWindow !== bound.window || !mainWindow || mainWindow.isDestroyed())
       || lastSignaledEditGeneration !== bound.generation || isDirty || autoSaveInProgress || activePendingRecording) throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
   };
   guard();
@@ -44549,6 +44672,13 @@ async function publishTreeCohortActiveContext(bound) {
   const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
   guard();
   if (manifest.projectId !== bound.projectId) throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
+  if (bound.transactionId) {
+    const state = await readVerifiedProjectTreeMutation({ manifestPath, projectId: bound.projectId });
+    guard();
+    if (state.treeRevision !== bound.treeRevision || state.receipt?.transactionId !== bound.transactionId) {
+      throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
+    }
+  }
   const saved = await saveLastFile({ preserveSelectionOnPathRebind: true, beforeWrite: guard,
     projectBinding: { projectId: bound.projectId, projectRoot: bound.projectRoot, manifestPath, manifest } });
   guard();
@@ -44841,6 +44971,7 @@ async function readMapScenePromotionInventory(projectRoot, packet) {
 async function runTreeCohortIntent(commandId, payload, build, options = {}) {
   treeBackupCaptureDepth++;
   let publication = null, committedOutcome = null;
+  const orderedCreate = options.orderedCreate === true;
   try {
     if (activeBackupPromise) await activeBackupPromise;
     const context = await captureTreeMutationContext(commandId, payload, options);
@@ -44850,7 +44981,7 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
     }
     // Complete the current scene's missing periodic checkpoint before binding
     // the exact cohort; identical later timers then dedupe against this hash.
-    if (mainWindow && context.filePath && commandId !== 'cmd.project.tree.undoLastMutation'
+    if (!orderedCreate && mainWindow && context.filePath && commandId !== 'cmd.project.tree.undoLastMutation'
       && commandId !== MANUAL_MAP_SCENE_PROMOTE_COMMAND) {
       const checkpoint = await runCreateBackup(payload.projectId);
       if (checkpoint?.success !== true) throw treeCohortError(checkpoint?.code || 'E_TREE_BACKUP_REQUIRED');
@@ -44898,7 +45029,10 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
             lastMutation: state.lastMutation?.id, receipt: state.receipt, retainedPacket: state.retainedPacket,
             currentManifestText: beforeManifestText, currentInventory: inventory.inventory,
             notesText: inventory.notesText, commentsText: inventory.commentsText, operationId })
-          : promotion ? cohort.planManualMapScenePromotion({
+          : orderedCreate ? cohort.planLegacySceneCreate({
+            ...request, projectId: payload.projectId, manifestPath: context.manifestPath, operationId,
+            beforeManifestText, expectedTreeRevision: state.treeRevision, ...inventory,
+          }) : promotion ? cohort.planManualMapScenePromotion({
             ...request.promotion, manifestPath: context.manifestPath, operationId, beforeManifestText,
             expectedTreeRevision: state.treeRevision, notesText: inventory.notesText, commentsText: inventory.commentsText,
           }) : cohort.planProjectTreeCohort({ projectId: payload.projectId, manifestPath: state.transactionManifestPath || context.manifestPath,
@@ -44913,19 +45047,26 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
           commandSeq: JSON.parse(plan.manifestText).lastCommandId, previousStateHash: computeHash(plan.beforeManifestText),
           nextStateHash: computeHash(plan.manifestText),
         }) : null;
-        const expired = promotion || promotionUndo ? { expiredCount: 0 }
+        const expired = orderedCreate || promotion || promotionUndo ? { expiredCount: 0 }
           : await expireProjectWordRoundsBeforeTree(context.projectRoot, context.guard);
         context.guard();
-        const backup = await backupManager.createBackup(context.manifestPath, beforeManifestText, { basePath: context.projectRoot });
-        context.guard();
-        if (!backup?.success) throw treeCohortError('E_TREE_MOVE_BACKUP_FAILED');
-        const recovery = await createProjectTreeMoveRecovery(context.manifestPath, context.projectRoot, beforeManifestText, options);
-        context.guard();
-        if (!recovery.snapshotHashMatchesInput) throw treeCohortError('E_TREE_MOVE_BACKUP_FAILED');
+        let recovery;
+        if (!orderedCreate) {
+          const backup = await backupManager.createBackup(context.manifestPath, beforeManifestText, { basePath: context.projectRoot });
+          context.guard();
+          if (!backup?.success) throw treeCohortError('E_TREE_MOVE_BACKUP_FAILED');
+          recovery = await createProjectTreeMoveRecovery(context.manifestPath, context.projectRoot, beforeManifestText, options);
+          context.guard();
+          if (!recovery.snapshotHashMatchesInput) throw treeCohortError('E_TREE_MOVE_BACKUP_FAILED');
+        }
         if (typeof options.beforeFsMove === 'function') await options.beforeFsMove({ renames: request.renames || [] });
         context.guard();
+        const recoverUnderLease = async () => {
+          await lease.assertOwned();
+          if (orderedCreate) options.assertParent();
+        };
         const transactionRequest = { manifestPath: context.manifestPath, revision: context.generation,
-          treeCohort: plan, revalidate: context.guard,
+          treeCohort: plan, revalidate: orderedCreate ? async () => { await recoverUnderLease(); context.guard(); } : context.guard,
           notesGuard, fsAdapter: guardPhysicalNotesPublication(context.projectRoot, notesGuard),
           ...(typeof options.afterFsMoveBeforeIdentity === 'function' ? { afterTreeFilesPublish: options.afterFsMoveBeforeIdentity } : {}),
           verifyManifestContinuation: r => authority.verifyManifestContinuation({ ...r, projectId: payload.projectId }),
@@ -44935,6 +45076,14 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
               expectedText, nextText, label: `tree:${reason}` });
           } };
         let result;
+        const createTransactionId = orderedCreate
+          ? computeHash(`${plan.projectId}
+${plan.planDigest}
+${context.generation}`) : null;
+        if (orderedCreate) {
+          legacySceneCreateRoot = context.projectRoot;
+          legacySceneCreateEpoch++;
+        }
         try { result = await commitProjectTransaction(transactionRequest); }
         catch (error) {
           logDevError('project tree cohort commit', error);
@@ -44943,24 +45092,49 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
           try {
             const pending = await readPendingProjectTransactionBinding({ manifestPath: context.manifestPath });
             if (pending.pending) {
-              const recoveryResult = await recoverProjectTransaction({ ...transactionRequest, revalidate: () => lease.assertOwned() });
+              if (orderedCreate && (pending.mode !== 'tree' || pending.transactionId !== createTransactionId)) {
+                throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+              }
+              const recoveryResult = await recoverProjectTransaction({ ...transactionRequest, revalidate: recoverUnderLease });
               if (promotion && recoveryResult.outcome === 'COMMITTED_ROLLED_FORWARD') {
                 committedOutcome = { treeRevision: state.treeRevision + 1 };
               }
             }
+            if (orderedCreate) {
+              const verified = await readVerifiedProjectTreeMutation({ manifestPath: context.manifestPath, projectId: plan.projectId });
+              if (verified.receipt?.transactionId === createTransactionId && verified.treeRevision === state.treeRevision + 1
+                && verified.receipt.kind === plan.kind && (await fs.readFile(context.manifestPath, 'utf8')) === plan.manifestText) {
+                result = { success: true, treeRevision: verified.treeRevision, lastMutation: verified.lastMutation,
+                  transactionId: createTransactionId, pathBindings: plan.pathBindings };
+              } else if (verified.treeRevision !== state.treeRevision
+                || (await fs.readFile(context.manifestPath, 'utf8')) !== plan.beforeManifestText) {
+                throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+              }
+            }
           }
           catch (recoveryError) {
+            if (orderedCreate) throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
             if (promotion) throw treeCohortError('E_MAP_PROMOTION_RECOVERY_REQUIRED');
             throw treeCohortError(recoveryError.code || 'E_TREE_RECOVERY_REQUIRED');
           }
-          throw treeCohortError(typeof options.afterFsMoveBeforeIdentity === 'function' ? 'E_TREE_MOVE_FILESYSTEM_FAILED'
+          if (!result) throw treeCohortError(typeof options.afterFsMoveBeforeIdentity === 'function' ? 'E_TREE_MOVE_FILESYSTEM_FAILED'
             : error.code || 'E_TREE_COHORT_FAILED');
+        } finally {
+          if (orderedCreate) {
+            legacySceneCreateRoot = null;
+            legacySceneCreateEpoch++;
+          }
         }
         if (result.success !== true) throw treeCohortError(result.code || 'E_TREE_MOVE_FILESYSTEM_FAILED');
+        if (orderedCreate && (result.transactionId !== createTransactionId || result.treeRevision !== state.treeRevision + 1)) {
+          throw treeCohortError('E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+        }
         // Commit is already durable. Reconcile its path ownership even if
         // typing arrives during the final journal removal; never erase that
         // buffer or let its next save recreate the vanished original path.
-        committedOutcome = { treeRevision: result.treeRevision };
+        committedOutcome = { treeRevision: result.treeRevision, ...(orderedCreate
+          ? { nodeId: plan.createdNodeIds[0], transactionId: result.transactionId } : {}) };
+        if (orderedCreate) options.assertParent();
         for (const entry of plan.entries.filter(x => x.role === 'scene' && x.afterBase64 !== null)) {
           if (Array.isArray(plan.scenePartitions) || plan.entries.some(x => x.role === 'recoverySnapshot' && x.afterBase64 === entry.afterBase64
             && path.posix.dirname(x.relativePath) === path.posix.dirname(entry.relativePath)
@@ -45000,10 +45174,12 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
           publication = { projectRoot: context.projectRoot, filePath: nextFile, generation: context.generation,
             editorSnapshotGeneration: context.editorSnapshotGeneration ?? context.generation,
             owner: activeStage10ApplicationBootstrap, session: commentAuthoringSessionId, commandId,
-            projectId: payload.projectId, treeRevision: result.treeRevision, pathBindings: result.pathBindings || [], priorFilePath: context.filePath, activeBeforeContent: context.editorSnapshotContent ?? activeBeforeContent };
+            projectId: payload.projectId, treeRevision: result.treeRevision, pathBindings: result.pathBindings || [], priorFilePath: context.filePath, activeBeforeContent: context.editorSnapshotContent ?? activeBeforeContent,
+            ...(orderedCreate ? { transactionId: result.transactionId, window: mainWindow } : {}) };
           if (workingChanged && removedCopy) Object.assign(publication, { detached: true, removedCopy, treeRevision: result.treeRevision });
         }
         if (workingChanged && !publication?.detached) throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
+        if (orderedCreate) return { ok: true, ...committedOutcome, lastMutation: result.lastMutation };
         if (promotion) return { ok: true, projectId: plan.projectId, mapId: plan.input.mapId, nodeId: plan.input.nodeId,
           sceneId: plan.createdNodeIds[0], treeRevision: result.treeRevision, lastMutation: result.lastMutation,
           transactionId: result.transactionId, events: [promotionEvent] };
@@ -45020,6 +45196,10 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
     return outcome;
   } catch (error) {
     logDevError('project tree cohort', error);
+    if (orderedCreate && committedOutcome) {
+      return { ...makeTreeMoveError('E_TREE_CREATE_ORDER_COMMITTED_NOT_ADOPTED', 'LEGACY_CREATE_COMMITTED'),
+        ...committedOutcome, committed: true };
+    }
     return { ...makeTreeMoveError(error.code || 'E_TREE_COHORT_FAILED', error.message || 'TREE_COHORT_FAILED'),
       ...(committedOutcome ? { committed: true, treeRevision: committedOutcome.treeRevision } : {}) };
   } finally { treeBackupCaptureDepth--; }
@@ -45355,6 +45535,9 @@ async function handleUiTreeUndoCommand(payload) {
   let compareEmptyRenameUndoScene = false;
   try {
     const current = await readVerifiedProjectTreeMutation({ manifestPath: getProjectManifestPath(), projectId: safe.projectId });
+    if (current.lastMutation?.kind === 'legacy-create-and-order-scene') {
+      return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_CREATE_INVERSE_UNPROVEN');
+    }
     if (current.lastMutation?.kind === 'manual-map-promote-scene') {
       assertMapScenePromotionUndoTargetInactive(current, getProjectRootPath());
       requireClean = true;
@@ -46032,6 +46215,7 @@ async function prepareUserBookmarkBackup(filePath, snapshot) {
 // Serialize periodic history before a tree inventory is bound. The receipt is
 // an opaque stale-publication fence, never manuscript or mutation authority.
 let activeBackupPromise = null, treeBackupCaptureDepth = 0;
+let legacySceneCreateEpoch = 0, legacySceneCreateRoot = null;
 const treeBackupSeeds = new Map();
 function createBackup() {
   if (projectArchiveOpenCapture) return Promise.resolve({ success: false, code: 'E_PROJECT_ARCHIVE_OPEN_IN_PROGRESS' });

@@ -648,8 +648,32 @@ test('an applied Single Replace can refresh its own same-scene publication', asy
 
 test('registered Unicode Single Replace rebases the same footnote and its synced scene history can restore it', async t => {
   const f = await annotatedFixture(t);
+  const { projectId } = f.binding;
+  const { manifestPath } = JSON.parse(fs.readFileSync(f.markerPath, 'utf8'));
+  const previous = f.snapshot();
+  const tree = await f.query('query.projectTree', { projectId, tab: 'roman' });
+  assert.equal(tree.ok, true, JSON.stringify(tree));
+  const roman = tree.root.children.find(node => node.kind === 'roman-root');
+  const chapter = await f.command('tree.createNode', {
+    projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Synthetic Later Chapter',
+  });
+  assert.equal(chapter.ok, true, JSON.stringify(chapter));
   const before = f.snapshot(), note = f.readNote();
+  assert.equal(before.markerPath, previous.markerPath);
+  assert.equal(before.scenePath, previous.scenePath);
+  assert.equal(before.siblingPath, previous.siblingPath);
   assert.notEqual(JSON.parse(before.markerPath).manifestDigest, digest(before.manifestPath), 'exercise an actually continued manifest');
+  assert.equal(JSON.parse(before.manifestPath).treeIdentity.nodes[chapter.value.nodeId].kind, 'chapter-folder');
+  const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const authority = createMainProjectManifestAuthority({
+    anchorRoot: path.join(f.host.root, 'userData', 'stage10-integrity-anchors'),
+  });
+  const continued = await readVerifiedProjectTransaction({
+    scenePath: f.scenePath, manifestPath,
+    verifyManifestContinuation: input => authority.verifyManifestContinuation({ ...input, projectId }),
+  });
+  assert.equal(continued.transactionId, JSON.parse(before.markerPath).transactionId);
   const result = await f.replace();
   assert.equal(result?.applied, true, JSON.stringify(result));
   const after = f.snapshot(), updated = f.readNote();

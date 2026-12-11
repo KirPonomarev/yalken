@@ -96,7 +96,18 @@ async function openTrashCase(t) {
   const original = binding(leftId);
   const destination = path.join(book, 'trash', path.basename(original));
   const remove = nodeId => invoke('cmd.project.tree.deleteNode', { projectId, nodeId });
-  return { host, dialog, projectId, leftId, chapter, book, original, destination, binding, edit, invoke, ok, remove };
+  return { host, dialog, projectId, leftId, chapter, book, original, destination, binding, tree, edit, invoke, ok, remove };
+}
+
+async function rebindAfterCreate(fixture, siblingId) {
+  const current = await fixture.tree();
+  const chapter = current.root.children.find(node => node.kind === 'roman-root')
+    .children.find(node => node.nodeId === fixture.chapter.nodeId);
+  assert.deepEqual(chapter.children.filter(node => node.kind === 'scene').map(node => node.nodeId),
+    [fixture.leftId, siblingId]);
+  const original = fixture.binding(fixture.leftId);
+  assert.deepEqual(paragraphs(fs.readFileSync(original, 'utf8')), [retainedText]);
+  return { ...fixture, chapter, original, destination: path.join(fixture.book, 'trash', path.basename(original)) };
 }
 
 async function trashRenderer(fixture) {
@@ -171,11 +182,12 @@ async function waitUntilHeld(request, held) {
 }
 
 test('Trash refuses a dirty active scene or its chapter without moving either saved scene', async t => {
-  const fixture = await openTrashCase(t);
-  await saveInitial(fixture);
-  const sibling = await fixture.ok('cmd.project.tree.createNode', {
-    projectId: fixture.projectId, parentNodeId: fixture.chapter.nodeId, kind: 'scene', name: 'Соседняя сцена',
+  const initial = await openTrashCase(t);
+  await saveInitial(initial);
+  const sibling = await initial.ok('cmd.project.tree.createNode', {
+    projectId: initial.projectId, parentNodeId: initial.chapter.nodeId, kind: 'scene', name: 'Соседняя сцена',
   });
+  const fixture = await rebindAfterCreate(initial, sibling.nodeId);
   await fixture.edit(newText, 2);
   const before = roster(fixture.book);
   assertRefused(await fixture.remove(fixture.leftId));
@@ -291,11 +303,12 @@ test('Clean Trash clears the old selection without a later unscoped status publi
 
 
 async function openSiblingDuringTrash(t, wholeChapter) {
-  const fixture = await openTrashCase(t);
-  await saveInitial(fixture);
-  const sibling = await fixture.ok('cmd.project.tree.createNode', {
-    projectId: fixture.projectId, parentNodeId: fixture.chapter.nodeId, kind: 'scene', name: 'Вторая сцена',
+  const initial = await openTrashCase(t);
+  await saveInitial(initial);
+  const sibling = await initial.ok('cmd.project.tree.createNode', {
+    projectId: initial.projectId, parentNodeId: initial.chapter.nodeId, kind: 'scene', name: 'Вторая сцена',
   });
+  const fixture = await rebindAfterCreate(initial, sibling.nodeId);
   const siblingPath = fixture.binding(sibling.nodeId);
   const dir = path.dirname(fixture.original);
   const source = wholeChapter ? dir : fixture.original;

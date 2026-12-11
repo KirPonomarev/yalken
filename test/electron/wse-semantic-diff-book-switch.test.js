@@ -2727,12 +2727,14 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
   const before = [book.snapshot(), fs.readFileSync(book.target.file)];
   assert.deepEqual(ids((await read()).selectedKnowledge), ['warning']);
   const knowledge = (await read({ knowledgeScope: 'BOOK' })).selectedKnowledge;
-  assert.deepEqual(ids(knowledge), ['target-belief', 'warning'], 'BOOK uses both scenes in the saved narrative order');
-  assert.deepEqual(knowledge.rows.map(row => row.epistemicState), ['BELIEVED', 'KNOWN']);
-  assert.deepEqual(knowledge.rows.map(row => row.evidence.sceneId), [book.target.sceneId, book.source.sceneId]);
-  assert.deepEqual([knowledge.rows[0].evidence.startOffset, knowledge.rows[0].evidence.endOffset], [16, 27]);
+  assert.deepEqual(ids(knowledge), ['warning', 'target-belief'], 'BOOK uses both scenes in the saved narrative order');
+  assert.deepEqual(knowledge.rows.map(row => row.epistemicState), ['KNOWN', 'BELIEVED']);
+  assert.deepEqual(knowledge.rows.map(row => row.evidence.sceneId), [book.source.sceneId, book.target.sceneId]);
+  const row = knowledge.rows.find(candidate => candidate.id === 'target-belief');
+  assert.deepEqual([row.evidence.startOffset, row.evidence.endOffset], [16, 27]);
+  assert.equal(row.evidence.quote, quote);
   const capped = (await read({ knowledgeScope: 'BOOK', rowLimit: 1 })).selectedKnowledge;
-  assert.deepEqual([ids(capped), capped.totalCount, capped.omittedCount], [['target-belief'], 2, 1]);
+  assert.deepEqual([ids(capped), capped.totalCount, capped.omittedCount], [['warning'], 2, 1]);
   for (const [overrides, sender] of [[{ knowledgeScope: null }, frame], [{ knowledgeScope: 'BOOK' }, { ...frame }],
     [{ knowledgeScope: 'BOOK', selectedSceneId: book.target.sceneId }, frame],
     [{ knowledgeScope: 'BOOK', subjectEntityId: 'unregistered' }, frame]]) {
@@ -2759,7 +2761,6 @@ test('Atlas BOOK Knowledge reads the selected character across saved scenes', { 
 
   const command = async (payload, senderFrame = frame) => host.handlers.get('ui:command-bridge')(
     { sender: host.window.webContents, senderFrame }, createEnvelope('ui:command-bridge', 'cmd.project.document.open', payload));
-  const row = knowledge.rows[0];
   const { factId, evidenceState, ...anchor } = row.evidence;
   assert.equal(evidenceState, 'current');
   const digest = value => createHash('sha256').update(value).digest('hex');

@@ -24,6 +24,7 @@ import { applyFreeEditProDataInvalidation } from './proRoundtripPreservation.mjs
 
 export const TREE_COHORT_MODE = 'PROJECT_TREE_COHORT_V1';
 export const MANUAL_MAP_SCENE_PROMOTION_KIND = 'manual-map-promote-scene';
+export const LEGACY_SCENE_CREATE_KIND = 'legacy-create-and-order-scene';
 export const TREE_COHORT_LIMITS = Object.freeze({ files: 2048, bytes: 32 * 1024 * 1024, scenes: 512 });
 const NOVEL_WORD_RETURN_BYTES=256*1024*1024;
 // A larger bounded envelope is not admission: the normal planner rederives the
@@ -1081,6 +1082,82 @@ export function planManualMapScenePromotion(input) {
   return frozen(plan);
 }
 
+export function planLegacySceneCreate(input) {
+  const invalid = 'E_TREE_LEGACY_CREATE_INPUT';
+  need(hasExactTrashFields(input, 'beforeManifestText,commentsText,expectedTreeRevision,inventory,manifestPath,name,notesText,operationId,parentNodeId,projectId')
+    && typeof input.name === 'string' && input.name === input.name.trim() && input.name.length > 0
+    && !input.name.startsWith('.') && !/[\\/\u0000-\u001f\u007f]/u.test(input.name)
+    && Buffer.from(input.name).toString('utf8') === input.name, invalid);
+  const chapter = 'roman/Imported';
+  const original = chapter + '/01 Начало.txt';
+  const manifest = JSON.parse(input.beforeManifestText);
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  need(registry.ok, 'E_TREE_COHORT_IDENTITY');
+  const nodes = registry.value.nodes;
+  const parent = Object.hasOwn(nodes, input.parentNodeId) && nodes[input.parentNodeId];
+  need(parent?.present === true && parent.kind === 'chapter-folder' && parent.bindingKey === 'file:' + chapter,
+    'E_TREE_LEGACY_CREATE_PARENT');
+  const inventory = validateInventory(input.inventory);
+  need(inventory.get(chapter)?.role === 'directory' && inventory.get(original)?.role === 'scene', invalid);
+  const registered = new Map(Object.entries(nodes).filter(([, node]) => node.present
+    && ['scene', 'chapter-file'].includes(node.kind) && node.bindingKey.startsWith('file:')
+    && path.posix.dirname(node.bindingKey.slice(5)) === chapter)
+    .map(([id, node]) => [node.bindingKey.slice(5), { id, kind: node.kind }]));
+  need(registered.get(original)?.kind === 'scene'
+    && [...registered.keys()].every(relative => relative.endsWith('.txt') && inventory.get(relative)?.role === 'scene'),
+    'E_TREE_LEGACY_CREATE_SOURCE');
+  const trailing = [];
+  let last = 0;
+  for (const item of inventory.values()) {
+    if (path.posix.dirname(item.relativePath) !== chapter || item.role === 'sceneCommit' || item.role === 'recoverySnapshot') continue;
+    const owner = registered.get(item.relativePath);
+    need(item.role === 'scene' && owner, 'E_TREE_LEGACY_CREATE_SOURCE');
+    if (owner.kind === 'chapter-file') continue;
+    const basename = path.posix.basename(item.relativePath);
+    const prefix = /^(\d+)_/u.exec(basename);
+    if (prefix) {
+      const ordinal = Number(prefix[1]);
+      need(Number.isSafeInteger(ordinal), 'E_TREE_LEGACY_CREATE_SOURCE');
+      last = Math.max(last, ordinal);
+    } else {
+      need(!basename.startsWith('.') && basename.endsWith('.txt'), 'E_TREE_LEGACY_CREATE_SOURCE');
+      trailing.push({ relativePath: item.relativePath, label: basename.slice(0, -4) });
+    }
+  }
+  // Match the stock ordering of unprefixed labels, leaving numbered scenes in place.
+  const compareLabels = (a, b) => a.label.localeCompare(b.label, 'ru');
+  trailing.sort(compareLabels);
+  need(trailing.every((row, i) => i === 0 || compareLabels(trailing[i - 1], row) < 0)
+    && last <= Number.MAX_SAFE_INTEGER - trailing.length - 2, 'E_TREE_LEGACY_CREATE_SOURCE');
+  const leaf = (ordinal, label) => treeRelativePath(chapter + '/' + String(ordinal).padStart(2, '0') + '_' + label + '.txt');
+  const bindings = trailing.map(({ relativePath, label }, i) => ({
+    nodeId: registered.get(relativePath).id, fromRelativePath: relativePath, toRelativePath: leaf(last + i + 1, label),
+  }));
+  const newPath = leaf(last + bindings.length + 1, input.name);
+  const occupancy = new Set([...inventory.keys(), ...Object.values(nodes).filter(node => node.bindingKey.startsWith('file:'))
+    .map(node => node.bindingKey.slice(5))].map(projectTreeTrashReservationKey));
+  for (const target of [...bindings.map(binding => binding.toRelativePath), newPath]) {
+    for (const relativePath of [target, target + '.wp201-commit.json']) {
+      need(!occupancy.has(projectTreeTrashReservationKey(relativePath)), 'E_TREE_COHORT_COLLISION');
+    }
+  }
+  const { parentNodeId, name, ...before } = input;
+  const moved = planProjectTreeCohort({ ...before, operation: 'reorder', bindings });
+  const next = JSON.parse(moved.manifestText);
+  const bindingKey = 'file:' + newPath;
+  const newId = createDeterministicTreeNodeId(input.projectId, bindingKey);
+  need(newId && !Object.hasOwn(next.treeIdentity.nodes, newId), 'E_TREE_COHORT_COLLISION');
+  next.treeIdentity.nodes[newId] = { bindingKey, kind: 'scene', present: true };
+  const plan = { ...moved, kind: LEGACY_SCENE_CREATE_KIND, input: clone(input), createdNodeIds: [newId],
+    manifestText: json(next), entries: [...moved.entries,
+      { relativePath: newPath, role: 'scene', beforeBase64: null, afterBase64: '' }] };
+  delete plan.planDigest;
+  assertTreeCohortTargetsUnreserved(plan);
+  plan.planDigest = sha(stable(plan));
+  need(Buffer.byteLength(stable(plan)) <= TREE_COHORT_LIMITS.bytes, 'E_TREE_COHORT_BUDGET');
+  return frozen(plan);
+}
+
 function hasExactTrashFields(value, fields) {
   return value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).sort().join(',') === fields;
@@ -1229,6 +1306,10 @@ export function unclaimedTreeReservationLeaves(plan) {
 
 export function validateProjectTreeCohort(plan) {
   need(plan?.mode === TREE_COHORT_MODE, 'E_TREE_COHORT_MODE');
+  if (plan.kind === LEGACY_SCENE_CREATE_KIND) {
+    need(same(planLegacySceneCreate(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
+    return plan;
+  }
   if (plan.kind === 'trash-scene') { need(same(planSceneTrash(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
   if (plan.kind === MANUAL_MAP_SCENE_PROMOTION_KIND) {
     need(same(planManualMapScenePromotion(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
@@ -1248,11 +1329,12 @@ export function validateProjectTreeCohort(plan) {
 export function planProjectTreeUndo(input) {
   const { receipt, retainedPacket: packet } = input;
   need(receipt?.projectId === input.projectId && packet?.projectId === input.projectId
-    && !['undo','word-mixed-return','word-generic-import'].includes(receipt.kind) && receipt.transactionId === input.lastMutation
+    && !['undo','word-mixed-return','word-generic-import',LEGACY_SCENE_CREATE_KIND].includes(receipt.kind) && receipt.transactionId === input.lastMutation
     && receipt.treeRevision === input.expectedTreeRevision, 'E_TREE_UNDO_UNAVAILABLE');
   need(packet.plan?.kind !== 'undo' && packet.transactionId === receipt.transactionId
     && sha(stable(packet)) === receipt.packetDigest, 'E_TREE_UNDO_PACKET');
   const original = validateProjectTreeCohort(packet.plan);
+  need(original.kind !== LEGACY_SCENE_CREATE_KIND, 'E_TREE_UNDO_UNAVAILABLE');
   need(input.currentManifestText === original.manifestText, 'E_TREE_UNDO_CAS');
   if (original.kind === 'trash-scene') {
     const target = original.entries.find(entry => entry.role === 'trashScene');

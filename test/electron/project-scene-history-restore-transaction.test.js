@@ -38,9 +38,10 @@ function assertCommit(file, content, generation) {
   return { marker, book };
 }
 
-async function fixture(t) {
-  const host = await openMain(t);
+async function fixture(t, { inactiveHistory = false } = {}) {
+  const host = await openMain(t, { completeStartup: inactiveHistory });
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  if (inactiveHistory) await host.startup.ready;
   const command = async (name, payload) => {
     const result = await host.invoke('ui:command-bridge', `cmd.project.${name}`, payload);
     assert.ok(result.value !== undefined || result.ok, JSON.stringify(result));
@@ -68,7 +69,7 @@ async function fixture(t) {
   const siblingFile = paths().find(file => file.endsWith('Synthetic Sibling.txt'));
   assert.ok(siblingFile);
   const siblingBytes = Buffer.from('Unrelated scene sentinel.');
-  fs.writeFileSync(siblingFile, siblingBytes);
+  if (!inactiveHistory) fs.writeFileSync(siblingFile, siblingBytes);
   let generation = 0;
   async function edit(content) {
     generation += 1;
@@ -82,6 +83,7 @@ async function fixture(t) {
     await edit(content);
     const result = await command('save', {});
     assert.notEqual(result?.ok, false, JSON.stringify(result));
+    return result;
   }
   async function checkpoint(binding) {
     const result = await command('history.createCheckpoint', binding);
@@ -110,6 +112,7 @@ async function fixture(t) {
   }
   return {
     host, book, file, active, sibling, siblingFile, siblingBytes, publications, checkpoint, edit, save,
+    open: binding => command('document.open', binding),
     preview,
     apply: previewPlan => command('history.restoreApply', { confirmed: true, previewPlan }),
     undo: receipt => command('history.restoreUndo', { receiptId: receipt.receiptId }),
@@ -256,25 +259,34 @@ test('Undo refuses a draft arriving while its pre-restore snapshot is read', asy
 });
 
 test('Restore and Undo can target an inactive scene without publishing into the active editor', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { inactiveHistory: true });
   const activeBefore = assertCommit(f.file, working, 2);
+  assert.equal((await f.open(f.sibling)).documentId, f.sibling.nodeId);
+  assert.equal((await f.save(f.siblingBytes.toString('utf8'))).ok, true);
+  const siblingRevision = f.host.editor.generation;
+  assertCommit(f.siblingFile, f.siblingBytes.toString('utf8'), siblingRevision);
   const snapshotId = await f.checkpoint(f.sibling);
   const siblingWorking = 'Working revision in the inactive scene.';
-  fs.writeFileSync(f.siblingFile, siblingWorking);
+  assert.equal((await f.save(siblingWorking)).ok, true);
+  const workingRevision = siblingRevision + 1;
+  assertCommit(f.siblingFile, siblingWorking, workingRevision);
+  assert.equal((await f.open(f.active)).documentId, f.active.nodeId);
+  f.publications.length = 0;
   const editorBefore = structuredClone(f.host.editor);
   const plan = await f.preview(f.sibling, snapshotId);
   const restored = await f.apply(plan);
   assert.equal(restored.applied, true, JSON.stringify(restored));
   assert.deepEqual(fs.readFileSync(f.siblingFile), f.siblingBytes);
+  assertCommit(f.siblingFile, f.siblingBytes.toString('utf8'), editorBefore.generation);
   const undone = await f.undo(restored.receipt);
   assert.equal(undone.undone, true, JSON.stringify(undone));
-  assert.deepEqual(assertCommit(f.siblingFile, siblingWorking, 2).book, activeBefore.book);
+  assert.deepEqual(assertCommit(f.siblingFile, siblingWorking, editorBefore.generation).book, activeBefore.book);
   assert.deepEqual(f.host.editor, editorBefore);
   assert.deepEqual(f.publications, []);
   assert.deepEqual(fs.readFileSync(f.file), Buffer.from(working));
   assert.deepEqual(fs.readFileSync(commitPathFor(f.file)), activeBefore.marker);
   await f.save(newer);
-  assertCommit(f.file, newer, 3);
+  assertCommit(f.file, newer, editorBefore.generation + 1);
   assert.deepEqual(fs.readFileSync(f.siblingFile), Buffer.from(siblingWorking));
 
   const again = await f.apply(await f.preview(f.sibling, snapshotId));
@@ -284,7 +296,7 @@ test('Restore and Undo can target an inactive scene without publishing into the 
   const publicationsAfterSave = [...f.publications];
   const undoAfterSiblingSave = await f.undo(again.receipt);
   assert.equal(undoAfterSiblingSave.undone, true, JSON.stringify(undoAfterSiblingSave));
-  assertCommit(f.siblingFile, siblingWorking, 4);
+  assertCommit(f.siblingFile, siblingWorking, editorAfterSave.generation);
   assert.deepEqual(f.host.editor, editorAfterSave);
   assert.deepEqual(f.publications, publicationsAfterSave);
 });
