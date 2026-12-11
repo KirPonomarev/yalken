@@ -2916,7 +2916,7 @@ async function verifyRetainedTransition(plan, from, to, verifyManifestContinuati
   if (from === to) return;
   const input = retainedOperation(plan);
   treeNeed(typeof verifyManifestContinuation === 'function', 'E_TREE_RETAINED_CONTINUATION');
-  const request = { manifestPath:input.location.physicalManifestPath,fromDigest:sha256hex(from),toDigest:sha256hex(to),captureCurrent:true };
+  const request = { manifestPath:input.location.logicalManifestPath,fromDigest:sha256hex(from),toDigest:sha256hex(to),captureCurrent:true };
   const result = await verifyManifestContinuation(request);
   treeNeed(result?.ok === true && result.projectId === plan.projectId
     && result.manifestPath === request.manifestPath && result.fromDigest === request.fromDigest && result.toDigest === request.toDigest
@@ -3023,7 +3023,7 @@ async function commitRetainedScene({manifestPath, revision, plan, publishManifes
     const markerSource = input.beforeManifestText;
     const markerCurrent = sha256hex(markerSource);
     if (marker.manifestDigest !== markerCurrent) {
-      const request = {manifestPath:input.location.physicalManifestPath,fromDigest:marker.manifestDigest,toDigest:markerCurrent,captureCurrent:true};
+      const request = {manifestPath:input.location.logicalManifestPath,fromDigest:marker.manifestDigest,toDigest:markerCurrent,captureCurrent:true};
       const verified = await verifyManifestContinuation?.(request);
       treeNeed(verified?.ok && verified.projectId === plan.projectId && verified.manifestPath === request.manifestPath
         && verified.fromDigest === request.fromDigest && verified.toDigest === request.toDigest && verified.isCurrent?.(),

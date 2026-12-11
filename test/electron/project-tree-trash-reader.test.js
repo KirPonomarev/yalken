@@ -1011,3 +1011,229 @@ test('The retained cohort reserves its parent and allows a registered unrelated 
   assert.equal(second.treeRevision,moved.treeRevision+1);
   assert.equal((await book.tree()).lastMutation.id,second.transactionId);
 });
+
+function lifecycleError(reply) {
+  assert.equal(reply.ok,false,JSON.stringify(reply));
+  return reply.value?.code ?? reply.code;
+}
+
+function libraryStatus(book, library) {
+  assert.equal(library.ok,true,JSON.stringify(library));
+  return library.entries.find(row=>row.projectId===book.projectId)?.status;
+}
+
+test('Project relocation keeps ordinary Library Trash and Restore available without retained history', async t => {
+  const book=await openedBook(t,2);
+  const neighbor=await book.save('Сохранённый сосед контрольной книги',2);
+  const sources=[book.scenePath,book.markerPath,book.neighborPath,commitPathFor(book.neighborPath)]
+    .map(file=>[path.relative(book.book,file),fs.readFileSync(file),fs.lstatSync(file,{bigint:true}).ino]);
+  const checkAt=root=>{
+    for (const [member,bytes,ino] of sources) {
+      const file=path.join(root,member);
+      assert.deepEqual(fs.readFileSync(file),bytes);
+      assert.equal(fs.lstatSync(file,{bigint:true}).ino,ino);
+    }
+  };
+  const trashed=await book.ok('cmd.project.lifecycle.trash',{projectId:book.projectId});
+  const moved=path.join(path.dirname(book.book),'trash',path.basename(book.book));
+  assert.deepEqual([trashed.moved,trashed.trashed],[true,true]);
+  assert.equal(fs.existsSync(book.book),false);
+  checkAt(moved);
+  assert.equal(libraryStatus(book,await book.host.invoke('ui:workspace-query-bridge','query.projectLibrary',{})),'trashed');
+
+  const restored=await book.ok('cmd.project.lifecycle.restore',{projectId:book.projectId});
+  assert.deepEqual([restored.moved,restored.restored],[true,true]);
+  assert.equal(fs.existsSync(moved),false);
+  checkAt(book.book);
+  assert.equal(libraryStatus(book,await book.host.invoke('ui:workspace-query-bridge','query.projectLibrary',{})),'available');
+  assert.equal((await book.ok('cmd.project.lifecycle.open',{projectId:book.projectId})).projectId,book.projectId);
+  const cold=runColdMain(book);
+  assert.deepEqual([cold.ok,cold.documentId,cold.sceneContent],[true,book.neighborId,neighbor],JSON.stringify(cold));
+});
+
+test('Retained project relocation refuses before effects and leaves Library, the original project and Undo usable', async t => {
+  const book=await openedBook(t,2);
+  await book.save('Сохранённый сосед с доступным Undo',2);
+  const deletion=await retainedDelete(book);
+  const library=path.dirname(book.book);
+  const before=bookBytes({book:library});
+  const roster=fs.readdirSync(library,{recursive:true}).sort();
+  const lastEditor={...book.host.editor};
+  let chooser=0;
+  book.host.dialog.showOpenDialog=async()=>{
+    chooser++;
+    return {canceled:false,filePaths:[path.join(library,'new relocation parent')]};
+  };
+  const payload={projectId:book.projectId};
+  const guardCode='E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE';
+  for (const [command,extra] of [
+    ['trash',{}], ['rename',{projectName:'Новый адрес книги'}], ['moveLocation',{}],
+  ]) {
+    const reply=await book.invoke('cmd.project.lifecycle.'+command,{...payload,...extra});
+    assert.equal(lifecycleError(reply),guardCode,command);
+    assert.deepEqual(bookBytes({book:library}),before);
+    assert.deepEqual(fs.readdirSync(library,{recursive:true}).sort(),roster);
+    assert.deepEqual(book.host.editor,lastEditor);
+  }
+  assert.equal(chooser,0);
+  assert.equal(fs.existsSync(path.join(library,'trash')),false);
+  assert.equal(libraryStatus(book,await book.host.invoke('ui:workspace-query-bridge','query.projectLibrary',{})),'available');
+  const authored=bookBytes(book);
+  const archived=await book.ok('cmd.project.lifecycle.archive',payload);
+  assert.equal(archived.receipt.indexOnly,true);
+  assert.equal((await book.ok('cmd.project.lifecycle.restore',payload)).restored,true);
+  assert.deepEqual(bookBytes(book),authored);
+  assert.equal((await book.ok('cmd.project.lifecycle.open',payload)).projectId,book.projectId);
+  assert.equal((await book.tree()).lastMutation.id,deletion.transactionId);
+  const restored=await retainedUndo(book,deletion);
+  assert.equal(restored.ok,true,JSON.stringify(restored));
+  assert.equal((await book.ok('cmd.project.document.open',{...payload,nodeId:book.nodeId})).documentId,book.nodeId);
+  assert.equal(book.host.editor.content,fs.readFileSync(book.scenePath,'utf8'));
+});
+
+test('Retained project relocation refuses before auto-saving a neighboring author draft', async t => {
+  const book=await openedBook(t,2);
+  await book.save('Последняя сохранённая версия соседа',2);
+  await retainedDelete(book);
+  const plainText='Черновик соседа 📚 должен остаться в редакторе.';
+  const content=composeObservablePayload({doc:buildParagraphDocumentFromText(plainText)});
+  book.host.editor={...book.host.editor,content,plainText,generation:3};
+  const dirty=await book.host.invoke('ui:save-lifecycle-signal-bridge','signal.localDirty.set',{state:true,generation:3});
+  assert.equal(dirty.ok,true,JSON.stringify(dirty));
+  const live={...book.host.editor};
+  const library=path.dirname(book.book);
+  const before=bookBytes({book:library});
+  const roster=fs.readdirSync(library,{recursive:true}).sort();
+  for (const [command,extra] of [
+    ['trash',{}], ['rename',{projectName:'Книга с черновиком'}], ['moveLocation',{}],
+  ]) {
+    const refused=await book.invoke('cmd.project.lifecycle.'+command,{projectId:book.projectId,...extra});
+    assert.equal(lifecycleError(refused),'E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+    assert.deepEqual(book.host.editor,live);
+    assert.deepEqual(bookBytes({book:library}),before);
+    assert.deepEqual(fs.readdirSync(library,{recursive:true}).sort(),roster);
+  }
+});
+
+test('Project relocation rechecks a retained Delete that becomes current during the native picker', async t => {
+  const book=await openedBook(t,2);
+  await book.save('Сохранённое тело после выбора папки',2);
+  const library=path.dirname(book.book), newParent=path.join(library,'Новая папка перемещения');
+  let deletion,before,roster,calls=0;
+  book.host.dialog.showOpenDialog=async()=>{
+    calls++;
+    deletion=await retainedDelete(book);
+    before=bookBytes({book:library});
+    roster=fs.readdirSync(library,{recursive:true}).sort();
+    return {canceled:false,filePaths:[newParent]};
+  };
+  const result=await book.invoke('cmd.project.lifecycle.moveLocation',{projectId:book.projectId});
+  assert.equal(calls,1);
+  assert.equal(lifecycleError(result),'E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+  assert.equal((await book.tree()).lastMutation.id,deletion.transactionId);
+  assert.equal(fs.existsSync(newParent),false);
+  assert.deepEqual(bookBytes({book:library}),before);
+  assert.deepEqual(fs.readdirSync(library,{recursive:true}).sort(),roster);
+});
+
+test('Retained project relocation preserves missing or mismatched location lineage and old relocation WAL', async t => {
+  const book=await openedBook(t,2);
+  await book.save('Сохранённый сосед для проверки привязки',2);
+  await retainedDelete(book);
+  const library=path.dirname(book.book);
+  const receipt=treeCommitPathFor(book.manifestPath);
+  const incoming=path.join(book.root,'missing-receipt-original');
+  const rootBefore=fs.lstatSync(book.book,{bigint:true});
+  const original=bookBytes({book:library});
+  const move=()=>book.invoke('cmd.project.lifecycle.rename',{projectId:book.projectId,projectName:'Пробный новый адрес'});
+  fs.renameSync(receipt,incoming);
+  const withoutReceipt=bookBytes({book:library});
+  assert.equal(lifecycleError(await move()),'E_TREE_RETAINED_RECEIPT_MISSING');
+  assert.deepEqual(bookBytes({book:library}),withoutReceipt);
+  fs.renameSync(incoming,receipt);
+  assert.deepEqual(bookBytes({book:library}),original);
+
+  const trash=path.join(library,'trash');
+  fs.mkdirSync(trash);
+  const targetRoot=path.join(trash,path.basename(book.book));
+  const targetManifest=path.join(targetRoot,path.basename(book.manifestPath));
+  const locationName='.yalken-location.v1.json';
+  const afterLocation=sourceBytes({schemaVersion:'yalken.project-location.v1',projectId:book.projectId,
+    logicalManifestPath:book.manifestPath,physicalManifestPath:targetManifest});
+  const foreign=sourceBytes({schemaVersion:'yalken.project-location.v1',projectId:book.projectId,
+    logicalManifestPath:book.manifestPath,physicalManifestPath:book.manifestPath});
+  const location=path.join(book.book,locationName);
+  fs.writeFileSync(location,foreign,{flag:'wx'});
+  const wrong=bookBytes({book:library});
+  assert.equal(lifecycleError(await move()),'E_TREE_RETAINED_LOCATION');
+  assert.deepEqual(bookBytes({book:library}),wrong);
+  fs.unlinkSync(location);
+
+  // The old layout can survive a crash after the directory rename. Only the
+  // owned synthetic fixture is moved here. A report of recovery cannot adopt it.
+  const text=fs.readFileSync(book.manifestPath,'utf8');
+  const stamp=stat=>({dev:String(stat.dev),ino:String(stat.ino)});
+  const journal=path.join(library,'.project-lifecycle-journal.v1.json');
+  const record={schemaVersion:'project-lifecycle-journal.v2',commandId:'cmd.project.lifecycle.trash',
+    projectId:book.projectId,phase:'prepared',sourceRoot:book.book,targetRoot,
+    tempRoot:book.book+'.project-lifecycle-move-test.tmp',location:{beforeManifestText:text,afterManifestText:text,
+      beforeLocationText:null,afterLocationText:afterLocation,sourceIdentity:stamp(rootBefore),
+      targetParentIdentity:stamp(fs.lstatSync(trash,{bigint:true}))}};
+  for (const phase of ['prepared','final-moved']) {
+    record.phase=phase;
+    if (phase==='final-moved') {
+      fs.writeFileSync(location,afterLocation,{flag:'wx'});
+      fs.renameSync(book.book,targetRoot);
+    }
+    fs.writeFileSync(journal,sourceBytes(record));
+    const atCut=bookBytes({book:library});
+    const held=await book.host.main.recoverProjectLifecycleJournal();
+    assert.deepEqual([held.ok,held.code,held.details.code,held.details.objectsPreserved],
+      [false,'E_PROJECT_LOCATION_RECOVERY_REQUIRED','E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE',true]);
+    assert.deepEqual(bookBytes({book:library}),atCut);
+    assert.deepEqual(JSON.parse(fs.readFileSync(journal,'utf8')),record);
+  }
+  fs.unlinkSync(journal);
+  const beforeRestore=bookBytes({book:library});
+  const restored=await book.invoke('cmd.project.lifecycle.restore',{projectId:book.projectId});
+  assert.equal(lifecycleError(restored),'E_PROJECT_MISSING');
+  assert.deepEqual(bookBytes({book:library}),beforeRestore);
+  assert.equal(fs.existsSync(book.book),false);
+  assert.equal(fs.lstatSync(targetRoot,{bigint:true}).ino,rootBefore.ino);
+});
+
+test('Retained project relocation uses the established logical namespace of an already renamed book', async t => {
+  const book=await openedBook(t,2);
+  await book.save('Сохранённый сосед переименованной книги',2);
+  const projectName='Already renamed book';
+  const renamed=await book.ok('cmd.project.lifecycle.rename',{projectId:book.projectId,projectName});
+  assert.equal(renamed.moved,true);
+  const old=book.book;
+  const root=path.join(path.dirname(old),projectName);
+  const moved=file=>path.join(root,path.relative(old,file));
+  const manifestPath=moved(book.manifestPath), scenePath=moved(book.scenePath), markerPath=moved(book.markerPath);
+  const qualified={...book,book:root,manifestPath,scenePath,markerPath,neighborPath:moved(book.neighborPath)};
+  const location=path.join(root,'.yalken-location.v1.json');
+  const original=fs.readFileSync(location);
+  const {logicalManifestPath,physicalManifestPath}=JSON.parse(original);
+  assert.deepEqual([logicalManifestPath,physicalManifestPath],[book.manifestPath,manifestPath]);
+  const m0=fs.readFileSync(manifestPath,'utf8');
+  const deletion=await retainedDelete(qualified);
+  const mdel=fs.readFileSync(manifestPath,'utf8');
+  const restored=await retainedUndo(qualified,deletion);
+  assert.equal(restored.ok,true,JSON.stringify(restored));
+  const mund=fs.readFileSync(manifestPath,'utf8');
+  assert.deepEqual(fs.readFileSync(location),original);
+  const authority=await currentProjectAuthority(qualified);
+  for (const [from,to] of [[m0,mdel],[mdel,mund]]) {
+    const linked=await authority.verifyManifestContinuation({projectId:book.projectId,manifestPath:logicalManifestPath,
+      fromDigest:sha(from),toDigest:sha(to),captureCurrent:true});
+    assert.equal(linked.ok && linked.isCurrent(),true);
+  }
+  const outcome=await book.ok('cmd.project.document.open',{projectId:book.projectId,nodeId:book.nodeId});
+  assert.equal(outcome.documentId,book.nodeId);
+  const denied=await book.invoke('cmd.project.lifecycle.rename',{projectId:book.projectId,projectName:'Новый неподтверждённый адрес'});
+  assert.equal(lifecycleError(denied),'E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+  assert.deepEqual(fs.readFileSync(location),original);
+  assert.equal(fs.readFileSync(manifestPath,'utf8'),mund);
+});

@@ -26798,11 +26798,12 @@ async function assertRetainedSceneAdmission(manifestPath, manifest) {
   if (!state.retainedHeadBeforeDigest || !state.retainedHeadReceipt) throw treeCohortError('E_TREE_RETAINED_HEAD');
   const authority = await getMainProjectManifestAuthority();
   const toDigest = computeHash(raw);
+  const transitionPath = state.transactionManifestPath || manifestPath;
   for (const fromDigest of new Set([state.retainedHeadBeforeDigest,...state.continuedRestoredSaves])) {
     if (fromDigest === toDigest) continue;
-    const continuation = await authority.verifyManifestContinuation({projectId:manifest.projectId,manifestPath,
+    const continuation = await authority.verifyManifestContinuation({projectId:manifest.projectId,manifestPath:transitionPath,
       fromDigest,toDigest,captureCurrent:true});
-    if (continuation?.ok !== true || continuation.projectId !== manifest.projectId || continuation.manifestPath !== manifestPath
+    if (continuation?.ok !== true || continuation.projectId !== manifest.projectId || continuation.manifestPath !== transitionPath
       || continuation.fromDigest !== fromDigest || continuation.toDigest !== toDigest
       || !continuation.isCurrent?.()) throw treeCohortError('E_TREE_RETAINED_CONTINUATION');
   }
@@ -27077,6 +27078,29 @@ async function resolveMutableProjectBinding(projectId) {
 }
 
 function projectLocationFailure(code) { return Object.assign(new Error(code), { code }); }
+
+function retainedProjectRelocationUnavailable() {
+  const error = projectLocationFailure('E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+  error.reason = 'PROJECT_RETAINED_RELOCATION_UNAVAILABLE';
+  return error;
+}
+
+async function checkRetainedProjectRelocationBeforeSave(binding) {
+  try {
+    const source = await readRecoverySnapshot(binding.manifestPath, () => {});
+    const manifest = JSON.parse(recoveryText(source.raw));
+    if (manifest.projectId !== binding.projectId) throw projectLocationFailure('E_PROJECT_LOCATION_PROJECT');
+    if (await assertRetainedSceneAdmission(binding.manifestPath, manifest)) {
+      throw retainedProjectRelocationUnavailable();
+    }
+    assertRecoverySnapshot(source);
+    return null;
+  } catch (error) {
+    const code = error?.code || 'E_PROJECT_LOCATION_INVALID';
+    return makeProjectLifecycleError(code, error?.reason || code);
+  }
+}
+
 const projectLocationIdentity = stat => ({ dev: String(stat.dev), ino: String(stat.ino) });
 const sameProjectLocationIdentity = (identity, stat) => identity?.dev === String(stat.dev) && identity?.ino === String(stat.ino);
 
@@ -27173,6 +27197,9 @@ async function recoverProjectLocationMove(journal, authority, lease) {
   const currentJournal = await readProjectLifecycleJournal();
   if (!currentJournal || !sameProjectLocationJournal(currentJournal, journal)) throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
   const validated = validateProjectLocationMoveJournal(journal), record = journal.location;
+  // The v2 WAL can describe an interrupted move. It cannot certify a new
+  // location for retained history after the WAL is cleared.
+  if (Object.hasOwn(validated.before, 'retainedSceneHeadV1')) throw retainedProjectRelocationUnavailable();
   const rows = [];
   for (const root of [journal.sourceRoot, journal.tempRoot, journal.targetRoot]) {
     const stat = await inspectProjectLocationRoot(root);
@@ -27292,28 +27319,39 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
     return makeProjectLifecycleError('E_PROJECT_TARGET_EXISTS', 'PROJECT_TARGET_EXISTS');
   }
   const targetParent = path.dirname(targetRoot);
-  await fs.mkdir(targetParent, { recursive: true });
-  const tempRoot = makeProjectLifecycleTempPath(sourceRoot, 'project-lifecycle-move');
-  const sourceStat = await inspectProjectLocationRoot(sourceRoot), parentStat = await inspectProjectLocationRoot(targetParent);
+  const sourceStat = await inspectProjectLocationRoot(sourceRoot);
   const manifestStat = await fs.lstat(projectBinding.manifestPath);
-  if (!sourceStat || !parentStat || !manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1
+  if (!sourceStat || !manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1
     || manifestStat.size > 32 * 1024 * 1024) throw projectLocationFailure('E_PROJECT_LOCATION_BOUNDARY');
+  const source = await readRecoverySnapshot(projectBinding.manifestPath, options.assertSessionCurrent);
+  const raw = recoveryText(source.raw);
+  const manifest = JSON.parse(raw);
+  if (manifest.projectId !== projectBinding.projectId) throw projectLocationFailure('E_PROJECT_LOCATION_PROJECT');
   const location = await getProjectLocation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
   const pending = await readPendingProjectTransactionBinding({ manifestPath: projectBinding.manifestPath });
   if (pending.pending) throw projectLocationFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-  await readVerifiedProjectTreeMutation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
-  const rawRecord = await readProjectManifestRawAtPath(projectBinding.manifestPath);
-  const nextManifest = mutateManifest({ ...rawRecord.manifest });
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
+  if (tree.retainedHeadReceipt) throw retainedProjectRelocationUnavailable();
+
+  await location.assertCurrent();
+  await options.lease.assertOwned();
+  options.assertSessionCurrent();
+  assertRecoverySnapshot(source);
+  await fs.mkdir(targetParent, { recursive: true });
+  const tempRoot = makeProjectLifecycleTempPath(sourceRoot, 'project-lifecycle-move');
+  const parentStat = await inspectProjectLocationRoot(targetParent);
+  if (!parentStat) throw projectLocationFailure('E_PROJECT_LOCATION_BOUNDARY');
+  const nextManifest = mutateManifest({ ...manifest });
   const afterManifestText = `${JSON.stringify(nextManifest, null, 2)}\n`;
   const afterLocationText = `${JSON.stringify(createLocationRecord(location, projectBinding.projectId,
     path.join(targetRoot, PROJECT_MANIFEST_FILENAME)), null, 2)}\n`;
   const journal = { schemaVersion: 'project-lifecycle-journal.v2', commandId, projectId: projectBinding.projectId,
     phase: 'prepared', sourceRoot, targetRoot, tempRoot,
-    location: { beforeManifestText: rawRecord.raw, afterManifestText,
+    location: { beforeManifestText: raw, afterManifestText,
       beforeLocationText: location.bindingText, afterLocationText,
       sourceIdentity: projectLocationIdentity(sourceStat), targetParentIdentity: projectLocationIdentity(parentStat) } };
   validateProjectLocationMoveJournal(journal);
-  const recovery = await createProjectLifecycleRecovery(projectBinding, commandId, rawRecord.raw, options);
+  const recovery = await createProjectLifecycleRecovery(projectBinding, commandId, raw, options);
   await location.assertCurrent();
   await writeProjectLifecycleJournal(journal);
   try {
@@ -27323,7 +27361,7 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
     // Publish the semantic name change at the old physical location so the
     // external authority records a continuation in the original namespace.
     await authority.commitManifestText({ projectId: projectBinding.projectId, lease: options.lease,
-      targetPath: projectBinding.manifestPath, expectedText: rawRecord.raw, nextText: afterManifestText,
+      targetPath: projectBinding.manifestPath, expectedText: raw, nextText: afterManifestText,
       label: 'project location manifest' });
     await publishProjectLocationText(sourceRoot, location.bindingText, afterLocationText, options.lease);
     options.assertSessionCurrent();
@@ -27413,14 +27451,18 @@ async function handleProjectLifecycleRenameCommand(payload = {}, options = {}) {
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const resolved = await resolveMutableProjectBinding(normalized.projectId);
   if (!resolved.ok) return resolved;
   const binding = resolved.binding;
   const targetRoot = joinPathSegmentsWithinRoot(fileManager.getDocumentsPath(), [nextProjectName], {
     resolveSymlinks: false,
   });
+  if (targetRoot !== binding.projectRoot) {
+    const refusal = await checkRetainedProjectRelocationBeforeSave(binding);
+    if (refusal) return refusal;
+  }
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const result = await moveProjectDirectoryWithManifestMutation({
     commandId: PROJECT_LIFECYCLE_RENAME_COMMAND_ID,
     projectBinding: binding,
@@ -27627,11 +27669,16 @@ async function handleProjectLifecycleMoveLocationCommand(payload = {}, options =
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const resolved = await resolveMutableProjectBinding(normalized.projectId);
   if (!resolved.ok) return resolved;
   const binding = resolved.binding;
+  const supplied = typeof payload.targetParentPath === 'string' ? payload.targetParentPath.trim() : '';
+  if (!supplied || normalizeProjectRootWithinDocuments(supplied) !== path.dirname(binding.projectRoot)) {
+    const refusal = await checkRetainedProjectRelocationBeforeSave(binding);
+    if (refusal) return refusal;
+  }
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const targetParent = await resolveProjectMoveTargetParent(payload);
   if (targetParent === null) return { ok: false, cancelled: true };
   if (!targetParent) return makeProjectLifecycleError('E_PROJECT_TARGET_OUTSIDE_ROOT', 'PROJECT_TARGET_OUTSIDE_ROOT');
@@ -29516,8 +29563,6 @@ async function handleProjectLifecycleTrashCommand(payload = {}, options = {}) {
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const found = await findProjectLibraryEntryByProjectId(normalized.projectId);
   if (!found.ok) return found;
   if (found.entry.status === 'missing') return makeProjectLifecycleError('E_PROJECT_MISSING', 'PROJECT_MISSING');
@@ -29535,6 +29580,10 @@ async function handleProjectLifecycleTrashCommand(payload = {}, options = {}) {
   }
   const resolved = await resolveProjectLibraryBindingFromEntry(found.entry);
   if (!resolved.ok) return resolved;
+  const refusal = await checkRetainedProjectRelocationBeforeSave(resolved.binding);
+  if (refusal) return refusal;
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const trashRoot = joinPathSegmentsWithinRoot(fileManager.getDocumentsPath(), ['trash'], { resolveSymlinks: false });
   const targetRoot = await getUniqueProjectLifecycleRoot(
     trashRoot,
