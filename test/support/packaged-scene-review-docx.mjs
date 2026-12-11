@@ -595,7 +595,8 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
 
   setPhase('full-review-source');
   const sibling = scene(secondId);
-  const orderedSceneIds = ['roman/02_Новая глава/01_01 Начало.txt', secondPath];
+  const siblingPathAfterMove = `${dirname(secondPath)}/01_${secondName}.txt`;
+  const orderedSceneIds = ['roman/02_Новая глава/01_01 Начало.txt', siblingPathAfterMove];
   assert.deepEqual([selected.wireId, sibling.wireId], orderedSceneIds);
   const physicalPaths = [selected.file, sibling.file];
   const savedScenes = physicalPaths.map(file => {
