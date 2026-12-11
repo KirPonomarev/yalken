@@ -1099,16 +1099,20 @@ export function planLegacySceneCreate(input) {
     'E_TREE_LEGACY_CREATE_PARENT');
   const inventory = validateInventory(input.inventory);
   need(inventory.get(chapter)?.role === 'directory' && inventory.get(original)?.role === 'scene', invalid);
-  const chapterScenes = Object.entries(nodes).filter(([, node]) => node.present && node.kind === 'scene'
-    && node.bindingKey.startsWith('file:') && path.posix.dirname(node.bindingKey.slice(5)) === chapter);
-  const registered = new Map(chapterScenes.map(([id, node]) => [node.bindingKey.slice(5), id]));
-  need(registered.has(original) && chapterScenes.every(([, node]) => inventory.get(node.bindingKey.slice(5))?.role === 'scene'),
+  const registered = new Map(Object.entries(nodes).filter(([, node]) => node.present
+    && ['scene', 'chapter-file'].includes(node.kind) && node.bindingKey.startsWith('file:')
+    && path.posix.dirname(node.bindingKey.slice(5)) === chapter)
+    .map(([id, node]) => [node.bindingKey.slice(5), { id, kind: node.kind }]));
+  need(registered.get(original)?.kind === 'scene'
+    && [...registered.keys()].every(relative => relative.endsWith('.txt') && inventory.get(relative)?.role === 'scene'),
     'E_TREE_LEGACY_CREATE_SOURCE');
   const trailing = [];
   let last = 0;
   for (const item of inventory.values()) {
     if (path.posix.dirname(item.relativePath) !== chapter || item.role === 'sceneCommit' || item.role === 'recoverySnapshot') continue;
-    need(item.role === 'scene' && registered.has(item.relativePath), 'E_TREE_LEGACY_CREATE_SOURCE');
+    const owner = registered.get(item.relativePath);
+    need(item.role === 'scene' && owner, 'E_TREE_LEGACY_CREATE_SOURCE');
+    if (owner.kind === 'chapter-file') continue;
     const basename = path.posix.basename(item.relativePath);
     const prefix = /^(\d+)_/u.exec(basename);
     if (prefix) {
@@ -1127,7 +1131,7 @@ export function planLegacySceneCreate(input) {
     && last <= Number.MAX_SAFE_INTEGER - trailing.length - 2, 'E_TREE_LEGACY_CREATE_SOURCE');
   const leaf = (ordinal, label) => treeRelativePath(chapter + '/' + String(ordinal).padStart(2, '0') + '_' + label + '.txt');
   const bindings = trailing.map(({ relativePath, label }, i) => ({
-    nodeId: registered.get(relativePath), fromRelativePath: relativePath, toRelativePath: leaf(last + i + 1, label),
+    nodeId: registered.get(relativePath).id, fromRelativePath: relativePath, toRelativePath: leaf(last + i + 1, label),
   }));
   const newPath = leaf(last + bindings.length + 1, input.name);
   const occupancy = new Set([...inventory.keys(), ...Object.values(nodes).filter(node => node.bindingKey.startsWith('file:'))

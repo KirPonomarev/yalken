@@ -41190,7 +41190,7 @@ function getTreeNodeIdsForOrderedEntries(parentPath, entries, manifest) {
     .filter((nodeId) => typeof nodeId === 'string' && nodeId.trim());
 }
 
-async function buildImportedRomanTree(romanPath) {
+async function buildImportedRomanTree(romanPath, kinds) {
   const importedPath = joinPathSegmentsWithinRoot(romanPath, ['Imported'], {
     resolveSymlinks: false,
   });
@@ -41198,13 +41198,14 @@ async function buildImportedRomanTree(romanPath) {
     return null;
   }
 
+  const projectRoot = path.dirname(romanPath);
   const entries = await readDirectoryEntries(importedPath);
   const children = entries
     .filter((entry) => entry.isFile && entry.name.toLowerCase().endsWith('.txt'))
     .map((entry) => buildNode({
       name: entry.baseName,
       label: entry.baseName,
-      kind: 'scene',
+      kind: kinds.get(toProjectTreeBindingKey(projectRoot, entry.path)) === 'chapter-file' ? 'chapter-file' : 'scene',
       nodePath: entry.path,
       children: [],
     }));
@@ -41223,13 +41224,7 @@ async function buildImportedRomanTree(romanPath) {
   });
 }
 
-async function buildAuthoredRomanTree(romanPath, projectName) {
-  const record = await readProjectManifest(projectName);
-  const nodes = record?.manifest?.treeIdentity?.nodes || {};
-  const kinds = new Map();
-  for (const node of Object.values(nodes)) {
-    if (node?.present !== false && typeof node?.bindingKey === 'string') kinds.set(node.bindingKey, node.kind);
-  }
+async function buildAuthoredRomanTree(romanPath, kinds) {
   const projectRoot = path.dirname(romanPath);
   let count = 0;
   const visit = async (directory, depth) => {
@@ -41252,6 +41247,12 @@ async function buildAuthoredRomanTree(romanPath, projectName) {
 
 async function buildRomanTree(projectName = DEFAULT_PROJECT_NAME) {
   const romanPath = getProjectSectionPath('roman', projectName);
+  const record = await readProjectManifest(projectName);
+  const nodes = record?.manifest?.treeIdentity?.nodes || {};
+  const kinds = new Map();
+  for (const node of Object.values(nodes)) {
+    if (node?.present !== false && typeof node?.bindingKey === 'string') kinds.set(node.bindingKey, node.kind);
+  }
   const childNodes = ROMAN_SECTION_LABELS.map((label) =>
     buildNode({
       name: label,
@@ -41263,8 +41264,8 @@ async function buildRomanTree(projectName = DEFAULT_PROJECT_NAME) {
       children: []
     })
   );
-  childNodes.push(...await buildAuthoredRomanTree(romanPath, projectName));
-  const importedNode = await buildImportedRomanTree(romanPath);
+  childNodes.push(...await buildAuthoredRomanTree(romanPath, kinds));
+  const importedNode = await buildImportedRomanTree(romanPath, kinds);
   if (importedNode) {
     childNodes.push(importedNode);
   }

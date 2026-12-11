@@ -11,8 +11,8 @@ const vm = require('node:vm');
 const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const { bindLedger, readLedger } = require('../../src/core/word-pending-text-revisions-v1.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
-const { commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation,
-  readPendingProjectTransactionBinding, recoverProjectTransaction, treeCommitPathFor } =
+const { commitPathFor, commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation,
+  readPendingProjectTransactionBinding, recoverProjectTransaction, treeCommitPathFor, verifyArchivedLegacySceneCreate } =
   require('../../src/core/project-transaction-v1.cjs');
 
 const input = '## Cafe\u0301 🧭\n\nМаршрут **שלום**.\n';
@@ -32,7 +32,7 @@ function snapshot(root) {
   });
 }
 
-async function openMarkdownHost(t) {
+async function openMarkdownHost(t, options) {
   const originalRequire = Module.prototype.require;
   let host;
   let dialog;
@@ -42,11 +42,12 @@ async function openMarkdownHost(t) {
       if (id === 'electron' && this.filename === path.resolve('src/main.js')) dialog = value.dialog;
       return value;
     };
-    host = await openMain(t);
+    host = await openMain(t, options);
   } finally {
     Module.prototype.require = originalRequire;
   }
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  if (options?.completeStartup) await host.startup.ready;
   assert.ok(dialog);
 
   const call = (id, payload) => host.invoke('ui:command-bridge', id, payload);
@@ -551,6 +552,144 @@ async function orderedCreateTransaction(t) {
   return { request, plan, projectId, manifestPath, beforeManifestText, content, created,
     original: path.join(root, original), moved: bound(sceneId), journal, receiptPath };
 }
+
+test('ordered New Scene leaves a registered chapter file and its saved marker untouched', async t => {
+  const h = await openMarkdownHost(t, { completeStartup: true });
+  const projectName = 'Legacy ordered create with chapter file';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const book = path.join(h.host.documents, 'craftsman', projectName);
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  const nodes = () => JSON.parse(fs.readFileSync(manifestPath, 'utf8')).treeIdentity.nodes;
+  const relative = id => nodes()[id].bindingKey.slice(5);
+  const tree = () => h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const chapterOf = reply => reply.root.children.find(node => node.kind === 'roman-root').children
+    .find(chapter => chapter.children?.some(scene => scene.nodeId === documentId));
+  const original = 'Сохранённое начало 🧭';
+  const noteText = 'Самостоятельный файл главы 🪶';
+  await h.save(original);
+  const before = await tree();
+  const { nodeId: parentNodeId } = chapterOf(before);
+  const create = (kind, name) => h.command('cmd.project.tree.createNode', { projectId, parentNodeId, kind, name });
+  const { nodeId: chapterFileId } = await create('chapter-file', 'Материалы главы');
+  const chapterFile = nodes()[chapterFileId];
+  assert.deepEqual([chapterFile.kind, chapterFile.present], ['chapter-file', true]);
+  assert.match(chapterFile.bindingKey, /^file:roman\/Imported\/\d+_Материалы главы\.txt$/u);
+  const chapterPath = path.join(book, relative(chapterFileId));
+  const markerPath = commitPathFor(chapterPath);
+  const { nodeId: blankChapterId } = await create('chapter-file', 'Пустой файл главы');
+  const blankChapterPath = path.join(book, relative(blankChapterId));
+  assert.equal(nodes()[blankChapterId].kind, 'chapter-file');
+  assert.equal(fs.existsSync(commitPathFor(blankChapterPath)), false);
+  const open = async nodeId => {
+    const result = await h.command('cmd.project.document.open', { projectId, nodeId });
+    assert.equal(result.documentId, nodeId);
+    assert.equal(h.host.editor.documentId, nodeId);
+  };
+  await open(chapterFileId);
+  await h.save(noteText);
+  const originalChapterMarker = await readVerifiedProjectTransaction({ scenePath: chapterPath, manifestPath });
+  assert.equal(originalChapterMarker.sceneDigest, sha256(Buffer.from(noteText)));
+  const chapterBytes = fs.readFileSync(chapterPath);
+  const chapterMarker = fs.readFileSync(markerPath);
+  const heldRoles = () => snapshot(book).filter(row => [chapterPath, markerPath, blankChapterPath].includes(path.join(book, row[0])));
+  await open(documentId);
+
+  const refused = async (name, code) => {
+    const files = snapshot(book);
+    const reply = await h.call('cmd.project.tree.createNode', { projectId, parentNodeId, kind: 'scene', name });
+    assert.equal(reply.value?.code ?? reply.error?.code, code, JSON.stringify(reply));
+    assert.deepEqual(snapshot(book), files);
+    assert.equal(h.host.editor.documentId, documentId);
+  };
+  const foreignPath = path.join(path.dirname(chapterPath), '93_Чужой.txt');
+  fs.writeFileSync(foreignPath, 'Чужой текст', { flag: 'wx' });
+  try { await refused('Сцена', 'E_TREE_LEGACY_CREATE_SOURCE'); }
+  finally { fs.unlinkSync(foreignPath); }
+  fs.symlinkSync(chapterPath, foreignPath);
+  try { await refused('Сцена', 'E_TREE_COHORT_PATH_UNSAFE'); }
+  finally { fs.unlinkSync(foreignPath); }
+  const displaced = path.join(h.host.root, 'chapter-file-held');
+  fs.renameSync(blankChapterPath, displaced);
+  fs.mkdirSync(blankChapterPath);
+  try { await refused('Сцена', 'E_TREE_LEGACY_CREATE_SOURCE'); }
+  finally {
+    fs.rmdirSync(blankChapterPath);
+    fs.renameSync(displaced, blankChapterPath);
+  }
+
+  const unchanged = heldRoles();
+  const chapterFileIds = [chapterFileId, blankChapterId];
+  const chapterFileRows = children => children.filter(node => chapterFileIds.includes(node.nodeId));
+  const priorFileRows = chapterFileRows(chapterOf(await tree()).children);
+  assert.equal(priorFileRows.length, chapterFileIds.length);
+  assert.ok(priorFileRows.every(node => node.kind === 'chapter-file'));
+  let created;
+  try {
+    created = await create('scene', 'Следующая сцена');
+  } catch (error) {
+    assert.deepEqual(heldRoles(), unchanged);
+    throw error;
+  }
+  const output = await tree();
+  const children = chapterOf(output).children;
+  const registry = nodes();
+  assert.deepEqual(children.filter(node => registry[node.nodeId].kind === 'scene').map(node => node.nodeId),
+    [documentId, created.nodeId]);
+  assert.deepEqual(chapterFileRows(children), priorFileRows);
+  assert.equal(output.treeRevision, before.treeRevision + 1);
+  assert.equal(relative(documentId), 'roman/Imported/01_01 Начало.txt');
+  assert.equal(relative(created.nodeId), 'roman/Imported/02_Следующая сцена.txt');
+  const receipt = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.equal(receipt.receipt.transactionId, created.transactionId);
+  assert.deepEqual(receipt.retainedPacket.plan.pathBindings.map(binding => binding.nodeId), [documentId]);
+  for (const relativePath of [relative(chapterFileId), path.relative(book, markerPath)]) {
+    const entry = receipt.retainedPacket.entries.find(candidate => candidate.relativePath === relativePath);
+    assert.ok(entry?.beforeBase64);
+    assert.equal(entry.afterBase64, entry.beforeBase64);
+  }
+  assert.deepEqual(nodes()[chapterFileId], chapterFile);
+  assert.deepEqual(heldRoles(), unchanged);
+  assert.deepEqual(fs.readFileSync(chapterPath), chapterBytes);
+  assert.deepEqual(fs.readFileSync(markerPath), chapterMarker);
+  await open(chapterFileId);
+  assert.equal(h.host.editor.kind, 'chapter-file');
+  assert.equal(h.host.editor.content, noteText);
+  await open(created.nodeId);
+  await h.save('Текст второй сцены');
+  const saved = await readVerifiedProjectTransaction({ scenePath: path.join(book, relative(created.nodeId)), manifestPath });
+  assert.equal(saved.sceneDigest, sha256(Buffer.from('Текст второй сцены')));
+  const reopened = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(reopened.documentId, created.nodeId);
+  assert.equal(h.host.editor.content, 'Текст второй сцены');
+  assert.deepEqual(nodes()[chapterFileId], chapterFile);
+  assert.equal(nodes()[blankChapterId].kind, 'chapter-file');
+  assert.deepEqual(heldRoles(), unchanged);
+  assert.equal(fs.existsSync(commitPathFor(blankChapterPath)), false);
+  const archived = await verifyArchivedLegacySceneCreate({ manifestPath, projectId, fsAdapter: fs.promises });
+  assert.equal(archived.receipt, path.relative(book, treeCommitPathFor(manifestPath)));
+  assert.ok(!archived.treeMarkers.includes(path.relative(book, markerPath)));
+});
+
+test('ordered New Scene refuses a destination owned by a registered chapter file', async t => {
+  const h = await openMarkdownHost(t);
+  const projectName = 'Legacy chapter file collision';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const book = path.join(h.host.documents, 'craftsman', projectName);
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  const tree = await h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const { nodeId: parentNodeId } = tree.root.children.find(node => node.kind === 'roman-root').children
+    .find(chapter => chapter.children?.some(scene => scene.nodeId === documentId));
+  const name = 'Занято файлом главы';
+  const { nodeId } = await h.command('cmd.project.tree.createNode', { projectId, parentNodeId, kind: 'chapter-file', name });
+  const binding = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).treeIdentity.nodes[nodeId];
+  assert.deepEqual([binding.kind, binding.bindingKey], ['chapter-file', `file:roman/Imported/02_${name}.txt`]);
+  const before = snapshot(book);
+  const refused = await h.call('cmd.project.tree.createNode', { projectId, parentNodeId, kind: 'scene', name });
+  assert.equal(refused.value?.code ?? refused.error?.code, 'E_TREE_COHORT_COLLISION', JSON.stringify(refused));
+  assert.deepEqual(snapshot(book), before);
+  assert.equal(h.host.editor.documentId, documentId);
+  assert.equal(fs.existsSync(treeCommitPathFor(manifestPath)), false);
+});
 
 test('ordered New Scene recovery rolls back before the receipt and rolls forward after it', async t => {
   for (const committed of [false, true]) {

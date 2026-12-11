@@ -2428,13 +2428,23 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
   if (requireSide) treeNeed(manifest === (requireSide === 'before' ? packet.plan.beforeManifestText : packet.plan.manifestText), 'E_TREE_COHORT_MANIFEST_CAS');
   return observed;
 }
+function orderedCreateChapterFiles(plan) {
+  if (plan.kind !== LEGACY_SCENE_CREATE_KIND) return new Set();
+  const { nodes } = JSON.parse(plan.beforeManifestText).treeIdentity;
+  const chapter = nodes[plan.input.parentNodeId].bindingKey.slice(5);
+  return new Set(Object.values(nodes).filter(node => node.present !== false && node.kind === 'chapter-file'
+    && node.bindingKey.startsWith('file:') && path.posix.dirname(node.bindingKey.slice(5)) === chapter)
+    .map(node => node.bindingKey.slice(5)));
+}
+
 function buildTreeEntries(plan, manifestPath, revision, transactionId) {
   const entries = plan.entries.map(entry => ({ ...entry }));
   if (plan.kind === 'undo') return entries;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
   const managed = treeManagedAnnotationEntries(plan, manifestPath);
-  // Every retained scene receipt must describe its new current manifest. This
-  // also avoids invalidating an unrelated scene's global annotation digest.
+  const chapterFiles = orderedCreateChapterFiles(plan);
+  // Scene receipts follow the new manifest. A chapter file outside the order
+  // keeps its ordinary Save marker and remains in the physical cohort.
   for (const scene of entries.filter(entry => entry.role === 'scene' && entry.afterBase64 !== null)) {
     const relative = scene.relativePath + '.wp201-commit.json';
     let commit = byPath.get(relative), previous = null;
@@ -2460,6 +2470,7 @@ function buildTreeEntries(plan, manifestPath, revision, transactionId) {
         }
       }
     }
+    if (chapterFiles.has(scene.relativePath)) continue;
     if (plan.kind === 'story-bodies') {
       const parsed = require('./document-content-envelope-v1.cjs').parseObservablePayload(treeText(scene.afterBase64));
       const registry = require('./word-stories-v1.cjs').read(parsed.doc);
@@ -2886,6 +2897,7 @@ async function verifyArchivedLegacySceneCreate({ manifestPath, projectId, fsAdap
     }
   }
   const packetEntries = new Map(retainedPacket.entries.map(entry => [entry.relativePath, entry]));
+  const chapterFiles = orderedCreateChapterFiles(plan);
   for (const row of retainedPacket.entries) {
     if ((row.role === 'scene' || row.role === 'sceneCommit') && row.beforeBase64 !== null && row.afterBase64 === null) {
       treeNeed(await treeRead(treeAbsolute(manifestPath, row.relativePath), manifestPath, fsAdapter) === null, invalid);
@@ -2902,9 +2914,12 @@ async function verifyArchivedLegacySceneCreate({ manifestPath, projectId, fsAdap
     const content = await treeRead(scenePath, manifestPath, fsAdapter);
     const markerPath = commitPathFor(relative);
     const marker = await treeRead(commitPathFor(scenePath), manifestPath, fsAdapter);
-    treeNeed(content !== null && marker !== null, invalid);
     const priorScene = packetEntries.get(relative), priorMarker = packetEntries.get(markerPath);
-    if (marker === priorMarker?.afterBase64) {
+    const chapterFile = chapterFiles.has(relative);
+    if (chapterFile && marker === null && !priorMarker && content === ''
+      && priorScene?.beforeBase64 === '' && priorScene.afterBase64 === '') continue;
+    treeNeed(content !== null && marker !== null, invalid);
+    if (!chapterFile && marker === priorMarker?.afterBase64) {
       treeNeed(content === priorScene?.afterBase64, invalid);
       treeMarkers.push(markerPath);
       if (currentManifest === plan.manifestText) {
