@@ -8,8 +8,9 @@ const path = require('node:path');
 const test = require('node:test');
 const { buildParagraphDocumentFromText, composeObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const {
-  commitPathFor, commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation,
-  recoverProjectTransaction, recoveryPacketPathFor, treeCommitPathFor,
+  captureRetainedSceneDelete, commitPathFor, commitProjectTransaction, journalPathFor, readPendingProjectTransactionBinding,
+  readVerifiedProjectTransaction, readVerifiedProjectTreeMutation, recoverProjectTransaction, recoveryPacketPathFor,
+  treeCommitPathFor, verifyArchivedRetainedScenes,
 } = require('../../src/core/project-transaction-v1.cjs');
 
 const sha = content => createHash('sha256').update(content).digest('hex');
@@ -223,7 +224,7 @@ function runColdMain(book) {
         const open = await host.invoke('ui:command-bridge', 'cmd.project.document.open', { projectId, nodeId: neighborId });
         const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
         result = { ok: open.ok && tree.ok, documentId: host.editor.documentId, mutation: tree.lastMutation,
-          openCode: open.ok ? undefined : open, treeError: tree.error, treeProject: tree.projectId };
+          openCode: open.ok ? undefined : open, treeError: tree.error, treeProject: tree.projectId, sceneContent: host.editor.content };
       } catch (error) {
         result = { ok: false, code: error.code, message: error.message };
       }
@@ -673,4 +674,340 @@ test('Native File and Save As recognize reserved paths under both managed librar
     assert.deepEqual(book.host.editor, editor);
     fs.unlinkSync(target);
   }
+});
+
+function retainedDelete(book) {
+  return book.ok('cmd.project.tree.deleteNode', { projectId:book.projectId, nodeId:book.nodeId });
+}
+
+function retainedUndo(book, result) {
+  return book.invoke('cmd.project.tree.undoLastMutation', { projectId:book.projectId,
+    expectedTreeRevision:result.treeRevision, mutationId:result.lastMutation.id });
+}
+
+async function currentProjectAuthority(book) {
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const { durableSaveTransaction } = require('../../src/core/save-coordinator-v1.cjs');
+  return createMainProjectManifestAuthority({anchorRoot:path.join(book.root,'userData','stage10-integrity-anchors'),
+    writeFileAtomic:(filePath,content) => durableSaveTransaction({filePath,content,revision:0})});
+}
+
+async function seedRetainedAuthorSources(book) {
+  const { projectId,nodeId } = book;
+  await book.ok('cmd.project.document.open',{projectId,nodeId});
+  for (const [entityId,name] of [['source','Ада'],['target','Борис']]) {
+    const entity = await book.ok('atlas.entity.create',{projectId,editorMode:'tiptap',entityId,name,entityKind:'character'});
+    assert.equal(entity.receipt.status,'APPLIED');
+  }
+  const {note} = await book.ok('cmd.project.notes.create',{projectId,title:'Retained note',body:'Сохранить владельца.'});
+  await book.ok('cmd.project.notes.attachToScene',{projectId,noteId:note.id,nodeId});
+  const {reviewSurface} = await book.host.invoke('ui:workspace-query-bridge','query.reviewSurface',{});
+  const commentState = reviewSurface.commentAuthoring;
+  assert.equal(commentState.available,true);
+  const {sceneId,subjectId,expectedStateSha256,expectedSceneSha256} = commentState;
+  const comment = await book.ok('cmd.project.review.editComment',{
+    projectId,sceneId,subjectId,expectedStateSha256,expectedSceneSha256,action:'create',requestId:'retained-scene-comment',
+    anchor:{paragraphIndex:0,startUtf16:0,selectedText:'Original'},
+    richBodyJson:JSON.stringify({schemaVersion:'yalken.word.comment-body.v1',document:{type:'doc',content:[
+      {type:'paragraph',content:[{type:'text',text:'Исходный комментарий.'}]},
+    ]}}),
+  });
+  assert.equal(comment.ok,true);
+  const {hashCanonicalValue} = await import('../../src/core/browser-safe-hash.mjs');
+  const {parseObservablePayload} = require('../../src/core/document-content-envelope-v1.cjs');
+  const bytes = fs.readFileSync(book.scenePath);
+  const association = await book.ok('atlas.association.record',{
+    editorMode:'tiptap',projectId,operation:'record',associationId:'retained-link',associationKind:'contrasts',
+    direction:'UNDIRECTED',sourceEntityId:'source',targetEntityId:'target',scopeKind:'BOOK',expectedAssociationHash:'',
+    expectedManifestRevision:'sha256:'+sha(fs.readFileSync(book.manifestPath)),expectedSceneRevision:'sha256:'+sha(bytes),
+    source:{sceneId:nodeId,startOffset:0,endOffset:8,sceneTextHash:hashCanonicalValue(parseObservablePayload(bytes.toString('utf8')).text)},
+  });
+  assert.equal(association.receipt.status,'APPLIED');
+}
+
+test('Registered retained Delete and latest Undo conserve both saved scenes, notes, comments and Atlas, then Save and cold Open', async t => {
+  const book = await openedBook(t,2);
+  await book.save('Сохранённый сосед 🖋️',2);
+  await seedRetainedAuthorSources(book);
+  const initialTree = await book.tree();
+  const chapterOf = tree => tree.root.children.find(row=>row.kind==='roman-root').children
+    .find(row=>row.nodeId===book.chapter.nodeId);
+  const rows = tree => chapterOf(tree).children.map(row=>[row.nodeId,row.kind,row.label]);
+  const m0 = fs.readFileSync(book.manifestPath,'utf8');
+  const notesPath = path.join(book.book,'notes.craftsman.json');
+  const commentsPath = path.join(book.book,'.yalken/word-review/non-text-return-state.v1.json');
+  const owned = [book.scenePath,book.markerPath,book.neighborPath,commitPathFor(book.neighborPath),notesPath,commentsPath];
+  const baseline = owned.map(file=>fs.readFileSync(file));
+  const assertOriginalBytes = () => assert.deepEqual(owned.map(file=>fs.readFileSync(file)),baseline);
+  const deletion = await retainedDelete(book);
+  assert.deepEqual([deletion.nodeId,deletion.treeRevision,deletion.lastMutation.canUndo],
+    [book.nodeId,initialTree.treeRevision+1,true]);
+  const current = await book.tree();
+  assert.equal(current.lastMutation.id,deletion.transactionId);
+  assert.deepEqual(rows(current),rows(initialTree).filter(row=>row[0]!==book.nodeId));
+  assertOriginalBytes();
+  const mdel = fs.readFileSync(book.manifestPath,'utf8'), state = await readVerifiedProjectTreeMutation(book);
+  assert.equal(state.retainedPacket.plan.beforeManifestText,m0);
+  assert.deepEqual(JSON.parse(mdel).treeIdentity.nodes[book.nodeId].trashReservation.relativePath,book.relativePath);
+  const beforeRefusal = bookBytes(book);
+  assert.equal((await book.invoke('cmd.project.document.open',{projectId:book.projectId,nodeId:book.nodeId})).ok,false);
+  assert.equal((await retainedUndo(book,{...deletion,lastMutation:{id:'f'.repeat(64)}})).ok,false);
+  assert.deepEqual(bookBytes(book),beforeRefusal);
+  const inverse = await retainedUndo(book,deletion);
+  assert.equal(inverse.ok,true,JSON.stringify(inverse));
+  assert.equal(inverse.value.treeRevision,deletion.treeRevision+1);
+  assertOriginalBytes();
+  const mund = fs.readFileSync(book.manifestPath,'utf8');
+  const restored = JSON.parse(mund), head = restored.retainedSceneHeadV1;
+  delete restored.retainedSceneHeadV1;
+  assert.deepEqual(restored,JSON.parse(m0));
+  assert.deepEqual(head,{operationId:inverse.value.transactionId,phase:'retained-scene-undo',treeRevision:deletion.treeRevision+1});
+  assert.deepEqual(rows(await book.tree()),rows(initialTree));
+  const authority = await currentProjectAuthority(book);
+  for (const [from,to] of [[m0,mdel],[mdel,mund]]) {
+    const proof = await authority.verifyManifestContinuation({projectId:book.projectId,manifestPath:book.manifestPath,
+      fromDigest:sha(from),toDigest:sha(to),captureCurrent:true});
+    assert.equal(proof.ok && proof.isCurrent(),true);
+  }
+  const open = await book.ok('cmd.project.document.open',{projectId:book.projectId,nodeId:book.nodeId});
+  assert.equal(open.documentId,book.nodeId);
+  const verified = await readVerifiedProjectTransaction({manifestPath:book.manifestPath,scenePath:book.scenePath,
+    verifyManifestContinuation:proof => authority.verifyManifestContinuation({...proof,projectId:book.projectId})});
+  assert.equal(verified.sceneDigest,sha(baseline[0]));
+  const edited = await book.save('Original scene 📚 Café\nОтличимая правка после Undo.',book.host.editor.generation + 1);
+  const cold = runColdMain({...book,neighborId:book.nodeId});
+  assert.equal(cold.ok,true,JSON.stringify(cold));
+  assert.equal(cold.documentId,book.nodeId);
+  assert.equal(cold.mutation.id,inverse.value.transactionId);
+  assert.equal(cold.sceneContent,edited);
+  assert.deepEqual(rows(await book.tree()),rows(initialTree));
+  assert.deepEqual(fs.readFileSync(book.neighborPath),baseline[2]);
+  assert.deepEqual(fs.readFileSync(notesPath),baseline[4]);
+  const comments = JSON.parse(fs.readFileSync(commentsPath,'utf8'));
+  assert.match(JSON.stringify(comments),/Исходный комментарий\./u);
+  const finalManifest = JSON.parse(fs.readFileSync(book.manifestPath,'utf8'));
+  assert.deepEqual(finalManifest.atlas.authoredAssociations['retained-link'],restored.atlas.authoredAssociations['retained-link']);
+  assert.equal(fs.existsSync(journalPathFor(book.manifestPath)),false);
+});
+
+test('A later ordinary neighbor Save expires retained Undo and a second Delete can be read through the established history', async t => {
+  const book = await openedBook(t,2);
+  await book.save('Первая сохранённая версия соседа',2);
+  const deletion = await retainedDelete(book);
+  const undo = await retainedUndo(book,deletion);
+  assert.equal(undo.ok,true,JSON.stringify(undo));
+  const next = await retainedDelete(book);
+  assert.equal(next.treeRevision,deletion.treeRevision+2);
+  const original = fs.readFileSync(book.scenePath), marker = fs.readFileSync(book.markerPath);
+  const latest = await book.save('Сосед сохранён после Delete',3);
+  const before = bookBytes(book);
+  const refused = await retainedUndo(book,next);
+  assert.equal(refused.ok,false,JSON.stringify(refused));
+  assert.match(JSON.stringify(refused),/E_TREE_RETAINED_UNDO_STALE/);
+  const tree = await book.tree();
+  assert.equal(tree.lastMutation.canUndo,false);
+  assert.equal(tree.treeRevision,next.treeRevision);
+  assert.deepEqual(bookBytes(book),before);
+  assert.deepEqual(fs.readFileSync(book.scenePath),original);
+  assert.deepEqual(fs.readFileSync(book.markerPath),marker);
+  assert.equal(fs.readFileSync(book.neighborPath,'utf8'),latest);
+});
+
+test('Retained readers refuse byte-equal foreign identity and a lost terminal receipt without adopting or changing the book', async t => {
+  const book = await openedBook(t,2);
+  const result = await retainedDelete(book);
+  const original = fs.readFileSync(book.scenePath);
+  const savedElsewhere = path.join(book.root,'own-original-for-identity-check');
+  fs.renameSync(book.scenePath,savedElsewhere);
+  fs.writeFileSync(book.scenePath,original,{flag:'wx'});
+  const foreign = bookBytes(book);
+  const undo = await retainedUndo(book,result);
+  assert.equal(undo.ok,false,JSON.stringify(undo));
+  assert.match(JSON.stringify(undo),/E_TREE_RETAINED_PHYSICAL_STALE/);
+  assert.equal((await book.tree()).ok,false);
+  assert.deepEqual(bookBytes(book),foreign);
+  assert.deepEqual(fs.readFileSync(savedElsewhere),original);
+
+  const aba = await openedBook(t,2);
+  const abaToken = await retainedDelete(aba);
+  const bytes = fs.readFileSync(aba.scenePath);
+  const ino = fs.lstatSync(aba.scenePath,{bigint:true}).ino;
+  fs.appendFileSync(aba.scenePath,'временное изменение');
+  fs.writeFileSync(aba.scenePath,bytes);
+  assert.equal(fs.lstatSync(aba.scenePath,{bigint:true}).ino,ino);
+  assert.deepEqual(fs.readFileSync(aba.scenePath),bytes);
+  const beforeABA = bookBytes(aba);
+  const stale = await retainedUndo(aba,abaToken);
+  assert.equal(stale.ok,false,JSON.stringify(stale));
+  assert.match(JSON.stringify(stale),/E_TREE_RETAINED_PHYSICAL_STALE/);
+  assert.deepEqual(bookBytes(aba),beforeABA);
+
+  const other = await openedBook(t,2);
+  const next = await retainedDelete(other);
+  assert.equal((await retainedUndo(other,next)).ok,true);
+  const marker = fs.readFileSync(other.markerPath);
+  const receiptPath = treeCommitPathFor(other.manifestPath);
+  const receipt = fs.readFileSync(receiptPath,'utf8');
+  fs.writeFileSync(receiptPath,sourceBytes({...JSON.parse(receipt),schemaVersion:'unsupported-retained-receipt'}));
+  const unknown = bookBytes(other);
+  assert.equal((await other.invoke('cmd.project.document.open',{projectId:other.projectId,nodeId:other.nodeId})).ok,false);
+  assert.deepEqual(bookBytes(other),unknown);
+  fs.unlinkSync(receiptPath);
+  const lost = bookBytes(other);
+  await assert.rejects(readVerifiedProjectTreeMutation({manifestPath:other.manifestPath,projectId:other.projectId}),
+    {code:'E_TREE_RETAINED_RECEIPT_MISSING'});
+  const denied = await other.invoke('cmd.project.document.open',{projectId:other.projectId,nodeId:other.nodeId});
+  assert.equal(denied.ok,false,JSON.stringify(denied));
+  assert.deepEqual(bookBytes(other),lost);
+  assert.deepEqual(fs.readFileSync(other.markerPath),marker);
+});
+
+for (const cut of ['before-manifest-cas', 'after-manifest-cas', 'after-receipt']) {
+  test('Retained recovery closes the ' + cut + ' cut and keeps the original cohort byte-exact', async t => {
+    const book = await openedBook(t,2);
+    await book.save('Сохранённый сосед для recovery',2);
+    const original = [book.scenePath,book.markerPath,book.neighborPath,commitPathFor(book.neighborPath)]
+      .map(file=>[file,fs.readFileSync(file),fs.lstatSync(file,{bigint:true}).ino]);
+    const journalFile = journalPathFor(book.manifestPath), receiptFile = treeCommitPathFor(book.manifestPath);
+    const authority = await currentProjectAuthority(book);
+    const m0 = fs.readFileSync(book.manifestPath,'utf8');
+    const before = await book.tree();
+    const manifestPort = verify => authority.verifyManifestContinuation({...verify,projectId:book.projectId});
+    const bind = lease => ({
+      manifestPath:book.manifestPath,revalidate:()=>lease.assertOwned(),verifyManifestContinuation:manifestPort,
+      publishManifest:({manifestPath:targetPath,expectedText,nextText,reason}) =>
+        authority.commitManifestText({projectId:book.projectId,lease,targetPath,expectedText,nextText,label:reason}),
+    });
+    let plan;
+    await authority.withProjectLease(book.projectId,async lease => {
+      const options = bind(lease);
+      plan = await captureRetainedSceneDelete({
+        manifestPath:book.manifestPath,projectId:book.projectId,beforeManifestText:m0,
+        expectedTreeRevision:before.treeRevision,operationId:sha(cut + book.projectId),verifyManifestContinuation:manifestPort,
+        source:{nodeId:book.nodeId,relativePath:book.relativePath,parentNodeId:book.chapter.nodeId},
+      });
+      const stop = new Error('test cut: ' + cut);
+      let reached = 0;
+      const request = {...options,revision:3,treeCohort:plan};
+      if (cut === 'after-receipt') {
+        request.fsAdapter = {...fs.promises,async unlink(file) {
+          if (file === journalFile) { ++reached; throw stop; }
+          return fs.promises.unlink(file);
+        }};
+        const result = await commitProjectTransaction(request);
+        assert.equal(result.cleanupPending,true);
+        assert.equal(result.treeRevision,before.treeRevision+1);
+      } else {
+        request.publishManifest = async change => {
+          ++reached;
+          if (cut === 'after-manifest-cas') await options.publishManifest(change);
+          throw stop;
+        };
+        await assert.rejects(commitProjectTransaction(request),error=>
+          error.code==='E_PROJECT_TRANSACTION_MANIFEST_PUBLISH' && error.message.endsWith(stop.message));
+      }
+      assert.equal(reached,1);
+    });
+    const onDisk = fs.readFileSync(book.manifestPath,'utf8');
+    assert.equal(onDisk,cut==='before-manifest-cas' ? m0 : plan.manifestText);
+    assert.equal(fs.existsSync(receiptFile),cut==='after-receipt');
+    const pending = await readPendingProjectTransactionBinding({manifestPath:book.manifestPath,includeDigest:true});
+    assert.deepEqual([pending.retainedScene,pending.transactionId],[true,plan.operationId]);
+    const frozen = bookBytes(book), lastEditor = {...book.host.editor};
+    assert.equal((await book.tree()).ok,false);
+    const refused = await book.invoke('cmd.project.document.open',{projectId:book.projectId,nodeId:book.nodeId});
+    assert.equal(refused.ok,false,JSON.stringify(refused));
+    assert.deepEqual(book.host.editor,lastEditor);
+    assert.deepEqual(bookBytes(book),frozen);
+    const recovered = await authority.withProjectLease(book.projectId,lease=>recoverProjectTransaction(bind(lease)));
+    const committed = cut==='after-receipt';
+    assert.deepEqual([recovered.transactionId,recovered.outcome],
+      [plan.operationId,committed?'COMMITTED_ROLLED_FORWARD':'UNCOMMITTED_ROLLED_BACK']);
+    assert.equal(fs.existsSync(journalFile),false);
+    assert.equal(fs.readFileSync(book.manifestPath,'utf8'),committed?plan.manifestText:m0);
+    for (const [file,originalBytes,ino] of original) {
+      assert.deepEqual(fs.readFileSync(file),originalBytes,file);
+      assert.equal(fs.lstatSync(file,{bigint:true}).ino,ino,file);
+    }
+    const after = await book.tree();
+    assert.equal(after.ok,true,JSON.stringify(after));
+    assert.equal(after.treeRevision,before.treeRevision+(committed?1:0));
+    if (committed) assert.equal(after.lastMutation.id,plan.operationId);
+    else assert.equal(after.lastMutation,before.lastMutation);
+  });
+}
+
+test('Retained archive export preserves the raw cohort and relocated Copy and Restore refuse before publication', async t => {
+  const book = await openedBook(t,2);
+  await book.save('Соседняя сохранённая сцена из архива',2);
+  const result = await retainedDelete(book);
+  const receiptFile = treeCommitPathFor(book.manifestPath);
+  const packet = recoveryPacketPathFor(book.manifestPath,result.transactionId);
+  const original = bookBytes(book);
+  const file = path.join(book.root,'Retained author cohort.zip');
+  book.host.dialog.showSaveDialog = async () => ({canceled:false,filePath:file});
+  const exported = await book.ok('cmd.project.exportFullArchiveV1',{requestId:'export-retained',confirmed:true});
+  assert.equal(exported.exported,true);
+  const {readProjectArchivePayload} = require('../../src/export/archive/projectArchiveExportHandler');
+  const payload = readProjectArchivePayload(fs.readFileSync(file));
+  for (const included of [book.manifestPath,book.scenePath,book.markerPath,receiptFile,packet,book.neighborPath]) {
+    const relative = path.relative(book.book,included);
+    const row = payload.entries.find(entry=>entry.relativePath===relative);
+    assert.deepEqual(row?.buffer,fs.readFileSync(included),relative);
+  }
+  const exact = await verifyArchivedRetainedScenes(payload);
+  assert.deepEqual([exact.projectId,exact.head.transactionId],[book.projectId,result.transactionId]);
+  const incomplete = payload.entries.filter(row=>row.relativePath!==path.relative(book.book,packet));
+  await assert.rejects(verifyArchivedRetainedScenes({entries:incomplete}),{code:'E_TREE_RETAINED_ARCHIVE_MEMBER'});
+  await assert.rejects(verifyArchivedRetainedScenes({entries:[...payload.entries,payload.entries[0]]}),
+    {code:'E_TREE_RETAINED_ARCHIVE_MEMBER'});
+  const extra = {...payload.entries.find(row=>row.relativePath===book.relativePath),
+    relativePath:book.relativePath+'.commit.json'};
+  await assert.rejects(verifyArchivedRetainedScenes({entries:[...payload.entries,extra]}),{code:'E_TREE_RETAINED_ARCHIVE_MEMBER'});
+  book.host.dialog.showOpenDialog = async () => ({canceled:false,filePaths:[file]});
+  const settings = bookBytes({book:path.join(book.root,'userData')});
+  const children = fs.readdirSync(path.dirname(book.book)).sort();
+  for (const mode of ['copy','restore']) {
+    const refused = await book.invoke('cmd.project.importFullArchiveV1',{requestId:'retained-'+mode,mode});
+    assert.equal(refused.ok,false,JSON.stringify(refused));
+    assert.match(JSON.stringify(refused),/E_PROJECT_ARCHIVE_RETAINED_LOCATION_UNVERIFIED/);
+    assert.deepEqual(bookBytes(book),original);
+    assert.deepEqual(bookBytes({book:path.join(book.root,'userData')}),settings);
+    assert.deepEqual(fs.readdirSync(path.dirname(book.book)).sort(),children);
+  }
+});
+
+test('The retained cohort reserves its parent and allows a registered unrelated Move', async t => {
+  const book = await openedBook(t,2);
+  await book.save('Сохранённая для обычного перемещения',2);
+  const initial = await book.tree();
+  const roman = initial.root.children.find(node=>node.kind==='roman-root');
+  const destination = await book.ok('cmd.project.tree.createNode',{
+    projectId:book.projectId,parentNodeId:roman.nodeId,kind:'chapter-folder',name:'Другая глава',
+  });
+  const result = await retainedDelete(book);
+  const original = [book.scenePath,book.markerPath].map(file=>fs.readFileSync(file));
+  const beforeDenied = bookBytes(book);
+  const denied = await book.invoke('cmd.project.tree.deleteNode',{projectId:book.projectId,nodeId:book.chapter.nodeId});
+  assert.equal(denied.ok,false,JSON.stringify(denied));
+  assert.match(JSON.stringify(denied),/E_TREE_SCENE_PATH_RESERVED/);
+  assert.deepEqual(bookBytes(book),beforeDenied);
+  const neighbor = fs.readFileSync(book.neighborPath);
+  const moved = await book.ok('cmd.project.tree.moveNode',{projectId:book.projectId,nodeId:book.neighborId,
+    targetParentNodeId:destination.nodeId,targetIndex:0,expectedTreeRevision:result.treeRevision});
+  assert.deepEqual([moved.nodeId,moved.treeRevision],[book.neighborId,result.treeRevision+1]);
+  const m = JSON.parse(fs.readFileSync(book.manifestPath,'utf8'));
+  const leaf = m.treeIdentity.nodes[book.neighborId].bindingKey.slice(5);
+  assert.ok(leaf !== path.relative(book.book,book.neighborPath));
+  assert.equal(path.dirname(leaf),m.treeIdentity.nodes[destination.nodeId].bindingKey.slice(5));
+  assert.deepEqual(fs.readFileSync(path.join(book.book,leaf)),neighbor);
+  assert.deepEqual([book.scenePath,book.markerPath].map(file=>fs.readFileSync(file)),original);
+  const tree = await book.tree();
+  assert.equal(tree.ok,true,JSON.stringify(tree));
+  assert.equal(tree.lastMutation.kind,'move');
+  assert.equal(tree.lastMutation.canUndo,true);
+  assert.equal((await retainedUndo(book,result)).ok,false);
+  const second = await book.ok('cmd.project.tree.deleteNode',{projectId:book.projectId,nodeId:book.neighborId});
+  assert.equal(second.treeRevision,moved.treeRevision+1);
+  assert.equal((await book.tree()).lastMutation.id,second.transactionId);
 });
