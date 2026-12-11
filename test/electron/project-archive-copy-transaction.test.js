@@ -402,13 +402,25 @@ async function createMoveArchive(root, h, multiple = false, splitAfterRichSave =
   assert.equal(initial.ok, true);
   const roman = initial.root.children.find(node => node.kind === 'roman-root');
   const source = roman.children.find(node => node.children?.some(child => child.nodeId === documentId));
-  const oldPath = relative(documentId);
+  const initialPath = relative(documentId);
   const { nodeId: destination } = await h.command('cmd.project.tree.createNode', {
     projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Другой берег',
   });
-  if (multiple) await h.command('cmd.project.tree.createNode', {
-    projectId, parentNodeId: source.nodeId, kind: 'scene', name: 'Соседняя сцена',
-  });
+  let createPacketPath, createReceipt;
+  if (multiple) {
+    const neighbor = await h.command('cmd.project.tree.createNode', {
+      projectId, parentNodeId: source.nodeId, kind: 'scene', name: 'Соседняя сцена',
+    });
+    const created = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
+    createReceipt = created.receipt;
+    assert.equal(createReceipt.kind, 'legacy-create-and-order-scene');
+    assert.equal(created.treeRevision, initial.treeRevision + 1);
+    assert.deepEqual(created.retainedPacket.plan.createdNodeIds, [neighbor.nodeId]);
+    createPacketPath = path.relative(book, recoveryPacketPathFor(manifest, createReceipt.transactionId));
+    assert.equal(sha(fs.readFileSync(path.join(book, createPacketPath)).subarray(0, -1)), createReceipt.packetDigest);
+    assert.notEqual(relative(documentId), initialPath);
+    assert.equal(fs.existsSync(path.join(book, initialPath)), false);
+  }
   if (splitAfterRichSave) {
     const neighbor = await h.command('cmd.project.tree.createNode', {
       projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Соседняя глава',
@@ -420,17 +432,19 @@ async function createMoveArchive(root, h, multiple = false, splitAfterRichSave =
     await h.save('Соседняя рукопись 🪶.');
     await h.command('cmd.project.document.open', { projectId, nodeId: documentId });
   }
+  const oldPath = relative(documentId);
+  assert.equal(h.host.editor.documentId, documentId);
   await h.save(beforeText);
   const saved = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, oldPath) });
   assert.equal(saved.schemaVersion, 'yalken.project-transaction.commit.v1');
   const before = await readTree();
   assert.equal(before.ok, true);
-  assert.equal(before.treeRevision, 0);
+  assert.equal(before.treeRevision, createReceipt?.treeRevision ?? initial.treeRevision);
   const move = await h.command('cmd.project.tree.moveNode', {
     projectId, nodeId: documentId, targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: before.treeRevision,
   });
   assert.equal(move.nodeId, documentId);
-  assert.equal(move.treeRevision, 1);
+  assert.equal(move.treeRevision, before.treeRevision + 1);
   const scene = relative(documentId);
   assert.notEqual(path.dirname(oldPath), path.dirname(scene));
   assert.equal(path.dirname(scene), relative(destination));
@@ -438,6 +452,7 @@ async function createMoveArchive(root, h, multiple = false, splitAfterRichSave =
   assert.equal(sha(fs.readFileSync(path.join(book, scene))), saved.sceneDigest);
   const tree = await readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId });
   assert.equal(tree.receipt.kind, 'move');
+  assert.equal(tree.treeRevision, move.treeRevision);
   assert.equal(tree.lastMutation.canUndo, true);
   const { plan, entries } = tree.retainedPacket;
   assert.equal(plan.pathBindings.length > 1, multiple);
@@ -448,7 +463,13 @@ async function createMoveArchive(root, h, multiple = false, splitAfterRichSave =
   const receipt = path.basename(treeCommitPathFor(manifest));
   const packet = path.relative(book, recoveryPacketPathFor(manifest, tree.receipt.transactionId));
   const commits = entries.filter(entry => entry.role === 'sceneCommit' && entry.afterBase64 !== null).map(entry => entry.relativePath);
-  const records = Object.fromEntries([receipt, packet, ...commits].map(file => [file, sha(fs.readFileSync(path.join(book, file)))]));
+  const recordPaths = [receipt, packet, ...commits];
+  if (createReceipt) {
+    assert.notEqual(createPacketPath, packet);
+    assert.equal(sha(fs.readFileSync(path.join(book, createPacketPath)).subarray(0, -1)), createReceipt.packetDigest);
+    recordPaths.push(createPacketPath);
+  }
+  const records = Object.fromEntries(recordPaths.map(file => [file, sha(fs.readFileSync(path.join(book, file)))]));
   if (!multiple) assert.equal(Object.keys(records).length, 3);
   const archiveName = 'move';
   const filePath = archiveAt(root, archiveName);
@@ -482,6 +503,7 @@ async function createMoveArchive(root, h, multiple = false, splitAfterRichSave =
   }
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
     projectId, documentId, book, scene, sceneText: beforeText, records, archiveName, variants,
+    ...(createReceipt ? { createReceipt, createPacketPath } : {}),
   }));
 }
 
@@ -611,6 +633,20 @@ async function copyTreeHistoryArchive(root, phase, h, donor) {
     }
     assert.equal(fs.readdirSync(book).some(name => name.startsWith('.yalken-wp201.inherited-')), false);
     assert.equal(fs.readFileSync(path.join(book, donor.scene), 'utf8'), donor.sceneText);
+    if (phase === 'move-multi') {
+      assert.notEqual(projectId, donor.projectId);
+      assert.equal(json(manifest).copiedFromProjectId, donor.projectId);
+      assert.equal(donor.createReceipt.projectId, donor.projectId);
+      assert.equal(sha(fs.readFileSync(path.join(book, donor.createPacketPath)).subarray(0, -1)), donor.createReceipt.packetDigest);
+      const { LOCATION_FILENAME } = require('../../src/core/project-location-v1.cjs');
+      const isUnchanged = name => name !== manifestName && name !== LOCATION_FILENAME
+        && name !== stateDir && !name.startsWith(stateDir + '/');
+      const rawSource = Object.entries(archiveFixtureRoster(donor.book)).filter(([name]) => isUnchanged(name));
+      const rawCopy = Object.entries(archiveFixtureRoster(book)).filter(([name]) => isUnchanged(name));
+      assert.deepEqual(rawCopy, rawSource);
+      await assert.rejects(readVerifiedProjectTreeMutation({ manifestPath: manifest, projectId }),
+        { code: 'E_TREE_COHORT_RECEIPT' });
+    }
   } else if (!supported) {
     for (const [file, hash] of Object.entries(donor.records)) {
       assert.equal(fs.existsSync(path.join(book, archiveHistoryName(hash))), false);
@@ -1841,7 +1877,8 @@ function loadNativeArchiveCopyPlanner() {
       const loadMarkdownIoModule = () => import('./io/markdown/index.mjs');
       const manuscriptNoteModel = require('./core/word-manuscript-notes-v1.cjs');`,
     ...['isPlainObjectValue', 'projectLocationFailure', 'computeHash', 'inferArchiveRestoreManifestPath',
-      'makeArchiveReceiptReadPort'].map(declaration),
+      'makeArchiveReceiptReadPort', 'decodeArchiveCopyLocalJson', 'isArchiveOrderedCreateReceipt',
+      'readArchiveOrderedCreateHistory'].map(declaration),
     main.slice(nativeStart, nativeEnd),
     'module.exports = { archiveHasCopyNativeAnnotations, planArchiveCopyNativeAnnotations };',
   ].join('\n');
@@ -2134,6 +2171,95 @@ async function checkRegisteredNativeArchiveCopy(root, h) {
   assert.equal(sha(fs.readFileSync(bad)), badSha);
   console.log(JSON.stringify({ copyProjectId: copied.projectId, stableSceneId: nodeId,
     commentThreadId: thread.threadId, sceneSha256: receipt.sceneDigest, transactionId: receipt.transactionId }));
+}
+
+async function checkRegisteredNativeOrderedCreateCopy(root, h) {
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: 'Native ordered Create' });
+  const donor = projectById(h.library, projectId);
+  const tree = await h.host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman', projectId });
+  const chapter = tree.root.children.find(row => row.kind === 'roman-root').children
+    .find(row => row.children.some(scene => scene.nodeId === documentId));
+  const entity = await h.command('atlas.entity.create', { projectId, editorMode: 'tiptap',
+    entityId: 'native-create-entity', name: 'Лена', entityKind: 'character' });
+  assert.equal(entity.receipt.status, 'APPLIED');
+  assert.deepEqual(await h.save(beforeText), { ok: true });
+  const { note } = await h.command('cmd.project.notes.create', { projectId, title: 'Маршрут', body: 'Сохранить привязку.' });
+  await h.command('cmd.project.notes.attachToScene', { projectId, noteId: note.id, nodeId: documentId });
+  const { reviewSurface } = await h.host.invoke('ui:workspace-query-bridge', 'query.reviewSurface', {});
+  const { available, sceneId, subjectId, expectedStateSha256, expectedSceneSha256 } = reviewSurface.commentAuthoring;
+  assert.equal(available, true);
+  const comment = await h.command('cmd.project.review.editComment', {
+    projectId, sceneId, subjectId, expectedStateSha256, expectedSceneSha256,
+    action: 'create', requestId: 'native-ordered-create-comment', anchor: { paragraphIndex: 0, startUtf16: 0, selectedText: 'Лена' },
+    richBodyJson: JSON.stringify({ schemaVersion: 'yalken.word.comment-body.v1', document: { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Проверить маршрут.' }] },
+    ] } }),
+  });
+  assert.equal(comment.ok, true);
+  const creation = await h.command('cmd.project.tree.createNode', { projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Соседняя' });
+  assert.deepEqual([creation.ok, creation.treeRevision], [true, 1]);
+  const pathOf = id => json(manifestAt(donor)).treeIdentity.nodes[id].bindingKey.slice(5);
+  const firstPath = pathOf(documentId), secondPath = pathOf(creation.nodeId);
+  const file = archiveAt(root, 'native-ordered-create');
+  h.dialog.showSaveDialog = async () => ({ canceled: false, filePath: file });
+  assert.equal((await h.command('cmd.project.exportFullArchiveV1', { requestId: 'native-create-export', confirmed: true })).exported, true);
+  const assertDonorUnchanged = inputGuard({ book: donor }, file);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  const request = { requestId: 'native-ordered-create-copy', mode: 'copy' };
+  assert.equal((await h.command(portableImportCommand, request)).copyAvailable, true);
+  const copy = await h.command(portableImportCommand, { ...request, confirmed: true, openAfterImport: false });
+  const copied = projectById(h.library, copy.projectId);
+  assert.notEqual(copy.projectId, projectId);
+  assert.deepEqual([copy.publication.publicationOutcome, copy.publication.readbackVerified], ['PUBLISHED', true]);
+  const history = [treeCommitPathFor(manifestAt(donor)), recoveryPacketPathFor(manifestAt(donor), creation.transactionId)]
+    .map(name => path.relative(donor, name));
+  const source = { book: donor, file, projectId, documentId, scene: firstPath, targetId: chapter.nodeId,
+    siblingId: creation.nodeId, sibling: secondPath, siblingChapter: chapter.nodeId, noteId: note.id,
+    threadId: comment.threadId, history };
+  const recipient = { projectId: copy.projectId, book: copied };
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: copy.projectId });
+  assert.deepEqual([opened.opened, opened.stage10Bootstrap.ok, opened.documentId, h.host.editor.content],
+    [true, true, documentId, beforeText]);
+  const { notesBytes, commentBytes } = await assertNativeMoveRecipient(h, source, recipient, beforeText);
+  const scenePath = path.join(copied, firstPath), manifestPath = manifestAt(copied);
+  const markerPath = scenePath + suffix;
+  assert.equal(fs.existsSync(markerPath), false);
+  const draft = beforeText + '\nУ причала зажгли фонарь.';
+  const acks = [], contents = h.host.window.webContents, send = contents.send;
+  contents.send = function(channel, value) {
+    if (channel === 'set-dirty' && value?.ack?.kind === 'SAVED') acks.push(value.ack.savedGeneration);
+    return send.call(this, channel, value);
+  };
+  try { assert.deepEqual(await h.save(draft), { ok: true }); } finally { contents.send = send; }
+  assert.deepEqual(acks, [h.host.editor.generation]);
+  const saved = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.deepEqual([saved.scenePath, saved.manifestPath, saved.revision, saved.sceneDigest],
+    [scenePath, manifestPath, h.host.editor.generation, sha(draft)]);
+  assert.deepEqual(saved.commentState, { mode: 'SAFE_ANCHOR_REBASE_V1', beforeDigest: sha(commentBytes), afterDigest: sha(commentBytes) });
+  const after = await assertNativeMoveRecipient(h, source, recipient, draft);
+  assert.deepEqual([after.notesBytes, after.commentBytes], [notesBytes, commentBytes]);
+  assertDonorUnchanged();
+  fs.writeFileSync(path.join(root, 'native-ordered-create-saved.json'), JSON.stringify({
+    source, recipient, root: h.root, pid: process.pid, draft, transactionId: saved.transactionId,
+    markerSha: sha(fs.readFileSync(markerPath)), roster: archiveFixtureRoster(copied),
+  }), { flag: 'wx' });
+}
+
+async function reopenNativeOrderedCreateCopy(state, h) {
+  const { source, recipient, draft, markerSha, transactionId, roster } = state;
+  assert.notEqual(process.pid, state.pid);
+  const assertDonorUnchanged = inputGuard(source, source.file);
+  assert.deepEqual(archiveFixtureRoster(recipient.book), roster);
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId: recipient.projectId });
+  assert.deepEqual([opened.opened, opened.stage10Bootstrap.ok, opened.documentId, h.host.editor.documentId, h.host.editor.content],
+    [true, true, source.documentId, source.documentId, draft]);
+  await assertNativeMoveRecipient(h, source, recipient, draft);
+  const scenePath = path.join(recipient.book, source.scene);
+  const saved = await readVerifiedProjectTransaction({ manifestPath: manifestAt(recipient.book), scenePath });
+  assert.deepEqual([saved.transactionId, saved.sceneDigest, sha(fs.readFileSync(scenePath + suffix))],
+    [transactionId, sha(draft), markerSha]);
+  assert.deepEqual(archiveFixtureRoster(recipient.book), roster);
+  assertDonorUnchanged();
 }
 
 async function createNativeMoveArchive(root, h) {
@@ -2938,7 +3064,19 @@ function plainBasisInput(root) {
       marker: entries.get(scene.relative + suffix)?.buffer }));
   assert.ok(scenes.length >= 2);
   const inherited = archive.entries.filter(row => row.relativePath.startsWith('.yalken-wp201.inherited-'));
-  return { file, bytes, archive, manifest, scenes, inherited };
+  const treePath = treeCommitPathFor(manifestName);
+  const createReceipt = entries.get(treePath);
+  let createHistory = [];
+  if (createReceipt) {
+    const receipt = JSON.parse(createReceipt.buffer);
+    assert.equal(receipt.kind, 'legacy-create-and-order-scene');
+    const packetPath = path.relative('/portable', recoveryPacketPathFor('/portable/' + manifestName, receipt.transactionId));
+    const packet = entries.get(packetPath);
+    assert.ok(packet);
+    assert.equal(sha(packet.buffer.subarray(0, -1)), receipt.packetDigest);
+    createHistory = [createReceipt, packet];
+  }
+  return { file, bytes, archive, manifest, scenes, inherited, createHistory };
 }
 
 async function exportPlainBasisDonor(root, h) {
@@ -2949,8 +3087,10 @@ async function exportPlainBasisDonor(root, h) {
   assert.equal(tree.ok, true);
   const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
   const ids = [documentId];
+  let orderedCreate;
   for (const name of ['Basis B', 'Basis C']) {
     const node = await h.command('cmd.project.tree.createNode', { projectId, parentNodeId: chapter.nodeId, kind: 'scene', name });
+    if (name === 'Basis B') orderedCreate = node;
     ids.push(node.nodeId);
   }
   // The ordinary V3 exporter includes Graph when the book has an Atlas
@@ -2968,6 +3108,12 @@ async function exportPlainBasisDonor(root, h) {
   const input = plainBasisInput(root);
   assert.equal(input.archive.manifest.schemaVersion, 'yalken-project-archive.v3');
   assert.equal(input.scenes.length, 3);
+  assert.equal(input.createHistory.length, 2);
+  const [receipt, packet] = input.createHistory.map(row => JSON.parse(row.buffer));
+  assert.deepEqual([receipt.transactionId, receipt.projectId, receipt.treeRevision, receipt.kind],
+    [orderedCreate.transactionId, projectId, tree.treeRevision + 1, 'legacy-create-and-order-scene']);
+  assert.deepEqual(packet.plan.createdNodeIds, [ids[1]]);
+  assert.deepEqual(packet.plan.pathBindings.map(row => [row.nodeId, row.newNodeId]), [[documentId, documentId]]);
   assert.equal(input.scenes.filter(scene => JSON.parse(scene.marker).manifestDigest
     !== input.archive.manifest.project.manifestSha256).length, 2);
   const atlas = input.manifest.atlas;
@@ -2983,6 +3129,13 @@ async function exportPlainBasisDonor(root, h) {
 function assertPlainBasisHistory(book, input, activeId = null) {
   const expected = new Set(input.inherited.map(row => row.relativePath));
   for (const row of input.inherited) assert.deepEqual(fs.readFileSync(path.join(book, row.relativePath)), row.buffer);
+  for (const row of input.createHistory) {
+    const name = archiveHistoryName(sha(row.buffer));
+    expected.add(name);
+    assert.deepEqual(fs.readFileSync(path.join(book, name)), row.buffer);
+    assert.equal(fs.existsSync(path.join(book, row.relativePath)), false);
+  }
+  assert.equal(fs.existsSync(treeCommitPathFor(manifestAt(book))), false);
   for (const scene of input.scenes) {
     if (scene.marker) {
       const name = archiveHistoryName(sha(scene.marker));
@@ -3113,7 +3266,8 @@ async function exportPlainBasisRecopy(root, first, h) {
   assert.equal(input.manifest.projectId, first.projectId);
   assert.equal(input.scenes.length, 3);
   assert.deepEqual(input.scenes.filter(row => row.marker).map(row => sha(row.marker)), [first.markerSha]);
-  assert.equal(input.inherited.length, 3);
+  assert.equal(input.createHistory.length, 0);
+  assert.equal(input.inherited.length, 5);
   assert.equal(input.archive.entries.filter(row => row.relativePath.startsWith(plainBasisCarrier)
     && row.relativePath.endsWith('/provenance.v1.json')).length, 1);
   fs.writeFileSync(plainBasisPhaseFile(root, 'first-copy-roster'), JSON.stringify(archiveFixtureRoster(first.book)), { flag: 'wx' });
@@ -3179,6 +3333,35 @@ async function rejectUnverifiedPlainBasis(root, h) {
       'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION'],
     ['marker-directories', input.archive.entries.filter(row => !markerPaths.includes(row.relativePath)), undefined, wrongRole],
   ];
+  const [createReceipt, createPacket] = input.createHistory;
+  assert.ok(createReceipt && createPacket);
+  const record = JSON.parse(createReceipt.buffer);
+  const replace = (member, value) => input.archive.entries.map(row => row === member
+    ? rewrite(member.relativePath, Buffer.from(JSON.stringify(value) + '\n')) : row);
+  const changePacket = JSON.parse(createPacket.buffer);
+  changePacket.plan.createdNodeIds = [changePacket.plan.pathBindings[0].nodeId];
+  const changedBytes = Buffer.from(JSON.stringify(changePacket) + '\n');
+  const staleManifest = structuredClone(input.manifest);
+  const [createdNodeId] = JSON.parse(createPacket.buffer).plan.createdNodeIds;
+  const initialId = changePacket.plan.pathBindings[0].nodeId;
+  [staleManifest.treeIdentity.nodes[createdNodeId].bindingKey, staleManifest.treeIdentity.nodes[initialId].bindingKey] =
+    [staleManifest.treeIdentity.nodes[initialId].bindingKey, staleManifest.treeIdentity.nodes[createdNodeId].bindingKey];
+  cases.push(
+    ['create-wrong-kind', replace(createReceipt, { ...record, kind: 'move' })],
+    ['create-wrong-revision', replace(createReceipt, { ...record, treeRevision: record.treeRevision + 1 })],
+    ['create-foreign-owner', replace(createReceipt, { ...record, projectId: 'foreign-archive-owner' })],
+    ['create-packet-missing', input.archive.entries.filter(row => row !== createPacket)],
+    ['create-receipt-missing', input.archive.entries.filter(row => row !== createReceipt)],
+    ['create-extra-packet', [...input.archive.entries,
+      rewrite(path.posix.dirname(createPacket.relativePath) + '/wp201-' + 'e'.repeat(64) + '.json', createPacket.buffer)]],
+    ['create-stale-node-bindings', replace(input.archive.entries.find(row => row.relativePath === manifestName), staleManifest)],
+    ['create-mutated-plan', input.archive.entries.map(row =>
+      row === createReceipt ? rewrite(row.relativePath, Buffer.from(JSON.stringify({ ...record,
+        packetDigest: sha(changedBytes.subarray(0, -1)) }) + '\n'))
+        : row === createPacket ? rewrite(row.relativePath, changedBytes) : row)],
+    ['create-history-collision', [...input.archive.entries, rewrite(archiveHistoryName(sha(createPacket.buffer)).toUpperCase(), createPacket.buffer)],
+      'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION'],
+  );
   const initial = archiveFixtureRoster(h.root);
   const choose = file => { h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); };
   async function refuse(request, code) {
@@ -3356,6 +3539,11 @@ if (process.argv[2] === '--archive-copy-phase') {
       throw Error('Unknown same-host Archive Copy phase: ' + phase);
     }
     if (phase.startsWith('review-docx-')) return runReviewedArchive(root, phase);
+    if (phase === 'native-ordered-create-copy') return checkRegisteredNativeOrderedCreateCopy(root, await openHost('', true));
+    if (phase === 'native-ordered-create-cold') {
+      const state = json(path.join(root, 'native-ordered-create-saved.json'));
+      return reopenNativeOrderedCreateCopy(state, await openHost(state.root, true));
+    }
     if (phase === 'native-move-donor') return createNativeMoveArchive(root, await openHost('', true));
     if (phase === 'native-move-copy-save' || phase === 'native-move-reopen') {
       const donor = json(path.join(root, 'native-move-donor.json'));
@@ -3418,6 +3606,8 @@ if (process.argv[2] === '--archive-copy-phase') {
       'plain-basis-foreign-active']);
   archiveTest('Registered Native V3 Archive Copy admits only owned annotations and saves in the recipient',
     ['native-archive-copy-registered']);
+  archiveTest('Registered Native V3 Archive Copy retains ordered Create and its bound annotations',
+    ['native-ordered-create-copy', 'native-ordered-create-cold']);
   archiveTest('Registered Native V3 Archive Copy preserves the first annotated Move across Save and cold Open',
     ['native-move-donor', 'native-move-copy-save', 'native-move-reopen']);
   archiveTest('Registered V3 same-host Copy retires an independently verified earlier Save receipt before Save and cold Open',

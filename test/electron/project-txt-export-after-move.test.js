@@ -272,32 +272,32 @@ test('All TXT and the Selected chooser follow the same canonical scene order aft
   await f.open(neighbour);
   await f.save(second);
   await f.open(f.documentId);
-  const before = await f.navigator(), oldFile = f.sceneFile(f.documentId);
-  assert.deepEqual(rows(before.root), [neighbour, f.documentId]);
-  await f.exportAll('ordinary.txt', [second, first]);
-  await exportFromNavigatorSelection(f, neighbour, 'ordinary-selected.txt', second);
+  const before = await f.navigator(), oldFile = f.sceneFile(neighbour);
+  assert.deepEqual(rows(before.root), [f.documentId, neighbour]);
+  await f.exportAll('ordinary.txt', [first, second]);
+  await exportFromNavigatorSelection(f, f.documentId, 'ordinary-selected.txt', first);
 
-  const move = await f.ok('cmd.project.tree.moveNode', { projectId: f.projectId, nodeId: f.documentId,
+  const move = await f.ok('cmd.project.tree.moveNode', { projectId: f.projectId, nodeId: neighbour,
     targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: before.treeRevision });
   const after = await f.navigator();
-  assert.equal(move.nodeId, f.documentId);
+  assert.equal(move.nodeId, neighbour);
   assert.equal(after.treeRevision, before.treeRevision + 1);
-  assert.deepEqual(rows(after.root), [f.documentId, neighbour]);
-  assert.equal(path.posix.dirname(f.relative(f.documentId)), f.relative(destination));
+  assert.deepEqual(rows(after.root), [neighbour, f.documentId]);
+  assert.equal(path.posix.dirname(f.relative(neighbour)), f.relative(destination));
   assert.equal(fs.existsSync(oldFile), false);
   assert.deepEqual(fs.readFileSync(f.sceneFile(f.documentId)), Buffer.from(first));
   assert.deepEqual(fs.readFileSync(f.sceneFile(neighbour)), Buffer.from(second));
 
-  await f.exportAll('after-move.txt', [first, second]);
-  const spent = await exportFromNavigatorSelection(f, f.documentId, 'moved-selected.txt', first);
+  await f.exportAll('after-move.txt', [second, first]);
+  const spent = await exportFromNavigatorSelection(f, neighbour, 'moved-selected.txt', second);
   assert.equal((await f.call(selected, spent)).value?.error?.reason, 'txt_selection_stale');
 
   const ordered = path.join(f.external, 'explicit-two.txt');
   const beforeMultiple = bookBytes(f.book);
   f.dialog.showSaveDialog = async () => ({ canceled: false, filePath: ordered });
-  const explicit = await selectionRequest(f, [neighbour, f.documentId]);
+  const explicit = await selectionRequest(f, [f.documentId, neighbour]);
   assert.equal((await f.ok(selected, explicit)).sceneCount, 2);
-  assert.deepEqual(fs.readFileSync(ordered), Buffer.from(first + '\n\n' + second));
+  assert.deepEqual(fs.readFileSync(ordered), Buffer.from(second + '\n\n' + first));
   assert.deepEqual(bookBytes(f.book), beforeMultiple);
 });
 

@@ -2166,6 +2166,16 @@ export function registerProjectCommands(registry, options = {}) {
           name,
         });
       }
+      if (bridged?.code === 'E_TREE_CREATE_ORDER_COMMITTED_NOT_ADOPTED' && bridged.committed === true) {
+        return fail(bridged.code, EXTRA_COMMAND_IDS.TREE_CREATE_NODE, 'LEGACY_CREATE_COMMITTED', {
+          userMessage: 'Сцена создана. Откройте книгу заново, чтобы увидеть её в дереве.',
+        });
+      }
+      if (bridged?.code === 'E_TREE_CREATE_ORDER_RECOVERY_REQUIRED') {
+        return fail(bridged.code, EXTRA_COMMAND_IDS.TREE_CREATE_NODE, 'LEGACY_CREATE_RECOVERY_REQUIRED', {
+          userMessage: 'Создание сцены требует восстановления книги. Проверьте её состояние перед повтором.',
+        });
+      }
       return fail(
         'E_COMMAND_FAILED',
         EXTRA_COMMAND_IDS.TREE_CREATE_NODE,

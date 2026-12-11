@@ -289,17 +289,19 @@ function requireInitialTree(reply, projectId, firstId, { tabId, romanId, chapter
   return { origin, chapter };
 }
 
-async function readMoveTreeRevision(read, { projectId, baseline, originId, chapterId, firstId, secondId, destination }) {
+async function readMoveTreeRevision(read, { projectId, createdTree, originId, chapterId, firstId, secondId, destination }) {
   const reply = await readFreshTree(read, 'move-tree-read');
   assert.equal(reply?.ok, true, 'Move tree read was refused or malformed');
   assert.equal(reply.projectId, projectId, 'unexpected Move tree project');
   assert.ok(Number.isSafeInteger(reply.treeRevision) && reply.treeRevision >= 0, 'invalid Move tree revision');
-  assert.equal(reply.treeRevision, baseline.treeRevision, 'tree revision changed before the first Move');
-  assert.deepEqual([reply.root?.nodeId, reply.root?.kind], [baseline.root.nodeId, 'roman-tab-root']);
+  assert.equal(reply.treeRevision, createdTree.treeRevision, 'tree revision changed between Create and the first Move');
+  assert.deepEqual(reply.lastMutation, createdTree.lastMutation, 'Create receipt changed before the first Move');
+  assert.deepEqual([reply.root?.nodeId, reply.root?.kind], [createdTree.root.nodeId, 'roman-tab-root']);
   const origin = requireTreeChild(reply.root, originId, 'roman-root');
   const chapter = requireTreeChild(origin, chapterId, 'chapter-folder');
   requireTreeChild(chapter, firstId, 'scene');
   requireTreeChild(chapter, secondId, 'scene');
+  assert.deepEqual(chapter.children.map(scene => scene.nodeId), [firstId, secondId]);
   assert.ok(typeof destination === 'string' && destination.length > 0 && destination !== chapterId,
     'expected a distinct destination chapter');
   requireTreeChild(origin, destination, 'chapter-folder');
@@ -454,14 +456,48 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
   const { origin, chapter } = requireInitialTree(baseline, projectId, firstId, initialWitness.bindings);
   await assertInitialWitness();
   setStopEvidence(undefined);
-  setPhase('synthetic-donor');
-  const { nodeId: secondId } = await createNode(chapter.nodeId, 'scene', 'Соседняя сцена');
+  setPhase('ordered-scene-create');
+  const secondName = 'Соседняя сцена';
+  const creation = await createNode(chapter.nodeId, 'scene', secondName);
+  const { nodeId: secondId, transactionId } = creation;
   assert.ok(secondId && secondId !== firstId);
+  assert.match(transactionId, /^[a-f0-9]{64}$/u);
+  const createdRevision = baseline.treeRevision + 1;
+  assert.equal(creation.treeRevision, createdRevision);
+  const createdTree = await readFreshTree(readTree, 'ordered-create-tree');
+  assert.deepEqual([createdTree?.ok, createdTree?.projectId, createdTree?.treeRevision], [true, projectId, createdRevision]);
+  assert.deepEqual([createdTree.root?.nodeId, createdTree.root?.kind], [baseline.root.nodeId, 'roman-tab-root']);
+  const createdChapter = requireTreeChild(requireTreeChild(createdTree.root, origin.nodeId, 'roman-root'), chapter.nodeId, 'chapter-folder');
+  assert.deepEqual(createdChapter.children.map(row => [row.nodeId, row.kind, row.label]),
+    [[firstId, 'scene', chapter.children[0].label], [secondId, 'scene', secondName]]);
+  const { receipt: createdReceipt, retainedPacket, lastMutation } =
+    await projectTransaction.readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.deepEqual([createdReceipt.projectId, createdReceipt.transactionId, createdReceipt.treeRevision, createdReceipt.kind],
+    [projectId, transactionId, createdRevision, 'legacy-create-and-order-scene']);
+  assert.deepEqual([lastMutation.id, lastMutation.canUndo], [transactionId, false]);
+  assert.deepEqual(createdTree.lastMutation, lastMutation);
+  assert.deepEqual(creation.lastMutation, lastMutation);
+  const retained = retainedPacket.plan;
+  const retainedFirstPath = dirname(beforeMove.wireId) + '/01_' + basename(beforeMove.wireId);
+  const secondPath = dirname(beforeMove.wireId) + '/02_' + secondName + '.txt';
+  assert.deepEqual(retained.createdNodeIds, [secondId]);
+  assert.deepEqual(retained.pathBindings, [{ nodeId: firstId, newNodeId: firstId,
+    fromRelativePath: beforeMove.wireId, toRelativePath: retainedFirstPath, copy: false }]);
+  assert.deepEqual(retained.entries.filter(row => row.role === 'scene' && row.relativePath === secondPath),
+    [{ relativePath: secondPath, role: 'scene', beforeBase64: null, afterBase64: '' }]);
+  const keptFirst = scene(firstId), newSecond = scene(secondId);
+  assert.deepEqual([keptFirst.wireId, newSecond.wireId], [retainedFirstPath, secondPath]);
+  assert.deepEqual([readOwnedFile(keptFirst.file), readOwnedFile(newSecond.file)], [firstBytes, Buffer.alloc(0)]);
+  assert.throws(() => lstatSync(beforeMove.file), { code: 'ENOENT' });
+  const marker = await projectTransaction.readVerifiedProjectTransaction({ manifestPath, scenePath: keptFirst.file });
+  assert.deepEqual([marker.transactionId, marker.sceneDigest], [transactionId, sha256(firstBytes)]);
+  receipt('ordered-scene-create-verified', { projectId, firstId, secondId, transactionId, treeRevision: createdRevision });
+  setPhase('synthetic-donor');
   await open(secondId);
   const secondBytes = await writeScene(secondId, second);
   const { nodeId: destination } = await createNode(origin.nodeId, 'chapter-folder', 'Новая глава');
   const treeRevision = await readMoveTreeRevision(readTree, {
-    projectId, baseline, originId: origin.nodeId, chapterId: chapter.nodeId, firstId, secondId, destination,
+    projectId, createdTree, originId: origin.nodeId, chapterId: chapter.nodeId, firstId, secondId, destination,
   });
   const moved = await ok('cmd.project.tree.moveNode', {
     projectId, nodeId: firstId, targetParentNodeId: destination, targetIndex: 0, expectedTreeRevision: treeRevision,
@@ -559,7 +595,7 @@ async function exercise(cdp, budget, rendererPath, root, setPhase, setStopEviden
 
   setPhase('full-review-source');
   const sibling = scene(secondId);
-  const orderedSceneIds = ['roman/02_Новая глава/01_01 Начало.txt', 'roman/Imported/01_Соседняя сцена.txt'];
+  const orderedSceneIds = ['roman/02_Новая глава/01_01 Начало.txt', secondPath];
   assert.deepEqual([selected.wireId, sibling.wireId], orderedSceneIds);
   const physicalPaths = [selected.file, sibling.file];
   const savedScenes = physicalPaths.map(file => {

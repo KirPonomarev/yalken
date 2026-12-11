@@ -4,13 +4,15 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const Module = require('node:module');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const { composeObservablePayload, parseObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
 const { bindLedger, readLedger } = require('../../src/core/word-pending-text-revisions-v1.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
-const { commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
+const { commitProjectTransaction, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation,
+  readPendingProjectTransactionBinding, recoverProjectTransaction, treeCommitPathFor } =
   require('../../src/core/project-transaction-v1.cjs');
 
 const input = '## Cafe\u0301 🧭\n\nМаршрут **שלום**.\n';
@@ -402,6 +404,349 @@ test('Markdown discloses omitted pending Review before choosing an export file',
   assert.deepEqual(snapshot(external).filter(([relative]) => relative !== path.basename(output)), externalBefore);
   assert.equal(JSON.stringify(host.editor), editorBefore);
   assert.deepEqual(publications, []);
+});
+
+test('ordinary New Scene keeps the legacy initial scene first and reopens its saved owner', async t => {
+  const h = await openMarkdownHost(t);
+  const { host } = h;
+  const projectName = 'Legacy ordered create';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const root = path.join(host.documents, 'craftsman', projectName);
+  const manifestPath = path.join(root, 'project.craftsman.json');
+  const legacy = path.join(root, 'roman/Imported/01 Начало.txt');
+  const tree = () => host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const chapterOf = projection => projection.root.children.find(node => node.kind === 'roman-root')
+    .children.find(chapter => chapter.children?.some(scene => scene.nodeId === documentId));
+  const before = await tree();
+  const chapter = chapterOf(before);
+  assert.ok(chapter && fs.existsSync(legacy));
+  const notesPath = path.join(root, 'notes.craftsman.json');
+  const commentsPath = path.join(root, '.yalken/word-review/non-text-return-state.v1.json');
+  const entity = await h.command('atlas.entity.create', { projectId, editorMode: 'tiptap', entityId: 'legacy-create-owner',
+    name: 'Лена', entityKind: 'character' });
+  assert.equal(entity.receipt.status, 'APPLIED');
+  const text = 'Сохранённое начало 🧭';
+  await h.save(text);
+  const { note } = await h.command('cmd.project.notes.create', { projectId, title: 'Keep', body: 'Owned note' });
+  await h.command('cmd.project.notes.attachToScene', { projectId, noteId: note.id, nodeId: documentId });
+  const { reviewSurface } = await host.invoke('ui:workspace-query-bridge', 'query.reviewSurface', {});
+  const { available, sceneId, subjectId, expectedStateSha256, expectedSceneSha256 } = reviewSurface.commentAuthoring;
+  assert.equal(available, true);
+  const comment = await h.command('cmd.project.review.editComment', {
+    projectId, sceneId, subjectId, expectedStateSha256, expectedSceneSha256,
+    action: 'create', requestId: 'legacy-create-comment',
+    anchor: { paragraphIndex: 0, startUtf16: 0, selectedText: 'Сохранённое' },
+    richBodyJson: JSON.stringify({ schemaVersion: 'yalken.word.comment-body.v1', document: { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Сохранить привязку.' }] },
+    ] } }),
+  });
+  assert.deepEqual([comment.ok, comment.replay, comment.revision], [true, false, 1]);
+  const commentsBefore = JSON.parse(fs.readFileSync(commentsPath));
+  const atlasBefore = JSON.parse(fs.readFileSync(manifestPath)).atlas;
+  const savedBefore = fs.readFileSync(legacy);
+  assert.equal((await readVerifiedProjectTransaction({ manifestPath, scenePath: legacy })).sceneDigest, sha256(savedBefore));
+  const opened = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(opened.documentId, documentId);
+  assert.deepEqual(fs.readFileSync(legacy), savedBefore, 'Open and Save do not rename the legacy path');
+  const generation = host.editor.generation + 1;
+  const draft = text + '\nПродолжение';
+  host.editor = { ...host.editor, content: draft, plainText: draft, generation };
+  assert.equal((await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+  const acknowledgements = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function(channel, value) {
+    if (channel === 'set-dirty' && value?.ack?.kind === 'SAVED') acknowledgements.push(value.ack.savedGeneration);
+    return send.call(this, channel, value);
+  };
+  const created = await h.command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Следующая сцена',
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  assert.ok(created.nodeId && created.nodeId !== documentId);
+  assert.deepEqual(acknowledgements, [generation], 'ordinary dirty Save finishes before Create');
+  assert.equal(host.editor.documentId, documentId);
+  const after = await tree();
+  assert.deepEqual(chapterOf(after).children.map(node => node.nodeId), [documentId, created.nodeId]);
+  assert.equal(chapterOf(after).children[0].label, chapter.children[0].label);
+  assert.equal(after.treeRevision, before.treeRevision + 1);
+  assert.equal(fs.existsSync(legacy), false);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath));
+  const scenePath = id => path.join(root, manifest.treeIdentity.nodes[id].bindingKey.slice(5));
+  assert.equal(fs.readFileSync(scenePath(documentId), 'utf8'), draft);
+  assert.equal(fs.readFileSync(scenePath(created.nodeId), 'utf8'), '');
+  const movedScene = manifest.treeIdentity.nodes[documentId].bindingKey.slice(5);
+  const linkedNote = JSON.parse(fs.readFileSync(notesPath)).notes.find(row => row.id === note.id);
+  assert.deepEqual([linkedNote.body, linkedNote.attachment.sceneId], [note.body, movedScene]);
+  const comments = JSON.parse(fs.readFileSync(commentsPath));
+  assert.deepEqual(comments.events, commentsBefore.events);
+  const thread = comments.threads.find(row => row.threadId === comment.threadId);
+  assert.deepEqual([thread.sceneId, thread.anchor.sceneId, thread.anchor.selectedText], [movedScene, movedScene, 'Сохранённое']);
+  assert.deepEqual(manifest.atlas, atlasBefore);
+  const receipt = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.equal(receipt.receipt.transactionId, created.transactionId);
+  assert.deepEqual([receipt.lastMutation.kind, receipt.lastMutation.canUndo], ['legacy-create-and-order-scene', false]);
+  const beforeUndo = snapshot(root);
+  const undo = await h.call('cmd.project.tree.undoLastMutation', {
+    projectId, expectedTreeRevision: receipt.treeRevision, mutationId: created.transactionId,
+  });
+  assert.equal(undo.value?.code ?? undo.error?.code, 'E_TREE_UNDO_UNAVAILABLE');
+  assert.deepEqual(snapshot(root), beforeUndo);
+  const currentSave = await readVerifiedProjectTransaction({ manifestPath, scenePath: scenePath(documentId) });
+  assert.equal(currentSave.sceneDigest, sha256(Buffer.from(draft)));
+  const again = await h.command('cmd.project.lifecycle.open', { projectId });
+  assert.equal(again.documentId, documentId);
+  assert.equal(host.editor.content, draft);
+  const third = await h.command('cmd.project.tree.createNode', { projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Третья' });
+  assert.deepEqual(chapterOf(await tree()).children.map(node => node.nodeId), [documentId, created.nodeId, third.nodeId]);
+  // The ordinary numbered route leaves the structural receipt unchanged.
+  assert.equal((await readVerifiedProjectTreeMutation({ manifestPath, projectId })).receipt.transactionId, created.transactionId);
+  const reordered = await h.command('cmd.project.tree.moveNode', { projectId, nodeId: third.nodeId,
+    targetParentNodeId: chapter.nodeId, targetIndex: 0, expectedTreeRevision: (await tree()).treeRevision });
+  assert.equal(reordered.ok, true, JSON.stringify(reordered));
+  assert.deepEqual(chapterOf(await tree()).children.map(node => node.nodeId), [third.nodeId, documentId, created.nodeId]);
+  const afterReorder = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
+  assert.equal(afterReorder.lastMutation.canUndo, true);
+});
+
+async function orderedCreateTransaction(t) {
+  const { planLegacySceneCreate } = await import('../../src/core/project-tree-cohort-v1.mjs');
+  const { createDeterministicTreeNodeId } = await import('../../src/core/projectTreeIdentity.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-order-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const manifestPath = path.join(root, 'project.craftsman.json');
+  const chapter = 'roman/Imported';
+  const original = chapter + '/01 Начало.txt';
+  const projectId = 'legacy-create-test-project';
+  const parentNodeId = createDeterministicTreeNodeId(projectId, 'file:' + chapter);
+  const sceneId = createDeterministicTreeNodeId(projectId, 'file:' + original);
+  const manifest = { projectId, treeIdentity: { nodes: {
+    [parentNodeId]: { bindingKey: 'file:' + chapter, kind: 'chapter-folder', present: true },
+    [sceneId]: { bindingKey: 'file:' + original, kind: 'scene', present: true },
+  } } };
+  const beforeManifestText = JSON.stringify(manifest);
+  const content = Buffer.from('Прежняя сцена 🧭');
+  fs.mkdirSync(path.join(root, chapter), { recursive: true });
+  fs.writeFileSync(manifestPath, beforeManifestText);
+  fs.writeFileSync(path.join(root, original), content);
+  const inventory = [
+    { relativePath: 'roman', role: 'directory', contentBase64: null },
+    { relativePath: chapter, role: 'directory', contentBase64: null },
+    { relativePath: original, role: 'scene', contentBase64: content.toString('base64') },
+  ];
+  const plan = planLegacySceneCreate({ projectId, parentNodeId, name: 'Новая', operationId: 'legacy-create-test',
+    manifestPath, beforeManifestText, expectedTreeRevision: 0, inventory, notesText: null, commentsText: null });
+  const next = JSON.parse(plan.manifestText);
+  const bound = id => path.join(root, next.treeIdentity.nodes[id].bindingKey.slice(5));
+  const created = bound(plan.createdNodeIds[0]);
+  const journal = journalPathFor(manifestPath);
+  const receiptPath = treeCommitPathFor(manifestPath);
+  const request = { manifestPath, revision: 1, treeCohort: plan,
+    revalidate() {},
+    publishManifest({ manifestPath: target, expectedText, nextText }) {
+      assert.equal(target, manifestPath);
+      assert.equal(fs.readFileSync(target, 'utf8'), expectedText);
+      fs.writeFileSync(target, nextText);
+    },
+  };
+  return { request, plan, projectId, manifestPath, beforeManifestText, content, created,
+    original: path.join(root, original), moved: bound(sceneId), journal, receiptPath };
+}
+
+test('ordered New Scene recovery rolls back before the receipt and rolls forward after it', async t => {
+  for (const committed of [false, true]) {
+    await t.test(committed ? 'receipt durable, journal remains' : 'files published, no receipt', async t => {
+      const f = await orderedCreateTransaction(t);
+      const interruption = new Error('test cut');
+      let witnessedTransaction;
+      const request = { ...f.request, afterTreeFilesPublish({ transactionId }) {
+        witnessedTransaction = transactionId;
+        if (!committed) throw interruption;
+      } };
+      if (committed) request.fsAdapter = { ...fs.promises, async unlink(target) {
+        if (target === f.journal) throw interruption;
+        return fs.promises.unlink(target);
+      } };
+      await assert.rejects(commitProjectTransaction(request));
+      assert.ok(witnessedTransaction);
+      assert.equal(fs.existsSync(f.journal), true);
+      assert.equal(fs.existsSync(f.receiptPath), committed);
+      assert.deepEqual(fs.readFileSync(f.moved), f.content);
+      assert.equal(fs.readFileSync(f.created).length, 0);
+      const recovered = await recoverProjectTransaction(f.request);
+      assert.equal(recovered.transactionId, witnessedTransaction);
+      assert.equal(recovered.outcome, committed ? 'COMMITTED_ROLLED_FORWARD' : 'UNCOMMITTED_ROLLED_BACK');
+      assert.equal(fs.existsSync(f.journal), false);
+      assert.equal(fs.readFileSync(f.manifestPath, 'utf8'), committed ? f.plan.manifestText : f.beforeManifestText);
+      const receipt = await readVerifiedProjectTreeMutation({ manifestPath: f.manifestPath, projectId: f.projectId });
+      if (committed) {
+        assert.equal(receipt.receipt.transactionId, witnessedTransaction);
+        assert.equal(receipt.lastMutation.unavailableReason, 'TREE_CREATE_INVERSE_UNPROVEN');
+        assert.equal(fs.existsSync(f.original), false);
+        assert.equal(fs.statSync(f.created).nlink, 1);
+        assert.equal((await readVerifiedProjectTransaction({ manifestPath: f.manifestPath, scenePath: f.created })).sceneDigest, sha256(Buffer.alloc(0)));
+      } else {
+        assert.deepEqual(fs.readFileSync(f.original), f.content);
+        assert.equal(fs.existsSync(f.created), false);
+        assert.equal(fs.existsSync(f.moved), false);
+        assert.equal(receipt.treeRevision, 0);
+      }
+    });
+  }
+});
+
+test('ordered New Scene leaves a foreign equal-byte destination and a readable recovery packet', async t => {
+  const f = await orderedCreateTransaction(t);
+  let foreign;
+  const request = { ...f.request, fsAdapter: { ...fs.promises, async link(from, to) {
+    if (to === f.created) {
+      fs.writeFileSync(to, '', { flag: 'wx' });
+      foreign = fs.lstatSync(to);
+    }
+    return fs.promises.link(from, to);
+  } } };
+  await assert.rejects(commitProjectTransaction(request), { code: 'EEXIST' });
+  assert.ok(foreign);
+  await assert.rejects(recoverProjectTransaction(f.request), error => {
+    assert.equal(error.code, 'E_PROJECT_TRANSACTION_RESOURCE_OWNERSHIP');
+    assert.equal(error.automaticRepairForbidden, true);
+    assert.ok(fs.existsSync(error.recoveryPacketPath));
+    return true;
+  });
+  assert.equal(fs.lstatSync(f.created).ino, foreign.ino);
+  assert.equal(fs.statSync(f.created).nlink, 1);
+  assert.equal(fs.readFileSync(f.created).length, 0);
+  assert.deepEqual(fs.readFileSync(f.original), f.content);
+  assert.equal(fs.readFileSync(f.manifestPath, 'utf8'), f.beforeManifestText);
+  assert.equal(fs.existsSync(f.journal), true);
+  assert.equal(fs.existsSync(f.receiptPath), false);
+});
+
+test('ordered New Scene refuses a replacement physical parent before publication', async t => {
+  const h = await openMarkdownHost(t), { host } = h;
+  const projectName = 'Legacy foreign parent';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const chapter = tree.root.children.find(node => node.kind === 'roman-root').children
+    .find(node => node.children.some(scene => scene.nodeId === documentId));
+  const book = path.join(host.documents, 'craftsman', projectName);
+  const parent = path.join(book, 'roman/Imported');
+  const displaced = path.join(host.root, 'owned-original-parent');
+  let replacement;
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function(channel, value) {
+    if (channel === 'editor:snapshot-request' && !replacement) {
+      fs.renameSync(parent, displaced);
+      fs.cpSync(displaced, parent, { recursive: true, errorOnExist: true });
+      replacement = snapshot(book);
+    }
+    return send.call(this, channel, value);
+  };
+  const refused = await h.call('cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Refused',
+  });
+  assert.ok(replacement, 'the parent must change after the command captured it');
+  assert.equal(refused.value?.code ?? refused.error?.code, 'E_TREE_COHORT_CONTEXT_STALE');
+  assert.deepEqual(snapshot(book), replacement);
+  assert.equal(host.editor.documentId, documentId);
+});
+
+test('ordered New Scene refuses when the ordinary dirty Save cannot write its temporary file', async t => {
+  const h = await openMarkdownHost(t), { host } = h;
+  const projectName = 'Legacy Save refusal';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  const tree = await host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
+  const chapter = tree.root.children.find(node => node.kind === 'roman-root').children
+    .find(node => node.children.some(scene => scene.nodeId === documentId));
+  const book = path.join(host.documents, 'craftsman', projectName);
+  const scenePath = path.join(book, 'roman/Imported/01 Начало.txt');
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  const saveJournal = journalPathFor(manifestPath);
+  await h.save('Сохранённый текст');
+  const before = snapshot(book);
+  const manifestBefore = fs.readFileSync(manifestPath, 'utf8');
+  const savedBefore = fs.readFileSync(scenePath, 'utf8');
+  const generation = host.editor.generation + 1;
+  const draft = 'Новый черновик 🧭';
+  host.editor = { ...host.editor, generation, content: draft, plainText: draft };
+  assert.equal((await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+  let refusedWrites = 0;
+  const acknowledgements = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function(channel, value) {
+    if (channel === 'set-dirty' && value?.ack?.kind === 'SAVED') acknowledgements.push(value.ack);
+    return send.call(this, channel, value);
+  };
+  const open = fs.promises.open;
+  fs.promises.open = function(file, ...args) {
+    if (typeof file === 'string' && file.startsWith(scenePath + '.p2-') && file.endsWith('.tmp')) {
+      refusedWrites++;
+      return Promise.reject(Object.assign(new Error('test-owned Save refusal'), { code: 'EACCES' }));
+    }
+    return open.call(this, file, ...args);
+  };
+  let refused;
+  try {
+    refused = await h.call('cmd.project.tree.createNode', {
+      projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Refused',
+    });
+  } finally { fs.promises.open = open; host.window.webContents.send = send; }
+  assert.equal(refusedWrites, 1);
+  assert.equal(refused.value?.code ?? refused.error?.code, 'E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+  assert.deepEqual([host.editor.documentId, host.editor.content], [documentId, draft]);
+  assert.deepEqual(acknowledgements, []);
+  const pending = await readPendingProjectTransactionBinding({ manifestPath });
+  assert.deepEqual([pending.pending, pending.scenePath, pending.manifestPath], [true, scenePath, manifestPath]);
+  assert.match(pending.transactionId, /^[0-9a-f]{64}$/u);
+  const journalBytes = fs.readFileSync(saveJournal);
+  const journal = JSON.parse(journalBytes);
+  assert.equal(journal.transactionId, pending.transactionId);
+  assert.deepEqual([journal.before.sceneBase64, journal.after.sceneBase64, journal.before.manifestBase64]
+    .map(value => Buffer.from(value, 'base64').toString('utf8')), [savedBefore, draft, manifestBefore]);
+  const manifestAfter = fs.readFileSync(manifestPath, 'utf8');
+  assert.equal(manifestAfter, Buffer.from(journal.after.manifestBase64, 'base64').toString('utf8'));
+  assert.deepEqual(JSON.parse(manifestAfter).treeIdentity, JSON.parse(manifestBefore).treeIdentity);
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), savedBefore);
+  assert.equal(fs.existsSync(treeCommitPathFor(manifestPath)), false);
+  const saveRoles = new Set([path.basename(manifestPath), path.basename(saveJournal)]);
+  const unchanged = rows => rows.filter(([name]) => !saveRoles.has(name)).map(([name, hash, inode]) => [name, hash, inode]);
+  assert.deepEqual(unchanged(snapshot(book)), unchanged(before));
+  const afterRefusal = snapshot(book);
+  const blocked = await h.call('cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Blocked pending recovery',
+  });
+  assert.equal(blocked.value?.code ?? blocked.error?.code, 'E_TREE_CREATE_ORDER_RECOVERY_REQUIRED');
+  assert.deepEqual(snapshot(book), afterRefusal);
+  assert.deepEqual(fs.readFileSync(saveJournal), journalBytes);
+  assert.deepEqual([host.editor.documentId, host.editor.content], [documentId, draft]);
+});
+
+test('packaged Review requires its exact ordered New Scene receipt before the first Move', async () => {
+  const source = fs.readFileSync(path.resolve('test/support/packaged-scene-review-docx.mjs'), 'utf8');
+  const start = source.indexOf('async function readMoveTreeRevision(');
+  const end = source.indexOf('\nasync function exercise(', start);
+  assert.ok(start >= 0 && end > start);
+  const bindReadMoveTreeRevision = new Function('assert', 'readFreshTree', 'requireTreeChild', 'return (' + source.slice(start, end).trim() + ')');
+  const readMoveTreeRevision = bindReadMoveTreeRevision(assert, read => read(), (parent, id, kind) => {
+    const current = parent.children.find(row => row.nodeId === id);
+    assert.equal(current?.kind, kind);
+    return current;
+  });
+  const row = (nodeId, kind, children = []) => ({ nodeId, kind, children });
+  const root = row('tab', 'roman-tab-root', [row('roman', 'roman-root', [
+    row('initial-chapter', 'chapter-folder', [row('initial-scene', 'scene'), row('new-scene', 'scene')]),
+    row('target-chapter', 'chapter-folder'),
+  ])]);
+  const lastMutation = { id: 'a'.repeat(64), kind: 'legacy-create-and-order-scene', canUndo: false };
+  const createdTree = { treeRevision: 1, lastMutation, root };
+  const fresh = { ...createdTree, projectId: 'test-book', ok: true };
+  const input = { projectId: fresh.projectId, createdTree, originId: 'roman', chapterId: 'initial-chapter',
+    firstId: 'initial-scene', secondId: 'new-scene', destination: 'target-chapter' };
+  assert.equal(await readMoveTreeRevision(async () => fresh, input), 1);
+  await assert.rejects(readMoveTreeRevision(async () => fresh, {
+    ...input, createdTree: { treeRevision: 0, lastMutation: null, root },
+  }), /tree revision changed between Create and the first Move/);
+  await assert.rejects(readMoveTreeRevision(async () => ({ ...fresh, lastMutation: { ...lastMutation, id: 'b'.repeat(64) } }), input),
+    /Create receipt changed before the first Move/);
 });
 
 test('Markdown exports the saved scene after it moves across chapters and reopens by stable identity', async t => {

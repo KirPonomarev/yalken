@@ -46,20 +46,26 @@ async function openedBook(t, version = 1) {
     return result.value;
   };
   const projectName = 'Trash reader fixture';
-  const { projectId, documentId: nodeId } = await ok('cmd.project.lifecycle.create', { projectName });
+  const { projectId } = await ok('cmd.project.lifecycle.create', { projectName });
   const book = path.join(host.documents, 'craftsman', projectName);
   const manifestPath = path.join(book, 'project.craftsman.json');
   const tree = () => host.invoke('ui:workspace-query-bridge', 'query.projectTree', { tab: 'roman' });
   const originalTree = await tree();
   assert.equal(originalTree.ok, true, JSON.stringify(originalTree));
-  const chapter = originalTree.root.children.find(node => node.kind === 'roman-root').children
-    .find(node => node.kind === 'chapter-folder' && node.children.some(child => child.nodeId === nodeId));
-  assert.ok(chapter);
+  const roman = originalTree.root.children.find(node => node.kind === 'roman-root');
+  const chapter = await ok('cmd.project.tree.createNode', {
+    projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Trash history chapter',
+  });
+  const initial = await ok('cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Original',
+  });
+  const nodeId = initial.nodeId;
   const createNeighbor = () => ok('cmd.project.tree.createNode', {
     projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Neighbor',
   });
   let neighbor;
   if (version === 1) neighbor = await createNeighbor();
+  assert.equal((await ok('cmd.project.document.open', { projectId, nodeId })).documentId, nodeId);
   const save = async (value, generation) => {
     const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(value) });
     host.editor = { ...host.editor, content, plainText: value, generation };
@@ -76,6 +82,13 @@ async function openedBook(t, version = 1) {
     neighbor = await createNeighbor();
   }
   const neighborId = neighbor.nodeId;
+  const createdTree = await tree();
+  assert.equal(createdTree.ok, true, JSON.stringify(createdTree));
+  assert.equal(createdTree.treeRevision, 0);
+  assert.equal(createdTree.lastMutation, null);
+  const currentChapter = createdTree.root.children.find(node => node.kind === 'roman-root').children
+    .find(node => node.nodeId === chapter.nodeId);
+  assert.deepEqual(currentChapter.children.map(node => node.nodeId), [nodeId, neighborId]);
   await ok('cmd.project.lifecycle.open', { projectId });
   await ok('cmd.project.document.open', { projectId, nodeId: neighborId });
   const manifestText = fs.readFileSync(manifestPath, 'utf8');

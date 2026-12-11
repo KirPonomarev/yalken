@@ -2302,8 +2302,8 @@ const treeError = code => { throw new ProjectTransactionError(code, TRANSACTION_
 const treeNeed = (ok, code) => { if (!ok) treeError(code); };
 const treeB64 = value => value === null ? null : Buffer.from(value).toString('base64');
 const treeText = value => value === null ? null : Buffer.from(value, 'base64').toString('utf8');
-async function treeRead(target, manifestPath, fsAdapter) {
-  await assertResourceBoundary(target, manifestPath, fsAdapter);
+async function treeRead(target, manifestPath, fsAdapter, staging = null) {
+  await assertResourceBoundary(target, manifestPath, fsAdapter, staging);
   try { return (await fsAdapter.readFile(target)).toString('base64'); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
@@ -2321,7 +2321,7 @@ async function treeDirectoryState(target, manifestPath, fsAdapter) {
 // Only the new structural operation owns annotation rebinding. Historical
 // move/copy packets must regenerate byte-for-byte with their original receipts.
 function hasStructuralAnnotationCohort(plan) {
-  return plan.kind === 'word-mixed-return' || plan.kind === 'word-generic-import' || Array.isArray(plan.scenePartitions) || Boolean(plan.input?.recoveredCopy?.sourceNodeId)
+  return plan.kind === LEGACY_SCENE_CREATE_KIND || plan.kind === 'word-mixed-return' || plan.kind === 'word-generic-import' || Array.isArray(plan.scenePartitions) || Boolean(plan.input?.recoveredCopy?.sourceNodeId)
     || plan.kind === 'undo' && Boolean(plan.input?.retainedPacket?.plan?.input?.recoveredCopy?.sourceNodeId);
 }
 function treeManagedAnnotationEntries(plan, manifestPath) {
@@ -2358,7 +2358,22 @@ async function consumeRestoredTreeAnnotationResources(resources, scenePath, mani
   for (const [target, entry] of managed) treeNeed(await treeRead(target, manifestPath, fsAdapter) === entry.afterBase64, 'E_TREE_COHORT_ANNOTATION_CAS');
   return resources.filter(entry => !managed.has(entry.path));
 }
-async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = null, privateInvocation = null, verifyManifestContinuation = undefined) {
+const LEGACY_SCENE_CREATE_KIND = 'legacy-create-and-order-scene';
+const LEGACY_SCENE_CREATE_UNDO = 'TREE_CREATE_INVERSE_UNPROVEN';
+
+function exclusiveTreeLeaves(packet, side) {
+  if (packet.plan.kind !== LEGACY_SCENE_CREATE_KIND) return [];
+  const other = side === 'after' ? 'before' : 'after';
+  return packet.entries.filter(entry => entry[`${side}Base64`] !== null && entry[`${other}Base64`] === null)
+    .map(entry => ({ path: treeAbsolute(packet.manifestPath, entry.relativePath), content: Buffer.from(entry[`${side}Base64`], 'base64') }));
+}
+
+async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = null, privateInvocation = null,
+  verifyManifestContinuation = undefined, allowCreateStaging = false) {
+  const stagedPaths = new Map(allowCreateStaging
+    ? [...exclusiveTreeLeaves(packet, 'after'), ...exclusiveTreeLeaves(packet, 'before')]
+      .map(entry => [entry.path, resourceStagingPath(entry, packet.transactionId)])
+    : []);
   const managed = treeManagedAnnotationEntries(packet.plan, manifestPath);
   const novelOrigin=packet.plan.kind==='word-mixed-return'?packet.plan.input.novelOrigin:undefined;
   const invocation=novelOrigin?(privateInvocation||{origin:null}):null;
@@ -2379,7 +2394,8 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
   }
   const observed = [];
   for (const entry of packet.entries) {
-    const actual = await treeRead(treeAbsolute(manifestPath, entry.relativePath), manifestPath, fsAdapter);
+    const target = treeAbsolute(manifestPath, entry.relativePath);
+    const actual = await treeRead(target, manifestPath, fsAdapter, stagedPaths.get(target));
     treeNeed(actual === entry.beforeBase64 || actual === entry.afterBase64, 'E_TREE_COHORT_UNKNOWN_BYTES');
     if (requireSide) treeNeed(actual === entry[`${requireSide}Base64`], 'E_TREE_COHORT_CAS');
     observed.push(actual);
@@ -2393,6 +2409,7 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
     if (!present) continue;
     const allowed = new Set([...packet.entries.map(e => e.relativePath), ...packet.plan.directories.map(d => d.relativePath)]
       .filter(relative => path.posix.dirname(relative) === directory.relativePath).map(relative => path.posix.basename(relative)));
+    for (const staging of stagedPaths.values()) if (path.dirname(staging) === absolute) allowed.add(path.basename(staging));
     // backups also contains project-wide manual/recovery histories outside
     // this cohort; only owned path-hash folders are enumerated and mutated.
     if (directory.relativePath === 'backups') continue;
@@ -2522,13 +2539,13 @@ const treeEnvelopeLimit=packet=>isNovelWordReturnPacket(packet)?MAX_NOVEL_WORD_R
 // Only owned journal/latest-packet callers use this coarse pre-read envelope.
 // Parsed category, complete semantic regeneration and origin verification still
 // enforce the narrower ordinary32/import48 limits and mutation authority.
-async function readTreeEnvelopeSource(target,manifestPath,fsAdapter) {
+async function readTreeEnvelopeSource(target,manifestPath,fsAdapter,maxBytes=MAX_NOVEL_WORD_RETURN_BYTES) {
   await assertResourceBoundary(target,manifestPath,fsAdapter);
   try {
     const stat=await fsAdapter.stat(target);
-    treeNeed(Number.isSafeInteger(stat.size)&&stat.size>=0&&stat.isFile()&&stat.size<=MAX_NOVEL_WORD_RETURN_BYTES,'E_PROJECT_TRANSACTION_RESOURCE_BUDGET');
+    treeNeed(Number.isSafeInteger(stat.size)&&stat.size>=0&&stat.isFile()&&stat.size<=maxBytes,'E_PROJECT_TRANSACTION_RESOURCE_BUDGET');
     const source=await fsAdapter.readFile(target,'utf8');
-    treeNeed(Buffer.byteLength(source)<=MAX_NOVEL_WORD_RETURN_BYTES,'E_PROJECT_TRANSACTION_RESOURCE_BUDGET');
+    treeNeed(Buffer.byteLength(source)<=maxBytes,'E_PROJECT_TRANSACTION_RESOURCE_BUDGET');
     treeNeed(Buffer.byteLength(source)===stat.size,'E_PROJECT_TRANSACTION_NOVEL_STALE');return source;
   }catch(error){if(error.code==='ENOENT')return null;throw error;}
 }
@@ -2552,6 +2569,11 @@ async function validateTreePacket(packet, manifestPath) {
   const model = await treeModel();
   validateTreePacketShape(packet, manifestPath);
   model.validateProjectTreeCohort(packet.plan);
+  if (packet.plan.kind === LEGACY_SCENE_CREATE_KIND) {
+    treeNeed(packet.plan.input.manifestPath === manifestPath
+      && Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId',
+    'E_TREE_COHORT_JOURNAL_BINDING');
+  }
   if (isMarkedSceneTrash(packet.plan)) {
     const bindingPath = packet.plan.kind === 'trash-scene' ? packet.plan.input.manifestPath : packet.plan.input.retainedPacket.manifestPath;
     treeNeed(bindingPath === manifestPath && Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId',
@@ -2664,32 +2686,68 @@ async function parseTreeJournal(source, manifestPath) {
   await validateTreePacket(journal.packet, manifestPath);
   return validateTreeJournalEnvelope(journal,source,manifestPath);
 }
-async function publishTreeSide(packet, side, { manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter }) {
+async function publishTreeSide(packet, side, { manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, committed = false }) {
   await revalidate();
+  const created = exclusiveTreeLeaves(packet, 'after'), restored = exclusiveTreeLeaves(packet, 'before');
+  const exclusive = new Map([...created, ...restored].map(entry => [entry.path, entry]));
+  if (exclusive.size) {
+    // A pre-receipt rollback may remove only the inode that this transaction
+    // published. Even identical bytes at a foreign inode do not qualify.
+    await inspectResources(created, manifestPath, fsAdapter, packet.transactionId, !committed);
+    await inspectResources(restored, manifestPath, fsAdapter, packet.transactionId);
+  }
   const orderedDirs = [...packet.plan.directories].sort((a,b)=>a.relativePath.split('/').length-b.relativePath.split('/').length);
   for (const dir of orderedDirs.filter(d=>d[side])) {
     const target = treeAbsolute(manifestPath, dir.relativePath);
     await treeDirectoryState(target, manifestPath, fsAdapter);
     await revalidate(); await fsAdapter.mkdir(target, { recursive: true }); await fsyncDirectory(path.dirname(target), fsAdapter);
   }
-  const manifestCurrent = await readOptionalText(manifestPath, fsAdapter);
-  const manifestTarget = side === 'before' ? packet.plan.beforeManifestText : packet.plan.manifestText;
-  await revalidate();
-  if (manifestCurrent !== manifestTarget) await publishManifestExact({ publishManifest, manifestPath, expectedText: manifestCurrent,
-    nextText: manifestTarget, revision: packet.revision, reason: `project-tree-cohort-${side}` });
+  const publishManifestSide = async () => {
+    const manifestCurrent = await readOptionalText(manifestPath, fsAdapter);
+    const manifestTarget = side === 'before' ? packet.plan.beforeManifestText : packet.plan.manifestText;
+    if (exclusive.size) treeNeed(manifestCurrent === packet.plan.beforeManifestText
+      || manifestCurrent === packet.plan.manifestText, 'E_TREE_COHORT_MANIFEST_CAS');
+    await revalidate();
+    if (manifestCurrent !== manifestTarget) await publishManifestExact({ publishManifest, manifestPath, expectedText: manifestCurrent,
+      nextText: manifestTarget, revision: packet.revision, reason: `project-tree-cohort-${side}` });
+  };
+  if (!exclusive.size) await publishManifestSide();
   // The journal holds every original byte, so overlapping rename targets are
   // written from the immutable cohort rather than from already moved paths.
-  for (const entry of packet.entries) {
+  // Publish absent forward destinations before removing their before-images.
+  const entries = created.length && side === 'after'
+    ? [...packet.entries.filter(entry => entry.beforeBase64 === null && entry.afterBase64 !== null),
+      ...packet.entries.filter(entry => entry.beforeBase64 !== null || entry.afterBase64 === null)]
+    : packet.entries;
+  for (const entry of entries) {
     const target = treeAbsolute(manifestPath, entry.relativePath), next = entry[`${side}Base64`];
-    const current = await treeRead(target, manifestPath, fsAdapter);
+    const resource = exclusive.get(target);
+    const current = await treeRead(target, manifestPath, fsAdapter, resource && resourceStagingPath(resource, packet.transactionId));
     treeNeed(current === entry.beforeBase64 || current === entry.afterBase64, 'E_TREE_COHORT_UNKNOWN_BYTES');
-    if (current === next) continue;
+    if (current === next) {
+      if (resource && side === 'after' && current !== null && !committed) {
+        await inspectResources([resource], manifestPath, fsAdapter, packet.transactionId, true);
+      }
+      continue;
+    }
     await revalidate();
-    if (next === null) await removeDurably(target, fsAdapter);
+    if (next === null) {
+      if (resource && side === 'before') {
+        await inspectResources([resource], manifestPath, fsAdapter, packet.transactionId, true);
+      }
+      await removeDurably(target, fsAdapter);
+    }
+    else if (resource) await publishResource(resource, manifestPath, packet.revision, fsAdapter, packet.transactionId);
     else {
       await fsAdapter.mkdir(path.dirname(target), { recursive: true });
       await durableSaveTransaction({ filePath: target, content: Buffer.from(next, 'base64'), revision: packet.revision, fsAdapter });
     }
+  }
+  // Forward witnesses live beside their destination. Retire them after the
+  // owned leaves are gone and before trying to remove a rolled-back directory.
+  if (created.length && side === 'before') {
+    await revalidate();
+    await cleanupResourceStaging(created, manifestPath, fsAdapter, packet.transactionId);
   }
   for (const dir of orderedDirs.reverse().filter(d=>!d[side])) {
     const target = treeAbsolute(manifestPath, dir.relativePath);
@@ -2697,7 +2755,8 @@ async function publishTreeSide(packet, side, { manifestPath, publishManifest, ve
     treeNeed((await fsAdapter.readdir(target)).length === 0, 'E_TREE_COHORT_FOREIGN_ENTRY');
     await revalidate(); await fsAdapter.rmdir(target); await fsyncDirectory(path.dirname(target), fsAdapter);
   }
-  await inspectTreePacket(packet, manifestPath, fsAdapter, side, null, verifyManifestContinuation);
+  if (exclusive.size) await publishManifestSide();
+  await inspectTreePacket(packet, manifestPath, fsAdapter, side, null, verifyManifestContinuation, exclusive.size > 0);
 }
 async function persistTreePacket(packet, fsAdapter) {
   const target = recoveryPacketPathFor(packet.manifestPath, packet.transactionId);
@@ -2726,9 +2785,17 @@ async function recoverTreeCohort({ manifestPath, publishManifest, verifyManifest
   const committed = currentReceipt === journal.receiptText;
   try {
     treeNeed(committed || currentReceipt === journal.previousReceiptText, 'E_TREE_COHORT_COMMIT_CONFLICT');
-    await inspectTreePacket(journal.packet, manifestPath, fsAdapter);
-    await publishTreeSide(journal.packet, committed ? 'after' : 'before', { manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter });
+    const create = journal.packet.plan.kind === LEGACY_SCENE_CREATE_KIND;
+    await inspectTreePacket(journal.packet, manifestPath, fsAdapter, null, null, verifyManifestContinuation, create);
+    await publishTreeSide(journal.packet, committed ? 'after' : 'before',
+      { manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, committed });
     if (committed) await persistTreePacket(journal.packet, fsAdapter);
+    if (create) {
+      await revalidate();
+      await cleanupResourceStaging(exclusiveTreeLeaves(journal.packet, committed ? 'after' : 'before'),
+        manifestPath, fsAdapter, journal.transactionId);
+      await inspectTreePacket(journal.packet, manifestPath, fsAdapter, committed ? 'after' : 'before');
+    }
     await revalidate(); await removeDurably(journalPathFor(manifestPath), fsAdapter);
     return { recovered: true, outcome: committed ? 'COMMITTED_ROLLED_FORWARD' : 'UNCOMMITTED_ROLLED_BACK', transactionId: journal.transactionId, mode: 'tree' };
   } catch (error) { return preserveTreeConflict(journal, error, fsAdapter); }
@@ -2750,17 +2817,18 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
     && isDigest(receipt.transactionId) && isDigest(receipt.packetDigest) && Number.isSafeInteger(receipt.treeRevision) && receipt.treeRevision > 0, 'E_TREE_COHORT_RECEIPT');
   const target=recoveryPacketPathFor(manifestPath,receipt.transactionId);
   if(invocation){invocation.successPaths ||= new Set();invocation.successPaths.add(target);}
-  const packetSource = await readTreeEnvelopeSource(target, manifestPath, fsAdapter);
+  const packetSource = await readTreeEnvelopeSource(target, manifestPath, fsAdapter,
+    receipt.kind === LEGACY_SCENE_CREATE_KIND ? MAX_ARTIFACT_BYTES + 1 : MAX_NOVEL_WORD_RETURN_BYTES);
   treeNeed(packetSource !== null, 'E_TREE_COHORT_PACKET_MISSING');
   const owned=invocation?.successPackets?.get(target)?.packet
     ||(invocation?.origin?.packet.transactionId===receipt.transactionId?invocation.origin.packet:null);
   const packet = owned || await validateTreePacket(JSON.parse(packetSource), manifestPath);
   let packetCanonical=canonicalize(packet);
-  if (isMarkedSceneTrash(packet.plan)) {
+  if (isMarkedSceneTrash(packet.plan) || packet.plan.kind === LEGACY_SCENE_CREATE_KIND) {
     treeNeed(packetSource === packetCanonical + '\n'
       && source === treeB64(canonicalBytes(receipt))
       && Object.keys(receipt).sort().join(',') === 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision',
-    'E_TREE_TRASH_PACKET_BINDING');
+      isMarkedSceneTrash(packet.plan) ? 'E_TREE_TRASH_PACKET_BINDING' : 'E_TREE_COHORT_RECEIPT_BINDING');
   }
   if(owned)treeNeed(packetSource===packetCanonical+'\n','E_TREE_COHORT_RECEIPT_BINDING');
   treeNeed(packet.projectId === parsed.projectId && packet.transactionId === receipt.transactionId
@@ -2774,6 +2842,7 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
   }
   packetCanonical=null; // Same checked value; no serialized graph retained over I/O.
   let canUndo = !['undo','word-mixed-return','word-generic-import'].includes(receipt.kind), unavailableReason = canUndo ? null : receipt.kind === 'word-generic-import' ? 'IMPORT_COHORT_INVERSE_UNPROVEN' : receipt.kind === 'word-mixed-return' ? 'EDITORIAL_SCENE_HISTORY_ONLY' : 'TREE_UNDO_CONSUMED';
+  if (receipt.kind === LEGACY_SCENE_CREATE_KIND) { canUndo = false; unavailableReason = LEGACY_SCENE_CREATE_UNDO; }
   if (receipt.kind === 'trash-scene') {
     canUndo = false;
     unavailableReason = 'E_TREE_TRASH_UNDO_REQUIRES_WRITER';
@@ -2793,6 +2862,100 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
   return { treeRevision: receipt.treeRevision, lastMutation: { id: receipt.transactionId, kind: receipt.kind, canUndo, unavailableReason,
     ...(wordReturnHistory?{wordReturnHistory}: {}) }, receipt, retainedPacket: packet };
 }
+
+// Archive Copy uses an immutable member reader. The logical source names are
+// evidence for the original transaction and never become a recipient path.
+async function verifyArchivedLegacySceneCreate({ manifestPath, projectId, fsAdapter }) {
+  const invalid = 'E_TREE_COHORT_ARCHIVE_CREATE_HISTORY';
+  treeNeed(fsAdapter && typeof fsAdapter.readFile === 'function', invalid);
+  const { receipt, retainedPacket } = await readVerifiedProjectTreeMutation({ manifestPath, projectId, fsAdapter });
+  treeNeed(receipt?.kind === LEGACY_SCENE_CREATE_KIND && receipt.treeRevision === 1, invalid);
+
+  const recoveryDirectory = recoveryDirectoryFor(manifestPath);
+  const packetPath = recoveryPacketPathFor(manifestPath, receipt.transactionId);
+  const members = await fsAdapter.readdir(recoveryDirectory);
+  treeNeed(members.length === 1 && members[0] === path.basename(packetPath), invalid);
+
+  const plan = retainedPacket.plan;
+  const currentManifest = await readOptionalText(manifestPath, fsAdapter);
+  const currentNodes = JSON.parse(currentManifest).treeIdentity.nodes;
+  const committedNodes = JSON.parse(plan.manifestText).treeIdentity.nodes;
+  for (const [id, node] of Object.entries(committedNodes)) {
+    if (node.present === true) {
+      treeNeed(Object.hasOwn(currentNodes, id) && canonicalize(currentNodes[id]) === canonicalize(node), invalid);
+    }
+  }
+  const packetEntries = new Map(retainedPacket.entries.map(entry => [entry.relativePath, entry]));
+  for (const row of retainedPacket.entries) {
+    if ((row.role === 'scene' || row.role === 'sceneCommit') && row.beforeBase64 !== null && row.afterBase64 === null) {
+      treeNeed(await treeRead(treeAbsolute(manifestPath, row.relativePath), manifestPath, fsAdapter) === null, invalid);
+    }
+  }
+
+  let currentSave = false;
+  const treeMarkers = [];
+  const currentDigest = sha256hex(currentManifest);
+  for (const node of Object.values(currentNodes)) {
+    if (!node.present || !['scene', 'chapter-file'].includes(node.kind)) continue;
+    const relative = node.bindingKey.slice('file:'.length);
+    const scenePath = treeAbsolute(manifestPath, relative);
+    const content = await treeRead(scenePath, manifestPath, fsAdapter);
+    const markerPath = commitPathFor(relative);
+    const marker = await treeRead(commitPathFor(scenePath), manifestPath, fsAdapter);
+    treeNeed(content !== null && marker !== null, invalid);
+    const priorScene = packetEntries.get(relative), priorMarker = packetEntries.get(markerPath);
+    if (marker === priorMarker?.afterBase64) {
+      treeNeed(content === priorScene?.afterBase64, invalid);
+      treeMarkers.push(markerPath);
+      if (currentManifest === plan.manifestText) {
+        await readVerifiedProjectTransaction({ manifestPath, scenePath, fsAdapter });
+        currentSave = true;
+      }
+      continue;
+    }
+    // As with other portable plain Saves, an earlier manifest hash is
+    // historical. The archived marker must bind the actual saved scene.
+    const raw = treeText(marker);
+    const record = JSON.parse(raw);
+    if ([ANCHOR_COMMIT_SCHEMA_VERSION, MEDIA_COMMIT_SCHEMA_VERSION].includes(record.schemaVersion)) {
+      await readVerifiedProjectTransaction({ manifestPath, scenePath, fsAdapter,
+        verifyManifestContinuation: async ({ fromDigest, toDigest }) => {
+          const recoveryPath = path.join(path.dirname(manifestPath), '.stage10-local/recovery/project-truth.latest.v1.json');
+          await assertResourceBoundary(recoveryPath, manifestPath, fsAdapter);
+          const info = await fsAdapter.stat(recoveryPath);
+          treeNeed(info.isFile() && info.size <= MAX_ARTIFACT_BYTES, invalid);
+          const history = JSON.parse(await fsAdapter.readFile(recoveryPath, 'utf8'));
+          treeNeed(history.schemaVersion === 'yalken.stage10.projectTruthRecovery.v1' && history.projectId === projectId
+            && history.previousHash === fromDigest && history.intendedNextHash === toDigest
+            && typeof history.previousText === 'string' && sha256hex(history.previousText) === fromDigest
+            && JSON.parse(history.previousText).projectId === projectId, invalid);
+          return { ok: true, manifestPath, fromDigest, toDigest };
+        },
+      });
+      currentSave = true;
+      continue;
+    }
+    treeNeed(record.schemaVersion === COMMIT_SCHEMA_VERSION && record.scenePath === scenePath
+      && record.manifestPath === manifestPath && isDigest(record.transactionId)
+      && isDigest(record.manifestDigest) && Number.isSafeInteger(record.revision) && record.revision >= 0
+      && record.sceneDigest === sha256hex(Buffer.from(content, 'base64'))
+      && Object.keys(record).sort().join(',') === 'manifestDigest,manifestPath,revision,sceneDigest,scenePath,schemaVersion,transactionId'
+      && raw === JSON.stringify(record) + '\n', invalid);
+    if (record.manifestDigest === currentDigest) {
+      await readVerifiedProjectTransaction({ manifestPath, scenePath, fsAdapter });
+      currentSave = true;
+    }
+  }
+  treeNeed(currentSave, invalid);
+  const root = path.dirname(manifestPath);
+  return Object.freeze({
+    receipt: path.relative(root, treeCommitPathFor(manifestPath)),
+    packet: path.relative(root, packetPath),
+    directory: path.relative(root, recoveryDirectory),
+    treeMarkers: Object.freeze(treeMarkers),
+  });
+}
+
 function admitWordHistory(value,treeCohort) {
   treeNeed(value&&typeof value==='object'&&!Array.isArray(value)&&treeCohort===undefined
     &&Reflect.ownKeys(value).length===3&&['action','projectId','sceneId'].every(key=>Object.hasOwn(value,key)),
@@ -2874,6 +3037,10 @@ async function commitTreeCohort({ manifestPath, revision, treeCohort: plan, publ
       revision,plan,entries:buildTreeEntries(plan,manifestPath,revision,transactionId)};
     await validateTreePacket(packet,manifestPath);
   }
+  const created = exclusiveTreeLeaves(packet, 'after');
+  for (const entry of [...created, ...exclusiveTreeLeaves(packet, 'before')]) {
+    treeNeed(entry.content.length <= MAX_RESOURCE_BYTES, 'E_PROJECT_TRANSACTION_RESOURCE_BUDGET');
+  }
   await inspectTreePacket(packet, manifestPath, privateRead?.reader||fsAdapter, 'before',privateRead?.invocation,verifyManifestContinuation);
   const previousReceiptText = await readOptionalText(treeCommitPathFor(manifestPath), privateRead?.reader||fsAdapter);
   const receipt = { schemaVersion: TREE_RECEIPT_SCHEMA_VERSION, projectId: plan.projectId, transactionId,
@@ -2908,12 +3075,20 @@ async function commitTreeCohort({ manifestPath, revision, treeCohort: plan, publ
   }
   await persistTreePacket(packet, fsAdapter);
   await revalidate();
+  if (created.length) {
+    const observed = await inspectResources(created, manifestPath, fsAdapter, transactionId, true);
+    treeNeed(observed.every(bytes => bytes !== null), 'E_TREE_COHORT_CAS');
+  }
   treeNeed(await readOptionalText(treeCommitPathFor(manifestPath), fsAdapter) === previousReceiptText, 'E_TREE_COHORT_COMMIT_CONFLICT');
   await durableSaveTransaction({ filePath: treeCommitPathFor(manifestPath), content: receiptText, revision, fsAdapter });
+  if (created.length) {
+    await revalidate();
+    await cleanupResourceStaging(created, manifestPath, fsAdapter, transactionId);
+  }
   await inspectTreePacket(packet, manifestPath, fsAdapter, 'after');
   await removeDurably(journalPathFor(manifestPath), fsAdapter);
   return { success: true, changed: true, code: 'TREE_COHORT_COMMITTED', transactionId, treeRevision: receipt.treeRevision,
-    lastMutation: { id: transactionId, kind: plan.kind, canUndo: !['undo','word-mixed-return','word-generic-import'].includes(plan.kind), unavailableReason: plan.kind === 'word-generic-import' ? 'IMPORT_COHORT_INVERSE_UNPROVEN' : plan.kind === 'word-mixed-return' ? 'EDITORIAL_SCENE_HISTORY_ONLY' : plan.kind === 'undo' ? 'TREE_UNDO_CONSUMED' : null },
+    lastMutation: { id: transactionId, kind: plan.kind, canUndo: !['undo','word-mixed-return','word-generic-import', LEGACY_SCENE_CREATE_KIND].includes(plan.kind), unavailableReason: plan.kind === LEGACY_SCENE_CREATE_KIND ? LEGACY_SCENE_CREATE_UNDO : plan.kind === 'word-generic-import' ? 'IMPORT_COHORT_INVERSE_UNPROVEN' : plan.kind === 'word-mixed-return' ? 'EDITORIAL_SCENE_HISTORY_ONLY' : plan.kind === 'undo' ? 'TREE_UNDO_CONSUMED' : null },
     affectedScenes: plan.affectedScenes, pathBindings: plan.pathBindings, identityMap: plan.identityMap, revision,
     manifestDigest: sha256hex(plan.manifestText), recovery: { recovered: false, outcome: 'NO_JOURNAL' },
     ...(historyMetadata?{wordHistory:historyMetadata}:{}) };
@@ -2943,5 +3118,6 @@ module.exports = Object.freeze({
   readVerifiedProjectTreeMutation: bindTransaction(readVerifiedProjectTreeMutation, 'tree'),
   treeCommitPathFor,
   verifyArchivedProjectRenamePacket,
+  verifyArchivedLegacySceneCreate,
   verifyArchivedPlainProjectSave,
 });

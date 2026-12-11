@@ -497,6 +497,31 @@ test('registered TXT import binds the stock position and visible neighbors befor
   assert.equal(parseObservablePayload(fs.readFileSync(path.join(f.book, newPath), 'utf8')).text, label);
   for (const [file, bytes] of Object.entries(existing)) assert.deepEqual(fs.readFileSync(path.join(directory, file)), bytes);
   assert.equal(fs.readFileSync(donor, 'utf8'), authored);
+
+  const { readVerifiedProjectTreeMutation } = require('../../src/core/project-transaction-v1.cjs');
+  const manifestPath = path.join(f.book, 'project.craftsman.json');
+  const prior = await readVerifiedProjectTreeMutation({ manifestPath, projectId: f.projectId });
+  assert.equal(prior.receipt.kind, 'manual-map-promote-scene');
+  assert.equal(prior.lastMutation.canUndo, true);
+  const beforeCreate = getChapter(await f.tree()).children;
+  const beforeBindings = f.manifest().treeIdentity.nodes;
+  const created = await f.ok('cmd.project.tree.createNode', {
+    projectId: f.projectId, parentNodeId: f.chapter.nodeId, kind: 'scene', name: 'After imported scenes',
+  });
+  assert.ok(created.ok, JSON.stringify(created));
+  const afterCreate = getChapter(await f.tree()).children;
+  assert.deepEqual(afterCreate.map(row => row.nodeId), [...beforeCreate.map(row => row.nodeId), created.nodeId]);
+  assert.deepEqual(afterCreate.slice(0, -1).map(row => row.label), beforeCreate.map(row => row.label));
+  const afterBindings = f.manifest().treeIdentity.nodes;
+  const promotedId = settled.value.sceneId;
+  assert.equal(afterBindings[promotedId].bindingKey, beforeBindings[promotedId].bindingKey,
+    'the previously numbered promotion stays in place');
+  for (const row of beforeCreate.slice(1)) {
+    const oldRelative = beforeBindings[row.nodeId].bindingKey.slice(5);
+    const newRelative = afterBindings[row.nodeId].bindingKey.slice(5);
+    assert.deepEqual(fs.readFileSync(path.join(f.book, newRelative)), existing[path.basename(oldRelative)]);
+  }
+  assert.equal(fs.readFileSync(donor, 'utf8'), authored);
 });
 
 test('stock placement appends after the default spaced scene without changing preceding names', () => {
