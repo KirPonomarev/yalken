@@ -26767,9 +26767,11 @@ function normalizeProjectRootWithinDocuments(value) {
   return normalizeProjectLibraryPrivatePath(value, documentsRoot);
 }
 
-async function assertRetainedSceneAdmission(manifestPath, manifest) {
+async function assertRetainedSceneAdmission(manifestPath, manifest, { requireIdleTransaction = false } = {}) {
   const hasHead = Object.hasOwn(manifest || {}, 'retainedSceneHeadV1');
-  const pending = await readPendingProjectTransactionBinding({manifestPath,includeDigest:true,retainedOnly:!hasHead});
+  const pending = await readPendingProjectTransactionBinding({
+    manifestPath, includeDigest: true, retainedOnly: !hasHead && !requireIdleTransaction,
+  });
   if (pending.pending) throw treeCohortError('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
   if (!hasHead) {
     const file = treeCommitPathFor(manifestPath);
@@ -26836,21 +26838,23 @@ function makeProjectLifecycleReceipt(commandId, projectId, extra = {}) {
   };
 }
 
-async function writeProjectLifecycleJournal(entry, expectedArchiveImportJournal, assertArchiveImportCurrent) {
+async function writeProjectLifecycleJournal(entry, expectedJournal, assertCurrent) {
   const payload = { schemaVersion: 'project-lifecycle-journal.v1', updatedAtUtc: new Date().toISOString(), ...entry };
   const text = `${JSON.stringify(payload, null, 2)}\n`;
   const writeResult = await queueDiskOperation(async () => {
     const current = await readProjectLifecycleJournal();
-    if (expectedArchiveImportJournal !== undefined
-      && (expectedArchiveImportJournal === null ? current !== null
-        : !sameProjectArchiveImportJournal(current, expectedArchiveImportJournal))) {
+    if (expectedJournal !== undefined
+      && (expectedJournal === null ? current !== null : !sameProjectArchiveImportJournal(current, expectedJournal))) {
+      if (payload.commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID) {
+        throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
+      }
       throw projectArchiveImportJournalStale();
     }
     if (payload.schemaVersion === 'project-lifecycle-journal.v2' || current?.schemaVersion === 'project-lifecycle-journal.v2') {
       if (current && (payload.schemaVersion !== current.schemaVersion || !sameProjectLocationJournal(current, payload))
         || !current && payload.phase !== 'prepared') throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
     }
-    if (assertArchiveImportCurrent) await assertArchiveImportCurrent();
+    if (assertCurrent) await assertCurrent();
     const result = await fileManager.writeFileAtomic(getProjectLifecycleJournalPath(), text);
     if (result?.success === true && payload.schemaVersion === 'project-lifecycle-journal.v2') {
       const handle = await fs.open(getProjectLifecycleJournalPath(), 'r');
@@ -26881,7 +26885,7 @@ async function readProjectLifecycleJournal() {
 }
 
 function sameProjectLocationJournal(a, b) {
-  return ['schemaVersion', 'commandId', 'projectId', 'sourceRoot', 'targetRoot', 'tempRoot'].every(key => a[key] === b[key])
+  return ['schemaVersion', 'commandId', 'projectId', 'targetProjectId', 'sourceRoot', 'targetRoot', 'tempRoot'].every(key => a[key] === b[key])
     && stableRtkReviewTransportJson(a.location) === stableRtkReviewTransportJson(b.location);
 }
 
@@ -26906,12 +26910,14 @@ async function recoverProjectLifecycleJournal() {
       return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { code: error.code || error.message, objectsPreserved: true });
     }
   }
-  // Archive publication may have completed without its return or registration.
-  // A journal (including an older one without object identities) is not a
-  // recursive-delete permit. Keep all objects for explicit reconciliation.
-  if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID && journal.phase === 'location-conflict-preserved') {
+  // A recorded Duplicate may already have published. Its v1 journal cannot
+  // establish which directory or retained history is safe to remove.
+  if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID
+    && (Object.hasOwn(journal, 'sourceRoot') || Object.hasOwn(journal, 'targetProjectId')
+      || journal.phase === 'location-conflict-preserved')) {
     return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
   }
+  // Archive publication may also have completed without its return or registration.
   if (commandId === IMPORT_PROJECT_ARCHIVE_COMMAND_ID) {
     return makeProjectLifecycleError('E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', 'PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', {
       projectId: normalizeStableProjectId(journal.projectId), phase: journal.phase,
@@ -26933,9 +26939,10 @@ async function recoverProjectLifecycleJournal() {
     const authority = await getMainProjectManifestAuthority();
     return await authority.withProjectLease(projectId, async (lease) => {
       await lease.assertOwned();
-      if (
-        commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID
-      ) {
+      if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID) {
+        if (targetRoot && archiveCopyLocalStamp(targetRoot)) {
+          return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
+        }
         if (tempRoot) {
           await lease.publish(() => fs.rm(tempRoot, { recursive: true, force: true }));
         }
@@ -27535,17 +27542,37 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
       if (await fileExists(targetRoot)) {
         return makeProjectLifecycleError('E_PROJECT_TARGET_EXISTS', 'PROJECT_TARGET_EXISTS');
       }
-      const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-lifecycle-duplicate');
-      const rawRecord = await readProjectManifestRawAtPath(binding.manifestPath);
-      const recovery = await createProjectLifecycleRecovery(
-        binding,
-        PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
-        rawRecord.raw,
-        options,
-      );
+      const { manifestPath } = binding;
+      const sourcePaths = [manifestPath, locationPathFor(manifestPath), treeCommitPathFor(manifestPath), journalPathFor(manifestPath)];
+      const sourceIdentities = sourcePaths.map(file => recoveryPhysicalIdentity(file).key);
+      const manifestStamp = archiveCopyLocalStamp(manifestPath);
+      if (!manifestStamp) throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+      const raw = recoveryText(await readArchiveCopyLocalBytes(manifestPath, manifestStamp));
+      const manifest = JSON.parse(raw);
+      if (raw !== binding.manifestRaw || manifest?.projectId !== binding.projectId) {
+        throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+      }
+
+      // A Duplicate creates a new project ID. The retained cohort and its
+      // receipt authorize only the original saved book.
+      if (await assertRetainedSceneAdmission(manifestPath, manifest, { requireIdleTransaction: true })) {
+        return makeProjectLifecycleError('E_PROJECT_RETAINED_DUPLICATE_UNAVAILABLE', 'PROJECT_RETAINED_DUPLICATE_UNAVAILABLE');
+      }
+      const sourceLocation = await getProjectLocation({ manifestPath, projectId: binding.projectId });
+      const assertSourceCurrent = async () => {
+        await sourceLease.assertOwned();
+        await sourceLocation.assertCurrent();
+        if (sourcePaths.some((file, i) => recoveryPhysicalIdentity(file).key !== sourceIdentities[i])) {
+          throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+        }
+      };
+      if (await readProjectLifecycleJournal()) throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
+      await assertSourceCurrent();
+      const recovery = await createProjectLifecycleRecovery(binding, PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID, raw, options);
       const newProjectId = createStableProjectId();
-      const sourceLocation = await getProjectLocation({ manifestPath: binding.manifestPath, projectId: binding.projectId });
-      await writeProjectLifecycleJournal({
+      const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-lifecycle-duplicate');
+      const journal = {
+        schemaVersion: 'project-lifecycle-journal.v1',
         commandId: PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
         projectId: binding.projectId,
         targetProjectId: newProjectId,
@@ -27553,17 +27580,19 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
         sourceRoot: binding.projectRoot,
         targetRoot,
         tempRoot,
-      });
+      };
+      await writeProjectLifecycleJournal(journal, null, assertSourceCurrent);
       try {
         if (typeof options.beforeCopy === 'function') {
           await options.beforeCopy({ sourceRoot: binding.projectRoot, tempRoot, targetRoot });
         }
+        await assertSourceCurrent();
         await copyDirectoryContents(binding.projectRoot, tempRoot, { overwriteExisting: true });
         const tempManifestPath = joinPathSegmentsWithinRoot(tempRoot, [PROJECT_MANIFEST_FILENAME], {
           resolveSymlinks: false,
         });
         const nextManifest = {
-          ...rawRecord.manifest,
+          ...manifest,
           schemaVersion: PROJECT_MANIFEST_SCHEMA_VERSION,
           projectId: newProjectId,
           projectName: duplicateName,
@@ -27579,18 +27608,24 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
         return await authority.withProjectLease(newProjectId, async (targetLease) => {
           await targetLease.assertOwned();
           await retireCopiedProjectLocation(tempManifestPath, binding.projectId, newProjectId, sourceLocation.bindingText,
-            async () => { await sourceLease.assertOwned(); await targetLease.assertOwned(); await sourceLocation.assertCurrent(); });
+            async () => { await targetLease.assertOwned(); await assertSourceCurrent(); });
           await writeProjectManifestRawAtomic(tempManifestPath, nextManifest, {
-            expectedText: rawRecord.raw,
+            expectedText: raw,
             expectedProjectId: binding.projectId,
             lease: targetLease,
           });
           if (typeof options.afterManifestBeforeFinalMove === 'function') {
             await options.afterManifestBeforeFinalMove({ sourceRoot: binding.projectRoot, tempRoot, targetRoot });
           }
-          await sourceLease.assertOwned();
-          await targetLease.publish(() => fs.rename(tempRoot, targetRoot));
-          await sourceLease.assertOwned();
+          await targetLease.publish(async () => {
+            // The staged bytes may have been read during a change even if the
+            // source's current names now match. Gate the actual copied metadata.
+            await assertRetainedSceneAdmission(tempManifestPath, nextManifest, { requireIdleTransaction: true });
+            await assertSourceCurrent();
+            await targetLease.assertOwned();
+            await fs.rename(tempRoot, targetRoot);
+          });
+          await assertSourceCurrent();
           const targetManifestPath = joinPathSegmentsWithinRoot(targetRoot, [PROJECT_MANIFEST_FILENAME], {
             resolveSymlinks: false,
           });
@@ -27599,14 +27634,16 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
             throw new Error('PROJECT_DUPLICATE_MANIFEST_READBACK_MISMATCH');
           }
           await targetLease.assertOwned();
-          await clearProjectLifecycleJournal();
           const nextBinding = {
             projectId: newProjectId,
             projectRoot: targetRoot,
             manifestPath: targetManifestPath,
             manifest: await normalizeProjectManifest(nextManifest, duplicateName),
           };
-          await replaceProjectLibraryIndexBinding('', nextBinding, { status: 'available', markOpened: false });
+          if (!await replaceProjectLibraryIndexBinding('', nextBinding, { status: 'available', markOpened: false })) {
+            throw projectLocationFailure('E_PROJECT_DUPLICATE_LIBRARY');
+          }
+          await clearProjectLocationJournal(journal);
           return {
             ok: true,
             duplicated: true,
@@ -27621,19 +27658,8 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
           };
         });
       } catch (error) {
-        if (sourceLocation.bound && (String(error.code || '').startsWith('E_PROJECT_LOCATION_') || error.code === 'EEXIST')) {
-          await writeProjectLifecycleJournal({ commandId: PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
-            projectId: binding.projectId, targetProjectId: newProjectId, phase: 'location-conflict-preserved',
-            sourceRoot: binding.projectRoot, targetRoot, tempRoot });
-          return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
-        }
-        await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
-        await clearProjectLifecycleJournal();
         logDevError('project lifecycle duplicate', error);
-        return makeProjectLifecycleError('E_PROJECT_DUPLICATE_FAILED', 'PROJECT_DUPLICATE_FAILED', {
-          message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN',
-          recovery,
-        });
+        return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
       }
     });
   } catch (error) {

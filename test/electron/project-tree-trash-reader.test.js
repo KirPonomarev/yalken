@@ -750,9 +750,35 @@ test('Registered retained Delete and latest Undo conserve both saved scenes, not
   assert.equal(state.retainedPacket.plan.beforeManifestText,m0);
   assert.deepEqual(JSON.parse(mdel).treeIdentity.nodes[book.nodeId].trashReservation.relativePath,book.relativePath);
   const beforeRefusal = bookBytes(book);
+  const libraryRoot = path.dirname(book.book);
+  const libraryBefore = bookBytes({ book: libraryRoot });
+  const rosterBefore = fs.readdirSync(libraryRoot, { recursive: true }).sort();
+  const liveEditor = { ...book.host.editor };
+  const duplicate = await book.invoke('cmd.project.lifecycle.duplicate', {
+    projectId: book.projectId, projectName: 'Retained history cannot move to a new ID',
+  });
+  assert.equal(lifecycleError(duplicate), 'E_PROJECT_RETAINED_DUPLICATE_UNAVAILABLE');
+  assert.deepEqual(bookBytes({ book: libraryRoot }), libraryBefore);
+  assert.deepEqual(fs.readdirSync(libraryRoot, { recursive: true }).sort(), rosterBefore);
+  assert.deepEqual(book.host.editor, liveEditor);
+  assert.equal(libraryStatus(book, await book.host.invoke('ui:workspace-query-bridge','query.projectLibrary',{})), 'available');
+  assert.equal((await book.tree()).lastMutation.id, deletion.transactionId);
   assert.equal((await book.invoke('cmd.project.document.open',{projectId:book.projectId,nodeId:book.nodeId})).ok,false);
   assert.equal((await retainedUndo(book,{...deletion,lastMutation:{id:'f'.repeat(64)}})).ok,false);
   assert.deepEqual(bookBytes(book),beforeRefusal);
+
+  const backup = await book.ok('cmd.project.lifecycle.createBackup', { projectId: book.projectId });
+  assert.deepEqual([backup.backupCreated, backup.projectId], [true, book.projectId]);
+  const backupRoot = path.join(libraryRoot, 'backups', 'manual-project-backups', backup.backupId);
+  const copied = bookBytes({ book: backupRoot });
+  assert.ok(copied['project-backup-receipt.v1.json']);
+  delete copied['project-backup-receipt.v1.json'];
+  assert.deepEqual(copied, beforeRefusal);
+  const library = await book.host.invoke('ui:workspace-query-bridge','query.projectLibrary',{});
+  assert.equal(library.entries.filter(row => row.projectId === book.projectId).length, 1);
+  assert.equal(libraryStatus(book, library), 'available');
+  assert.deepEqual(bookBytes(book), beforeRefusal);
+
   const inverse = await retainedUndo(book,deletion);
   assert.equal(inverse.ok,true,JSON.stringify(inverse));
   assert.equal(inverse.value.treeRevision,deletion.treeRevision+1);
@@ -858,7 +884,23 @@ test('Retained readers refuse byte-equal foreign identity and a lost terminal re
     {code:'E_TREE_RETAINED_RECEIPT_MISSING'});
   const denied = await other.invoke('cmd.project.document.open',{projectId:other.projectId,nodeId:other.nodeId});
   assert.equal(denied.ok,false,JSON.stringify(denied));
+  const libraryRoot = path.dirname(other.book);
+  const priorRoster = fs.readdirSync(libraryRoot, { recursive: true }).sort();
+  const duplicate = () => other.invoke('cmd.project.lifecycle.duplicate', {
+    projectId: other.projectId, projectName: 'Missing source receipt',
+  });
+  assert.equal(lifecycleError(await duplicate()), 'E_TREE_RETAINED_RECEIPT_MISSING');
   assert.deepEqual(bookBytes(other),lost);
+  assert.deepEqual(fs.readdirSync(libraryRoot, { recursive: true }).sort(), priorRoster);
+
+  const actualReceipt = path.join(other.root, 'same-bytes-foreign-receipt.json');
+  fs.writeFileSync(actualReceipt, receipt, { flag: 'wx' });
+  fs.symlinkSync(actualReceipt, receiptPath);
+  assert.equal(lifecycleError(await duplicate()), 'E_RECOVERY_PATH');
+  assert.equal(fs.readlinkSync(receiptPath), actualReceipt);
+  assert.equal(fs.readFileSync(actualReceipt, 'utf8'), receipt);
+  assert.deepEqual(bookBytes(other), lost);
+  assert.deepEqual(fs.readdirSync(libraryRoot, { recursive: true }).sort(), [...priorRoster, path.relative(libraryRoot, receiptPath)].sort());
   assert.deepEqual(fs.readFileSync(other.markerPath),marker);
 });
 
@@ -919,6 +961,15 @@ for (const cut of ['before-manifest-cas', 'after-manifest-cas', 'after-receipt']
     assert.equal(refused.ok,false,JSON.stringify(refused));
     assert.deepEqual(book.host.editor,lastEditor);
     assert.deepEqual(bookBytes(book),frozen);
+    const libraryRoot = path.dirname(book.book);
+    const roster = fs.readdirSync(libraryRoot, { recursive: true }).sort();
+    const duplicate = await book.invoke('cmd.project.lifecycle.duplicate', {
+      projectId: book.projectId, projectName: 'Unresolved retained transaction',
+    });
+    assert.equal(lifecycleError(duplicate), 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+    assert.deepEqual(book.host.editor, lastEditor);
+    assert.deepEqual(bookBytes(book), frozen);
+    assert.deepEqual(fs.readdirSync(libraryRoot, { recursive: true }).sort(), roster);
     const recovered = await authority.withProjectLease(book.projectId,lease=>recoverProjectTransaction(bind(lease)));
     const committed = cut==='after-receipt';
     assert.deepEqual([recovered.transactionId,recovered.outcome],
@@ -1022,6 +1073,139 @@ function libraryStatus(book, library) {
   return library.entries.find(row=>row.projectId===book.projectId)?.status;
 }
 
+
+test('Ordinary Library Duplicate publishes an independent project with available status and tree revision zero', async t => {
+  const book = await openedBook(t, 2);
+  await book.save('Сохранённый сосед контрольной копии 📚', 2);
+  const projectName = 'Ordinary Library Duplicate';
+  const libraryRoot = path.dirname(book.book);
+  const manifestPath = path.join(libraryRoot, projectName, path.basename(book.manifestPath));
+  const watched = [book.manifestPath, book.scenePath, book.markerPath, book.neighborPath, commitPathFor(book.neighborPath)];
+  const sourceBytesBefore = watched.map(file => fs.readFileSync(file));
+
+  const copy = await book.ok('cmd.project.lifecycle.duplicate', { projectId: book.projectId, projectName });
+  assert.equal(copy.duplicated, true);
+  assert.notEqual(copy.projectId, book.projectId);
+  assert.equal(copy.sourceProjectId, book.projectId);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(manifest.projectId, copy.projectId);
+  assert.equal(manifest.duplicatedFromProjectId, book.projectId);
+  assert.equal(Object.hasOwn(manifest, 'retainedSceneHeadV1'), false);
+  assert.deepEqual(watched.map(file => fs.readFileSync(file)), sourceBytesBefore);
+  assert.deepEqual(fs.readFileSync(path.join(path.dirname(manifestPath), book.relativePath)), sourceBytesBefore[1]);
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath, projectId: copy.projectId });
+  assert.deepEqual([tree.treeRevision, tree.lastMutation], [0, null]);
+  const library = await book.host.invoke('ui:workspace-query-bridge', 'query.projectLibrary', {});
+  assert.equal(libraryStatus(book, library), 'available');
+  assert.equal(libraryStatus(copy, library), 'available');
+  assert.equal(fs.existsSync(path.join(libraryRoot, '.project-lifecycle-journal.v1.json')), false);
+});
+
+test('Duplicate holds a changed physical source after its WAL and preserves the pending operation', async t => {
+  const book = await openedBook(t, 2);
+  await book.save('Книга для проверки подмены', 2);
+  const projectName = 'Duplicate with replaced source';
+  const libraryRoot = path.dirname(book.book);
+  const journalPath = path.join(libraryRoot, '.project-lifecycle-journal.v1.json');
+  const original = path.join(book.root, 'original-physical-manifest');
+  const manifestBytes = fs.readFileSync(book.manifestPath);
+  let checkpoint;
+  const result = await book.host.main.handleProjectLifecycleDuplicateCommand({ projectId: book.projectId, projectName }, {
+    beforeCopy({ sourceRoot, tempRoot, targetRoot }) {
+      assert.equal(sourceRoot, book.book);
+      assert.equal(fs.existsSync(tempRoot), false);
+      assert.equal(fs.existsSync(targetRoot), false);
+      const journalBytes = fs.readFileSync(journalPath, 'utf8');
+      const journal = JSON.parse(journalBytes);
+      assert.deepEqual([journal.projectId, journal.sourceRoot, journal.tempRoot, journal.targetRoot],
+        [book.projectId, sourceRoot, tempRoot, targetRoot]);
+      fs.renameSync(book.manifestPath, original);
+      fs.writeFileSync(book.manifestPath, manifestBytes, { flag: 'wx' });
+      assert.notEqual(fs.lstatSync(book.manifestPath, { bigint: true }).ino, fs.lstatSync(original, { bigint: true }).ino);
+      checkpoint = { tempRoot, targetRoot, journalBytes, saved: bookBytes({ book: libraryRoot }), editor: { ...book.host.editor } };
+    },
+  });
+  assert.ok(checkpoint, JSON.stringify(result));
+  assert.equal(lifecycleError(result), 'E_PROJECT_LOCATION_RECOVERY_REQUIRED');
+  assert.equal(result.details.objectsPreserved, true);
+  const retry = await book.host.main.recoverProjectLifecycleJournal();
+  assert.equal(lifecycleError(retry), 'E_PROJECT_LOCATION_RECOVERY_REQUIRED');
+  assert.equal(fs.existsSync(checkpoint.tempRoot), false);
+  assert.equal(fs.existsSync(checkpoint.targetRoot), false);
+  assert.equal(fs.readFileSync(journalPath, 'utf8'), checkpoint.journalBytes);
+  assert.deepEqual(fs.readFileSync(original), manifestBytes);
+  assert.deepEqual(bookBytes({ book: libraryRoot }), checkpoint.saved);
+  assert.deepEqual(book.host.editor, checkpoint.editor);
+});
+
+test('Duplicate rechecks the staged retained receipt before exposing a new project ID', async t => {
+  const donor = await openedBook(t, 2);
+  await retainedDelete(donor);
+  const receipt = fs.readFileSync(treeCommitPathFor(donor.manifestPath));
+  const book = await openedBook(t, 2);
+  const libraryRoot = path.dirname(book.book);
+  const journalPath = path.join(libraryRoot, '.project-lifecycle-journal.v1.json');
+  let staged;
+  const result = await book.host.main.handleProjectLifecycleDuplicateCommand({
+    projectId: book.projectId, projectName: 'Copy with unrelated retained receipt',
+  }, {
+    afterManifestBeforeFinalMove({ tempRoot, targetRoot }) {
+      const file = treeCommitPathFor(path.join(tempRoot, path.basename(book.manifestPath)));
+      fs.writeFileSync(file, receipt, { flag: 'wx' });
+      staged = { file, targetRoot, journal: fs.readFileSync(journalPath), book: bookBytes(book) };
+    },
+  });
+  assert.ok(staged, JSON.stringify(result));
+  assert.equal(lifecycleError(result), 'E_PROJECT_LOCATION_RECOVERY_REQUIRED');
+  assert.equal(result.details.objectsPreserved, true);
+  assert.equal(fs.existsSync(staged.targetRoot), false);
+  assert.deepEqual(fs.readFileSync(staged.file), receipt);
+  assert.deepEqual(fs.readFileSync(journalPath), staged.journal);
+  assert.deepEqual(bookBytes(book), staged.book);
+});
+
+for (const phase of ['staged', 'already published']) {
+  test('Library Duplicate preserves a previous ' + phase + ' copy with source-bound retained history', async t => {
+    const book = await openedBook(t, 2);
+    await book.save('Исходник незавершённой копии', 2);
+    const deletion = await retainedDelete(book);
+    const libraryRoot = path.dirname(book.book);
+    const journalPath = path.join(libraryRoot, '.project-lifecycle-journal.v1.json');
+    const targetRoot = path.join(libraryRoot, 'Previously attempted Duplicate');
+    const tempRoot = targetRoot + '.project-lifecycle-duplicate-1-aaaaaaaa.tmp';
+    const targetProjectId = 'project-7f6d2e8e-6cae-4678-9dbb-2e60a3c78c21';
+    const oldRoot = phase === 'staged' ? tempRoot : targetRoot;
+    fs.cpSync(book.book, oldRoot, { recursive: true, errorOnExist: true, force: false });
+    const copiedManifestPath = path.join(oldRoot, path.basename(book.manifestPath));
+    const copiedManifest = JSON.parse(fs.readFileSync(copiedManifestPath, 'utf8'));
+    copiedManifest.projectId = targetProjectId;
+    copiedManifest.duplicatedFromProjectId = book.projectId;
+    delete copiedManifest.treeIdentity;
+    fs.writeFileSync(copiedManifestPath, sourceBytes(copiedManifest));
+    await assert.rejects(readVerifiedProjectTreeMutation({ manifestPath: copiedManifestPath, projectId: targetProjectId }),
+      { code: 'E_TREE_COHORT_RECEIPT' });
+    const journal = sourceBytes({ schemaVersion: 'project-lifecycle-journal.v1', commandId: 'cmd.project.lifecycle.duplicate',
+      projectId: book.projectId, targetProjectId, phase: 'copying-to-temp', sourceRoot: book.book, targetRoot, tempRoot });
+    fs.writeFileSync(journalPath, journal, { flag: 'wx' });
+    const previous = bookBytes({ book: libraryRoot });
+    const roster = fs.readdirSync(libraryRoot, { recursive: true }).sort();
+    const identities = roster.map(file => fs.lstatSync(path.join(libraryRoot, file), { bigint: true }).ino);
+    const liveEditor = { ...book.host.editor };
+
+    const blocked = await book.invoke('cmd.project.lifecycle.duplicate', {
+      projectId: book.projectId, projectName: 'Another new copy',
+    });
+    assert.equal(lifecycleError(blocked), 'E_PROJECT_LOCATION_RECOVERY_REQUIRED');
+    assert.equal(blocked.value?.details?.objectsPreserved, true);
+    assert.deepEqual(fs.readdirSync(libraryRoot, { recursive: true }).sort(), roster);
+    assert.deepEqual(roster.map(file => fs.lstatSync(path.join(libraryRoot, file), { bigint: true }).ino), identities);
+    assert.deepEqual(bookBytes({ book: libraryRoot }), previous);
+    assert.equal(fs.readFileSync(journalPath, 'utf8'), journal);
+    assert.deepEqual(book.host.editor, liveEditor);
+    assert.equal((await book.tree()).lastMutation.id, deletion.transactionId);
+  });
+}
+
 test('Project relocation keeps ordinary Library Trash and Restore available without retained history', async t => {
   const book=await openedBook(t,2);
   const neighbor=await book.save('Сохранённый сосед контрольной книги',2);
@@ -1106,9 +1290,12 @@ test('Retained project relocation refuses before auto-saving a neighboring autho
   const roster=fs.readdirSync(library,{recursive:true}).sort();
   for (const [command,extra] of [
     ['trash',{}], ['rename',{projectName:'Книга с черновиком'}], ['moveLocation',{}],
+    ['duplicate', {projectName:'Копия книги с черновиком'}],
   ]) {
     const refused=await book.invoke('cmd.project.lifecycle.'+command,{projectId:book.projectId,...extra});
-    assert.equal(lifecycleError(refused),'E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+    const expected = command === 'duplicate' ? 'E_PROJECT_RETAINED_DUPLICATE_UNAVAILABLE'
+      : 'E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE';
+    assert.equal(lifecycleError(refused), expected);
     assert.deepEqual(book.host.editor,live);
     assert.deepEqual(bookBytes({book:library}),before);
     assert.deepEqual(fs.readdirSync(library,{recursive:true}).sort(),roster);
