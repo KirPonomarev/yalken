@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, promises as fsPromises, readFileSync,
   readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -5263,6 +5263,207 @@ function mac16FirstFailure() {
   };
 }
 
+// These four non-pausing sites belong to one exact emitted renderer. A changed
+// bundle or moved V8 location makes the query observation unavailable.
+const mac16NotesBundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
+const mac16NotesSites = [
+  ['ack', 649, 2397, 'Af()'],
+  ['send', 594, 31560, 'Se(fj,{projectId:t})'],
+  ['reply', 594, 31581, 'e!==P4'],
+  ['accept', 594, 31603, 'Jz(r!=null&&r.ok&&r.projectId===t?r:null)'],
+];
+
+function mac16NotesObserver() {
+  let frame, context, script, send, pin, enabled = false, fault, active = false;
+  const token = 'mac16-' + randomUUID();
+  const marks = [];
+  function event(message) {
+    if (!frame || message.sessionId !== frame.sessionId) return;
+    const p = message.params ?? {};
+    if (message.method === 'Runtime.executionContextCreated') {
+      const c = p.context;
+      if (c?.auxData?.isDefault && c.auxData.frameId === frame.frameId) {
+        if (context && context !== c.id) fault = 'FOREIGN';
+        context = c.id;
+      }
+    }
+    if (message.method === 'Debugger.scriptParsed' && p.url === pin.url && p.executionContextId === context) {
+      if (script || p.hash !== mac16NotesBundle) fault = 'FOREIGN';
+      else script = p.scriptId;
+    }
+    if ((message.method === 'Page.frameNavigated' && p.frame?.id === frame.frameId && p.frame.loaderId !== frame.loaderId) ||
+        (message.method === 'Page.frameDetached' && p.frameId === frame.frameId) ||
+        (message.method === 'Runtime.executionContextDestroyed' && p.executionContextId === context) ||
+        (message.method === 'Runtime.executionContextsCleared' && context)) fault = 'FOREIGN';
+    if (!active || message.method !== 'Runtime.consoleAPICalled' || p.args?.[0]?.value !== token) return;
+    try {
+      const kind = p.args[1]?.value, site = mac16NotesSites.find(s => s[0] === kind);
+      const stack = p.stackTrace?.callFrames ?? [];
+      const index = stack.findIndex(f => f.scriptId === script && f.url === pin.url);
+      const at = stack[index], caller = stack[index + 1], raw = p.args[2]?.value;
+      assert.ok(site && marks.length < 16 && p.type === 'debug' && p.executionContextId === context &&
+        at?.lineNumber === site[1] && at.columnNumber === site[2] && typeof raw === 'string' && raw.length < 1024);
+      const data = JSON.parse(raw);
+      marks.push({ ...data, kind, fromAck: caller?.scriptId === script && caller.url === pin.url &&
+        caller.lineNumber === mac16NotesSites[0][1] && caller.columnNumber === mac16NotesSites[0][2] });
+    } catch { fault = 'UNAVAILABLE'; }
+  }
+  async function arm(driver, ownerFrame, owner, bundleHash) {
+    frame = ownerFrame; pin = owner; send = driver.send;
+    const armDeadline = performance.now() + 1500;
+    const setup = (method, params) => send(method, params, workTimeout(armDeadline, 1000));
+    try {
+      assert.equal(bundleHash, mac16NotesBundle);
+      const literal = JSON.stringify;
+      const ownerFields = 'owner:y===' + literal(pin.project) + '&&w===' + literal(pin.scene) + ',epoch:Y?.ordinarySaveDocumentEpoch,generation:W';
+      const requestFields = ',request:e,latest:P4,requestOwner:t===' + literal(pin.project) + '&&n===' + literal(pin.scene);
+      const responseFields = ',ok:r?.ok===true&&r.projectId===t&&r.manuscriptAuthoring?.projectId===t&&r.manuscriptAuthoring.available===true' +
+        '&&r.manuscriptAuthoring.sceneId===' + literal(pin.leaf) +
+        '&&r.manuscriptAuthoring.sourceTextSha256===' + literal(pin.textHash) +
+        ',sceneHash:r?.manuscriptAuthoring?.expectedSceneSha256,notes:r?.notes?.length===2' +
+        '&&' + [pin.selectedNote, pin.peerNote].map(({ id, leaf, offset, body, textHash }) =>
+          'r.notes.some(v=>v.id===' + literal(id) + '&&v.deleted!==true&&v.manuscript?.kind==="footnote"&&v.body===' +
+          literal(body) + '&&v.manuscript.reference?.sceneId===' + literal(leaf) +
+          '&&v.manuscript.reference.offsetUtf16===' + offset + '&&v.manuscript.reference.sourceTextSha256===' + literal(textHash) + ')').join('&&');
+      await setup('Runtime.enable');
+      enabled = true;
+      await setup('Debugger.enable');
+      assert.ok(context && script && !fault);
+      for (const [kind, lineNumber, columnNumber] of mac16NotesSites) {
+        const location = { scriptId: script, lineNumber, columnNumber };
+        const fields = kind === 'ack' ? ',saved:e?.ack?.savedGeneration,latest:e?.ack?.latestEditGeneration,clean:!te&&e?.ack?.kind==="SAVED"'
+          : requestFields + (kind === 'send' ? '' : responseFields);
+        const condition = '(console.debug(' + literal(token) + ',' + literal(kind) + ',JSON.stringify({' + ownerFields + fields + '})),false)';
+        const b = await setup('Debugger.setBreakpoint', { location, condition });
+        assert.deepEqual(b.actualLocation, location);
+      }
+      active = true;
+    } catch { fault ??= 'UNAVAILABLE'; }
+  }
+  function snapshot(epoch, generation) {
+    return { ...mac16QueryReadback(marks, epoch, generation, fault), bundle: script ? mac16NotesBundle : null,
+      frame: frame ? sha256(JSON.stringify(frame)) : null };
+  }
+  return { arm, event, snapshot, async finish(epoch, generation) {
+    active = false;
+    const observed = snapshot(epoch, generation);
+    if (enabled) {
+      try { await send('Debugger.disable', {}, 1000); } catch { observed.detachUnconfirmed = true; }
+    }
+    return observed;
+  } };
+}
+
+// Executed in the same renderer read as the stock widget predicate.
+function mac16WidgetOnScreen(state) {
+  if (!state || state.widgets.length !== 1) return state;
+  try {
+    const button = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror button.manuscript-note-reference');
+    const box = button?.getBoundingClientRect();
+    state.onScreen = Boolean(button?.isConnected && button.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth);
+  } catch { state.onScreen = null; }
+  return state;
+}
+
+function mac16QueryReadback(marks, epoch, generation, fault) {
+  const result = { state: fault ?? 'NO_ACK', epoch, generation };
+  if (fault || !marks.some(m => m.kind === 'ack')) return result;
+  const [ack, send, reply, accept] = marks;
+  if (marks.some(m => !m.owner || m.epoch !== epoch || m.generation !== generation) ||
+      ack.kind !== 'ack' || !ack.clean || ack.saved !== generation || ack.latest !== generation) return { ...result, state: 'FOREIGN' };
+  if (!send) return { ...result, state: 'NO_SEND' };
+  if (send.kind !== 'send' || !send.fromAck || !send.requestOwner || !Number.isSafeInteger(send.request) ||
+      send.request < 1 || send.latest !== send.request) return { ...result, state: 'FOREIGN' };
+  result.request = send.request;
+  if (!reply) return { ...result, state: 'NO_REPLY' };
+  result.reply = Number.isSafeInteger(reply.request) ? reply.request : null;
+  result.sceneHash = typeof reply.sceneHash === 'string' && /^[a-f0-9]{64}$/u.test(reply.sceneHash) ? reply.sceneHash : null;
+  if (reply.kind !== 'reply' || !reply.requestOwner || !reply.ok || !reply.notes) return { ...result, state: 'FOREIGN' };
+  if (reply.request !== send.request || reply.latest !== send.request) return { ...result, state: 'STALE' };
+  if (!accept) return { ...result, state: 'NO_ACCEPT' };
+  result.accept = Number.isSafeInteger(accept.request) ? accept.request : null;
+  if (marks.length !== 4 || accept.kind !== 'accept' || accept.latest !== send.request ||
+      accept.request !== send.request) return { ...result, state: 'STALE' };
+  return { ...result, state: accept.requestOwner && accept.ok && accept.notes && accept.sceneHash === reply.sceneHash ? 'ACCEPTED' : 'FOREIGN' };
+}
+
+// The original Save and widget failure own the verdict. The two bounded child
+// samples become one collector receipt even if only the pre-verdict sample arrives.
+async function mac16ObserveSaveWindow(observed, observer, { save, widget, physical, firstFailure, emit }) {
+  let durable, reading;
+  const readPhysical = async () => {
+    try { await physical(durable); } catch { observed.physical.readFailed = true; }
+  };
+  try {
+    durable = await save();
+    const verdict = widget(); // Starts the existing clock and the first renderer read.
+    reading = readPhysical();
+    let query;
+    try { query = observer.snapshot(observed.epoch, observed.ack); } catch { query = { state: 'UNAVAILABLE' }; }
+    emit('mac16-post-save-capture', { ...observed, query });
+    await verdict;
+  } catch (error) {
+    firstFailure(error);
+    throw error;
+  } finally {
+    try { observed.query = await observer.finish(observed.epoch, observed.ack); }
+    catch { observed.query = { state: 'UNAVAILABLE' }; }
+    await (reading ?? readPhysical());
+    emit('mac16-post-save', observed);
+  }
+}
+
+async function mac16PostSavePhysical(out, prepared, readback, durable) {
+  const { book, projectId, first, sibling, firstNote, neighborNote } = prepared;
+  const { selected, neighbor, neighborBefore } = readback;
+  const f = mac16Fixture, text = f.intro + f.insertion + f.passage;
+  const scene = mac16Scene(book, projectId, first);
+  const peer = mac16Scene(book, projectId, sibling);
+  assert.deepEqual([scene, peer], [selected, neighbor]);
+  const sceneFile = markdownFile(scene.file), manifestFile = markdownFile(scene.manifestPath);
+  const markerFile = projectTransaction.commitPathFor(scene.file), notesFile = join(book, 'notes.craftsman.json');
+  const rawMarker = markdownFile(markerFile), rawNotes = markdownFile(notesFile);
+  out.scene = sceneFile.proof.sha256;
+  out.manifest = manifestFile.proof.sha256;
+  const manifest = JSON.parse(manifestFile.bytes);
+  assert.equal(manifest.projectId, projectId);
+  for (const [id, leaf] of [[first, selected.leaf], [sibling, neighbor.leaf]]) {
+    const n = manifest.treeIdentity.nodes[id];
+    assert.deepEqual([n?.kind, n?.present, n?.bindingKey], ['scene', true, 'file:' + leaf]);
+  }
+  out.marker = rawMarker.proof.sha256;
+  out.notes = rawNotes.proof.sha256;
+  const marker = JSON.parse(rawMarker.bytes), notes = JSON.parse(rawNotes.bytes);
+  const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value) ? value : null;
+  out.transaction = digest(marker.transactionId);
+  out.revision = Number.isSafeInteger(marker.revision) ? marker.revision : null;
+  out.v5 = marker.schemaVersion === 'yalken.project-transaction.commit.v5' && marker.noteState?.mode === 'MANUSCRIPT_POINT_REBASE_V1';
+  out.afterDigest = digest(marker.noteState?.afterDigest);
+  out.peerExact = neighborBefore[0].bytes.equals(markdownFile(peer.file).bytes) &&
+    neighborBefore[1].bytes.equals(markdownFile(projectTransaction.commitPathFor(peer.file)).bytes);
+  if (notes.projectId === projectId && Array.isArray(notes.notes) && notes.notes.length === 2) {
+    const offsetOf = id => {
+      const offset = notes.notes.find(n => n.id === id)?.manuscript?.reference?.offsetUtf16;
+      return Number.isSafeInteger(offset) ? offset : null;
+    };
+    out.noteOffset = offsetOf(firstNote.id);
+    out.peerOffset = offsetOf(neighborNote.id);
+    const matches = (note, leaf, body, source, offset) => {
+      try { mac16Note(notes.notes, note.id, leaf, body, source, offset, note); return true; } catch { return false; }
+    };
+    out.notesExact = matches(firstNote, scene.leaf, f.noteText, text, 82) &&
+      matches(neighborNote, peer.leaf, f.siblingNoteText, f.siblingText, 25);
+  }
+  const verified = await projectTransaction.readVerifiedProjectTransaction({ scenePath: scene.file, manifestPath: scene.manifestPath });
+  for (const [file, role] of [[scene.file, sceneFile], [scene.manifestPath, manifestFile], [markerFile, rawMarker], [notesFile, rawNotes]]) {
+    assert.deepEqual(markdownFile(file).proof, role.proof);
+  }
+  out.authority = verified.transactionId === durable?.transactionId && verified.revision === durable.revision &&
+    verified.sceneDigest === out.scene && verified.manifestDigest === out.manifest &&
+    verified.transactionId === marker.transactionId && verified.noteState?.afterDigest === out.notes;
+}
+
 async function mac16HistorySession(session, phase, exercise, trace, deadline = performance.now() + workWindowMs) {
   trace.phase(phase);
   const { root, asar, executable, tmp, sealed, assertProfile } = session;
@@ -5287,7 +5488,9 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
   const confirm = phase === 'warm' ? mac16Confirmations(trace) : null;
   const focusFrame = phase === 'cold' ? null : mac16FocusFrameWitness();
   trace.at('pipe-setup');
+  const notesObserver = phase === 'warm' ? mac16NotesObserver() : null;
   const pipe = connectPipe(child, focusFrame ? event => {
+    notesObserver?.event(event);
     focusFrame.observe(event);
     confirm?.observe(event);
   } : undefined, confirm ? 3 : 1);
@@ -5302,7 +5505,7 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16', trace);
     trace.at('session-exercise');
     const result = await exercise({ driver, cdp, rendererPath, confirm, focusFrame, deadline, pid: child.pid,
-      trace, mark: trace.checkpoint });
+      trace, mark: trace.checkpoint, notesObserver, diagnostic: session.diagnostic });
     trace.at('session-confirm-sequence');
     confirm?.complete();
     completed = true;
@@ -5323,7 +5526,7 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
       child.unref();
     }
     trace.at('eof-receipt');
-    receipt('mac16-history-eof', { phaseName: phase, outcome, alreadyExited });
+    receipt('mac16-history-eof', { phaseName: phase, pid: child.pid, outcome, alreadyExited });
     if (completed) {
       trace.at('eof-confirm-sequence');
       confirm?.complete();
@@ -5571,7 +5774,7 @@ async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, t
   return sibling;
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark }, root, prepared, startup) {
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark, pid, notesObserver, diagnostic }, root, prepared, startup) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
@@ -5650,7 +5853,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
       if (line) await send('Input.insertText', { text: line });
     }
   };
-  const save = async (id, text) => {
+  const save = async (id, text, observation) => {
     trace.at('save-dirty-status');
     await waitSave('Save: unsaved', 'MAC-16 scoped author input');
     trace.at('save-initial-editor');
@@ -5660,6 +5863,14 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     trace.at('save-saved-status');
     await waitSave('Save: saved', 'MAC-16 ordinary setup Save');
     const after = await visible(id, text);
+    if (observation && before?.epoch === after.epoch && before?.sceneId === id &&
+        before.wire?.last?.projectId === projectId && before.wire.last.documentId === id &&
+        before.wire.serial === after.wire.serial && after.wire.ack?.dirty === false &&
+        after.wire.ack.saved === after.wire.ack.latest) {
+      observation.ack = after.wire.ack.saved;
+      observation.ackCount = after.wire.ackCount - before.wire.ackCount;
+      observation.epoch = after.epoch;
+    }
     trace.at('save-pending');
     assert.equal(after.pending, false);
     trace.at('save-ack-count');
@@ -5803,8 +6014,32 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     const currentSource = await mac16ReadPreparedBook(root, prepared, trace);
     assert.deepEqual(currentSource, caretSource, 'MAC-16 unchanged insertion source cohort');
   });
-  await save(first, current);
-  await mac16VisibleReference(editor, first, noteText, offset(current), trace);
+  const observed = { ...diagnostic.binding, driverPid: process.pid, appPid: pid, project: projectId, scene: first,
+    peer: prepared.sibling, note: firstNote.id, peerNote: neighborNote.id, widget: 'UNOBSERVED', physical: {} };
+  const expectedNotes = { project: projectId, scene: first, leaf: selected.leaf, textHash: sha256(current),
+    url: pathToFileURL(join(dirname(rendererPath), 'editor.bundle.js')).href,
+    selectedNote: { id: firstNote.id, leaf: selected.leaf, offset: 82, body: noteText, textHash: sha256(current) },
+    peerNote: { id: neighborNote.id, leaf: neighbor.leaf, offset: 25, body: siblingNoteText, textHash: sha256(siblingText) } };
+  await notesObserver.arm(driver, frame, expectedNotes, diagnostic.bundleHash);
+  const observedEditor = async timeout => {
+    const state = await evaluate('(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())', timeout);
+    if (state) {
+      const owned = state.sceneId === first && state.epoch === observed.epoch && state.wire?.last?.projectId === projectId &&
+        state.wire.last.documentId === first && state.wire.ack?.saved === observed.ack && state.sameView !== false &&
+        !state.pending && state.save === 'Save: saved' && documentCodec.deriveVisibleTextFromDocument(state.doc) === current;
+      observed.widget = !owned ? 'FOREIGN' : state.widgets.length === 0 ? 'MISSING' :
+        state.widgets.length === 1 && state.widgets[0].label === 'Сноска 1: ' + noteText &&
+        state.widgets[0].ordinal === '1' && state.widgets[0].offset === 82 ? 'EXPECTED' : 'OTHER';
+      observed.onScreen = typeof state.onScreen === 'boolean' ? state.onScreen : null;
+    }
+    return state;
+  };
+  await mac16ObserveSaveWindow(observed, notesObserver, {
+    save: () => save(first, current, observed),
+    widget: () => mac16VisibleReference(observedEditor, first, noteText, offset(current), trace),
+    physical: durable => mac16PostSavePhysical(observed.physical, prepared, readback, durable),
+    firstFailure: trace.fail, emit: receipt,
+  });
   trace.at('current-v2-read');
   const fresh = readOwnedFile(selected.file);
   trace.at('expected-diff');
@@ -6044,12 +6279,17 @@ async function mainMac16History(trace) {
   const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   trace.at('asar-reader');
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
+  let bundleHash;
   for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
     trace.at('package-source-role');
     const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
       : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 });
     trace.at('package-role-equivalence');
     assert.ok(extractFile(asar, path).equals(expected), 'MAC-16 packaged source role mismatch');
+    if (path === 'src/renderer/editor.bundle.js') {
+      const lines = expected.toString().split('\n');
+      if (mac16NotesSites.every(([, line, col, prefix]) => lines[line]?.startsWith(prefix, col))) bundleHash = sha256(expected);
+    }
   }
   trace.at('package-seal');
   const sealed = [markdownFile(asar).proof, markdownFile(executable).proof];
@@ -6063,7 +6303,14 @@ async function mainMac16History(trace) {
   trace.at('profile-physical-identity');
   const profileIdentity = markdownDirectoryIdentity(root, role, 'MAC-16 profile');
   const assertProfile = () => assert.equal(markdownDirectoryIdentity(root, role, 'MAC-16 profile'), profileIdentity);
-  const session = { root, executable, asar, sealed, tmp, assertProfile };
+  const modulePath = fileURLToPath(import.meta.url);
+  let observer = null;
+  try {
+    if (realpathSync(process.argv[1]) === modulePath) observer = markdownFile(modulePath).proof.sha256;
+  } catch { /* The collector will classify missing module identity separately. */ }
+  const diagnostic = { bundleHash,
+    binding: { head, tree, asar: sealed[0].sha256, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, observer } };
+  const session = { root, executable, asar, sealed, tmp, assertProfile, diagnostic };
   trace.at('package-receipt');
   receipt('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256 });
   await runMac16History(session, trace);
@@ -7177,26 +7424,30 @@ async function testMac16History() {
   });
 }
 
-if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
-else if (process.argv[2] === '--mac16-history-restore-undo') {
-  const trace = mac16FirstFailure();
-  try {
-    await mainMac16History(trace);
-  } catch (error) {
-    trace.fail(error);
-    process.exitCode = 1;
-    console.error('MAC16_HISTORY_RESTORE_UNDO_FAILED');
-  }
-} else if (process.argv[2] === '--mac07-docx-owned-input') {
-  try {
-    await mainMac07DocxOwned();
-  } catch {
-    process.exitCode = 1;
-    console.error('MAC07_DOCX_OWNED_INPUT_FAILED');
-  }
-} else if (process.argv[2] === '--mac07-docx-owned-input-selftest=base') await testOwnedDocxBase();
-else if (process.argv[2] === '--mac07-docx-owned-input-selftest=qualified') await testOwnedDocxQualified();
-else if (process.argv[2] === '--mac14') await mainMac14();
-else if (process.argv[2] === '--mac05-markdown') await mainMarkdownPackaged();
-else if (process.argv[2] === '--mac05-markdown-selftest') await testMarkdownPackagedPredicates();
-else await main();
+export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical };
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
+  else if (process.argv[2] === '--mac16-history-restore-undo') {
+    const trace = mac16FirstFailure();
+    try {
+      await mainMac16History(trace);
+    } catch (error) {
+      trace.fail(error);
+      process.exitCode = 1;
+      console.error('MAC16_HISTORY_RESTORE_UNDO_FAILED');
+    }
+  } else if (process.argv[2] === '--mac07-docx-owned-input') {
+    try {
+      await mainMac07DocxOwned();
+    } catch {
+      process.exitCode = 1;
+      console.error('MAC07_DOCX_OWNED_INPUT_FAILED');
+    }
+  } else if (process.argv[2] === '--mac07-docx-owned-input-selftest=base') await testOwnedDocxBase();
+  else if (process.argv[2] === '--mac07-docx-owned-input-selftest=qualified') await testOwnedDocxQualified();
+  else if (process.argv[2] === '--mac14') await mainMac14();
+  else if (process.argv[2] === '--mac05-markdown') await mainMarkdownPackaged();
+  else if (process.argv[2] === '--mac05-markdown-selftest') await testMarkdownPackagedPredicates();
+  else await main();
+}
