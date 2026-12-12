@@ -10,7 +10,8 @@ import envelope from '../../src/core/ipc-envelope-v1.cjs';
 import documentEnvelope from '../../src/core/document-content-envelope-v1.cjs';
 import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
-import { deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
+import { deriveAtlasMentionIndex } from '../../src/derived/atlas/deriveAtlasMentionIndex.mjs';
+import { createOverviewIndexSession, deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
 import { deriveAtlasRelationDossier } from '../../src/derived/atlas/deriveAtlasRelationDossier.mjs';
 import { buildAtlasProductRevisionBridge } from '../../src/product/atlasProductRevisionBridge.mjs';
 import projectIdDomain from '../../src/product/projectIdDomain.cjs';
@@ -161,7 +162,7 @@ test('Gregorian coordinates reject a non-leap February 29 without rewriting the 
   assertSelection(leapDay, chronologicalIds, sceneIds.slice(0, 3));
 });
 
-function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAtlasAnalyticsScheduler()) {
+function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAtlasAnalyticsScheduler(), optionalId) {
   const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
   const main = readFileSync(mainFile, 'utf8');
   function between(start, end) {
@@ -206,7 +207,7 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     Object.assign(current, { revisionBridgeSchemaVersion: bridge.value.schemaVersion, revisionScope: bridge.value.revisionScope,
       projectRevisionId: bridge.value.projectRevisionId, manifestRevision: capturedManifestRevision, sceneOrder,
       scenes: Object.fromEntries(sceneOrder.map(id => [id, { ...scenesById[id], id }])) });
-    return { projectId, coreState };
+    return { projectId, coreState, manifestByteDigest: manifestRevision.slice(7) };
   }
 
   const { WORKSPACE_QUERY_IDS, WORKSPACE_QUERY_ID_LIST } = queryRegistry;
@@ -220,7 +221,12 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   });
   const channel = 'ui:workspace-query-bridge';
   let dispatch;
+  const frame = { detached: false };
+  const sender = { isDestroyed: () => false, mainFrame: frame };
   const ports = {
+    mainWindow: { webContents: sender, isDestroyed: () => false },
+    activeStage10ApplicationBootstrap: {}, app: { getPath: () => '/test-user' }, getProjectRootPath: () => root,
+    commentAuthoringSessionId: 'session', lastSignaledEditGeneration: 0,
     WORKSPACE_QUERY_IDS, WORKSPACE_QUERY_BRIDGE_ALLOWED_QUERY_IDS: new Set(WORKSPACE_QUERY_ID_LIST),
     __dirname: path.dirname(mainFile), pathToFileURL,
     atlasAnalyticsScheduler: scheduler, crypto, path, normalizeProjectId: projectIdDomain.normalizeProjectId,
@@ -233,8 +239,8 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
       dispatch = callback;
     },
     buildProjectTreeRootsWithIdentitiesReadOnly: async () => ({ projectId, roots: wireIds.map(nodeId => ({
-      nodeId, nodePath: path.join(root, nodeId), kind: 'scene',
-    })), manifestPath, manifest: { projectId } }),
+      nodeId, nodePath: path.join(root, nodeId), kind: nodeId === optionalId ? 'roman-section' : 'scene',
+    })), manifestPath, manifest: { projectId }, manifestByteDigest: manifestRevision.slice(7) }),
     collectAtlasOverviewSceneNodes: roots => roots,
     sanitizePayloadWithinProjectRoot(payload, fields, projectRoot) {
       assert.deepEqual(fields, ['path']);
@@ -244,9 +250,9 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     },
     fs: { async readFile(filePath, encoding) {
       if (filePath === manifestPath) {
-        assert.equal(encoding, 'utf8');
+        assert.ok(encoding === 'utf8' || encoding === undefined);
         manifestReads.push(manifestRevision);
-        return manifestText;
+        return encoding === undefined ? Buffer.from(manifestText) : manifestText;
       }
       const id = path.basename(filePath);
       assert.equal(filePath, path.join(root, id));
@@ -276,18 +282,20 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
         sceneRevision: project.scenes[sceneId]?.sceneRevision });
       return deriveAtlasTemporalLayout(input);
     } }),
-    loadAtlasOverviewModule: async () => ({ deriveAtlasOverview }),
+    loadAtlasOverviewModule: async () => ({ deriveAtlasOverview, createOverviewIndexSession }),
     loadAtlasRelationDossierModule: async () => ({ deriveAtlasRelationDossier }),
     logDevError: (name, error) => assert.fail(name + ': ' + error.stack),
   };
   const slices = [
+    'let activeOverviewBook = null;',
+    stockFunction('captureOverviewRequest'),
     ...ids.map(id => 'const ' + id + '_QUERY_ID = WORKSPACE_QUERY_IDS.' + id + ';'),
     'const ATLAS_ANALYTICS_QUERY_IDS = new Set([' + analyticsIds.map(id => id + '_QUERY_ID').join(',') + ']);',
     'const WORKSPACE_QUERY_BRIDGE_HANDLERS = new Map([' + registrations.join(',') + ']);',
     ...['isPlainObjectValue', 'normalizeStableProjectId', 'canonicalizeComparableValue', 'computeHash',
-      'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
+      'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'overviewStale', 'overviewSourceBasis', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
       'makeAtlasTemporalLayoutFallback', 'handleWorkspaceAtlasTemporalLayoutQuery', 'normalizeAtlasOverviewPayload',
-      'makeAtlasOverviewFallback', 'handleWorkspaceAtlasOverviewQuery', 'normalizeAtlasRelationDossierPayload',
+      'handleWorkspaceAtlasOverviewQuery', 'normalizeAtlasRelationDossierPayload',
       'makeAtlasRelationDossierFallback', 'handleWorkspaceAtlasRelationDossierQuery'].map(stockFunction),
     between('function normalizeAtlasTemporalLayoutPayload(', 'function normalizeAtlasContinuityLedgerSurfacePayload('),
     between("guardedProtocolHandle('ui:workspace-query-bridge'", "guardedProtocolHandle('ui:save-lifecycle-signal-bridge'"),
@@ -297,9 +305,10 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   })(...Object.values(ports));
   assert.equal(typeof dispatch, 'function');
   const bookRequest = { projectId, explicitOpen: true, sceneLimit: 1, segmentLimit: 32, sliderValue: 1_000_000 };
-  const invoke = (queryId, payload) => dispatch(null, envelope.createEnvelope(channel, queryId, payload));
+  const invoke = (queryId, payload, senderFrame = sender.mainFrame) =>
+    dispatch({ sender, senderFrame }, envelope.createEnvelope(channel, queryId, payload));
   return {
-    bytes, scheduler, rawReads, manifestReads, forwarded, projectedBasis, snapshot,
+    bytes, scheduler, rawReads, manifestReads, forwarded, projectedBasis, snapshot, sender,
     invoke,
     captureNextSnapshot(id, source, manifestSuffix = '') {
       const snapshotFiles = new Map(bytes).set(id, source);
@@ -318,6 +327,98 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   };
 }
 
+function workspaceQuery(host, id, payload) {
+  const channel = 'ui:workspace-query-bridge';
+  const sender = host.window.webContents;
+  sender.mainFrame ??= host.event().senderFrame;
+  return host.handlers.get(channel)({ sender, senderFrame: sender.mainFrame }, envelope.createEnvelope(channel, id, payload));
+}
+
+function overviewBook(ids) {
+  const state = structuredClone(authoredState(dates.map(date => calendarDate(date)), undefined, ids));
+  const project = state.data.projects[projectId];
+  project.languageCode = 'ru';
+  project.atlas.entities = { lena: { entityId: 'lena', name: 'Лена', aliases: {} } };
+  return state;
+}
+
+for (const part of ['document', 'manifest']) {
+  test('Overview rejects a different intermediate Core ' + part + ' before retention', async () => {
+    const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+    const fixture = timelineWireFixture(overviewBook(ids), ids);
+    const original = Buffer.from('Лена.');
+    fixture.bytes.set(ids[0], original);
+    fixture.captureNextSnapshot(ids[0], part === 'document' ? Buffer.from('Лена. Лена.') : original,
+      part === 'manifest' ? '\n' : '');
+    const refused = await fixture.overview();
+    assert.equal(refused.ok, false, JSON.stringify({
+      part, count: refused.atlasOverview?.summary.observationCount, scheduler: refused.analyticsScheduler,
+    }));
+    assert.equal(refused.error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+    assert.equal(Object.hasOwn(refused, 'atlasOverview'), false);
+    assert.deepEqual(fixture.scheduler.inspect().retainedJobs, []);
+    assert.deepEqual(fixture.scheduler.inspect().activeJobs, []);
+    const fresh = await fixture.overview();
+    assert.equal(fresh.analyticsScheduler.mode, 'completed');
+    assert.equal(fresh.atlasOverview.state, 'ready');
+    assert.equal(fresh.atlasOverview.summary.observationCount, 1);
+    const retained = await fixture.overview();
+    assert.equal(retained.analyticsScheduler.mode, 'retained');
+    assert.equal(retained.analyticsScheduler.jobId, fresh.analyticsScheduler.jobId);
+    assert.deepEqual(retained.atlasOverview, fresh.atlasOverview);
+  });
+}
+
+test('Overview never caches a fallback for a corrupt intermediate Core document', async t => {
+  const host = await openMain(t);
+  t.after(() => fs.rm(host.root, { recursive: true, force: true }));
+  const book = await host.main.handleProjectLifecycleCreateCommand({ projectName: 'Overview recovery' });
+  assert.equal(book.ok, true);
+  const scene = await host.main.resolveProjectTreeNodeIdentity(book.documentId, book.projectId);
+  const overview = () => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW,
+    { projectId: book.projectId });
+  const entity = await host.invoke('ui:command-bridge', 'atlas.entity.create', {
+    projectId: book.projectId, editorMode: 'tiptap', entityId: 'lena', name: 'Лена', entityKind: 'character',
+  });
+  assert.equal(entity.ok, true, JSON.stringify(entity.error));
+  assert.equal(entity.value.receipt.status, 'APPLIED');
+  const clean = documentEnvelope.composeObservablePayload({ doc: documentEnvelope.buildParagraphDocumentFromText('Лена.') });
+  const corrupt = clean + '\nlegacy';
+  assert.equal(documentEnvelope.parseObservablePayload(corrupt).issue.reason, 'DOC_BLOCK_LEGACY_TEXT_CONFLICT');
+  await fs.writeFile(scene.nodePath, clean);
+  const readFile = fs.readFile;
+  let reads = 0;
+  const reader = t.mock.method(fs, 'readFile', (file, encoding) => {
+    if (file === scene.nodePath && ++reads === 2) return Promise.resolve(encoding ? corrupt : Buffer.from(corrupt));
+    return readFile(file, encoding);
+  });
+  let refused;
+  try { refused = await overview(); } finally { reader.mock.restore(); }
+  assert.ok(reads >= 2);
+  assert.equal(refused.ok, false, JSON.stringify(refused.analyticsScheduler));
+  assert.equal(refused.error.code, 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_PAYLOAD_INVALID');
+  assert.equal(Object.hasOwn(refused, 'atlasOverview'), false);
+  assert.equal(await fs.readFile(scene.nodePath, 'utf8'), clean);
+  const fresh = await overview();
+  assert.equal(fresh.analyticsScheduler.mode, 'completed');
+  assert.equal(fresh.atlasOverview.state, 'ready');
+  assert.equal(fresh.atlasOverview.summary.observationCount, 1);
+  assert.equal((await overview()).analyticsScheduler.mode, 'retained');
+});
+
+test('Overview accepts a missing optional section and binds the remaining ordered scene IDs', async () => {
+  const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+  const fixture = timelineWireFixture(overviewBook(ids), ids, undefined, ids[3]);
+  fixture.bytes.delete(ids[3]);
+  const first = await fixture.overview();
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.deepEqual(first.atlasOverview.sceneCoverage.map(x => x.sceneId), ids.slice(0, 3));
+  [ids[0], ids[1]] = [ids[1], ids[0]];
+  const reordered = await fixture.overview();
+  assert.equal(reordered.analyticsScheduler.mode, 'completed');
+  assert.deepEqual(reordered.atlasOverview.sceneCoverage.map(x => x.sceneId), ids.slice(0, 3));
+});
+
 test('Overview reads both source revisions and one Core snapshot with one mention index', async t => {
   const host = await openMain(t);
   t.after(() => fs.rm(host.root, { recursive: true, force: true }));
@@ -325,10 +426,16 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
   assert.equal(book.ok, true, JSON.stringify(book));
   const { projectId, documentId } = book;
   const scene = await host.main.resolveProjectTreeNodeIdentity(documentId, projectId);
-  const query = (id, payload) => host.invoke('ui:workspace-query-bridge', id, { projectId, ...payload });
+  const query = (id, payload) => workspaceQuery(host, id, { projectId, ...payload });
   const overview = () => query(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { limit: 5 });
   const initial = await overview();
   assert.equal(initial.ok, true, JSON.stringify(initial.error));
+  const reopened = await host.main.handleProjectLifecycleOpenCommand({ projectId });
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+  const again = await countShardBuilds(overview);
+  assert.equal(again.output.analyticsScheduler.mode, 'completed');
+  assert.equal(again.count, 1);
+  assert.deepEqual(again.output.atlasOverview, initial.atlasOverview);
   await fs.writeFile(scene.nodePath, 'Anna arrives.');
 
   const reads = [];
@@ -355,7 +462,7 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
   assert.equal(edited.ok, true, JSON.stringify(edited.error));
   assert.equal(edited.analyticsScheduler.mode, 'completed');
   assert.notEqual(edited.analyticsScheduler.sourceRevision, initial.analyticsScheduler.sourceRevision);
-  assert.deepEqual({ reads, builds }, { reads: ['utf8', 'buffer', 'utf8'], builds: [1] });
+  assert.deepEqual({ reads, builds }, { reads: ['buffer', 'buffer', 'buffer'], builds: [1] });
 
   const tree = await query(queryRegistry.WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
   assert.equal(tree.ok, true, JSON.stringify(tree.error));
@@ -378,6 +485,97 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
   assert.equal(current.analyticsScheduler.mode, 'completed');
 });
 
+async function countShardBuilds(call) {
+  const session = new Session();
+  session.connect();
+  try {
+    await session.post('Profiler.enable');
+    await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+    const output = await call();
+    const { result } = await session.post('Profiler.takePreciseCoverage');
+    const url = new URL('../../src/derived/atlas/deriveAtlasMentionIndex.mjs', import.meta.url).href;
+    const count = result.filter(script => script.url === url).flatMap(script => script.functions)
+      .filter(fn => fn.functionName === 'deriveSceneShard').reduce((sum, fn) => sum + fn.ranges[0].count, 0);
+    return { output, count };
+  } finally {
+    session.disconnect();
+  }
+}
+
+test('Overview reuses only unchanged scenes of this book and clears on a new owner', async () => {
+  const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+  const fixture = timelineWireFixture(overviewBook(ids), ids);
+  const check = async (count, observations) => {
+    const actual = await countShardBuilds(fixture.overview);
+    assert.equal(actual.output.analyticsScheduler.mode, 'completed');
+    assert.equal(actual.output.atlasOverview.summary.observationCount, observations);
+    assert.equal(actual.count, count);
+  };
+  fixture.bytes.set(ids[0], Buffer.from('Лена.'));
+  await check(4, 1);
+  fixture.bytes.set(ids[1], Buffer.from('Лена.'));
+  await check(1, 2);
+  const foreign = await fixture.invoke(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId }, {});
+  assert.equal(foreign.error.code, 'E_ATLAS_OVERVIEW_OWNER');
+  fixture.bytes.set(ids[2], Buffer.from('Лена.'));
+  const pause = fixture.pauseNextSnapshot();
+  const pending = fixture.overview();
+  await Promise.race([pause.entered, pending.then(result => assert.fail(JSON.stringify(result)))]);
+  fixture.sender.mainFrame = { detached: false };
+  pause.release();
+  assert.equal((await pending).error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+  assert.deepEqual(fixture.scheduler.inspect().activeJobs, []);
+  await check(4, 3);
+  fixture.bytes.set(ids[1], Buffer.from('other'));
+  await check(1, 2);
+});
+
+test('Overview binds reuse to full language provenance, the dictionary, merges and capability', async () => {
+  const coreState = overviewBook(sceneIds);
+  const project = coreState.data.projects[projectId];
+  const atlas = project.atlas;
+  project.scenes[sceneIds[0]].text = 'Лена';
+  project.scenes[sceneIds[1]].text = 'Вот Лена';
+  const input = { coreState, params: { projectId }, capabilitySnapshot: {} };
+  const begin = createOverviewIndexSession();
+  async function check(count) {
+    const job = begin();
+    const actual = await countShardBuilds(() => job.read(input));
+    const full = deriveAtlasMentionIndex(input);
+    assert.equal(full.ok, true);
+    assert.deepEqual(actual.output, full);
+    assert.equal(actual.count, count);
+    job.commit();
+    return full.value;
+  }
+  const first = await check(4);
+  const tag = { id: 'tag-a-ru', sceneId: sceneIds[0], languageCode: 'ru', scopeKind: 'scene' };
+  atlas.languageTags = { scenes: { [tag.sceneId]: tag } };
+  const tagged = await check(1);
+  assert.deepEqual(first.sceneShards, tagged.sceneShards);
+  assert.equal(first.mentions[0].languageRoute.sourceKind, 'project-default');
+  assert.equal(tagged.mentions[0].languageRoute.sourceKind, 'author-scene');
+  assert.equal(tagged.mentions[0].languageRoute.sourceTagId, tag.id);
+  assert.deepEqual(first.mentions[0].evidenceAnchor, tagged.mentions[0].evidenceAnchor);
+  assert.deepEqual(first.mentions[1], tagged.mentions[1]);
+  assert.notEqual(first.meta.indexHash, tagged.meta.indexHash);
+  atlas.entities.target = { name: 'Елена', entityId: 'target', aliases: {} };
+  atlas.entities.target.aliases.alt = { value: 'Вот', scope: 'scene', sceneId: sceneIds[1] };
+  assert.equal((await check(4)).mentions.length, 3);
+  Object.assign(atlas.entities.lena, { mergeState: 'MERGED', mergedIntoEntityId: 'target' });
+  assert.equal((await check(4)).mentions[0].entityId, 'target');
+  input.capabilitySnapshot = { capabilities: { 'atlas.mentionIndex': false } };
+  assert.equal(begin().read(input).error.reason, 'ATLAS_MENTION_INDEX_DISABLED');
+  input.capabilitySnapshot = { capabilities: { 'atlas.mentionIndex': true } };
+  await check(4);
+  await check(0);
+  // Overflow drops the retained set without truncating the answer.
+  for (let i = 4; i < 513; i++) project.scenes['extra-' + i] = { text: '' };
+  assert.equal((await check(513)).sceneShards.length, 513);
+  for (let i = 4; i < 513; i++) delete project.scenes['extra-' + i];
+  await check(4);
+});
+
 test('Overview discards a snapshot when a neighboring scene changes before publication', async () => {
   const wireIds = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
   const state = authoredState(dates.map(date => calendarDate(date)), undefined, wireIds);
@@ -397,6 +595,71 @@ test('Overview discards a snapshot when a neighboring scene changes before publi
   assert.equal(fresh.analyticsScheduler.mode, 'completed');
   assert.notEqual(fresh.analyticsScheduler.sourceRevision, first.analyticsScheduler.sourceRevision);
   assert.equal((await fixture.overview()).analyticsScheduler.mode, 'retained');
+});
+
+test('Overview separates retained and coalesced jobs with different raw sources and identical decoded text', async () => {
+  const id = 'tree-node-' + 'a'.repeat(32);
+  const lena = { entityId: 'lena', name: 'Лена', entityKind: 'character', aliases: {} };
+  const atlas = { entities: { lena }, decisions: {}, savedQueries: {} };
+  const core = { version: 1, data: { projects: { [projectId]: { id: projectId, title: 'P16', atlas } } } };
+  const before = Buffer.concat([Buffer.from('Лена. '), Buffer.from([0x80])]);
+  const after = Buffer.concat([Buffer.from('Лена. '), Buffer.from([0x81])]);
+  assert.notDeepEqual(before, after);
+  assert.equal(before.toString('utf8'), after.toString('utf8'));
+  const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
+  const admitted = Promise.withResolvers();
+  let requests = 0;
+  const fixture = timelineWireFixture(core, [id], {
+    ...scheduler,
+    schedule(input) {
+      const result = scheduler.schedule(input);
+      if (++requests === 2) admitted.resolve();
+      return result;
+    },
+  });
+  fixture.bytes.set(id, before);
+  const gate = fixture.pauseNextSnapshot();
+  const pending = fixture.overview();
+  let latest, first;
+  try {
+    await Promise.race([gate.entered, pending.then(result => assert.fail(JSON.stringify(result)))]);
+    first = scheduler.inspect().activeJobs[0].jobId;
+    fixture.bytes.set(id, after);
+    latest = fixture.overview();
+    await Promise.race([admitted.promise, latest.then(result => assert.fail(JSON.stringify(result)))]);
+    assert.equal(scheduler.inspect().counters.coalesced, 0);
+  } finally {
+    gate.release();
+  }
+  const [cancelled, current] = await Promise.all([pending, latest]);
+  assert.equal(cancelled.error.code, 'E_ATLAS_ANALYTICS_JOB_CANCELLED');
+  assert.equal(cancelled.error.details.jobId, first);
+  assert.equal(Object.hasOwn(cancelled, 'atlasOverview'), false);
+  assert.equal(current.analyticsScheduler.mode, 'completed');
+  assert.notEqual(current.analyticsScheduler.jobId, first);
+  assert.deepEqual(scheduler.inspect().activeJobs, []);
+  assert.deepEqual(scheduler.inspect().retainedJobs.map(job => job.jobId), [current.analyticsScheduler.jobId]);
+  const cold = timelineWireFixture(core, [id]);
+  cold.bytes.set(id, after);
+  assert.equal(current.atlasOverview.summary.activeObservationCount, 1);
+  assert.deepEqual(current.atlasOverview, (await cold.overview()).atlasOverview);
+  const warmed = timelineWireFixture(core, [id]);
+  warmed.bytes.set(id, before);
+  const a = await warmed.overview();
+  const hit = await warmed.overview();
+  assert.equal(hit.analyticsScheduler.mode, 'retained');
+  assert.equal(hit.analyticsScheduler.jobId, a.analyticsScheduler.jobId);
+  assert.deepEqual(hit.atlasOverview, a.atlasOverview);
+  warmed.bytes.set(id, after);
+  const b = await warmed.overview();
+  assert.equal(b.analyticsScheduler.mode, 'completed');
+  assert.notEqual(b.analyticsScheduler.jobId, a.analyticsScheduler.jobId);
+  assert.notEqual(b.atlasOverview.summary.invalidationKey, a.atlasOverview.summary.invalidationKey);
+  assert.deepEqual(b.atlasOverview, current.atlasOverview);
+  const repeat = await fixture.overview();
+  assert.equal(repeat.analyticsScheduler.mode, 'retained');
+  assert.equal(repeat.analyticsScheduler.jobId, current.analyticsScheduler.jobId);
+  assert.deepEqual(repeat.atlasOverview, current.atlasOverview);
 });
 
 test('Overview coalesces with the current job after a superseded final revision read', async () => {
@@ -488,6 +751,8 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   assert.deepEqual(rawReads, []);
   const overview = await fixture.overview();
   assert.equal(overview.ok, true, JSON.stringify(overview.error));
+  const overviewPass = wireIds.map(id => [id, selector(id).sceneRevision]);
+  assert.deepEqual(rawReads.splice(0), [...overviewPass, ...overviewPass], 'Overview checks all raw inputs twice');
 
   const request = { sceneTimeSelection: selector(a) };
   const selected = await read(request);
@@ -554,9 +819,20 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   const bookAfterRaw = await read();
   const overviewAfterRaw = await fixture.overview();
   assert.equal(bookAfterRaw.analyticsScheduler.mode, 'retained');
-  assert.equal(overviewAfterRaw.analyticsScheduler.mode, 'retained');
   assert.deepEqual(bookAfterRaw.atlasTemporalLayout, book.atlasTemporalLayout);
-  assert.deepEqual(overviewAfterRaw.atlasOverview, overview.atlasOverview);
+  // Whole-book Timeline keeps its decoded cache. Overview carries the raw Core revision in its invalidation key.
+  assert.equal(overviewAfterRaw.analyticsScheduler.mode, 'completed');
+  assert.notEqual(overviewAfterRaw.analyticsScheduler.jobId, overview.analyticsScheduler.jobId);
+  assert.equal(overviewAfterRaw.analyticsScheduler.sourceRevision, overview.analyticsScheduler.sourceRevision);
+  const full = deriveAtlasOverview({
+    coreState: fixture.snapshot().coreState, params: { projectId, limit: 5 },
+    capabilitySnapshot: { platformId: 'node', capabilities: {
+      atlasOverview: true, atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasLocalGraph: true,
+    } },
+  });
+  assert.equal(full.ok, true);
+  assert.notEqual(full.value.summary.invalidationKey, overview.atlasOverview.summary.invalidationKey);
+  assert.deepEqual(overviewAfterRaw.atlasOverview, full.value);
 
   const gate = fixture.pauseNextSnapshot();
   const pending = read({ sceneTimeSelection: selector(a) });

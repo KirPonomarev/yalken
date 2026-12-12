@@ -1,5 +1,6 @@
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
 import { deriveAtlasMentionIndex } from './deriveAtlasMentionIndex.mjs';
+export { createOverviewIndexSession } from './deriveAtlasMentionIndex.mjs';
 import { deriveAtlasObservationAggregate } from './deriveAtlasObservationAggregate.mjs';
 import { deriveAtlasTemporalContinuity } from './deriveAtlasTemporalContinuity.mjs';
 import { deriveAtlasLocalGraph } from './deriveAtlasLocalGraph.mjs';
@@ -347,7 +348,7 @@ function buildOverview({ aggregate, temporal, localGraph, projectId, limit, inva
   };
 }
 
-export function deriveAtlasOverview(input = {}) {
+export function deriveAtlasOverview(input = {}, buildIndex = deriveAtlasMentionIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   const limit = normalizeLimit(input?.params?.limit);
@@ -386,7 +387,7 @@ export function deriveAtlasOverview(input = {}) {
       const readMentionIndex = (sourceProjectId, sourceMeta) => {
         if (sourceProjectId !== params.projectId || sourceMeta.coreStateHash !== meta.coreStateHash
           || sourceMeta.capabilityHash !== meta.capabilityHash) return undefined;
-        mentionIndex ??= deriveAtlasMentionIndex({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
+        mentionIndex ??= buildIndex({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
         return mentionIndex;
       };
       const aggregate = deriveAtlasObservationAggregate({

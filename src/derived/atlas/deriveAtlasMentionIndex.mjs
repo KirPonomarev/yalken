@@ -318,7 +318,22 @@ function deriveSceneShard(project, projectId, sceneId, scene, terms, languageTag
   };
 }
 
-function buildAtlasMentionIndex(coreState, projectId) {
+// Only a live Main Overview owns this closure. Nothing in an IPC payload,
+// derived projection or persisted project can supply a prior shard.
+export function createOverviewIndexSession() {
+  let accepted = null;
+  return function begin() {
+    const work = { previous: accepted, next: null };
+    return {
+      read: input => deriveIndex(input, work),
+      commit() {
+        if (accepted === work.previous) accepted = work.next;
+      },
+    };
+  };
+}
+
+function buildAtlasMentionIndex(coreState, projectId, work, capabilityHash) {
   const projects = isPlainObject(coreState?.data?.projects) ? coreState.data.projects : {};
   const project = isPlainObject(projects[projectId]) ? projects[projectId] : null;
   if (!project) {
@@ -335,9 +350,35 @@ function buildAtlasMentionIndex(coreState, projectId) {
   const scenes = isPlainObject(project.scenes) ? project.scenes : {};
   const sceneShards = [];
   const mentions = [];
-  for (const sceneId of Object.keys(scenes).sort()) {
+  const ids = Object.keys(scenes).sort();
+  // These bounds only limit retention. All scenes are always included in the answer.
+  const retain = work && ids.length <= 512;
+  const basis = retain && hashCanonicalValue({
+    projectId, capabilityHash, terms, entities: atlas.entities,
+    language: normalizeLanguageCode(project.languageCode),
+    tags: languageTags.filter(tag => tag.scopeKind === 'project'),
+  });
+  const previous = retain && work.previous?.basis === basis ? work.previous.parts : null;
+  const parts = new Map();
+  let units = 0;
+  for (const sceneId of ids) {
     const scene = isPlainObject(scenes[sceneId]) ? scenes[sceneId] : {};
-    const shard = deriveSceneShard(project, projectId, sceneId, scene, terms, languageTags);
+    const key = retain && hashCanonicalValue({
+      sceneId, revision: scene.sceneRevision, text: scene.text,
+      // Equal visible text and language do not imply equal sourceTagId or scope.
+      tags: languageTags.filter(tag => tag.sceneId === sceneId),
+    });
+    const old = previous?.get(sceneId);
+    const shard = old && old.key === key ? old.shard
+      : deriveSceneShard(project, projectId, sceneId, scene, terms, languageTags);
+    if (retain) {
+      const entry = old?.key === key ? old : { key, shard, units: JSON.stringify(shard).length };
+      units += entry.units;
+      if (units > 64 * 1024 * 1024 || mentions.length + shard.mentionCount > 32768) {
+        return buildAtlasMentionIndex(coreState, projectId);
+      }
+      parts.set(sceneId, entry);
+    }
     mentions.push(...shard.mentions);
     sceneShards.push({
       sceneId: shard.sceneId,
@@ -346,10 +387,15 @@ function buildAtlasMentionIndex(coreState, projectId) {
       mentionCount: shard.mentionCount,
     });
   }
+  if (retain) work.next = { basis, parts };
   return canonicalizeAtlasMentionIndex({ projectId, mentions, sceneShards });
 }
 
 export function deriveAtlasMentionIndex(input = {}) {
+  return deriveIndex(input);
+}
+
+function deriveIndex(input, work) {
   const projectId = normalizeString(input?.params?.projectId);
   if (!projectId) {
     return {
@@ -379,7 +425,7 @@ export function deriveAtlasMentionIndex(input = {}) {
           { capabilityId: 'atlas.mentionIndex' },
         );
       }
-      const index = buildAtlasMentionIndex(coreState, params.projectId);
+      const index = buildAtlasMentionIndex(coreState, params.projectId, work, meta.capabilityHash);
       const indexHash = hashCanonicalValue({
         mentions: index.mentions,
         sceneShards: index.sceneShards,

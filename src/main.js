@@ -18983,11 +18983,17 @@ async function normalizeProjectManifest(manifest, projectName = DEFAULT_PROJECT_
   return normalizedManifest;
 }
 
-async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME, requireRetainedAdmission = false) {
+async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME, requireRetainedAdmission = false, bindBytes = false) {
   const manifestPath = getProjectManifestPath(projectName);
-  let raw, sourceManifest;
+  let raw, sourceManifest, byteDigest;
   try {
-    raw = await fs.readFile(manifestPath, 'utf8');
+    if (bindBytes) {
+      const bytes = await fs.readFile(manifestPath);
+      byteDigest = computeHash(bytes);
+      raw = bytes.toString('utf8');
+    } else {
+      raw = await fs.readFile(manifestPath, 'utf8');
+    }
     const parsed = JSON.parse(raw);
     sourceManifest = isPlainObjectValue(parsed) ? parsed : null;
   } catch {
@@ -18998,6 +19004,7 @@ async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME, requireRe
     const sourceSchemaVersion = Number(sourceManifest?.schemaVersion);
     return {
       raw,
+      ...(bindBytes ? { byteDigest } : {}),
       manifest: sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION
         ? sourceManifest : await normalizeProjectManifest(sourceManifest || {}, projectName),
       sourceSchemaVersion,
@@ -20067,67 +20074,6 @@ function makeAtlasCurrentSceneFallback(projectId, sceneId, reason, extra = {}) {
   };
 }
 
-function makeAtlasOverviewFallback(projectId, reason, extra = {}) {
-  return {
-    schemaVersion: 'derived.atlas.overview.v1',
-    state: reason ? 'unavailable' : 'empty',
-    unavailableReason: reason || '',
-    surfaceManifest: {
-      schemaVersion: 'surface.atlas.overview.v1',
-      surfaceId: 'surface.atlas.overview',
-      providerId: ATLAS_OVERVIEW_QUERY_ID,
-      host: 'rightRail',
-      slotId: 'rightRail.context.atlas.overview',
-      contributionKind: 'readOnlyProjection',
-      commandAuthority: 'none',
-      productMutation: false,
-      storageAuthority: false,
-    },
-    authority: {
-      readModelOnly: true,
-      commandAuthority: 'none',
-      projectTruthMutation: false,
-      storageMutation: false,
-      networkMutation: false,
-      rendererMutation: false,
-      heavySurface: false,
-    },
-    projectId: typeof projectId === 'string' ? projectId : '',
-    summary: {
-      sceneCount: 0,
-      entityCount: 0,
-      observationCount: 0,
-      activeObservationCount: 0,
-      evidenceAnchorCount: 0,
-      cooccurrencePairCount: 0,
-      absenceIntervalCount: 0,
-      graphNodeCount: 0,
-      graphEdgeCount: 0,
-      graphClusterCount: 0,
-      omittedGraphNodeCount: 0,
-      omittedGraphEdgeCount: 0,
-      evidenceHealth: reason ? 'unavailable' : 'empty',
-      overviewHash: '',
-      invalidationKey: '',
-    },
-    progressiveDisclosure: { bands: [] },
-    topEntities: [],
-    topRelations: [],
-    sceneCoverage: [],
-    graphPreview: {
-      state: 'empty',
-      nodeCount: 0,
-      edgeCount: 0,
-      clusterCount: 0,
-      omittedNodeCount: 0,
-      omittedEdgeCount: 0,
-      clusters: [],
-    },
-    degradedCapabilities: reason ? [{ code: reason, detail: reason }] : [],
-    ...(extra.error ? { error: extra.error } : {}),
-  };
-}
-
 function makeAtlasEntityDossierFallback(projectId, entityId, reason, extra = {}) {
   return {
     schemaVersion: 'derived.atlas.entityDossier.v1',
@@ -20939,6 +20885,7 @@ async function buildProductCoreStateForCurrentProject({
     manifestPath,
     manifest,
     manifestRaw,
+    manifestByteDigest,
   } = await buildProjectTreeRootsWithIdentitiesReadOnly({ includeNavigatorCounters });
   if (typeof manifestRaw !== 'string' || manifestRaw.length === 0) {
     throw makeAtlasProductSceneProjectionError(
@@ -21096,6 +21043,7 @@ async function buildProductCoreStateForCurrentProject({
     projectRoot,
     manifest,
     roots,
+    manifestByteDigest,
     coreState: {
       version: 1,
       data: {
@@ -21125,9 +21073,48 @@ async function buildAtlasOverviewCoreState(options) {
   return buildProductCoreStateForCurrentProject(options);
 }
 
+let activeOverviewBook = null;
+
+function captureOverviewRequest(event) {
+  const window = mainWindow;
+  const frame = event?.senderFrame;
+  if (!window || window.isDestroyed() || event?.sender !== window.webContents
+    || window.webContents.isDestroyed() || !frame || frame.detached || frame !== window.webContents.mainFrame) return null;
+  const capture = () => [window, frame, activeStage10ApplicationBootstrap, getProjectRootPath(),
+    app.getPath('userData'), getWriterLocalRuntimeProfile().profileId];
+  const owner = capture();
+  if (!activeOverviewBook || owner.some((value, i) => value !== activeOverviewBook.owner[i])) {
+    activeOverviewBook = { owner, epoch: crypto.randomUUID(), begin: null, jobId: null };
+  }
+  const book = activeOverviewBook;
+  const session = commentAuthoringSessionId;
+  const generation = lastSignaledEditGeneration;
+  return {
+    book,
+    key: [book.epoch, session, generation],
+    current() {
+      return book === activeOverviewBook && mainWindow === window && !window.isDestroyed()
+        && !window.webContents.isDestroyed() && !frame.detached && frame === window.webContents.mainFrame
+        && session === commentAuthoringSessionId && generation === lastSignaledEditGeneration
+        && capture().every((value, i) => value === owner[i])
+        && evaluateWriterLocalQueryAccess({ profile: getWriterLocalRuntimeProfile(), queryId: ATLAS_OVERVIEW_QUERY_ID }).allowed;
+    },
+  };
+}
+
+function overviewStale() {
+  return Object.assign(new Error('ATLAS_OVERVIEW_SOURCE_CHANGED'), { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' });
+}
+
+// The shared scheduler revision is decoded and sorted. Overview also needs the
+// ordered bytes actually used by Core, even if the outer reads agree (A/B/A).
+function overviewSourceBasis(projectId, manifestByteDigest, manifestRevision, orderedRevisions) {
+  return computeHash(JSON.stringify([projectId, manifestByteDigest, manifestRevision, orderedRevisions]));
+}
+
 async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineSceneId = '', queryId = '') {
   const overview = queryId === ATLAS_OVERVIEW_QUERY_ID;
-  const { projectId, roots, manifestPath, manifest } = await buildProjectTreeRootsWithIdentitiesReadOnly({
+  const { projectId, roots, manifestPath, manifest, manifestByteDigest } = await buildProjectTreeRootsWithIdentitiesReadOnly({
     includeNavigatorCounters: !overview,
   });
   if (requestedProjectId && requestedProjectId !== projectId) {
@@ -21136,7 +21123,10 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     throw error;
   }
   const projectRoot = path.dirname(manifestPath);
-  const manifestText = await fs.readFile(manifestPath, 'utf8');
+  const sourceManifest = await fs.readFile(manifestPath, overview ? undefined : 'utf8');
+  if (overview && computeHash(sourceManifest) !== manifestByteDigest) throw overviewStale();
+  const manifestText = overview ? sourceManifest.toString('utf8') : sourceManifest;
+  const orderedRevisions = [];
   const envelope = overview ? await loadDocumentContentEnvelopeModule() : null;
   const sceneDigests = [];
   let timelineSceneDigest = null;
@@ -21152,11 +21142,15 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
         kind: node.kind,
       });
       const guard = sanitizePayloadWithinProjectRoot({ path: target.filePath }, ['path'], projectRoot);
-      if (!guard.ok || !guard.payload) continue;
+      if (!guard.ok || !guard.payload) {
+        if (overview) throw overviewStale();
+        continue;
+      }
       let text;
-      if (node.nodeId === timelineSceneId) {
+      if (overview || node.nodeId === timelineSceneId) {
         const bytes = await fs.readFile(guard.payload.path);
-        timelineSceneDigest = computeHash(bytes);
+        if (overview) orderedRevisions.push([node.nodeId, 'sha256:' + computeHash(bytes)]);
+        else timelineSceneDigest = computeHash(bytes);
         text = bytes.toString('utf8');
       } else {
         text = await fs.readFile(guard.payload.path, 'utf8');
@@ -21183,7 +21177,10 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     projectId,
     dependencyRevisions,
     sourceRevision,
-    // Preserve the shared stock revision. Only a selected Timeline job binds the raw scene bytes.
+    ...(overview ? {
+      overviewBasis: overviewSourceBasis(projectId, manifestByteDigest, 'sha256:' + manifestDigest, orderedRevisions),
+    } : {}),
+    // Only a selected Timeline job includes raw bytes in the scheduler revision.
     ...(timelineSceneId ? { timelineSource: {
       revision: computeHash(JSON.stringify([
         'atlas.timeline.selectedSceneSource.v1', sourceRevision, timelineSceneId, timelineSceneDigest,
@@ -21197,7 +21194,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
   };
 }
 
-async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphRequest) {
+async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphRequest, overviewRequest) {
   const languageAnalysisRequested = payload?.analyzeLanguage === true && queryId === ATLAS_CURRENT_SCENE_QUERY_ID;
   const languageContext = languageAnalysisRequested ? [mainWindow, activeStage10ApplicationBootstrap, getProjectRootPath(),
     app.getPath('userData'), currentLifecycleSubjectId(), commentAuthoringSessionId, lastSignaledEditGeneration,
@@ -21234,6 +21231,15 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   try {
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
+    if (overviewRequest) {
+      if (!overviewRequest.current()) throw overviewStale();
+      const book = overviewRequest.book;
+      if (book.projectId && book.projectId !== source.projectId) {
+        activeOverviewBook = null;
+        throw overviewStale();
+      }
+      book.projectId = source.projectId;
+    }
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     graphRequest?.assertCurrent();
   } catch (error) {
@@ -21245,7 +21251,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       },
     };
   }
-  const { timelineSource, ...sharedSource } = source;
+  const { timelineSource, overviewBasis, ...sharedSource } = source;
   const synchronized = atlasAnalyticsScheduler.synchronizeSource(sharedSource);
   if (!synchronized.ok) return synchronized;
   const pulseContext = queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && payload?.explicitOpen === true
@@ -21257,6 +21263,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   const diagnosticsPolicy = queryId === ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_QUERY_ID ? readAtlasDiagnosticsPolicySnapshot() : null;
   const diagnosticsPolicyHash = diagnosticsPolicy ? computeHash(JSON.stringify(diagnosticsPolicy)) : '';
   const requestKey = computeHash(JSON.stringify(canonicalizeComparableValue({ queryId, payload,
+    // Equal decoded text can have different raw Core revisions. Fence both cache hits and joins.
+    ...(overviewRequest ? { overviewOwner: overviewRequest.key, overviewBasis } : {}),
     ...(diagnosticsPolicy ? { diagnosticsPolicyHash } : {}),
     ...(pulseSnapshot ? { pulseHash, historyHeadDigest } : {}),
     ...(graphRequest ? { graphRequestGeneration: graphRequest.generation } : {}),
@@ -21265,6 +21273,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     ...(languageAnalysisRequested ? { languageRequestNonce: crypto.randomBytes(16).toString('hex') } : {}),
   })));
   const dependencyKeys = Object.keys(source.dependencyRevisions).sort();
+  let overviewJob;
   const scheduled = await atlasAnalyticsScheduler.schedule({
     projectId: source.projectId,
     queryId,
@@ -21275,10 +21284,16 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     run: async ({ signal, jobId, sourceRevision }) => {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
+      if (overviewRequest) {
+        if (!overviewRequest.current()) throw overviewStale();
+        overviewRequest.book.jobId = jobId;
+        overviewJob = { ...overviewRequest, overviewBasis, jobId, signal };
+      }
       const result = await (languageAnalysisRequested ? handler(payload, { signal, jobId, sourceRevision })
         : diagnosticsPolicy ? handler(payload, diagnosticsPolicy)
           : pulseSnapshot ? handler(payload, pulseSnapshot)
-            : timelineSource ? handler(payload, timelineSource.admission) : handler(payload));
+            : timelineSource ? handler(payload, timelineSource.admission)
+              : overviewJob ? handler(payload, overviewJob) : handler(payload));
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       return result;
@@ -21286,8 +21301,17 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     getCurrentRevision: async () => {
       const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId, queryId);
       graphRequest?.assertCurrent();
+      if (overviewRequest && !overviewRequest.current()) throw overviewStale();
+      if (overviewBasis && latest.sourceRevision === source.sourceRevision && latest.overviewBasis !== overviewBasis) {
+        throw overviewStale();
+      }
       return latest.timelineSource?.revision ?? latest.sourceRevision;
     },
+  }).catch(error => {
+    // Reject inside the job: a returned fallback would be retained as completed.
+    if (!overviewRequest) throw error;
+    const code = error?.code || 'E_ATLAS_OVERVIEW_READ_FAILED';
+    return { ok: false, error: { code, reason: code } };
   });
   if (!languageContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' } };
   if (!authoredContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_AUTHORED_ASSOCIATION_CONTEXT_REVOKED' } };
@@ -21300,6 +21324,17 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
         staleResultDiscarded: scheduled.error?.code === 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED',
       },
     };
+  }
+  if (overviewRequest) {
+    const completed = scheduled.scheduler.mode === 'completed';
+    if (!overviewRequest.current() || (completed && (!overviewJob || overviewJob.signal.aborted
+      || overviewJob.jobId !== scheduled.scheduler.jobId || overviewJob.book.jobId !== overviewJob.jobId
+      || scheduled.scheduler.sourceRevision !== source.sourceRevision))) {
+      return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
+    }
+    // Only the owning job may replace the prior parts, after the scheduler's
+    // final revision, dependency, cancellation and lane checks.
+    if (completed) overviewJob.index.commit();
   }
   if (diagnosticsPolicy && diagnosticsPolicyHash !== computeHash(JSON.stringify(readAtlasDiagnosticsPolicySnapshot()))) {
     return { ok: false,
@@ -21998,17 +22033,20 @@ async function handleWorkspaceAtlasSeriesPortabilityPreviewQuery(payload = {}) {
   }
 }
 
-async function handleWorkspaceAtlasOverviewQuery(payload = {}) {
+async function handleWorkspaceAtlasOverviewQuery(payload = {}, job) {
   const safePayload = normalizeAtlasOverviewPayload(payload);
   const overviewModule = await loadAtlasOverviewModule();
   try {
-    const { projectId, coreState } = await buildAtlasOverviewCoreState({ includeNavigatorCounters: false });
-    if (safePayload.projectId && safePayload.projectId !== projectId) {
-      return {
-        ok: true,
-        atlasOverview: makeAtlasOverviewFallback(safePayload.projectId, 'ATLAS_PROJECT_MISMATCH'),
-      };
+    const { projectId, coreState, manifestByteDigest } = await buildAtlasOverviewCoreState({ includeNavigatorCounters: false });
+    const project = coreState.data.projects[projectId];
+    const revisions = project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision]);
+    if (!job.current() || job.signal.aborted || job.book.projectId !== projectId
+      || (safePayload.projectId && safePayload.projectId !== projectId)
+      || job.overviewBasis !== overviewSourceBasis(projectId, manifestByteDigest, project.manifestRevision, revisions)) {
+      throw overviewStale();
     }
+    job.book.begin ??= overviewModule.createOverviewIndexSession();
+    job.index = job.book.begin();
     const overview = overviewModule.deriveAtlasOverview({
       coreState,
       params: {
@@ -22024,30 +22062,19 @@ async function handleWorkspaceAtlasOverviewQuery(payload = {}) {
           atlasLocalGraph: true,
         },
       },
-    });
-    if (!overview.ok) {
-      return {
-        ok: true,
-        atlasOverview: makeAtlasOverviewFallback(
-          projectId,
-          overview.error?.reason || 'ATLAS_OVERVIEW_UNAVAILABLE',
-          { error: overview.error || null },
-        ),
-      };
+    }, job.index.read);
+    if (!overview.ok || overview.value.state === 'unavailable') {
+      throw Object.assign(new Error('ATLAS_OVERVIEW_UNAVAILABLE'), {
+        code: overview.error?.code || overview.value?.error?.code || 'E_ATLAS_OVERVIEW_UNAVAILABLE',
+      });
     }
     return {
       ok: true,
       atlasOverview: overview.value,
     };
   } catch (error) {
-    logDevError('query.atlasOverview', error);
-    return {
-      ok: true,
-      atlasOverview: makeAtlasOverviewFallback(
-        safePayload.projectId,
-        error && typeof error.code === 'string' ? error.code : 'ATLAS_OVERVIEW_READ_FAILED',
-      ),
-    };
+    if (error?.code !== 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED') logDevError('query.atlasOverview', error);
+    throw error;
   }
 }
 
@@ -26038,6 +26065,7 @@ async function findProjectBindingByProjectId(projectId) {
 function setActiveProjectNameFromRoot(projectRoot) {
   if (typeof projectRoot !== 'string' || !projectRoot.trim()) return;
   if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
+  activeOverviewBook = null;
   currentProjectName = sanitizeFilename(path.basename(projectRoot));
 }
 
@@ -26892,6 +26920,7 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   const restoreActiveProjectOnFailedOpen = (result) => {
     if (!openCommitted && ownsPendingOpen()) {
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
+      activeOverviewBook = null;
       currentProjectName = previousActiveProjectName;
       currentFilePath = previousCurrentFilePath;
     }
@@ -27672,6 +27701,7 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
     if (currentFileWasInsideSource && options.clearActiveAfterMove === true) {
       currentFilePath = null;
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
+      activeOverviewBook = null;
       currentProjectName = '';
       sendEditorText('');
       setDirtyState(false);
@@ -38612,6 +38642,7 @@ async function openImportedArchiveProject(binding, captured, preparedStage10 = n
       && activeStage10ApplicationBootstrap === captured.owner && currentProjectName === expectedName
       && (currentFilePath === targetFile || currentFilePath === captured.filePath);
     if (ownsTransition()) {
+      activeOverviewBook = null;
       currentProjectName = captured.projectName;
       currentFilePath = captured.filePath;
       const assertRestored = () => {
@@ -41257,7 +41288,7 @@ async function buildProjectTreeRootsWithIdentities(projectName = currentProjectN
 
 async function buildProjectTreeRootsWithIdentitiesReadOnly({ includeNavigatorCounters = true } = {}) {
   const activeProjectName = currentProjectName || DEFAULT_PROJECT_NAME;
-  const manifestRecord = await readProjectManifest(activeProjectName,true);
+  const manifestRecord = await readProjectManifest(activeProjectName, true, !includeNavigatorCounters);
   if (!manifestRecord || !manifestRecord.manifest) {
     const error = new Error('PROJECT_MANIFEST_UNAVAILABLE');
     error.code = 'E_PROJECT_MANIFEST_UNAVAILABLE';
@@ -41304,6 +41335,7 @@ async function buildProjectTreeRootsWithIdentitiesReadOnly({ includeNavigatorCou
     manifestPath,
     manifest: effectiveManifest,
     manifestRaw: manifestRecord.raw,
+    manifestByteDigest: manifestRecord.byteDigest,
     readOnlyIdentityChanged: result.changed === true,
   };
 }
@@ -43119,6 +43151,11 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
   const scheduledPayload = queryId === ATLAS_TEMPORAL_LAYOUT_QUERY_ID && Object.hasOwn(payload, 'sceneTimeSelection')
     ? { ...payload, sceneTimeSelection: normalizeAtlasTemporalSceneTimeSelection(payload) }
     : payload;
+  if (queryId === ATLAS_OVERVIEW_QUERY_ID) {
+    const request = captureOverviewRequest(_);
+    if (!request) return { ok: false, error: { code: 'E_ATLAS_OVERVIEW_OWNER' } };
+    return runScheduledAtlasAnalyticsQuery(queryId, scheduledPayload, handler, null, request);
+  }
   return ATLAS_ANALYTICS_QUERY_IDS.has(queryId)
     ? runScheduledAtlasAnalyticsQuery(queryId, scheduledPayload, handler)
     : handler(payload);
@@ -46526,6 +46563,7 @@ function createWindow(startupBook = null) {
   });
 
   mainWindow.on('closed', () => {
+    activeOverviewBook = null;
     if (pendingTxtCurrentProjectPreview?.window === startupWindow) retireTxtCurrentProjectPreview();
     if (pendingColdBookWindow === startupWindow) pendingColdBookWindow = null;
     clearPendingTextRequests('Window closed');
