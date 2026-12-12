@@ -37,6 +37,7 @@ const JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v1';
 const PREVIOUS_PLAIN_REPLACE_WAL_VERSION = 'yalken.project-transaction.plain-single-replace-journal.v1';
 const PLAIN_REPLACE_WAL_VERSION = 'yalken.project-transaction.plain-single-replace-journal.v2';
 const isPlainReplaceJournal = version => version === PLAIN_REPLACE_WAL_VERSION || version === PREVIOUS_PLAIN_REPLACE_WAL_VERSION;
+const RETAINED_SAVE_WAL_VERSION = 'yalken.project-transaction.retained-save-journal.v1';
 const COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v1';
 const RESOURCE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v2';
 const RESOURCE_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v2';
@@ -44,6 +45,12 @@ const COMMENT_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v3';
 const COMMENT_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v3';
 const ANCHOR_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v4';
 const ANCHOR_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v4';
+const SCENE_JOURNAL_VERSIONS = new Set([
+  JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, PREVIOUS_PLAIN_REPLACE_WAL_VERSION,
+  RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION,
+  NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION,
+  RETAINED_SAVE_WAL_VERSION,
+]);
 const commentJournalSchema = value => [COMMENT_REBASE_MODE,COMMENT_TEXT_RETURN_MODE].includes(value?.mode) ? ANCHOR_JOURNAL_SCHEMA_VERSION : COMMENT_JOURNAL_SCHEMA_VERSION;
 const commentCommitSchema = value => [COMMENT_REBASE_MODE,COMMENT_TEXT_RETURN_MODE].includes(value?.mode) ? ANCHOR_COMMIT_SCHEMA_VERSION : COMMENT_COMMIT_SCHEMA_VERSION;
 const MAX_RESOURCE_BYTES = 20 * 1024 * 1024; // existing 16 MiB media budget plus bounded receipt
@@ -561,6 +568,7 @@ const plainObjectKeys = (value, keys) => value && typeof value === 'object' && !
 const plainIdentityKeys = ['dev', 'ino', 'birthtimeNs'];
 // Rename changes ctime. These are the file attributes that survive publication.
 const plainFileKeys = [...plainIdentityKeys, 'uid', 'mode', 'size', 'mtimeNs'];
+const retainedSaveStampKeys = [...plainFileKeys, 'ctimeNs'];
 
 function requirePlainReplace(condition, phase = TRANSACTION_PHASES.RECOVER) {
   if (!condition) throw new ProjectTransactionError(
@@ -661,6 +669,39 @@ function validatePlainReplaceWal(raw, journal, before, after) {
   parsePlainReplacePrior(priorText, { ...journal, before });
 }
 
+function requireRetainedSave(condition, phase = TRANSACTION_PHASES.RECOVER) {
+  if (!condition) throw new ProjectTransactionError(
+    phase === TRANSACTION_PHASES.ADMIT ? 'E_PROJECT_TRANSACTION_RETAINED_SAVE_BINDING' : 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED',
+    phase,
+  );
+}
+
+function validateRetainedSaveWal(raw, journal, before, after) {
+  requireRetainedSave(plainObjectKeys(journal, [
+    'schemaVersion', 'transactionId', 'revision', 'scenePath', 'manifestPath', 'before', 'after', 'retainedSceneSave',
+  ]) && [journal.before, journal.after].every(image => plainObjectKeys(image, ['sceneBase64', 'manifestBase64'])
+    && image.sceneBase64 === encodeOptionalText(before.scene) && image.manifestBase64 === encodeOptionalText(before.manifest))
+    && before.scene !== null && before.scene === after.scene && before.manifest === after.manifest
+    && canonicalBytes(journal) === raw);
+  const proof = journal.retainedSceneSave;
+  requireRetainedSave(plainObjectKeys(proof, ['projectId', 'nodeId', 'projectRootIdentity', 'sceneDirectoryIdentity',
+    'sceneStamp', 'manifestStamp', 'priorMarkerStamp', 'journalIdentity', 'priorCommitBase64', 'markerStage']));
+  assertPlainReplaceSubject(proof, journal.scenePath, journal.manifestPath, before.manifest, TRANSACTION_PHASES.RECOVER);
+  requireRetainedSave([proof.projectRootIdentity, proof.sceneDirectoryIdentity, proof.journalIdentity]
+    .every(identity => plainIdentityShape(identity, plainIdentityKeys))
+    && [proof.sceneStamp, proof.manifestStamp, proof.priorMarkerStamp]
+      .every(identity => plainIdentityShape(identity, retainedSaveStampKeys))
+    && plainObjectKeys(proof.markerStage, ['name', 'identity'])
+    && plainStageName(commitPathFor(journal.scenePath), proof.markerStage.name)
+    && plainIdentityShape(proof.markerStage.identity, plainFileKeys)
+    && typeof proof.priorCommitBase64 === 'string' && proof.priorCommitBase64.length <= 11000);
+  const files = [proof.sceneStamp, proof.manifestStamp, proof.priorMarkerStamp, proof.journalIdentity, proof.markerStage.identity];
+  requireRetainedSave(new Set(files.map(identity => canonicalize(plainReplaceInode(identity)))).size === files.length);
+  const priorText = decodeOptionalText(proof.priorCommitBase64, 'retainedSceneSave.priorCommitBase64');
+  requireRetainedSave(encodeOptionalText(priorText) === proof.priorCommitBase64
+    && parsePlainReplacePrior(priorText, { ...journal, before }).revision !== journal.revision);
+}
+
 function parseJournal(sourceText, { scenePath, manifestPath }) {
   let journal;
   try {
@@ -668,7 +709,7 @@ function parseJournal(sourceText, { scenePath, manifestPath }) {
   } catch {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_JSON', TRANSACTION_PHASES.RECOVER);
   }
-  if (!journal || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, PREVIOUS_PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(journal.schemaVersion)) {
+  if (!journal || !SCENE_JOURNAL_VERSIONS.has(journal.schemaVersion)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   }
   if (journal.scenePath !== scenePath || journal.manifestPath !== manifestPath) {
@@ -689,6 +730,8 @@ function parseJournal(sourceText, { scenePath, manifestPath }) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SHAPE', TRANSACTION_PHASES.RECOVER);
   }
   if (isPlainReplaceJournal(journal.schemaVersion)) validatePlainReplaceWal(sourceText, journal, before, after);
+  if (journal.schemaVersion === RETAINED_SAVE_WAL_VERSION) validateRetainedSaveWal(sourceText, journal, before, after);
+  else requireRetainedSave(journal.retainedSceneSave === undefined);
   const continuation = journal.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && journal.mode === 'SCENE_RESOURCE_CONTINUATION_V1';
   if (journal.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && !continuation) throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   const retainedResources = continuation ? normalizeRetainedResources(journal.retainedResources, scenePath, manifestPath) : [];
@@ -970,7 +1013,7 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
     return Object.freeze({ pending: true, mode: 'tree', manifestPath, transactionId: journal.transactionId,
       ...(retainedJournal(journal) ? { retainedScene:true } : {}) });
   }
-  if (!candidate || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, PREVIOUS_PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(candidate.schemaVersion)) {
+  if (!candidate || !SCENE_JOURNAL_VERSIONS.has(candidate.schemaVersion)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   }
   if (candidate.manifestPath !== manifestPath || typeof candidate.scenePath !== 'string') {
@@ -990,6 +1033,13 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
         sceneStageName: journal.plainSingleReplace.sceneStage.name,
         markerStageName: journal.plainSingleReplace.markerStage.name,
         ...(journal.plainSingleReplace.rollbackStage ? { rollbackStageName: journal.plainSingleReplace.rollbackStage.name } : {}),
+      }),
+    } : {}),
+    ...(journal.schemaVersion === RETAINED_SAVE_WAL_VERSION ? {
+      retainedSceneSave: Object.freeze({
+        projectId: journal.retainedSceneSave.projectId,
+        nodeId: journal.retainedSceneSave.nodeId,
+        markerStageName: journal.retainedSceneSave.markerStage.name,
       }),
     } : {}),
     ...(includeDigest ? { journalDigest: sha256hex(source) } : {}),
@@ -1068,7 +1118,7 @@ async function readPlainReplaceLeaf(file, manifestPath, fsAdapter, { optional = 
   catch (error) { if (optional && error.code === 'ENOENT') return null; throw error; }
   const stamp = stat => {
     requirePlainReplace(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.size <= BigInt(limit));
-    return plainIdentity(stat, [...plainFileKeys, 'ctimeNs']);
+    return plainIdentity(stat, retainedSaveStampKeys);
   };
   const expected = stamp(link);
   requirePlainReplace(Number.isInteger(fs.constants.O_NOFOLLOW));
@@ -1319,6 +1369,136 @@ async function recoverPlainSingleReplace({ source, journal, fsAdapter, revalidat
     sceneContent: committed ? after.scene : before.scene });
 }
 
+async function commitRetainedSceneSave({ journal, before, after, scope, priorSource, fsAdapter, assertCurrent }) {
+  const { scenePath, manifestPath } = journal;
+  parsePlainReplacePrior(priorSource, { ...journal, before });
+  const journalPath = journalPathFor(manifestPath);
+  const markerPath = commitPathFor(scenePath);
+  const read = (file, options) => readPlainReplaceLeaf(file, manifestPath, fsAdapter, options);
+  const walLimits = { limit: MAX_NOVEL_WORD_RETURN_BYTES };
+  const directories = await plainReplaceDirectories(scenePath, manifestPath, fsAdapter);
+  const manifest = await read(manifestPath), scene = await read(scenePath), priorMarker = await read(markerPath);
+  requireRetainedSave(manifest.bytes.equals(Buffer.from(before.manifest)) && scene.bytes.equals(Buffer.from(before.scene))
+    && priorMarker.bytes.equals(Buffer.from(priorSource)), TRANSACTION_PHASES.ADMIT);
+
+  let marker = priorMarker, wal = null;
+  const check = async () => {
+    const checkOwner = await assertCurrent();
+    requireRetainedSave(samePlainIdentity(await plainReplaceDirectories(scenePath, manifestPath, fsAdapter), directories)
+      && samePlainReplaceLeaf(await read(scenePath), scene)
+      && samePlainReplaceLeaf(await read(manifestPath), manifest)
+      && samePlainReplaceLeaf(await read(markerPath), marker));
+    const currentWal = await read(journalPath, { ...walLimits, optional: true });
+    requireRetainedSave(wal === null ? currentWal === null : samePlainReplaceLeaf(currentWal, wal));
+    checkOwner();
+  };
+
+  await check();
+  // Only the marker is staged. Neither commit nor recovery publishes the scene.
+  const stagedMarker = await stagePlainReplaceLeaf(markerPath, manifestPath, fsAdapter, priorMarker,
+    () => plainCommitRecordText({ ...journal, after }));
+  await fsyncDirectory(path.dirname(markerPath), fsAdapter);
+  await check();
+  const stagedWal = await stagePlainReplaceLeaf(journalPath, manifestPath, fsAdapter, null, journalIdentity => {
+    const record = {
+      ...journal,
+      schemaVersion: RETAINED_SAVE_WAL_VERSION,
+      retainedSceneSave: {
+        projectId: scope.projectId,
+        nodeId: scope.nodeId,
+        ...directories,
+        sceneStamp: scene.stamp,
+        manifestStamp: manifest.stamp,
+        priorMarkerStamp: priorMarker.stamp,
+        journalIdentity,
+        priorCommitBase64: priorMarker.bytes.toString('base64'),
+        markerStage: { name: stagedMarker.name, identity: stagedMarker.held.identity },
+      },
+    };
+    const source = canonicalBytes(record);
+    parseJournal(source, { scenePath, manifestPath });
+    return source;
+  });
+
+  let publishingWal = false, retiringWal = false;
+  try {
+    wal = await publishPlainReplaceLeaf(stagedWal, journalPath, manifestPath, fsAdapter, async () => {
+      requireRetainedSave(samePlainReplaceLeaf(await read(stagedMarker.file), stagedMarker.held));
+      await check();
+      publishingWal = true;
+    });
+    marker = await publishPlainReplaceLeaf(stagedMarker, markerPath, manifestPath, fsAdapter, check);
+    await check();
+    retiringWal = true;
+    await fsAdapter.unlink(journalPath);
+    wal = null;
+    await fsyncDirectory(path.dirname(journalPath), fsAdapter);
+    await check();
+  } catch (error) {
+    if (!publishingWal) throw error;
+    const code = wal && !retiringWal ? 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' : 'E_PROJECT_TRANSACTION_RECOVERY_UNCERTAIN';
+    throw new ProjectTransactionError(code, TRANSACTION_PHASES.RECOVER, error.code);
+  }
+}
+
+async function recoverRetainedSceneSave({ source, journal, fsAdapter, revalidate, expectedSceneRecovery, verifyManifestContinuation }) {
+  const { scenePath, manifestPath, before, retainedSceneSave: binding } = journal;
+  const scope = expectedSceneRecovery?.retainedSceneSave;
+  requireRetainedSave(typeof revalidate === 'function' && scope?.projectId === binding.projectId
+    && scope.nodeId === binding.nodeId && scope.markerStageName === binding.markerStage.name
+    && expectedSceneRecovery.transactionId === journal.transactionId
+    && expectedSceneRecovery.manifestContent === before.manifest && expectedSceneRecovery.sceneContent === before.scene);
+  const journalPath = journalPathFor(manifestPath), markerPath = commitPathFor(scenePath);
+  const stagePath = path.join(path.dirname(markerPath), binding.markerStage.name);
+  const read = (file, options) => readPlainReplaceLeaf(file, manifestPath, fsAdapter, options);
+  const walLimits = { limit: MAX_NOVEL_WORD_RETURN_BYTES };
+  const directories = { projectRootIdentity: binding.projectRootIdentity, sceneDirectoryIdentity: binding.sceneDirectoryIdentity };
+  const wal = await read(journalPath, walLimits);
+  const manifest = await read(manifestPath), scene = await read(scenePath), marker = await read(markerPath);
+  requireRetainedSave(wal.bytes.equals(Buffer.from(source)) && samePlainIdentity(plainReplaceInode(wal.identity), binding.journalIdentity)
+    && scene.bytes.equals(Buffer.from(before.scene)) && samePlainIdentity(scene.stamp, binding.sceneStamp)
+    && manifest.bytes.equals(Buffer.from(before.manifest)) && samePlainIdentity(manifest.stamp, binding.manifestStamp));
+  const priorText = decodeOptionalText(binding.priorCommitBase64, 'retainedSceneSave.priorCommitBase64');
+  await assertPlainMarkerManifest(parsePlainReplacePrior(priorText, journal), manifestPath, before.manifest, verifyManifestContinuation);
+  const committedBytes = Buffer.from(plainCommitRecordText(journal));
+  const committed = samePlainIdentity(marker.identity, binding.markerStage.identity) && marker.bytes.equals(committedBytes);
+  const previous = samePlainIdentity(marker.stamp, binding.priorMarkerStamp) && marker.bytes.equals(Buffer.from(priorText));
+  requireRetainedSave(committed || previous);
+  let stagedMarker = await read(stagePath, { optional: true });
+  if (stagedMarker) requireRetainedSave(previous && samePlainIdentity(stagedMarker.identity, binding.markerStage.identity)
+    && stagedMarker.bytes.equals(committedBytes));
+
+  const check = async expectedWal => {
+    const checkOwner = await revalidate();
+    requireRetainedSave(samePlainIdentity(await plainReplaceDirectories(scenePath, manifestPath, fsAdapter), directories)
+      && samePlainReplaceLeaf(await read(scenePath), scene)
+      && samePlainReplaceLeaf(await read(manifestPath), manifest)
+      && samePlainReplaceLeaf(await read(markerPath), marker));
+    const currentWal = await read(journalPath, { ...walLimits, optional: true });
+    const stage = await read(stagePath, { optional: true });
+    requireRetainedSave((expectedWal ? samePlainReplaceLeaf(currentWal, wal) : currentWal === null)
+      && (stagedMarker ? samePlainReplaceLeaf(stage, stagedMarker) : stage === null));
+    checkOwner();
+  };
+
+  await check(true);
+  if (stagedMarker) {
+    await fsAdapter.unlink(stagePath);
+    stagedMarker = null;
+    await fsyncDirectory(path.dirname(markerPath), fsAdapter);
+    await check(true);
+  }
+  try {
+    await fsAdapter.unlink(journalPath);
+    await fsyncDirectory(path.dirname(journalPath), fsAdapter);
+    await check(false);
+  } catch (error) {
+    throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_UNCERTAIN', TRANSACTION_PHASES.RECOVER, error.code);
+  }
+  return Object.freeze({ recovered: true, outcome: committed ? 'COMMITTED_CONVERGED' : 'UNCOMMITTED_ROLLED_BACK',
+    transactionId: journal.transactionId, manifestContent: before.manifest, sceneContent: before.scene });
+}
+
 async function recoverProjectTransaction({ scenePath, manifestPath, publishManifest, verifyManifestContinuation, treeCohort, wordHistory, revalidate, expectedSceneRecovery, notesGuard, fsAdapter = fsp }) {
   if(wordHistory!==undefined)admitWordHistory(wordHistory,treeCohort);
   const treeSource = await readTreeEnvelopeSource(journalPathFor(manifestPath), manifestPath, fsAdapter);
@@ -1352,6 +1532,10 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   if (isPlainReplaceJournal(journal.schemaVersion)) {
     return recoverPlainSingleReplace({ source, journal, fsAdapter, revalidate, expectedSceneRecovery, verifyManifestContinuation });
   }
+  if (journal.schemaVersion === RETAINED_SAVE_WAL_VERSION) {
+    return recoverRetainedSceneSave({ source, journal, fsAdapter, revalidate, expectedSceneRecovery, verifyManifestContinuation });
+  }
+  requireRetainedSave(expectedSceneRecovery?.retainedSceneSave === undefined);
   requirePlainReplace(expectedSceneRecovery?.plainSingleReplace === undefined);
   const novelOrigin = await verifyRetainedResources(journal.retainedResources || [], scenePath, manifestPath, fsAdapter);
   if (journal.commentState?.mode === COMMENT_AUTHORING_MODE) novelNeed(novelOrigin,'E_PROJECT_TRANSACTION_NOVEL_ORIGIN');
@@ -1494,6 +1678,18 @@ function ownLocationTransactionInput(input) {
   if (value.plainSingleReplace !== undefined) {
     requirePlainReplace(value.wordHistory === undefined && value.treeCohort === undefined, TRANSACTION_PHASES.ADMIT);
   }
+  if (value.retainedSceneSave !== undefined) {
+    requireRetainedSave(value.wordHistory === undefined && value.treeCohort === undefined && value.plainSingleReplace === undefined
+      && plainObjectKeys(value.retainedSceneSave, ['projectId', 'nodeId', 'priorCommitDigest'])
+      && isDigest(value.retainedSceneSave.priorCommitDigest) && typeof value.assertRetryCurrent === 'function'
+      && !value.freshNoteRebase && value.commentState == null && value.noteState == null
+      && value.createResources === undefined && value.mediaUpdateResources === undefined
+      && typeof value.sceneContent === 'string' && value.expectedSceneContent === value.sceneContent
+      && value.expectedManifestContent === value.manifestContent, TRANSACTION_PHASES.ADMIT);
+    value.retainedSceneSave = Object.freeze({ ...value.retainedSceneSave });
+    assertPathPair(value.scenePath, value.manifestPath);
+    assertPlainReplaceSubject(value.retainedSceneSave, value.scenePath, value.manifestPath, value.manifestContent, TRANSACTION_PHASES.ADMIT);
+  }
   if (value.wordHistory !== undefined) {
     value.wordHistory = admitWordHistory(value.wordHistory, value.treeCohort);
     treeNeed(typeof value.revalidate === 'function' && typeof value.publishManifest === 'function', 'E_TREE_COHORT_AUTHORITY');
@@ -1557,6 +1753,9 @@ function ownLocationRecoveryInput(input) {
     ...(value.expectedSceneRecovery.plainSingleReplace ? {
       plainSingleReplace: Object.freeze({ ...value.expectedSceneRecovery.plainSingleReplace }),
     } : {}),
+    ...(value.expectedSceneRecovery.retainedSceneSave ? {
+      retainedSceneSave: Object.freeze({ ...value.expectedSceneRecovery.retainedSceneSave }),
+    } : {}),
   });
   return value;
 }
@@ -1582,6 +1781,7 @@ async function commitProjectTransaction({
   assertRetryCurrent,
   freshNoteRebase = false,
   plainSingleReplace,
+  retainedSceneSave,
   fsAdapter = fsp,
   [OWNED_LOCATION_ADMISSION]: locationAdmission,
 }) {
@@ -1763,7 +1963,7 @@ async function commitProjectTransaction({
   if (priorCommitState.status === 'CORRUPT') {
     // Single Replace has not published a journal yet. Leave diagnostics and
     // recovery to the normal recovery entry, without creating a replacement packet.
-    if (freshNoteRebase || plainSingleReplace) {
+    if (freshNoteRebase || plainSingleReplace || retainedSceneSave) {
       throw new ProjectTransactionError('E_PROJECT_COMMIT_CORRUPT', TRANSACTION_PHASES.ADMIT, priorCommitState.reason);
     }
     await failCorruptCommit({
@@ -1778,7 +1978,7 @@ async function commitProjectTransaction({
   }
   const priorCommit = priorCommitState.status === 'VALID' ? priorCommitState.record : null;
   if (novelAuthoring) await revalidate();
-  if (!resources.length && priorCommit
+  if (!retainedSceneSave && !resources.length && priorCommit
     && priorCommit.revision === revision
     && priorCommit.sceneDigest === sha256hex(after.scene)
     && priorCommit.manifestDigest === sha256hex(after.manifest)
@@ -1814,6 +2014,15 @@ async function commitProjectTransaction({
     await commitPlainSingleReplace({
       journal, before, after, scope: plainSingleReplace, priorSource: priorCommitState.source,
       fsAdapter, assertCurrent: assertRetryCurrent,
+    });
+    return completedCommit();
+  }
+  if (retainedSceneSave) {
+    requireRetainedSave(priorCommit && !retainedResources.length && !novel && !noteState && !commentState
+      && priorCommit.revision !== revision
+      && sha256hex(priorCommitState.source) === retainedSceneSave.priorCommitDigest, TRANSACTION_PHASES.ADMIT);
+    await commitRetainedSceneSave({
+      journal, before, after, scope: retainedSceneSave, priorSource: priorCommitState.source, fsAdapter, assertCurrent: assertRetryCurrent,
     });
     return completedCommit();
   }

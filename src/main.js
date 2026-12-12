@@ -26591,8 +26591,9 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   if (!journal.pending || journal.mode === 'tree') return null;
   const journalRecord = JSON.parse(journalText);
   const annotated = journalRecord.noteState?.mode === 'MANUSCRIPT_POINT_REBASE_V1';
+  const typed = journal.plainSingleReplace || journal.retainedSceneSave;
   const plain = journal.plainSingleReplace !== undefined;
-  if (!annotated && !plain) return null;
+  if (!annotated && !typed) return null;
   assertOpenCurrent();
   if (binding.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
     throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
@@ -26613,8 +26614,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     }
   };
   const assertTarget = () => { assertOpenCurrent(); assertRoot(); };
-  const plainJournal = plain ? await readRecoverySnapshot(journalFile, assertTarget) : null;
-  const plainMarker = plain ? await readRecoverySnapshot(commitPathFor(journal.scenePath), assertTarget) : null;
+  const typedJournal = typed ? await readRecoverySnapshot(journalFile, assertTarget) : null;
+  const typedMarker = typed ? await readRecoverySnapshot(commitPathFor(journal.scenePath), assertTarget) : null;
   const assertUniqueTarget = async () => {
     const candidates = await collectProjectLibraryManifestCandidates(documentsRoot, [], {}, new Date().toISOString());
     assertTarget();
@@ -26655,7 +26656,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     assertOwner();
     assertRecoverySnapshot(manifest);
     assertRecoverySnapshot(scene);
-    const journalSource = plainJournal || await readRecoverySnapshot(journalFile, assertTarget);
+    const journalSource = typedJournal || await readRecoverySnapshot(journalFile, assertTarget);
     assertRecoverySnapshot(journalSource);
     if (journalSource.raw === null || computeHash(journalSource.raw) !== journal.journalDigest) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
@@ -26664,20 +26665,19 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     let prior, recoveryScene;
     const recoverableStages = new Map();
     let rollbackFile = null;
-    if (plain) {
-      const typed = journal.plainSingleReplace;
-      if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !plainMarker.raw) {
+    if (typed) {
+      if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !typedMarker.raw) {
         throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
       }
       const node = await resolveProjectTreeNodeIdentity(typed.nodeId, projectId, binding);
       if (node.kind !== 'scene' || node.nodePath !== journal.scenePath) throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-      assertRecoverySnapshot(plainMarker);
-      prior = JSON.parse(recoveryText(plainMarker.raw));
+      assertRecoverySnapshot(typedMarker);
+      prior = JSON.parse(recoveryText(typedMarker.raw));
       const alreadyCommitted = prior.transactionId === journal.transactionId;
       recoveryScene = recoveryText(Buffer.from(journalRecord[alreadyCommitted ? 'after' : 'before'].sceneBase64, 'base64'));
       // Core verifies the new WAL's durable physical witnesses before any effect.
       // Keep independent Main snapshots for the lease-bound native operations.
-      const stageNames = [typed.sceneStageName, typed.markerStageName];
+      const stageNames = plain ? [typed.sceneStageName, typed.markerStageName] : [typed.markerStageName];
       if (typed.rollbackStageName) {
         rollbackFile = path.join(path.dirname(journal.scenePath), typed.rollbackStageName);
         stageNames.push(typed.rollbackStageName);
@@ -26690,19 +26690,19 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const notesPath = path.join(projectRoot, 'notes.craftsman.json');
     const notes = await readRecoverySnapshot(notesPath, assertTarget);
     let notesPublished = false, notesRefusal = null, journalRetired = false, publishedScene = null;
-    const refusePlainEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    const refuseTypedEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     const assertEffectCurrent = () => {
       assertOwner();
       reservation.assertAvailable();
       if (!journalRetired) assertRecoverySnapshot(journalSource);
-      if (plain) {
-        assertRecoverySnapshot(plainMarker);
+      if (typed) {
+        assertRecoverySnapshot(typedMarker);
         assertRecoverySnapshot(manifest);
         if (publishedScene) {
           const current = fsSync.lstatSync(journal.scenePath, { bigint: true });
           if (current.dev !== publishedScene.dev || current.ino !== publishedScene.ino
             || current.birthtimeNs !== publishedScene.birthtimeNs || !current.isFile()
-            || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refusePlainEffect();
+            || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refuseTypedEffect();
         } else assertRecoverySnapshot(scene);
       }
       if (!notesPublished) {
@@ -26726,24 +26726,25 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
           | fsSync.constants.O_APPEND | fsSync.constants.O_TRUNC;
         const writable = typeof flags === 'number' ? (flags & writeFlags) !== 0 : !['r', 'rs', 'sr'].includes(flags);
         if (writable) {
-          if (plain) throw refusePlainEffect();
+          if (typed) throw refuseTypedEffect();
           (await assertEffect())();
         }
         return fs.open(target, flags, ...args);
       },
       async rename(from, to, expectedStage) {
+        if (journal.retainedSceneSave) throw refuseTypedEffect();
         (await assertEffect())();
         if (to === manifestPath) assertRecoverySnapshot(manifest);
         let staged;
         if (plain) {
-          if (to !== journal.scenePath || from !== rollbackFile) throw refusePlainEffect();
+          if (to !== journal.scenePath || from !== rollbackFile) throw refuseTypedEffect();
           const admitted = recoverableStages.get(from);
-          if (!admitted?.raw) throw refusePlainEffect();
+          if (!admitted?.raw) throw refuseTypedEffect();
           assertRecoverySnapshot(admitted);
           staged = fsSync.lstatSync(from, { bigint: true });
-          if (!staged.isFile() || staged.nlink !== 1n) throw refusePlainEffect();
+          if (!staged.isFile() || staged.nlink !== 1n) throw refuseTypedEffect();
           const raw = fsSync.readFileSync(from, { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW });
-          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))) throw refusePlainEffect();
+          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))) throw refuseTypedEffect();
           assertRecoverySnapshot(admitted);
         }
         await fs.rename(from, to);
@@ -26755,9 +26756,9 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       },
       async unlink(target) {
         (await assertEffect())();
-        if (plain && target !== journalFile) {
+        if (typed && target !== journalFile) {
           const stage = recoverableStages.get(target);
-          if (!stage?.raw) throw refusePlainEffect();
+          if (!stage?.raw) throw refuseTypedEffect();
           assertRecoverySnapshot(stage);
           await fs.unlink(target);
           recoverableStages.delete(target);
@@ -26769,7 +26770,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     };
     for (const operation of ['writeFile', 'link', 'mkdir', 'rm', 'rmdir', 'copyFile', 'truncate']) {
       guardedFs[operation] = async (...args) => {
-        if (plain) throw refusePlainEffect();
+        if (typed) throw refuseTypedEffect();
         (await assertEffect())();
         return fs[operation](...args);
       };
@@ -26784,11 +26785,12 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const result = await recoverProjectTransaction({
       scenePath: journal.scenePath,
       manifestPath,
-      ...(plain ? { fsAdapter: guardedFs } : { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs) }),
+      ...(typed ? { fsAdapter: guardedFs } : { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs) }),
       revalidate: assertEffect,
       expectedSceneRecovery: {
         transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
         ...(plain ? { plainSingleReplace: journal.plainSingleReplace } : {}),
+        ...(journal.retainedSceneSave ? { retainedSceneSave: journal.retainedSceneSave } : {}),
       },
       verifyManifestContinuation,
       publishManifest: ({ manifestPath: targetPath, expectedText, nextText, reason }) => {
@@ -26808,10 +26810,10 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     }
     (await assertEffect())();
-    if (plain) {
+    if (typed) {
       const commit = await readVerifiedProjectTransaction({ scenePath: journal.scenePath, manifestPath, verifyManifestContinuation });
       (await assertEffect())();
-      if (commit.transactionId !== prior.transactionId || commit.sceneDigest !== computeHash(recoveryScene)) throw refusePlainEffect();
+      if (commit.transactionId !== prior.transactionId || commit.sceneDigest !== computeHash(recoveryScene)) throw refuseTypedEffect();
     }
     return { ...recovered, assertComplete };
   }));
@@ -31553,8 +31555,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             if (typeof options.beforeScenePublish === 'function') await options.beforeScenePublish();
             if (mediaReturnPublication) mediaReturnPublication.savedContent = content;
           }
-          if (unchangedSave && (commentState?.beforeText !== commentState?.afterText
-            || noteState?.beforeText !== noteState?.afterText || mediaUpdateResources.length)) {
+          if (unchangedSave && (commentState || noteState || mediaUpdateResources.length || !reservation.scoped)) {
             throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
           }
           reservation.assertAvailable();
@@ -31564,9 +31565,9 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           try {
             receipt = await commitProjectTransaction({
               ...(reservation.scoped || notesGuard ? { fsAdapter: { ...projectFs,
-                rename(from, to) {
+                rename(from, to, expectedStage) {
                   if (to === filePath) reservation.assertAvailable();
-                  if (unchangedSave) return unchangedSave.publish(projectFs, lease, from, to);
+                  if (unchangedSave) return unchangedSave.publish(projectFs, lease, from, to, expectedStage);
                   return projectFs.rename(from, to);
                 },
                 ...(unchangedSave ? { unlink(target) {
@@ -31574,6 +31575,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
                     ? unchangedSave.retireJournal(projectFs, lease) : projectFs.unlink(target);
                 } } : {}),
               } } : {}),
+              ...(unchangedSave ? { retainedSceneSave: unchangedSave.scope } : {}),
               ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
               ...(commentState ? { commentState } : {}),
               ...(noteState ? { noteState } : {}),
@@ -47051,11 +47053,11 @@ async function bindUnchangedSaveWithoutPosition(registered, snapshot, guardSaveT
   if (!version || version.documentId !== registered.documentId || version.sceneDigest !== computeHash(scene.raw)
     || version.revision === snapshot.generation || !version.isCurrent()) throw stale();
 
-  const sources = new Map([[scenePath, scene], [markerPath, marker], [journalPath, journal]]);
+  const sources = new Map([[markerPath, marker], [journalPath, journal]]);
   const assertSources = () => {
     assertContext();
     assertRecoverySnapshot(manifestSource);
-    assertRecoverySnapshot(sources.get(scenePath));
+    assertRecoverySnapshot(scene);
     assertRecoverySnapshot(sources.get(markerPath));
   };
   const assertBeforePublish = () => {
@@ -47065,32 +47067,33 @@ async function bindUnchangedSaveWithoutPosition(registered, snapshot, guardSaveT
   assertBeforePublish();
   return {
     binding, version, assertBeforePublish,
-    async publish(adapter, lease, from, to) {
-      if (!sources.has(to)) throw stale();
+    scope: Object.freeze({ projectId: registered.projectId, nodeId: registered.documentId, priorCommitDigest: computeHash(marker.raw) }),
+    async publish(adapter, lease, from, to, expectedStage) {
+      if (!sources.has(to) || !expectedStage) throw stale();
       await lease.assertOwned();
       const staged = await readRecoverySnapshot(from, assertBeforePublish);
-      if (!staged.raw || (to === scenePath && !staged.raw.equals(scene.raw))) throw stale();
       const stat = fsSync.lstatSync(from, { bigint: true });
-      const proof = { dev: String(stat.dev), ino: String(stat.ino), birthtimeNs: String(stat.birthtimeNs), digest: computeHash(staged.raw) };
+      if (!staged.raw || !matchesPlainReplaceStage(stat, staged.raw, expectedStage)) throw stale();
       await lease.assertOwned();
       assertBeforePublish();
       assertRecoverySnapshot(staged);
       await adapter.rename(from, to);
       const published = await readRecoverySnapshot(to, assertContext);
       const observed = fsSync.lstatSync(to, { bigint: true });
-      if (!published.raw || published.parent !== staged.parent || !matchesPlainReplaceStage(observed, published.raw, proof)) throw stale();
+      if (!published.raw || published.parent !== staged.parent || !matchesPlainReplaceStage(observed, published.raw, expectedStage)) throw stale();
       assertRecoverySnapshot(published);
       sources.set(to, published);
     },
     async retireJournal(adapter, lease) {
       await lease.assertOwned();
       assertBeforePublish();
-      return adapter.unlink(journalPath);
+      await adapter.unlink(journalPath);
+      assertRecoverySnapshot(journal);
+      sources.set(journalPath, journal);
     },
     assertCommitted() {
-      assertSources();
-      if (sources.get(scenePath) === scene || sources.get(markerPath) === marker
-        || recoveryPhysicalIdentity(journalPath).exists) throw stale();
+      assertBeforePublish();
+      if (sources.get(markerPath) === marker || sources.get(journalPath) !== journal) throw stale();
     },
   };
 }

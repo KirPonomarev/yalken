@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -3467,9 +3467,163 @@ async function rejectForeignActivePlainBasis(root, saved, h) {
   assert.deepEqual(fs.readFileSync(input.file), input.bytes);
 }
 
+const retainedSaveCuts = new Map([
+  ['wal-owned', { publication: 'wal', foreign: null }],
+  ['wal-byte-equal', { publication: 'wal', foreign: beforeText }],
+  ['wal-changed', { publication: 'wal', foreign: afterText }],
+  ['marker-owned', { publication: 'marker', foreign: null }],
+  ['marker-boundary-byte-equal', { publication: 'marker', foreign: beforeText, atRename: true }],
+  ['marker-byte-equal', { publication: 'marker', foreign: beforeText }],
+  ['marker-changed', { publication: 'marker', foreign: afterText }],
+]);
+
+function retainedSaveLeaf(file) {
+  const stat = fs.lstatSync(file, { bigint: true });
+  assert.equal(stat.isFile() && stat.nlink === 1n, true);
+  return {
+    dev: String(stat.dev), ino: String(stat.ino), birthtimeNs: String(stat.birthtimeNs),
+    mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), sha256: sha(fs.readFileSync(file)),
+  };
+}
+
+async function interruptRetainedSave(root, phase, cut) {
+  const h = await openHost('', true);
+  const projectName = 'Synthetic retained Save';
+  const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName });
+  h.host.editor = { ...h.host.editor, selectionRange: { start: 2, end: 4 } };
+  await h.save(beforeText);
+  const book = path.join(h.library, projectName), manifestPath = manifestAt(book);
+  const scenePath = path.join(book, json(manifestPath).treeIdentity.nodes[documentId].bindingKey.slice('file:'.length));
+  const journalPath = path.join(book, pendingName), markerPath = scenePath + suffix;
+  const settingsPath = path.join(h.root, 'userData', 'settings.json');
+  const before = [scenePath, manifestPath, markerPath, settingsPath].map(retainedSaveLeaf);
+  const prior = await readVerifiedProjectTransaction({ scenePath, manifestPath });
+  const generation = h.host.editor.generation + 1;
+  h.host.editor = { ...h.host.editor, documentId: 'tree-node-' + '0'.repeat(32), generation, selectionRange: { start: 5, end: 6 } };
+  const dirty = await h.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+
+  const saveEvents = [];
+  const receiver = h.host.window.webContents, send = receiver.send;
+  const presentationId = randomUUID();
+  receiver.send = function(channel, payload) {
+    if (channel === 'editor:snapshot-request' && payload?.ordinarySavePresentationId === presentationId) saveEvents.push('request');
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') saveEvents.push('ack');
+    if (channel === 'status-update' && payload?.type === 'ordinary-scene-save' && payload.outcome === 'saved') saveEvents.push('saved');
+    return send.call(this, channel, payload);
+  };
+  const open = fs.promises.open, rename = fs.promises.rename;
+  const cutTarget = cut.publication === 'wal' ? journalPath : markerPath;
+  let reached = 0, interceptSync = false;
+  const publications = [];
+  const insertForeignScene = () => {
+    const foreignPath = scenePath + '.foreign';
+    fs.writeFileSync(foreignPath, cut.foreign, { flag: 'wx' });
+    fs.renameSync(foreignPath, scenePath);
+  };
+  fs.promises.rename = async function(from, to, ...args) {
+    if (to === cutTarget && cut.atRename) {
+      insertForeignScene();
+      reached++;
+    }
+    await rename.call(this, from, to, ...args);
+    if ([journalPath, markerPath, scenePath, manifestPath].includes(to)) publications.push(to);
+    if (to === cutTarget && !cut.atRename) interceptSync = true;
+  };
+  fs.promises.open = async function(target, flags, ...args) {
+    const handle = await open.call(this, target, flags, ...args);
+    if (interceptSync && target === path.dirname(cutTarget) && flags === 'r') {
+      interceptSync = false;
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        reached++;
+        if (cut.foreign === null) throw Object.assign(new Error('Synthetic loss of the sync result'), { code: 'EIO' });
+        insertForeignScene();
+      };
+    }
+    return handle;
+  };
+
+  let reply;
+  try { reply = await h.call('cmd.project.save', { ordinarySavePresentationId: presentationId }); }
+  finally {
+    fs.promises.open = open;
+    fs.promises.rename = rename;
+    receiver.send = send;
+  }
+  assert.equal(reached, 1);
+  assert.equal(reply.ok, false, JSON.stringify(reply));
+  const causeCode = cut.publication === 'wal' && cut.foreign === null
+    ? 'E_PROJECT_TRANSACTION_RECOVERY_UNCERTAIN' : 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED';
+  assert.equal(reply.value?.error?.details?.causeCode, causeCode, JSON.stringify(reply));
+  assert.deepEqual(saveEvents, ['request']);
+  assert.deepEqual(publications, cut.publication === 'wal' ? [journalPath] : [journalPath, markerPath]);
+  assert.deepEqual([h.host.editor.content, h.host.editor.generation], [beforeText, generation]);
+  assert.deepEqual([manifestPath, settingsPath].map(retainedSaveLeaf), [before[1], before[3]]);
+  const scene = retainedSaveLeaf(scenePath), marker = retainedSaveLeaf(markerPath);
+  const wal = json(journalPath), record = json(markerPath), proof = wal.retainedSceneSave;
+  const committed = cut.publication === 'marker';
+  assert.equal(wal.schemaVersion, 'yalken.project-transaction.retained-save-journal.v1');
+  assert.deepEqual([wal.revision, proof.projectId, proof.nodeId, proof.sceneStamp.ino], [generation, projectId, documentId, before[0].ino]);
+  assert.equal(marker.ino, committed ? proof.markerStage.identity.ino : before[2].ino);
+  assert.equal(record.transactionId, committed ? wal.transactionId : prior.transactionId);
+  assert.equal(record.revision, committed ? generation : prior.revision);
+  assert.equal(scene.sha256, sha(cut.foreign ?? beforeText));
+  if (cut.foreign === null) assert.deepEqual(scene, before[0]);
+  else assert.notEqual(scene.ino, before[0].ino);
+  const stagePath = path.join(path.dirname(markerPath), proof.markerStage.name);
+  const markerStage = committed ? null : retainedSaveLeaf(stagePath);
+  if (markerStage) assert.equal(markerStage.ino, proof.markerStage.identity.ino);
+  else assert.equal(fs.existsSync(stagePath), false);
+  fs.writeFileSync(path.join(root, phase + '.json'), JSON.stringify({
+    pid: process.pid, profile: h.root, projectId, documentId, scenePath, manifestPath, markerPath, journalPath,
+    stagePath, markerStage, scene, manifest: before[1], marker, wal: retainedSaveLeaf(journalPath), foreign: cut.foreign !== null,
+    content: cut.foreign ?? beforeText, transactionId: record.transactionId, revision: record.revision,
+  }), { flag: 'wx' });
+}
+
+async function readRetainedSaveAfterCut(state) {
+  assert.notEqual(process.pid, state.pid);
+  const h = await openHost(state.profile, true);
+  const sends = [];
+  const contents = h.host.window.webContents, send = contents.send;
+  contents.send = function(channel, payload) {
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') sends.push(payload.ack);
+    if (channel === 'status-update' && payload?.type === 'ordinary-scene-save' && payload.outcome === 'saved') sends.push(payload);
+    return send.call(this, channel, payload);
+  };
+  assert.deepEqual(retainedSaveLeaf(state.journalPath), state.wal);
+  const opened = await h.call('cmd.project.lifecycle.open', { projectId: state.projectId });
+  if (state.foreign) {
+    assert.equal(opened.ok, false, JSON.stringify(opened));
+    assert.equal(opened.value?.code, 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED', JSON.stringify(opened));
+    assert.deepEqual(retainedSaveLeaf(state.journalPath), state.wal);
+    if (state.markerStage) assert.deepEqual(retainedSaveLeaf(state.stagePath), state.markerStage);
+  } else {
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.deepEqual([opened.value?.opened, opened.value?.projectId, h.host.editor.documentId, h.host.editor.content],
+      [true, state.projectId, state.documentId, state.content]);
+    assert.equal(fs.existsSync(state.journalPath), false);
+    assert.equal(fs.existsSync(state.stagePath), false);
+    const commit = await readVerifiedProjectTransaction({ scenePath: state.scenePath, manifestPath: state.manifestPath });
+    assert.deepEqual([commit.transactionId, commit.revision], [state.transactionId, state.revision]);
+  }
+  assert.deepEqual([state.scenePath, state.manifestPath, state.markerPath].map(retainedSaveLeaf),
+    [state.scene, state.manifest, state.marker]);
+  assert.deepEqual(sends, []);
+  console.log(JSON.stringify({ retainedSaveWarmPid: state.pid, coldPid: process.pid, revision: state.revision,
+    admitted: opened.ok, pending: fs.existsSync(state.journalPath) }));
+}
+
 if (process.argv[2] === '--archive-copy-phase') {
   const [root, phase] = process.argv.slice(3);
   async function run() {
+    if (phase.startsWith('retained-save-')) {
+      const prefix = 'retained-save-';
+      if (phase.endsWith('-cold')) return readRetainedSaveAfterCut(json(path.join(root, phase.slice(0, -'-cold'.length) + '.json')));
+      return interruptRetainedSave(root, phase, retainedSaveCuts.get(phase.slice(prefix.length)));
+    }
     if (phase === 'plain-basis-donor') return exportPlainBasisDonor(root, await openHost('', true));
     if (phase === 'plain-basis-local') {
       const donor = json(plainBasisPhaseFile(root, 'plain-basis-donor'));
@@ -3614,6 +3768,8 @@ if (process.argv[2] === '--archive-copy-phase') {
       'plain-basis-without-pair', 'plain-basis-without-pair-cold', 'plain-basis-invalid',
       'plain-basis-recopy-export', 'plain-basis-recopy-copy', 'plain-basis-recopy-cold', 'plain-basis-recopy-invalid',
       'plain-basis-foreign-active']);
+  archiveTest('Registered retained-scene Save distinguishes both durable cuts on cold Library Open',
+    [...retainedSaveCuts.keys()].flatMap(name => ['retained-save-' + name, 'retained-save-' + name + '-cold']));
   archiveTest('Registered Native V3 Archive Copy admits only owned annotations and saves in the recipient',
     ['native-archive-copy-registered']);
   archiveTest('Registered Native V3 Archive Copy retains ordered Create and its bound annotations',

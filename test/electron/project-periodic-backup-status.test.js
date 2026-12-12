@@ -1000,13 +1000,15 @@ test('registered scene Save discards an unknown position only for verified uncha
           return open.call(this, file, ...args);
         };
       }
+      const presentationId = randomUUID();
       let result;
-      try { result = await fixture.invoke('cmd.project.save', {}); }
+      try { result = await fixture.invoke('cmd.project.save', { ordinarySavePresentationId: presentationId }); }
       finally { fs.promises.open = open; }
 
       const acknowledgements = events.filter(row => row.channel === 'set-dirty' && row.payload.ack?.kind === 'SAVED');
+      const saved = events.filter(row => row.payload?.type === 'ordinary-scene-save' && row.payload.outcome === 'saved');
       assert.deepEqual(readPhysical(manifestPath), beforeManifest);
-      assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(content));
+      assert.deepEqual(readPhysical(scenePath), heldScene);
       assert.equal(fs.readFileSync(path.join(path.dirname(scenePath), 'scene-0002.txt'), 'utf8'), 'Synthetic saved sibling.');
       if (control === 'unchanged scene') {
         assert.equal(result.ok, true, JSON.stringify(result));
@@ -1014,13 +1016,19 @@ test('registered scene Save discards an unknown position only for verified uncha
         assert.deepEqual([next.revision, next.sceneDigest, next.manifestDigest], [generation, prior.sceneDigest, prior.manifestDigest]);
         assert.notEqual(next.transactionId, prior.transactionId);
         assert.deepEqual(acknowledgements.map(row => row.payload.ack.savedGeneration), [generation]);
+        const requests = events.filter(row => row.channel === 'editor:snapshot-request' && row.payload.ordinarySavePresentationId === presentationId);
+        assert.equal(requests.length, 1);
+        assert.deepEqual(saved.map(({ payload }) => [payload.attempt, payload.projectId, payload.documentId, payload.generation]),
+          [[requests[0].payload.ordinarySaveAttempt, projectId, documentId, generation]]);
+        assert.ok(events.indexOf(requests[0]) < events.indexOf(acknowledgements[0])
+          && events.indexOf(acknowledgements[0]) < events.indexOf(saved[0]));
         const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
         assert.equal(settings.sessionSelectionWitnessV1, undefined);
         assert.deepEqual(settings.sessionContinuityV1.selectionRange, { start: 0, end: 0 });
       } else {
         assert.equal(result.ok, false, JSON.stringify(result));
         assert.deepEqual(acknowledgements, []);
-        assert.deepEqual(readPhysical(scenePath), heldScene);
+        assert.deepEqual(saved, []);
         assert.deepEqual(readPhysical(markerPath), beforeMarker);
         assert.deepEqual(readPhysical(settingsPath), beforeSettings);
         assert.deepEqual([host.editor.content, host.editor.generation], [draft, generation]);
