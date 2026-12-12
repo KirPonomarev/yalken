@@ -25863,7 +25863,7 @@ async function resolveProjectBindingForFile(filePath) {
 
 // File and Save As can target a different book in the managed library.
 async function bindProjectScenePathReservation(filePath) {
-  const unrestricted = { scoped: false, isReserved: () => false, assertAvailable() {} };
+  const unrestricted = { scoped: false, isReserved: () => false, assertAvailable() {}, readRegisteredDocument: () => null };
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return unrestricted;
   let projectRoot = getProjectRootPath();
   let target = filePath;
@@ -25909,14 +25909,31 @@ async function bindProjectScenePathReservation(filePath) {
   if (bound.manifest) await assertRetainedSceneAdmission(manifestPath,bound.manifest);
   readBinding();
   if (observed.key !== bound.key) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-  const isReserved = () => {
+  const readCurrentBinding = () => {
     const current = readBinding();
     if (current.parent !== bound.parent || current.projectId !== bound.projectId) {
       throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
     }
-    return current.paths.has(key);
+    return current;
   };
-  return { scoped: true, isReserved, assertAvailable() {
+  const isReserved = () => readCurrentBinding().paths.has(key);
+  const bindingKey = toProjectTreeBindingKey(projectRoot, target);
+  let registrySource, registeredDocument;
+  const readRegisteredDocument = () => {
+    const current = readCurrentBinding();
+    if (current.paths.has(key)) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+    if (registrySource === current) return registeredDocument;
+    const registry = identity.normalizeProjectTreeIdentity(current.manifest?.treeIdentity);
+    if (!registry.ok) throw treeCohortError(registry.error.code);
+    const match = Object.entries(registry.value.nodes)
+      .find(([, record]) => record.present !== false && record.bindingKey === bindingKey);
+    registeredDocument = match ? Object.freeze({
+      projectId: current.projectId, documentId: match[0], kind: match[1].kind, filePath: target,
+    }) : null;
+    registrySource = current;
+    return registeredDocument;
+  };
+  return { scoped: true, isReserved, readRegisteredDocument, assertAvailable() {
     if (isReserved()) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
   } };
 }
@@ -26183,12 +26200,17 @@ async function getReadOnlyProjectDocumentIdentityPayload(filePath, projectBindin
 
 async function openProjectDocumentFile(filePath, options = {}) {
   const previousFilePath = currentFilePath;
+  const openingWindow = mainWindow, openingContents = mainWindow?.webContents;
+  const openingSession = commentAuthoringSessionId, openingRoot = getProjectRootPath();
+  const openingOwner = activeStage10ApplicationBootstrap;
   const rememberSelection = Boolean(options.continuitySettings);
   let source = null;
   let assertAvailable = () => {};
+  let assertRegistration = () => {};
   const assertCurrent = expectedFile => {
     if (typeof options.assertCurrent === 'function') options.assertCurrent(expectedFile);
     assertAvailable();
+    assertRegistration(expectedFile);
     if (source) assertRecoverySnapshot(source);
   };
   assertCurrent(previousFilePath);
@@ -26205,14 +26227,34 @@ async function openProjectDocumentFile(filePath, options = {}) {
     return makeProjectLifecycleError('E_PROJECT_OPEN_READ_FAILED', 'PROJECT_OPEN_READ_FAILED');
   }
   if (source && !source.raw?.equals(Buffer.from(fileResult.content, 'utf8'))) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-  if (!rememberSelection) currentFilePath = filePath;
   const pendingFilePath = rememberSelection ? previousFilePath : filePath;
-  const context = getDocumentContextFromPath(filePath);
+  const context = getDocumentContextFromPath(filePath, openingRoot);
   const readOnlyProject = options.readOnlyProject === true;
   const projectBinding = isPlainObjectValue(options.projectBinding) ? options.projectBinding : null;
-  const documentIdentity = readOnlyProject && projectBinding
-    ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
-    : await getProjectDocumentIdentityPayload(filePath);
+  const useRegistration = !readOnlyProject && isPathInside(openingRoot, filePath);
+  const registered = useRegistration ? reservation.readRegisteredDocument() : null;
+  if (registered && (registered.filePath !== filePath
+    || (options.projectId && registered.projectId !== options.projectId)
+    || (projectBinding && registered.projectId !== projectBinding.projectId))) {
+    throw recoveryFailure('E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED');
+  }
+  if (useRegistration) {
+    assertRegistration = expectedFile => {
+      if (mainWindow !== openingWindow || !openingWindow || openingWindow.isDestroyed()
+        || mainWindow.webContents !== openingContents || openingContents.isDestroyed?.()
+        || commentAuthoringSessionId !== openingSession || getProjectRootPath() !== openingRoot
+        || activeStage10ApplicationBootstrap !== openingOwner || currentFilePath !== expectedFile
+        || !isDeepStrictEqual(registered, reservation.readRegisteredDocument())) {
+        throw recoveryFailure('E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED');
+      }
+    };
+    assertRegistration(previousFilePath);
+  }
+  if (!rememberSelection) currentFilePath = filePath;
+  const documentIdentity = registered ? { documentId: registered.documentId, projectId: registered.projectId }
+    : readOnlyProject && projectBinding
+      ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
+      : await getProjectDocumentIdentityPayload(filePath);
   assertCurrent(pendingFilePath);
   const rememberedSelection = rememberSelection
     ? await readRememberedSessionSelection(options.continuitySettings, filePath, fileResult.content, projectBinding)
@@ -26222,7 +26264,9 @@ async function openProjectDocumentFile(filePath, options = {}) {
   const editorPayload = await attachProjectIdToEditorPayload({
     content: fileResult.content, title: context.title, ...documentIdentity,
     projectId: options.projectId || documentIdentity.projectId || projectBinding?.projectId || '',
-    kind: context.kind, metaEnabled: context.metaEnabled, selectionRange, readOnlyProject,
+    kind: registered?.kind ?? context.kind,
+    metaEnabled: registered ? ROMAN_META_KINDS.has(registered.kind) : context.metaEnabled,
+    selectionRange, readOnlyProject,
   }, filePath);
   assertCurrent(pendingFilePath);
   const continuityCommit = await saveLastFile({
@@ -26243,6 +26287,7 @@ async function openProjectDocumentFile(filePath, options = {}) {
   if (typeof options.beforeEditorPublication === 'function') {
     const commitPublication = await options.beforeEditorPublication();
     assertAvailable();
+    assertRegistration(pendingFilePath);
     commitPublication();
   }
   if (rememberedSelection && (editorPayload.documentId !== rememberedSelection.documentId
@@ -26546,8 +26591,9 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   if (!journal.pending || journal.mode === 'tree') return null;
   const journalRecord = JSON.parse(journalText);
   const annotated = journalRecord.noteState?.mode === 'MANUSCRIPT_POINT_REBASE_V1';
+  const typed = journal.plainSingleReplace || journal.retainedSceneSave;
   const plain = journal.plainSingleReplace !== undefined;
-  if (!annotated && !plain) return null;
+  if (!annotated && !typed) return null;
   assertOpenCurrent();
   if (binding.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
     throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
@@ -26568,8 +26614,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     }
   };
   const assertTarget = () => { assertOpenCurrent(); assertRoot(); };
-  const plainJournal = plain ? await readRecoverySnapshot(journalFile, assertTarget) : null;
-  const plainMarker = plain ? await readRecoverySnapshot(commitPathFor(journal.scenePath), assertTarget) : null;
+  const typedJournal = typed ? await readRecoverySnapshot(journalFile, assertTarget) : null;
+  const typedMarker = typed ? await readRecoverySnapshot(commitPathFor(journal.scenePath), assertTarget) : null;
   const assertUniqueTarget = async () => {
     const candidates = await collectProjectLibraryManifestCandidates(documentsRoot, [], {}, new Date().toISOString());
     assertTarget();
@@ -26610,7 +26656,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     assertOwner();
     assertRecoverySnapshot(manifest);
     assertRecoverySnapshot(scene);
-    const journalSource = plainJournal || await readRecoverySnapshot(journalFile, assertTarget);
+    const journalSource = typedJournal || await readRecoverySnapshot(journalFile, assertTarget);
     assertRecoverySnapshot(journalSource);
     if (journalSource.raw === null || computeHash(journalSource.raw) !== journal.journalDigest) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
@@ -26619,20 +26665,19 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     let prior, recoveryScene;
     const recoverableStages = new Map();
     let rollbackFile = null;
-    if (plain) {
-      const typed = journal.plainSingleReplace;
-      if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !plainMarker.raw) {
+    if (typed) {
+      if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !typedMarker.raw) {
         throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
       }
       const node = await resolveProjectTreeNodeIdentity(typed.nodeId, projectId, binding);
       if (node.kind !== 'scene' || node.nodePath !== journal.scenePath) throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-      assertRecoverySnapshot(plainMarker);
-      prior = JSON.parse(recoveryText(plainMarker.raw));
+      assertRecoverySnapshot(typedMarker);
+      prior = JSON.parse(recoveryText(typedMarker.raw));
       const alreadyCommitted = prior.transactionId === journal.transactionId;
       recoveryScene = recoveryText(Buffer.from(journalRecord[alreadyCommitted ? 'after' : 'before'].sceneBase64, 'base64'));
       // Core verifies the new WAL's durable physical witnesses before any effect.
       // Keep independent Main snapshots for the lease-bound native operations.
-      const stageNames = [typed.sceneStageName, typed.markerStageName];
+      const stageNames = plain ? [typed.sceneStageName, typed.markerStageName] : [typed.markerStageName];
       if (typed.rollbackStageName) {
         rollbackFile = path.join(path.dirname(journal.scenePath), typed.rollbackStageName);
         stageNames.push(typed.rollbackStageName);
@@ -26645,19 +26690,19 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const notesPath = path.join(projectRoot, 'notes.craftsman.json');
     const notes = await readRecoverySnapshot(notesPath, assertTarget);
     let notesPublished = false, notesRefusal = null, journalRetired = false, publishedScene = null;
-    const refusePlainEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    const refuseTypedEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     const assertEffectCurrent = () => {
       assertOwner();
       reservation.assertAvailable();
       if (!journalRetired) assertRecoverySnapshot(journalSource);
-      if (plain) {
-        assertRecoverySnapshot(plainMarker);
+      if (typed) {
+        assertRecoverySnapshot(typedMarker);
         assertRecoverySnapshot(manifest);
         if (publishedScene) {
           const current = fsSync.lstatSync(journal.scenePath, { bigint: true });
           if (current.dev !== publishedScene.dev || current.ino !== publishedScene.ino
             || current.birthtimeNs !== publishedScene.birthtimeNs || !current.isFile()
-            || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refusePlainEffect();
+            || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refuseTypedEffect();
         } else assertRecoverySnapshot(scene);
       }
       if (!notesPublished) {
@@ -26681,24 +26726,25 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
           | fsSync.constants.O_APPEND | fsSync.constants.O_TRUNC;
         const writable = typeof flags === 'number' ? (flags & writeFlags) !== 0 : !['r', 'rs', 'sr'].includes(flags);
         if (writable) {
-          if (plain) throw refusePlainEffect();
+          if (typed) throw refuseTypedEffect();
           (await assertEffect())();
         }
         return fs.open(target, flags, ...args);
       },
       async rename(from, to, expectedStage) {
+        if (journal.retainedSceneSave) throw refuseTypedEffect();
         (await assertEffect())();
         if (to === manifestPath) assertRecoverySnapshot(manifest);
         let staged;
         if (plain) {
-          if (to !== journal.scenePath || from !== rollbackFile) throw refusePlainEffect();
+          if (to !== journal.scenePath || from !== rollbackFile) throw refuseTypedEffect();
           const admitted = recoverableStages.get(from);
-          if (!admitted?.raw) throw refusePlainEffect();
+          if (!admitted?.raw) throw refuseTypedEffect();
           assertRecoverySnapshot(admitted);
           staged = fsSync.lstatSync(from, { bigint: true });
-          if (!staged.isFile() || staged.nlink !== 1n) throw refusePlainEffect();
+          if (!staged.isFile() || staged.nlink !== 1n) throw refuseTypedEffect();
           const raw = fsSync.readFileSync(from, { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW });
-          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))) throw refusePlainEffect();
+          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))) throw refuseTypedEffect();
           assertRecoverySnapshot(admitted);
         }
         await fs.rename(from, to);
@@ -26710,9 +26756,9 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       },
       async unlink(target) {
         (await assertEffect())();
-        if (plain && target !== journalFile) {
+        if (typed && target !== journalFile) {
           const stage = recoverableStages.get(target);
-          if (!stage?.raw) throw refusePlainEffect();
+          if (!stage?.raw) throw refuseTypedEffect();
           assertRecoverySnapshot(stage);
           await fs.unlink(target);
           recoverableStages.delete(target);
@@ -26724,7 +26770,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     };
     for (const operation of ['writeFile', 'link', 'mkdir', 'rm', 'rmdir', 'copyFile', 'truncate']) {
       guardedFs[operation] = async (...args) => {
-        if (plain) throw refusePlainEffect();
+        if (typed) throw refuseTypedEffect();
         (await assertEffect())();
         return fs[operation](...args);
       };
@@ -26739,11 +26785,12 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const result = await recoverProjectTransaction({
       scenePath: journal.scenePath,
       manifestPath,
-      ...(plain ? { fsAdapter: guardedFs } : { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs) }),
+      ...(typed ? { fsAdapter: guardedFs } : { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs) }),
       revalidate: assertEffect,
       expectedSceneRecovery: {
         transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
         ...(plain ? { plainSingleReplace: journal.plainSingleReplace } : {}),
+        ...(journal.retainedSceneSave ? { retainedSceneSave: journal.retainedSceneSave } : {}),
       },
       verifyManifestContinuation,
       publishManifest: ({ manifestPath: targetPath, expectedText, nextText, reason }) => {
@@ -26763,10 +26810,10 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     }
     (await assertEffect())();
-    if (plain) {
+    if (typed) {
       const commit = await readVerifiedProjectTransaction({ scenePath: journal.scenePath, manifestPath, verifyManifestContinuation });
       (await assertEffect())();
-      if (commit.transactionId !== prior.transactionId || commit.sceneDigest !== computeHash(recoveryScene)) throw refusePlainEffect();
+      if (commit.transactionId !== prior.transactionId || commit.sceneDigest !== computeHash(recoveryScene)) throw refuseTypedEffect();
     }
     return { ...recovered, assertComplete };
   }));
@@ -31140,10 +31187,16 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
     const reservation = await bindProjectScenePathReservation(filePath);
     reservation.assertAvailable();
     const capturedContent = content;
+    const unchangedSave = options.unchangedSave;
     let bookmarkSubjectId = null, bookmarkSessionId = null;
     const recordingPort = commitWriterProjectSnapshot.recordingPort;
     const recordingAdmission = recordingPort?.admit(filePath, content, revision);
-    const initialBinding = await prepareBookProfileManifestForFile(filePath, bookProfile);
+    const initialBinding = unchangedSave
+      ? await prepareBookProfileManifestForBinding(unchangedSave.binding, bookProfile)
+      : await prepareBookProfileManifestForFile(filePath, bookProfile);
+    if (unchangedSave && (initialBinding.changed || recordingAdmission)) {
+      throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+    }
     const projectBound = Boolean(initialBinding && typeof initialBinding.expectedText === 'string');
     const legacyRoute = projectBound
       ? SAVE_AUTHORITY_ROUTES.PROJECT_TRANSACTION_V1
@@ -31207,6 +31260,17 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           let assertRetryCurrent;
           const verifyManifestContinuation = (request) =>
             authority.verifyManifestContinuation({ ...request, projectId: initialBinding.projectId });
+          if (unchangedSave) {
+            assertRetryCurrent = async () => {
+              await lease.assertOwned();
+              unchangedSave.assertBeforePublish();
+              return unchangedSave.assertBeforePublish;
+            };
+            const checkDraft = await assertRetryCurrent();
+            const version = await readSessionSceneVersion(filePath, unchangedSave.binding);
+            if (!sameSessionSceneVersion(unchangedSave.version, version)) throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+            checkDraft();
+          }
           const publishManifest = async ({ manifestPath, expectedText, nextText, reason }) => {
             if (manifestPath !== initialBinding.manifestPath) {
               const error = new Error('PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH');
@@ -31388,6 +31452,9 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           }
           const beforeReview = pendingTextRevisions.readLedger(beforeDocument.doc);
           const afterReview = pendingTextRevisions.readLedger(afterDocument.doc);
+          if (unchangedSave && (content !== options.expectedSceneContent || beforeReview || afterReview)) {
+            throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+          }
           if ((beforeReview || afterReview) && !recordingAdmission && options.pendingRevisionDecision !== true
             && JSON.stringify(beforeReview) !== JSON.stringify(afterReview)) throw Error('PENDING_REVISION_COMMAND_REQUIRED');
           // Invalidation is part of the same scene/manifest commit. Publishing it
@@ -31488,6 +31555,9 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
             if (typeof options.beforeScenePublish === 'function') await options.beforeScenePublish();
             if (mediaReturnPublication) mediaReturnPublication.savedContent = content;
           }
+          if (unchangedSave && (commentState || noteState || mediaUpdateResources.length || !reservation.scoped)) {
+            throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+          }
           reservation.assertAvailable();
           const projectFs = notesGuard ? guardPhysicalNotesPublication(projectRoot, notesGuard) : fs;
           const observedWrite = lease ? beginDocxOwnedProjectWrite(filePath, prepared, operationLabel) : null;
@@ -31495,11 +31565,17 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           try {
             receipt = await commitProjectTransaction({
               ...(reservation.scoped || notesGuard ? { fsAdapter: { ...projectFs,
-                rename(from, to) {
+                rename(from, to, expectedStage) {
                   if (to === filePath) reservation.assertAvailable();
+                  if (unchangedSave) return unchangedSave.publish(projectFs, lease, from, to, expectedStage);
                   return projectFs.rename(from, to);
                 },
+                ...(unchangedSave ? { unlink(target) {
+                  return target === journalPathFor(prepared.manifestPath)
+                    ? unchangedSave.retireJournal(projectFs, lease) : projectFs.unlink(target);
+                } } : {}),
               } } : {}),
+              ...(unchangedSave ? { retainedSceneSave: unchangedSave.scope } : {}),
               ...(mediaUpdateResources.length ? { mediaUpdateResources } : {}),
               ...(commentState ? { commentState } : {}),
               ...(noteState ? { noteState } : {}),
@@ -31517,6 +31593,7 @@ async function commitWriterProjectSnapshot(filePath, content, revision, bookProf
           } finally {
             if (observedWrite) finishDocxOwnedProjectWrite(observedWrite, receipt);
           }
+          if (unchangedSave && receipt.success === true) unchangedSave.assertCommitted();
           if (recordingAdmission && receipt.success === true) {
             const savedComments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState(recordingAdmission.session);
             const savedNotes = await (await loadNotesStorageModule()).readNotesStorage(recordingAdmission.session);
@@ -32280,7 +32357,8 @@ async function readSessionSceneVersion(filePath, binding) {
       }
     };
     if (!isCurrent()) return null;
-    return { documentId: sceneNode[0], transactionId: commit.transactionId, sceneDigest: commit.sceneDigest, isCurrent };
+    return { documentId: sceneNode[0], transactionId: commit.transactionId, sceneDigest: commit.sceneDigest,
+      revision: commit.revision, isCurrent };
   } catch {
     return null;
   }
@@ -32316,7 +32394,7 @@ async function saveLastFile(options = {}) {
     const filePath = Object.prototype.hasOwnProperty.call(options, 'filePath') ? options.filePath : currentFilePath;
     const settings = await loadSettings();
     if (typeof options.beforeWrite === 'function') options.beforeWrite();
-    const selectionRange = normalizeSelectionRangeForSettings(options.selectionRange);
+    const selectionRange = options.discardSelection === true ? null : normalizeSelectionRangeForSettings(options.selectionRange);
     const projectBinding = isPlainObjectValue(options.projectBinding)
       ? options.projectBinding
       : await resolveProjectBindingForFile(filePath);
@@ -32328,7 +32406,7 @@ async function saveLastFile(options = {}) {
       if (!relativePath) throw new Error('E_SESSION_CONTINUITY_DOCUMENT_PATH');
       const previousContinuity = readSessionContinuityV1(settings);
       const previousRecord = previousContinuity.ok ? previousContinuity.record : null;
-      const previousTargetMatches = previousRecord?.projectId === projectId
+      const previousTargetMatches = options.discardSelection !== true && previousRecord?.projectId === projectId
         && (previousRecord.documentRelativePath === relativePath || options.preserveSelectionOnPathRebind === true);
       const committedSelectionRange = selectionRange || (previousTargetMatches ? previousRecord.selectionRange : { start: 0, end: 0 });
       const carriesPreviousRange = previousTargetMatches
@@ -46945,6 +47023,81 @@ async function runCreateBackup(treeProjectId = null) {
 
 let ordinarySceneSaveSequence = 0;
 
+// An obsolete position can be discarded during an ordinary Save of the
+// already committed scene. Hold that exact image through the new WP201 commit.
+async function bindUnchangedSaveWithoutPosition(registered, snapshot, guardSaveTarget) {
+  const stale = () => recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+  if (!snapshot.selectionRange || !/^tree-node-[a-f0-9]{32}$/u.test(snapshot.documentId)
+    || snapshot.commentAuthoringPending || snapshot.manuscriptNoteAuthoringPending || snapshot.commentEditIntentsJson != null) {
+    throw stale();
+  }
+  const assertContext = () => {
+    guardSaveTarget();
+    if (activePendingRecording || treeEditorReplacementFence || snapshot.generation !== lastSignaledEditGeneration) throw stale();
+  };
+  const scenePath = registered.filePath, projectRoot = getProjectRootPath();
+  const manifestPath = path.join(projectRoot, PROJECT_MANIFEST_FILENAME);
+  const { commitPathFor } = require('./core/project-transaction-v1.cjs');
+  const markerPath = commitPathFor(scenePath), journalPath = journalPathFor(manifestPath);
+  const manifestSource = await readRecoverySnapshot(manifestPath, assertContext);
+  const manifestRaw = recoveryText(manifestSource.raw), manifest = JSON.parse(manifestRaw);
+  if (!isPlainObjectValue(manifest) || manifest.projectId !== registered.projectId
+    || Number(manifest.schemaVersion) > PROJECT_MANIFEST_SCHEMA_VERSION
+    || Object.hasOwn(manifest.treeIdentity?.nodes || {}, snapshot.documentId)) throw stale();
+  const binding = { projectId: registered.projectId, projectRoot, manifestPath, manifest, manifestRaw };
+  const scene = await readRecoverySnapshot(scenePath, assertContext);
+  const marker = await readRecoverySnapshot(markerPath, assertContext);
+  const journal = await readRecoverySnapshot(journalPath, assertContext);
+  if (!scene.raw?.equals(Buffer.from(snapshot.content, 'utf8')) || !marker.raw || journal.raw !== null) throw stale();
+  const version = await readSessionSceneVersion(scenePath, binding);
+  if (!version || version.documentId !== registered.documentId || version.sceneDigest !== computeHash(scene.raw)
+    || version.revision === snapshot.generation || !version.isCurrent()) throw stale();
+
+  const sources = new Map([[markerPath, marker], [journalPath, journal]]);
+  const assertSources = () => {
+    assertContext();
+    assertRecoverySnapshot(manifestSource);
+    assertRecoverySnapshot(scene);
+    assertRecoverySnapshot(sources.get(markerPath));
+  };
+  const assertBeforePublish = () => {
+    assertSources();
+    assertRecoverySnapshot(sources.get(journalPath));
+  };
+  assertBeforePublish();
+  return {
+    binding, version, assertBeforePublish,
+    scope: Object.freeze({ projectId: registered.projectId, nodeId: registered.documentId, priorCommitDigest: computeHash(marker.raw) }),
+    async publish(adapter, lease, from, to, expectedStage) {
+      if (!sources.has(to) || !expectedStage) throw stale();
+      await lease.assertOwned();
+      const staged = await readRecoverySnapshot(from, assertBeforePublish);
+      const stat = fsSync.lstatSync(from, { bigint: true });
+      if (!staged.raw || !matchesPlainReplaceStage(stat, staged.raw, expectedStage)) throw stale();
+      await lease.assertOwned();
+      assertBeforePublish();
+      assertRecoverySnapshot(staged);
+      await adapter.rename(from, to);
+      const published = await readRecoverySnapshot(to, assertContext);
+      const observed = fsSync.lstatSync(to, { bigint: true });
+      if (!published.raw || published.parent !== staged.parent || !matchesPlainReplaceStage(observed, published.raw, expectedStage)) throw stale();
+      assertRecoverySnapshot(published);
+      sources.set(to, published);
+    },
+    async retireJournal(adapter, lease) {
+      await lease.assertOwned();
+      assertBeforePublish();
+      await adapter.unlink(journalPath);
+      assertRecoverySnapshot(journal);
+      sources.set(journalPath, journal);
+    },
+    assertCommitted() {
+      assertBeforePublish();
+      if (sources.get(markerPath) === marker || sources.get(journalPath) !== journal) throw stale();
+    },
+  };
+}
+
 async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePresentationId } = {}) {
   if (typeof atlasBookLocateIsHeld === 'function' && atlasBookLocateIsHeld()) return { ok: false, error: 'E_ATLAS_BOOK_LOCATE_HELD' };
   if (projectArchiveOpenCapture) return projectSaveFailure('PROJECT_ARCHIVE_OPEN_IN_PROGRESS');
@@ -46959,59 +47112,94 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
   const initiatingWindow = mainWindow, initiatingContents = mainWindow.webContents;
   const saveOwner = activeStage10ApplicationBootstrap;
   const saveProjectId = normalizeStableProjectId(saveOwner?.getProjectId?.());
-  const isOrdinarySceneSave = presentOrdinarySceneOutcome && saveTargetPath && saveProjectId
-    && getDocumentContextFromPath(saveTargetPath, saveProjectRoot).kind === 'scene';
-  const ordinarySaveAttempt = isOrdinarySceneSave ? ++ordinarySceneSaveSequence : 0;
+  const saveRuntime = saveOwner?.getRuntime?.(), saveUserData = app.getPath('userData');
+  const saveInvocation = presentOrdinarySceneOutcome && saveTargetPath
+    && isPathInside(path.join(saveProjectRoot, PROJECT_SUBFOLDERS.roman), saveTargetPath)
+    ? ++ordinarySceneSaveSequence : 0;
   const saveStartGeneration = lastSignaledEditGeneration;
   const isCurrentSaveTarget = () => !projectArchiveOpenCapture && currentLifecycleSubjectId() === saveSubjectId
     && commentAuthoringSessionId === saveSessionId && getProjectRootPath() === saveProjectRoot
     && currentFilePath === saveTargetPath;
-  const ownsOrdinarySavePresentation = () => ordinarySaveAttempt === ordinarySceneSaveSequence
+  const ownsSaveReceiver = () => saveInvocation === ordinarySceneSaveSequence
     && mainWindow === initiatingWindow && !initiatingWindow.isDestroyed()
     && initiatingWindow.webContents === initiatingContents && !initiatingContents.isDestroyed?.()
-    && isCurrentSaveTarget() && activeStage10ApplicationBootstrap === saveOwner
-    && saveOwner.getProjectId() === saveProjectId;
+    && app.getPath('userData') === saveUserData && activeStage10ApplicationBootstrap === saveOwner
+    && normalizeStableProjectId(saveOwner?.getProjectId?.()) === saveProjectId && saveOwner?.getRuntime?.() === saveRuntime;
+  let reservation = null, registered = null;
+  const guardSaveTarget = () => {
+    if (!isCurrentSaveTarget() || (saveInvocation && !ownsSaveReceiver())
+      || (reservation && !isDeepStrictEqual(registered, reservation.readRegisteredDocument()))) {
+      throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+    }
+  };
+  const canPublishSave = () => {
+    try { guardSaveTarget(); return true; } catch { return false; }
+  };
+  if (saveInvocation) {
+    try {
+      const currentReservation = await bindProjectScenePathReservation(saveTargetPath);
+      guardSaveTarget();
+      registered = currentReservation.readRegisteredDocument();
+      if (registered && (!normalizeStableProjectId(registered.projectId) || registered.filePath !== saveTargetPath
+        || (saveOwner && registered.projectId !== saveProjectId))) {
+        throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+      }
+      reservation = currentReservation;
+    } catch (error) {
+      return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE', error);
+    }
+  }
+  const registeredScene = registered?.kind === 'scene';
+  // An unbound Archive Restore can own the Writer save before Stage10 is live.
+  const ordinarySaveAttempt = registeredScene && saveRuntime ? saveInvocation : 0;
   const reportEarlySaveFailure = () => {
+    if (saveInvocation && !canPublishSave()) return false;
     if (!ordinarySaveAttempt) {
       updateStatus('Ошибка');
       return true;
     }
-    if (!ownsOrdinarySavePresentation() || lastSignaledEditGeneration !== saveStartGeneration) return false;
+    if (lastSignaledEditGeneration !== saveStartGeneration) return false;
     initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome: 'failed-before-write',
       message: 'Ошибка сохранения', attempt: ordinarySaveAttempt, projectId: saveProjectId });
     return true;
   };
   const staleSaveReceipt = () => ({ success: false, code: 'E_SAVE_AUTHORING_TARGET_STALE' });
-  const guardSaveTarget = () => {
-    if (!isCurrentSaveTarget()) throw Object.assign(Error('SAVE_AUTHORING_TARGET_STALE'), { code: 'E_SAVE_AUTHORING_TARGET_STALE' });
-  };
   const mac05Observation = ordinarySaveAttempt ? beginMac05AckObservation('ORDINARY', ordinarySaveAttempt) : null;
   let snapshot;
   try {
     snapshot = ordinarySaveAttempt
       ? await requestEditorSnapshot(2500, null, null, false, false, ordinarySaveAttempt, ordinarySavePresentationId, mac05Observation)
       : await requestEditorSnapshot();
-    bindMac05AckSnapshot(mac05Observation, snapshot);
   } catch (error) {
     const canPresent = reportEarlySaveFailure();
     logDevError('handleSave', error);
     if (canPresent) await showCommentSaveFailure(error);
     return projectSaveFailure('SNAPSHOT_UNAVAILABLE', error);
   }
-  if (!isCurrentSaveTarget()) return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE');
+  if (!canPublishSave()) return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE');
+  if (registeredScene && (snapshot.projectId !== registered.projectId
+    || !/^tree-node-[a-f0-9]{32}$/u.test(registered.documentId) || !Number.isSafeInteger(snapshot.generation)
+    || snapshot.generation !== saveStartGeneration || snapshot.generation !== lastSignaledEditGeneration)) {
+    return projectSaveFailure('REGISTERED_SCENE_SNAPSHOT_MISMATCH');
+  }
+  let unchangedSave = null;
+  if (registeredScene && snapshot.documentId !== registered.documentId) {
+    if (!ordinarySaveAttempt) return projectSaveFailure('REGISTERED_SCENE_SNAPSHOT_MISMATCH');
+    try { unchangedSave = await bindUnchangedSaveWithoutPosition(registered, snapshot, guardSaveTarget); }
+    catch (error) { return projectSaveFailure('REGISTERED_SCENE_SNAPSHOT_MISMATCH', error); }
+  }
+  if (!unchangedSave) bindMac05AckSnapshot(mac05Observation, snapshot);
   const content = snapshot.content;
   const wasUntitled = saveTargetPath === null;
   const reportSceneSave = (outcome, message) => {
+    if (saveInvocation && !canPublishSave()) return;
     if (!ordinarySaveAttempt) {
       updateStatus(message);
       return;
     }
-    if (!ownsOrdinarySavePresentation()
-      || snapshot.projectId !== saveProjectId || typeof snapshot.documentId !== 'string'
-      || !/^tree-node-[a-f0-9]{32}$/u.test(snapshot.documentId)
-      || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < lastSignaledEditGeneration) return;
+    if (snapshot.generation !== lastSignaledEditGeneration) return;
     initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome, message, attempt: ordinarySaveAttempt,
-      projectId: saveProjectId, documentId: snapshot.documentId, generation: snapshot.generation });
+      projectId: registered.projectId, documentId: registered.documentId, generation: snapshot.generation });
   };
 
   if (saveTargetPath) {
@@ -47025,7 +47213,7 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
     try { pulsePort = createPulseLocalHistoryPort('cmd.project.save'); } catch (error) { pulseCaptureError = error; }
     const saveResult = await queueDiskOperation(
       async () => {
-        if (!isCurrentSaveTarget()) return staleSaveReceipt();
+        if (!canPublishSave()) return staleSaveReceipt();
         const saved = await commitWriterProjectSnapshot(
         saveTargetPath,
         content,
@@ -47034,12 +47222,12 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
         'save existing project transaction',
         {
           beforeScenePublish: guardSaveTarget,
-          revalidateSaveRecovery: () => {
+          ...(unchangedSave ? { unchangedSave, expectedSceneContent: content } : { revalidateSaveRecovery: () => {
             guardSaveTarget();
             if (lastSignaledEditGeneration > snapshot.generation) throw Object.assign(new Error('SAVE_AUTHORING_TARGET_STALE'), {
               code: 'E_SAVE_AUTHORING_TARGET_STALE',
             });
-          },
+          } }),
           commentEditIntentsJson: snapshot.commentEditIntentsJson,
           pulseObservation: true,
         },
@@ -47068,9 +47256,11 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
       if (saveResult.projectTransaction !== true) {
         await persistBookProfileForFile(saveTargetPath, snapshot.bookProfile, 'save project manifest');
       }
-      if (currentLifecycleSubjectId() !== saveSubjectId) return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
+      if (currentLifecycleSubjectId() !== saveSubjectId || (saveInvocation && !canPublishSave())) {
+        return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
+      }
       lastAutosaveHash = contentHash;
-      const selectionCapture = saveResult.projectTransaction === true && saveResult.revision === snapshot.generation
+      const selectionCapture = !unchangedSave && saveResult.projectTransaction === true && saveResult.revision === snapshot.generation
         && saveResult.sceneDigest === contentHash
         ? {
             projectId: snapshot.projectId,
@@ -47080,7 +47270,15 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
             isCurrent: () => isCurrentSaveTarget() && lastSignaledEditGeneration <= snapshot.generation,
           }
         : null;
-      await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture });
+      const continuity = await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture,
+        ...(unchangedSave ? { discardSelection: true, beforeWrite: unchangedSave.assertCommitted }
+          : saveInvocation ? { beforeWrite: guardSaveTarget } : {}) });
+      if (unchangedSave) {
+        if (!continuity.ok) return projectSaveFailure('SESSION_CONTINUITY_COMMIT_FAILED');
+        try { unchangedSave.assertCommitted(); }
+        catch (error) { return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE', error); }
+      }
+      if (saveInvocation && !canPublishSave()) return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
       const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation, mac05Observation);
       if (saveAck.kind === SAVE_ACK_KINDS.SAVED && (!ordinarySaveAttempt || saveAck.savedGeneration === snapshot.generation)) {
         const status = saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
@@ -47094,7 +47292,7 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
     }
     logDevError('handleSave:projectTransactionResult', saveResult);
     reportSceneSave('failed', writerSaveFailureStatus(saveResult));
-    await showCommentSaveFailure(saveResult);
+    if (!saveInvocation || canPublishSave()) await showCommentSaveFailure(saveResult);
     return projectSaveFailure('PROJECT_TRANSACTION_FAILED', saveResult);
   }
 

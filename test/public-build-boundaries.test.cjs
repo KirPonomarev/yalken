@@ -409,3 +409,152 @@ test('Product retains MAC-07 qualified failure facts without a payload or invent
   assert.equal(unsafe.receipts[0].write, undefined);
   assert.equal((await run({ ...physical, write: { ...write, timing: 'after-preview' } })).receipts[0].write, undefined);
 });
+
+// Feed the stock observer's installed conditions the three distinct V8 operands.
+// No renderer, project command or native process is started by this control.
+async function observeMac16Query(change = {}) {
+  const { mac16NotesObserver } = await import('./support/packaged-scene-review-docx.mjs');
+  const vm = require('node:vm');
+  const observer = mac16NotesObserver();
+  const bundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
+  const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
+  const url = 'file:///synthetic/editor.bundle.js';
+  const note = { id: 'note-selected', leaf: 'selected', offset: 82, textHash: 'A', body: 'selected body' };
+  const peer = { id: 'note-peer', leaf: 'peer', offset: 25, textHash: 'B', body: 'peer body' };
+  const pin = { project: 'project-fixture', scene: 'scene-fixture', leaf: note.leaf, textHash: note.textHash,
+    selectedNote: note, peerNote: peer, url };
+  const points = [];
+  const event = (method, params) => observer.event({ sessionId: frame.sessionId, method, params });
+  const commands = [];
+  const driver = { async send(method, params) {
+    commands.push(method);
+    if (method === 'Runtime.enable') event('Runtime.executionContextCreated', {
+      context: { id: 7, auxData: { isDefault: true, frameId: frame.frameId } },
+    });
+    if (method === 'Debugger.enable') event('Debugger.scriptParsed', { url, executionContextId: 7, scriptId: '8', hash: bundle });
+    if (method === 'Debugger.setBreakpoint') {
+      points.push(params);
+      return { actualLocation: params.location };
+    }
+  } };
+  await observer.arm(driver, frame, pin, bundle);
+  assert.equal(points.length, 4);
+  const stack = point => ({ ...point.location, url });
+  const entries = [note, peer].map(n => ({ id: n.id, body: n.body, manuscript: { kind: 'footnote',
+    reference: { sceneId: n.leaf, offsetUtf16: n.offset, sourceTextSha256: n.textHash } } }));
+  const r = { ok: true, projectId: pin.project, notes: entries, manuscriptAuthoring: { available: true, projectId: pin.project, sceneId: note.leaf,
+    expectedSceneSha256: '5'.repeat(64), sourceTextSha256: note.textHash } };
+  for (const [i, point] of points.entries()) {
+    if (i === change.stopAt) break;
+    const operand = { y: pin.project, w: pin.scene, t: pin.project, n: pin.scene, W: 2, Y: { ordinarySaveDocumentEpoch: 5 },
+      te: false, e: i === 0 ? { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } } : 4,
+      P4: i === 2 && change.stale ? 5 : 4, r: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r };
+    operand.console = { debug(token, kind, value) {
+      const callFrames = [stack(point)];
+      if (i === 1 && !change.otherCaller) callFrames.push(stack(points[0]));
+      event('Runtime.consoleAPICalled', { type: 'debug', executionContextId: 7, stackTrace: { callFrames },
+        args: [token, kind, value].map(v => ({ value: v })) });
+    } };
+    assert.equal(vm.runInNewContext(point.condition, operand), false);
+  }
+  if (change.navigate) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
+  const observation = await observer.finish(5, 2);
+  assert.equal(commands.at(-1), 'Debugger.disable');
+  return observation;
+}
+
+test('MAC-16 preserves the post-Save observation and the original failure at the diagnostic cap', async () => {
+  const { runProductConsumer } = await productEvidence();
+  const sha = n => String(n).repeat(64);
+  const modules = { collector: sha(1), observer: sha(2) };
+  const query = await observeMac16Query();
+  assert.equal(query.state, 'ACCEPTED');
+  const seal = { ...sealed, run: '17', attempt: '1', roles: { 'src/renderer/editor.bundle.js': { sha256: query.bundle } } };
+  const row = { phase: 'mac16-post-save', head, tree, asar, driverPid: 123, appPid: 456,
+    run: '17', attempt: '1', observer: sha(2), project: 'project-fixture', scene: 'scene-fixture', peer: 'peer-fixture',
+    note: 'note-selected', peerNote: 'note-peer', epoch: 5, ack: 2, ackCount: 1,
+    physical: { revision: 2, transaction: sha(4), marker: sha(8), scene: sha(5), manifest: sha(6), notes: sha(7),
+      afterDigest: sha(7), v5: true, authority: true, noteOffset: 82, peerOffset: 25, notesExact: true, peerExact: true },
+    query, widget: 'EXPECTED', onScreen: true };
+  const fail = { phase: 'mac16-history-first-failure', phaseName: 'warm', checkpoint: 'current-setup', operand: 'widget-missing' };
+  async function observe(value, stop = fail, { prefixOnly = false, prefixQuery = value.query, realExit = false, modulePins = modules } = {}) {
+    const rows = [{ phase: 'mac16-history-package', head, tree, asarSha256: asar },
+      { phase: 'mac16-history-prepared', projectId: row.project, sceneId: row.scene, siblingId: row.peer,
+        noteId: row.note, siblingNoteId: row.peerNote, transactionId: sha(8) }, ...Array(47).fill({ phase: 'mac16-history-caret' }),
+      { ...value, phase: 'mac16-post-save-capture', query: prefixQuery, widget: 'UNOBSERVED' }, ...(prefixOnly ? [] : [value]), stop,
+      { phase: 'mac16-history-eof', phaseName: 'warm', pid: 456, outcome: null, alreadyExited: false }];
+    const result = await runProductConsumer('mac16', seal, async () => seal, async () => {
+      if (!realExit) return { ...processResult(rows, 1), modules: modulePins };
+      const child = require('node:child_process').spawnSync(process.execPath, ['-e',
+        "for (const row of JSON.parse(require('node:fs').readFileSync(0))) {" +
+        "if (row.driverPid) row.driverPid = process.pid; console.log(JSON.stringify(row)); } process.exitCode = 1;"],
+      { input: JSON.stringify(rows), encoding: 'utf8' });
+      assert.equal(child.status, 1);
+      return { pid: child.pid, stdout: child.stdout, code: child.status, signal: child.signal, modules: modulePins };
+    });
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.exit, 1);
+    assert.equal(result.receipts.length, 40);
+    assert.ok(result.receipts.some(r => r.operand === stop.operand));
+    const receipt = result.receipts.find(r => r.phase === row.phase);
+    assert.ok(receipt, 'original failure must retain the post-Save diagnostic');
+    assert.equal(receipt.normalEof, false);
+    return receipt;
+  }
+  const eofFailure = { ...fail, operand: 'eof-outcome' };
+  const complete = await observe(row, eofFailure, { realExit: true });
+  assert.equal(complete.grade, 'OBSERVED');
+  const changedFrame = { ...row, query: { ...query, frame: sha(9) } };
+  const foreign = await observe(changedFrame, eofFailure, { realExit: true, prefixQuery: query });
+  assert.equal(foreign.grade, 'FOREIGN');
+  for (const frame of [undefined, 'malformed']) {
+    const incomplete = { ...query, frame };
+    assert.equal((await observe(row, eofFailure, { prefixQuery: incomplete })).grade, 'PARTIAL');
+    assert.equal((await observe({ ...row, query: incomplete }, eofFailure, { prefixQuery: query })).grade, 'PARTIAL');
+  }
+  const prefix = await observe(row, fail, { prefixOnly: true });
+  assert.equal((await observe(row, fail, { modulePins: null })).grade, 'UNBOUND');
+  assert.deepEqual([prefix.grade, prefix.capture, prefix.widget], ['PARTIAL', 'BEFORE_WIDGET', 'UNOBSERVED']);
+  assert.equal((await observe({ ...row, onScreen: false })).grade, 'PARTIAL');
+  assert.equal(complete.collector, sha(1));
+  assert.equal(complete.physical.notes, sha(7));
+  for (const [control, state] of [[{ stopAt: 0 }, 'NO_ACK'], [{ stopAt: 1 }, 'NO_SEND'], [{ stopAt: 3 }, 'NO_ACCEPT'],
+    [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE']]) {
+    const sample = await observeMac16Query(control);
+    assert.equal(sample.state, state);
+    assert.equal((await observe({ ...row, query: sample })).grade, 'PARTIAL');
+  }
+  const partial = await observe({ ...row, query: await observeMac16Query({ stopAt: 2 }), widget: 'MISSING' });
+  assert.deepEqual([partial.grade, partial.query.state, partial.widget], ['PARTIAL', 'NO_REPLY', 'MISSING']);
+  assert.equal((await observe({ ...row, observer: sha(9) })).grade, 'FOREIGN');
+  assert.equal((await observe({ ...row, scene: 'other-scene' })).grade, 'FOREIGN');
+  assert.equal((await observe({ ...row, peerNote: row.note })).grade, 'FOREIGN');
+  assert.equal((await observe({ ...row, driverPid: 333 })).grade, 'FOREIGN');
+  assert.equal((await observe({ ...row, query: { ...row.query, reply: 6 } })).grade, 'PARTIAL');
+  assert.equal((await observe({ ...row, physical: { ...row.physical, afterDigest: sha(9) } })).grade, 'PARTIAL');
+  const bounded = await observe({ ...row, leaked: '/private/fixture', query: { ...row.query, rawText: 'private text' } });
+  assert.doesNotMatch(JSON.stringify(bounded), /private|rawText|leaked/);
+});
+
+test('MAC-16 starts the original widget read before physical diagnostics and preserves its first error', async () => {
+  const { mac16ObserveSaveWindow } = await import('./support/packaged-scene-review-docx.mjs');
+  const error = Error('widget-missing');
+  const calls = [], samples = [];
+  const observed = { physical: {} };
+  const observer = {
+    snapshot() { calls.push('capture'); return { state: 'NO_REPLY' }; },
+    finish() { calls.push('finish'); return { state: 'NO_ACCEPT' }; },
+  };
+  await assert.rejects(mac16ObserveSaveWindow(observed, observer, {
+    async save() { calls.push('save'); return 'saved-transaction'; },
+    async widget() { calls.push('widget'); throw error; },
+    async physical(durable) { calls.push('physical'); assert.equal(durable, 'saved-transaction'); throw Error('diagnostic read'); },
+    firstFailure(value) { assert.equal(value, error); calls.push('first-error'); },
+    emit(phase, value) { samples.push([phase, structuredClone(value)]); },
+  }), e => e === error);
+  assert.deepEqual(calls, ['save', 'widget', 'physical', 'capture', 'first-error', 'finish']);
+  assert.deepEqual(samples.map(([phase]) => phase), ['mac16-post-save-capture', 'mac16-post-save']);
+  assert.equal(samples[0][1].query.state, 'NO_REPLY');
+  assert.equal(samples[1][1].physical.readFailed, true);
+  assert.equal(samples[1][1].query.state, 'NO_ACCEPT');
+});

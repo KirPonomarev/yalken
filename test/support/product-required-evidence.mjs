@@ -568,7 +568,79 @@ const failureProjectors = {
   mac07: ['mac07-owned-docx-first-failure', docxFailure],
 };
 
-function technicalReceipts(name, rows, evidence, failed = false) {
+// These two checks qualify only the diagnostic. They do not change the stock
+// package seal or block the original MAC-16 consumer if its observer is unavailable.
+async function mac16ModulePins(root, head) {
+  const modules = {};
+  for (const [role, file] of [['collector', 'product-required-evidence.mjs'], ['observer', 'packaged-scene-review-docx.mjs']]) {
+    const name = 'test/support/' + file;
+    if (role === 'collector') check(fileURLToPath(import.meta.url) === path.join(root, name), 'PRODUCT_COLLECTOR_ENTRY');
+    const { data } = await readRole(path.join(root, name));
+    check(data.equals(git(root, 'show', head + ':' + name)), 'PRODUCT_OBSERVER_SOURCE');
+    modules[role] = digest(data);
+  }
+  return modules;
+}
+
+const postSavePhase = 'mac16-post-save';
+const beforeWidgetPhase = 'mac16-post-save-capture';
+
+function mac16SaveReceipt(row, rows, sealed, child) {
+  const childPid = child.pid;
+  const phase = postSavePhase;
+  const eof = rows.filter(r => r.phase === 'mac16-history-eof' && r.phaseName === 'warm');
+  const normalEof = eof.length === 1 && eof[0].pid === row.appPid && ordinaryEof(eof[0]);
+  const prepared = rows.filter(r => r.phase === 'mac16-history-prepared');
+  const packaged = rows.filter(r => r.phase === 'mac16-history-package');
+  const base = prepared[0], app = packaged[0];
+  const capture = row.phase === beforeWidgetPhase ? 'BEFORE_WIDGET' : 'FINAL';
+  const provenance = { phase, capture, normalEof, collector: child.modules?.collector, observer: child.modules?.observer,
+    seal: digest(json(sealed)), head: sealed.head, tree: sealed.tree, run: sealed.run, attempt: sealed.attempt, asar: sealed.bundle.asar };
+  if (!hash(provenance.collector) || !hash(provenance.observer) || !base || !app) return { ...provenance, grade: 'UNBOUND' };
+  const prefixes = rows.filter(r => r.phase === beforeWidgetPhase);
+  const changes = ['driverPid', 'appPid', 'observer', 'head', 'tree', 'asar', 'run', 'attempt', 'project', 'scene', 'peer', 'note', 'peerNote', 'epoch', 'ack', 'ackCount'];
+  if (rows.filter(r => r.phase === row.phase).length !== 1 || prefixes.length > 1 ||
+      (prefixes.length && (rows.indexOf(prefixes[0]) > rows.indexOf(row) || changes.some(k => prefixes[0][k] !== row[k]))) ||
+      row.head !== sealed.head || row.tree !== sealed.tree || row.asar !== sealed.bundle.asar ||
+      row.run !== sealed.run || row.attempt !== sealed.attempt || row.observer !== provenance.observer ||
+      packaged.length !== 1 || app.head !== sealed.head || app.tree !== sealed.tree || app.asarSha256 !== sealed.bundle.asar ||
+      prepared.length !== 1 || !hash(base.transactionId) || base.projectId !== row.project || base.sceneId !== row.scene ||
+      base.siblingId !== row.peer || base.noteId !== row.note || base.siblingNoteId !== row.peerNote ||
+      row.driverPid !== childPid || !count(row.appPid) || row.appPid === childPid ||
+      (eof.length > 0 && (eof.length !== 1 || eof[0].pid !== row.appPid))) return { ...provenance, grade: 'FOREIGN' };
+  const id = v => identifier(v) ? v : null;
+  const integer = v => nonNegativeCount(v) ? v : null;
+  const sha = v => hash(v) ? v : null;
+  const p = row.physical ?? {}, q = row.query ?? {};
+  const physical = { readFailed: p.readFailed === true, revision: integer(p.revision), transaction: sha(p.transaction), marker: sha(p.marker),
+    scene: sha(p.scene), manifest: sha(p.manifest), notes: sha(p.notes), afterDigest: sha(p.afterDigest),
+    v5: p.v5 === true, authority: p.authority === true, notesExact: p.notesExact === true, peerExact: p.peerExact === true,
+    noteOffset: integer(p.noteOffset), peerOffset: integer(p.peerOffset) };
+  const states = ['NO_ACK', 'NO_SEND', 'NO_REPLY', 'NO_ACCEPT', 'FOREIGN', 'STALE', 'ACCEPTED', 'UNAVAILABLE'];
+  const query = { state: states.includes(q.state) ? q.state : 'UNAVAILABLE', request: integer(q.request),
+    reply: integer(q.reply), accept: integer(q.accept), epoch: integer(q.epoch), generation: integer(q.generation),
+    sceneHash: sha(q.sceneHash), bundle: sha(q.bundle), frame: sha(q.frame), detachUnconfirmed: q.detachUnconfirmed === true };
+  const prefixFrame = sha(prefixes[0]?.query?.frame);
+  if (prefixFrame && query.frame && prefixFrame !== query.frame) return { ...provenance, grade: 'FOREIGN' };
+  const widget = ['EXPECTED', 'MISSING', 'OTHER', 'FOREIGN'].includes(row.widget) ? row.widget : 'UNOBSERVED';
+  const ids = Object.fromEntries(['project', 'scene', 'peer', 'note', 'peerNote'].map(k => [k, id(row[k])]));
+  const owned = Object.values(ids).every(Boolean) && ids.scene !== ids.peer && ids.note !== ids.peerNote &&
+    count(row.epoch) && count(row.ack) && row.ackCount === 1;
+  const durable = !physical.readFailed && physical.authority && physical.v5 && physical.revision === row.ack &&
+    physical.transaction && physical.transaction !== base.transactionId && physical.marker && physical.scene && physical.manifest &&
+    physical.notes && physical.afterDigest === physical.notes && physical.notesExact && physical.peerExact &&
+    physical.noteOffset === 82 && physical.peerOffset === 25;
+  const adopted = query.state === 'ACCEPTED' && count(query.request) && query.reply === query.request &&
+    query.accept === query.request && query.generation === row.ack && query.epoch === row.epoch && !query.detachUnconfirmed &&
+    prefixFrame && query.frame && query.bundle && query.bundle === sealed.roles?.['src/renderer/editor.bundle.js']?.sha256 &&
+    query.sceneHash === physical.scene;
+  const complete = capture === 'FINAL' && prefixes.length === 1 && owned && durable && adopted &&
+    widget === 'EXPECTED' && row.onScreen === true;
+  return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
+    ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null, grade: complete ? 'OBSERVED' : 'PARTIAL' };
+}
+
+function technicalReceipts(name, rows, evidence, failed, sealed, child) {
   const keys = ['phaseName', 'checkpoint', 'operand', 'failure', 'failurePhase', 'step', 'stage',
     'name', 'pid', 'warmPid', 'coldPid', 'revision', 'positive', 'over', 'noWrite', 'saved',
     'head', 'tree', 'asarSha256', 'members', 'metadataCompanions', 'archiveBytes', 'archiveSha256',
@@ -579,11 +651,13 @@ function technicalReceipts(name, rows, evidence, failed = false) {
     (diagnostics.has(row.phase) && row.phase.startsWith(name + '-'));
   const [failurePhase, projectFailure] = failureProjectors[name] ?? [];
   const firstFailure = failed && failurePhase ? rows.find(row => row.phase === failurePhase) : undefined;
-  const diagnosticLimit = firstFailure ? 39 : 40;
+  const postSave = name === 'mac16' ? rows.find(r => r.phase === postSavePhase) ?? rows.find(r => r.phase === beforeWidgetPhase) : undefined;
+  const diagnosticLimit = 40 - Number(Boolean(firstFailure)) - Number(Boolean(postSave));
   let diagnosticsEmitted = 0;
-  return rows.filter(row => row === firstFailure || (evidence && (evidence.has(row) || terminal[name]?.includes(row.phase))) ||
+  return rows.filter(row => row === firstFailure || row === postSave || (evidence && (evidence.has(row) || terminal[name]?.includes(row.phase))) ||
     ((scenarioPhase(row) || (name === 'archive' &&
     ['APP_TRANSFER_READBACK_PASS', 'APP_TRANSFER_STOP'].includes(row.status))) && diagnosticsEmitted++ < diagnosticLimit)).map(row => {
+    if (row === postSave) return mac16SaveReceipt(row, rows, sealed, child);
     const selected = scenarioPhase(row) ? { phase: row.phase } : { status: row.status };
     for (const key of keys) {
       const value = row[key];
@@ -647,10 +721,10 @@ export async function runProductConsumer(name, sealed, observe, run) {
     check(same(await observe(), sealed), 'PRODUCT_IDENTITY_DRIFT');
   } catch (error) {
     return { status: 'BLOCKED', original: false, code: reason(error), started, completed,
-      receipts: technicalReceipts(name, rows, undefined, started && !completed) };
+      receipts: technicalReceipts(name, rows, undefined, started && !completed, sealed, { ...child, modules: null }) };
   }
   const evidence = completed && parsed && readStockEvidence(name, rows, sealed, child);
-  const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed);
+  const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed, sealed, child);
   const status = started && !completed ? 'FAIL' : evidence ? 'PASS' : 'MISSING';
   const failure = completed ? {} : {
     exit: Number.isSafeInteger(child.code) ? child.code : null,
@@ -729,7 +803,11 @@ async function cli(name) {
     await mkdir(temp, { mode: 0o700 });
     profileId = await ownedDirectory(temp, 0o700n);
     check((await readdir(temp)).length === 0, 'PRODUCT_PROFILE_NOT_EMPTY');
-    return stockCommand(name, expected.app, temp, pid => emit({ phase: 'product-stock-start', consumer: name, seal, pid }));
+    const readModules = () => mac16ModulePins(job.root, expected.head).catch(() => null);
+    const before = name === 'mac16' ? await readModules() : null;
+    const child = await stockCommand(name, expected.app, temp, pid => emit({ phase: 'product-stock-start', consumer: name, seal, pid }));
+    if (before && same(before, await readModules())) child.modules = before;
+    return child;
   });
   for (const row of result.receipts) emit(row);
   const { receipts, ...status } = result;
