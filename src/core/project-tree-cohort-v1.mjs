@@ -1262,6 +1262,184 @@ function planSceneTrash(input) {
   return frozen(plan);
 }
 
+
+export const RETAINED_SCENE_DELETE_KIND = 'retained-scene-delete';
+export const RETAINED_SCENE_UNDO_KIND = 'retained-scene-undo';
+export const RETAINED_SCENE_HEAD = 'retainedSceneHeadV1';
+export const RETAINED_SCENE_PLAN_SCHEMA = 'yalken.project-tree.retained-scene-plan.v1';
+
+const retainedDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+
+export function isRetainedSceneMutation(kind) {
+  return kind === RETAINED_SCENE_DELETE_KIND || kind === RETAINED_SCENE_UNDO_KIND;
+}
+
+export function readRetainedSceneHead(manifest) {
+  if (!Object.hasOwn(manifest || {}, RETAINED_SCENE_HEAD)) return null;
+  const head = manifest[RETAINED_SCENE_HEAD];
+  need(hasExactTrashFields(head, 'operationId,phase,treeRevision')
+    && retainedDigest(head.operationId) && isRetainedSceneMutation(head.phase)
+    && Number.isSafeInteger(head.treeRevision) && head.treeRevision > 0, 'E_TREE_RETAINED_HEAD');
+  return head;
+}
+
+export function retainedSceneMemberRole(relative, scene, logicalManifestPath) {
+  if (relative === scene) return 'scene';
+  if (relative === scene + '.wp201-commit.json') return 'sceneCommit';
+  const base = path.posix.basename(scene), parent = path.posix.dirname(scene);
+  const leaf = path.posix.basename(relative), directory = path.posix.dirname(relative);
+  const backupDirectory = 'backups/' + sha(path.join(path.dirname(logicalManifestPath), scene));
+  if (directory === parent && leaf.startsWith('.' + base + '.bak.')
+    && /^\d{13}$/u.test(leaf.slice(base.length + 6))) return 'recoverySnapshot';
+  if (directory === backupDirectory && leaf === 'meta.json') return 'backupMetadata';
+  if (directory === backupDirectory && /^\d{13}_/u.test(leaf) && leaf.slice(14) === base) return 'backupSnapshot';
+  return null;
+}
+
+function retainedNativeIdentity(value, leaf = false) {
+  const keys = leaf ? 'birthtimeNs,ctimeNs,dev,ino,mode,mtimeNs,nlink,size,uid' : 'birthtimeNs,dev,ino';
+  return hasExactTrashFields(value, keys) && Object.values(value).every(field => typeof field === 'string'
+    && /^-?(?:0|[1-9]\d{0,31})$/u.test(field))
+    && value.ino !== '0' && (!leaf || value.nlink === '1' && (Number(value.mode) & 0o170000) === 0o100000);
+}
+
+function retainedSceneSource(manifest, source) {
+  const nodeId = value => typeof value === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(value);
+  need(hasExactTrashFields(source, 'nodeId,parentNodeId,relativePath') && nodeId(source.nodeId)
+    && nodeId(source.parentNodeId), 'E_TREE_RETAINED_SOURCE');
+  const relative = treeRelativePath(source.relativePath), parent = path.posix.dirname(relative);
+  need(parent.startsWith('roman/') && relative === relative.normalize('NFC') && relative.endsWith('.txt')
+    && relative.split('/').every(part => !part.startsWith('.')), 'E_TREE_RETAINED_SOURCE');
+  const registry = normalizeProjectTreeIdentity(manifest.treeIdentity);
+  need(registry.ok, 'E_TREE_COHORT_IDENTITY');
+  const node = registry.value.nodes[source.nodeId], owner = registry.value.nodes[source.parentNodeId];
+  const occupied = readProjectTreeTrashReservations(registry.value);
+  need(node?.present === true && node.kind === 'scene' && node.bindingKey === 'file:' + relative
+    && owner?.present === true && ['chapter-folder','part'].includes(owner.kind) && owner.bindingKey === 'file:' + parent
+    && !occupied.has(projectTreeTrashReservationKey(relative)), 'E_TREE_RETAINED_SOURCE');
+  return node;
+}
+
+function validateRetainedSceneCohort(input) {
+  const { location, source, members, parentIdentity } = input;
+  const code = 'E_TREE_RETAINED_COHORT';
+  need(hasExactTrashFields(location, 'bindingDigest,logicalManifestPath,physicalManifestPath,rootIdentity')
+    && location.logicalManifestPath === input.manifestPath && path.isAbsolute(location.physicalManifestPath)
+    && path.basename(location.physicalManifestPath) === path.basename(input.manifestPath)
+    && retainedNativeIdentity(location.rootIdentity) && retainedNativeIdentity(parentIdentity)
+    && (retainedDigest(location.bindingDigest)
+      || (location.bindingDigest === null && location.physicalManifestPath === input.manifestPath)), code);
+  need(Array.isArray(members) && members.length <= TREE_COHORT_LIMITS.files, code);
+  const values = validateInventory(members.map(item => {
+    need(hasExactTrashFields(item, 'contentBase64,digest,identity,relativePath,role')
+      && typeof item.contentBase64 === 'string' && retainedNativeIdentity(item.identity,true)
+      && retainedDigest(item.digest)
+      && item.role === retainedSceneMemberRole(item.relativePath, source.relativePath, input.manifestPath), code);
+    const bytes = Buffer.from(item.contentBase64,'base64');
+    need(String(bytes.length) === item.identity.size && sha(bytes.toString('utf8')) === item.digest, code);
+    return { relativePath:item.relativePath, role:item.role, contentBase64:item.contentBase64 };
+  }));
+  need(members.every((row,i) => i === 0 || members[i-1].relativePath < row.relativePath), code);
+  const scene = values.get(source.relativePath), marker = values.get(source.relativePath + '.wp201-commit.json');
+  need(scene?.role === 'scene' && marker?.role === 'sceneCommit', 'E_TREE_RETAINED_MARKER');
+  const record = JSON.parse(text(marker.contentBase64));
+  const scenePath = path.join(path.dirname(input.manifestPath),source.relativePath);
+  need(typeof record?.schemaVersion === 'string' && /^yalken\.project-transaction\.commit\.v[1-7]$/u.test(record.schemaVersion)
+    && record.manifestPath === input.manifestPath && record.scenePath === scenePath
+    && retainedDigest(record.transactionId) && retainedDigest(record.manifestDigest)
+    && record.sceneDigest === sha(text(scene.contentBase64))
+    && Number.isSafeInteger(record.revision) && record.revision >= 0, 'E_TREE_RETAINED_MARKER');
+  const metadata = [...values.values()].find(item => item.role === 'backupMetadata');
+  if (metadata) {
+    const owner = JSON.parse(text(metadata.contentBase64));
+    need(owner?.originalPath === scenePath && owner.baseName === path.posix.basename(scenePath), code);
+  }
+  need(metadata || ![...values.values()].some(item => item.role === 'backupSnapshot'), code);
+  return record;
+}
+
+function retainedReceiptInput(raw, projectId, expectedRevision = null) {
+  if (raw === null) {
+    need(expectedRevision === null || expectedRevision === 0, 'E_TREE_RETAINED_PREDECESSOR');
+    return null;
+  }
+  need(typeof raw === 'string' && Buffer.byteLength(raw) <= 4096, 'E_TREE_RETAINED_PREDECESSOR');
+  const receipt = JSON.parse(raw);
+  need(hasExactTrashFields(receipt, 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision')
+    && receipt.projectId === projectId && retainedDigest(receipt.transactionId) && retainedDigest(receipt.packetDigest)
+    && typeof receipt.kind === 'string' && receipt.kind.length > 0
+    && receipt.schemaVersion === (isRetainedSceneMutation(receipt.kind)
+      ? 'yalken.project-transaction.retained-scene-receipt.v1'
+      : 'yalken.project-transaction.tree-receipt.v1')
+    && raw === stable(receipt) + '\n'
+    && Number.isSafeInteger(receipt.treeRevision) && receipt.treeRevision > 0
+    && (expectedRevision === null || receipt.treeRevision === expectedRevision), 'E_TREE_RETAINED_PREDECESSOR');
+  return receipt;
+}
+
+function retainedPlanInput(input, fields) {
+  need(hasExactTrashFields(input, fields) && input.schemaVersion === RETAINED_SCENE_PLAN_SCHEMA
+    && typeof input.projectId === 'string' && input.projectId.length > 0 && input.projectId.length <= 128
+    && retainedDigest(input.operationId) && typeof input.manifestPath === 'string' && path.isAbsolute(input.manifestPath)
+    && path.basename(input.manifestPath) === 'project.craftsman.json'
+    && typeof input.beforeManifestText === 'string' && Buffer.byteLength(input.beforeManifestText) <= TREE_COHORT_LIMITS.bytes
+    && Number.isSafeInteger(input.expectedTreeRevision) && input.expectedTreeRevision >= 0
+    && input.expectedTreeRevision < Number.MAX_SAFE_INTEGER, 'E_TREE_RETAINED_INPUT');
+  const manifest = JSON.parse(input.beforeManifestText);
+  need(manifest?.projectId === input.projectId, 'E_TREE_COHORT_PROJECT');
+  const last = retainedReceiptInput(input.previousReceiptText, input.projectId, input.expectedTreeRevision);
+  const head = readRetainedSceneHead(manifest);
+  const prior = retainedReceiptInput(input.previousHeadReceiptText, input.projectId);
+  need(head === null ? prior === null : prior?.transactionId === head.operationId && prior.kind === head.phase
+    && prior.treeRevision === head.treeRevision && prior.treeRevision <= input.expectedTreeRevision
+    && (prior.treeRevision !== input.expectedTreeRevision || same(last, prior)), 'E_TREE_RETAINED_PREDECESSOR');
+  need(last?.transactionId !== input.operationId && prior?.transactionId !== input.operationId,
+    'E_TREE_RETAINED_PREDECESSOR');
+  return manifest;
+}
+
+function retainedPlan(input, kind, manifest, members) {
+  manifest[RETAINED_SCENE_HEAD] = { operationId:input.operationId, phase:kind, treeRevision:input.expectedTreeRevision + 1 };
+  const entries = members.map(({ relativePath, role, contentBase64 }) =>
+    ({ relativePath, role, beforeBase64:contentBase64, afterBase64:contentBase64 }));
+  const plan = { mode:TREE_COHORT_MODE, projectId:input.projectId, operationId:input.operationId,
+    expectedTreeRevision:input.expectedTreeRevision, kind, changed:true, code:'TREE_COHORT_READY',
+    beforeManifestText:input.beforeManifestText, manifestText:json(manifest), entries, directories:[],
+    affectedScenes:[], pathBindings:[], input:clone(input) };
+  plan.planDigest = sha(stable(plan));
+  need(Buffer.byteLength(stable(plan)) <= TREE_COHORT_LIMITS.bytes, 'E_TREE_COHORT_BUDGET');
+  return frozen(plan);
+}
+
+export function planRetainedSceneDelete(input) {
+  const manifest = retainedPlanInput(input,
+    'beforeManifestText,expectedTreeRevision,location,manifestPath,members,operationId,parentIdentity,previousHeadReceiptText,previousReceiptText,projectId,saveFence,schemaVersion,source');
+  retainedSceneSource(manifest, input.source);
+  validateRetainedSceneCohort(input);
+  need(retainedDigest(input.saveFence), 'E_TREE_RETAINED_SOURCE');
+  const { nodeId, relativePath } = input.source;
+  const record = manifest.treeIdentity.nodes[nodeId];
+  manifest.treeIdentity.nodes[nodeId] = { ...record, present:false, bindingKey:'virtual:trashed:' + nodeId,
+    trashReservation:{ schemaVersion:PROJECT_TREE_SCENE_PATH_RESERVATION, relativePath } };
+  readProjectTreeTrashReservations(manifest.treeIdentity);
+  return retainedPlan(input, RETAINED_SCENE_DELETE_KIND, manifest, input.members);
+}
+
+export function planRetainedSceneUndo(input) {
+  retainedPlanInput(input,
+    'beforeManifestText,deletePacket,expectedTreeRevision,manifestPath,operationId,previousHeadReceiptText,previousReceiptText,projectId,schemaVersion');
+  const packet = input.deletePacket, plan = packet?.plan;
+  const receipt = retainedReceiptInput(input.previousReceiptText, input.projectId, input.expectedTreeRevision);
+  need(plan?.kind === RETAINED_SCENE_DELETE_KIND && packet.manifestPath === input.manifestPath
+    && packet.projectId === input.projectId && packet.transactionId === plan.operationId
+    && receipt?.transactionId === packet.transactionId && receipt.kind === plan.kind
+    && receipt.packetDigest === sha(stable(packet)) && input.previousHeadReceiptText === input.previousReceiptText
+    && plan.expectedTreeRevision + 1 === input.expectedTreeRevision && plan.manifestText === input.beforeManifestText,
+  'E_TREE_RETAINED_UNDO_STALE');
+  need(same(planRetainedSceneDelete(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
+  return retainedPlan(input, RETAINED_SCENE_UNDO_KIND, JSON.parse(plan.beforeManifestText), plan.input.members);
+}
+
 function treeCohortAffectedPaths(plan) {
   return [
     ...(plan.pathBindings || []).flatMap(binding => [binding.fromRelativePath, binding.toRelativePath]),
@@ -1311,6 +1489,11 @@ export function validateProjectTreeCohort(plan) {
     return plan;
   }
   if (plan.kind === 'trash-scene') { need(same(planSceneTrash(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH'); return plan; }
+  if (isRetainedSceneMutation(plan.kind)) {
+    const replay = plan.kind === RETAINED_SCENE_DELETE_KIND ? planRetainedSceneDelete : planRetainedSceneUndo;
+    need(same(replay(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
+    return plan;
+  }
   if (plan.kind === MANUAL_MAP_SCENE_PROMOTION_KIND) {
     need(same(planManualMapScenePromotion(plan.input), plan), 'E_TREE_COHORT_PLAN_MISMATCH');
     return plan;
@@ -1329,12 +1512,13 @@ export function validateProjectTreeCohort(plan) {
 export function planProjectTreeUndo(input) {
   const { receipt, retainedPacket: packet } = input;
   need(receipt?.projectId === input.projectId && packet?.projectId === input.projectId
+    && !isRetainedSceneMutation(receipt.kind)
     && !['undo','word-mixed-return','word-generic-import',LEGACY_SCENE_CREATE_KIND].includes(receipt.kind) && receipt.transactionId === input.lastMutation
     && receipt.treeRevision === input.expectedTreeRevision, 'E_TREE_UNDO_UNAVAILABLE');
   need(packet.plan?.kind !== 'undo' && packet.transactionId === receipt.transactionId
     && sha(stable(packet)) === receipt.packetDigest, 'E_TREE_UNDO_PACKET');
   const original = validateProjectTreeCohort(packet.plan);
-  need(original.kind !== LEGACY_SCENE_CREATE_KIND, 'E_TREE_UNDO_UNAVAILABLE');
+  need(original.kind !== LEGACY_SCENE_CREATE_KIND && !isRetainedSceneMutation(original.kind), 'E_TREE_UNDO_UNAVAILABLE');
   need(input.currentManifestText === original.manifestText, 'E_TREE_UNDO_CAS');
   if (original.kind === 'trash-scene') {
     const target = original.entries.find(entry => entry.role === 'trashScene');

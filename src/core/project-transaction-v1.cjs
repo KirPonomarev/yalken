@@ -8,9 +8,10 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 
 const { durableSaveTransaction: savePhysicalTransaction } = require('./save-coordinator-v1.cjs');
-const { bindTransaction, bindDurableSave } = require('./project-location-v1.cjs').createProjectLocationAdapter({
+const projectLocation = require('./project-location-v1.cjs').createProjectLocationAdapter({
   fsAdapter: fsp, path, sha256: value => sha256hex(value),
 });
+const { bindTransaction, bindDurableSave } = projectLocation;
 const durableSaveTransaction = options => bindDurableSave(savePhysicalTransaction, options);
 const { MODE: COMMENT_REBASE_MODE, RETURN_MODE: COMMENT_TEXT_RETURN_MODE, planCommentAnchorSave, planCommentTextReturn } = require('./word-comment-anchor-save-v1.cjs');
 const { validateNoteCohort, validateManuscriptDocument, planManuscriptNoteAnchorSave, MODE: NOTE_REBASE_MODE, LIMITS: NOTE_LIMITS } = require('./word-manuscript-notes-v1.cjs');
@@ -21,6 +22,13 @@ const MEDIA_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v6';
 const TREE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v7';
 const TREE_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v7';
 const TREE_RECEIPT_SCHEMA_VERSION = 'yalken.project-transaction.tree-receipt.v1';
+const RETAINED_TREE_PACKET_SCHEMA_VERSION = 'yalken.project-transaction.retained-scene-packet.v1';
+const RETAINED_TREE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.retained-scene-journal.v1';
+const RETAINED_TREE_RECEIPT_SCHEMA_VERSION = 'yalken.project-transaction.retained-scene-receipt.v1';
+const RETAINED_HISTORY_LIMIT = 2048;
+const retainedJournal = value => value?.schemaVersion === RETAINED_TREE_JOURNAL_SCHEMA_VERSION;
+const usesTreeJournal = value => retainedJournal(value)
+  || (value?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && value.mode !== 'SCENE_RESOURCE_CONTINUATION_V1');
 const treeCommitPathFor = manifestPath => `${manifestPath}.wp201-tree-commit.json`;
 const NOTE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v5';
 const NOTE_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v5';
@@ -827,7 +835,7 @@ async function failCorruptCommit({
   throw error;
 }
 
-async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = fsp, includeDigest = false }) {
+async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = fsp, includeDigest = false, retainedOnly = false }) {
   if (typeof manifestPath !== 'string' || manifestPath.length === 0) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_MANIFEST_PATH_REQUIRED', TRANSACTION_PHASES.ADMIT);
   }
@@ -841,11 +849,17 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
   try {
     candidate = JSON.parse(source);
   } catch {
+    if (retainedOnly && !source.includes(RETAINED_TREE_JOURNAL_SCHEMA_VERSION)) return Object.freeze({pending:false});
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_JSON', TRANSACTION_PHASES.RECOVER);
   }
-  if (candidate?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && candidate.mode !== 'SCENE_RESOURCE_CONTINUATION_V1') {
+  if (retainedOnly && !retainedJournal(candidate)) {
+    if (retainedKind(candidate?.packet?.plan?.kind)) treeError('E_TREE_COHORT_JOURNAL');
+    return Object.freeze({pending:false});
+  }
+  if (usesTreeJournal(candidate)) {
     const journal = await parseTreeJournal(source, manifestPath);
-    return Object.freeze({ pending: true, mode: 'tree', manifestPath, transactionId: journal.transactionId });
+    return Object.freeze({ pending: true, mode: 'tree', manifestPath, transactionId: journal.transactionId,
+      ...(retainedJournal(journal) ? { retainedScene:true } : {}) });
   }
   if (!candidate || ![JOURNAL_SCHEMA_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(candidate.schemaVersion)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
@@ -946,7 +960,7 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   }
   if (treeSource !== null) {
     let head; try { head = JSON.parse(treeSource); } catch { /* Existing parser reports malformed journal. */ }
-    if (head?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && head.mode !== 'SCENE_RESOURCE_CONTINUATION_V1') {
+    if (usesTreeJournal(head)) {
       if (expectedSceneRecovery) throw new ProjectTransactionError('E_PROJECT_TRANSACTION_RECOVERY_STALE', TRANSACTION_PHASES.RECOVER);
       return recoverTreeCohort({ manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, source: treeSource });
     }
@@ -2416,7 +2430,7 @@ async function inspectTreePacket(packet, manifestPath, fsAdapter, requireSide = 
     for (const name of await fsAdapter.readdir(absolute)) {
       if (allowed.has(name)) continue;
       treeNeed(directory.before && directory.after, 'E_TREE_COHORT_FOREIGN_ENTRY');
-      unclaimedReservations ??= (await treeModel()).unclaimedTreeReservationLeaves(packet.plan);
+      unclaimedReservations ??= await retainedAndUnclaimedLeaves(packet.plan,manifestPath,fsAdapter);
       const relative = directory.relativePath + '/' + name;
       treeNeed(unclaimedReservations.has(relative), 'E_TREE_COHORT_FOREIGN_ENTRY');
       const leaf = await fsAdapter.lstat(treeAbsolute(manifestPath, relative));
@@ -2560,13 +2574,562 @@ async function readTreeEnvelopeSource(target,manifestPath,fsAdapter,maxBytes=MAX
     treeNeed(Buffer.byteLength(source)===stat.size,'E_PROJECT_TRANSACTION_NOVEL_STALE');return source;
   }catch(error){if(error.code==='ENOENT')return null;throw error;}
 }
+
+const retainedKind = kind => kind === 'retained-scene-delete' || kind === 'retained-scene-undo';
+const retainedOperation = plan => plan.kind === 'retained-scene-undo' ? plan.input.deletePacket.plan.input : plan.input;
+const retainedIdentityKeys = ['dev','ino','birthtimeNs'];
+const retainedFileKeys = [...retainedIdentityKeys,'ctimeNs','mtimeNs','mode','nlink','size','uid'];
+
+function retainedStamp(stat, keys) {
+  treeNeed(keys.every(key => typeof stat[key] === 'bigint') && stat.ino > 0n, 'E_TREE_RETAINED_NATIVE_IDENTITY');
+  return Object.fromEntries(keys.map(key => [key, String(stat[key])]));
+}
+
+async function retainedLeaf(file, manifestPath, fsAdapter, optional = false) {
+  await assertResourceBoundary(file, manifestPath, fsAdapter);
+  let before;
+  try { before = await fsAdapter.lstat(file, { bigint:true }); }
+  catch (error) { if (optional && error.code === 'ENOENT') return null; throw error; }
+  treeNeed(before.isFile() && !before.isSymbolicLink() && before.nlink === 1n && before.size <= BigInt(MAX_ARTIFACT_BYTES),
+    'E_TREE_RETAINED_PHYSICAL_LEAF');
+  const identity = retainedStamp(before, retainedFileKeys);
+  const bytes = await fsAdapter.readFile(file, { flag:fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+  const after = await fsAdapter.lstat(file, { bigint:true });
+  treeNeed(Buffer.isBuffer(bytes) && bytes.length === Number(before.size) && canonicalize(identity) ===
+    canonicalize(retainedStamp(after, retainedFileKeys)), 'E_TREE_RETAINED_PHYSICAL_STALE');
+  return { identity, bytes };
+}
+
+async function retainedDirectory(file, manifestPath, fsAdapter) {
+  treeNeed(await treeDirectoryState(file,manifestPath,fsAdapter), 'E_TREE_RETAINED_DIRECTORY');
+  const stat = await fsAdapter.lstat(file,{ bigint:true });
+  treeNeed(stat.isDirectory() && !stat.isSymbolicLink() && await fsAdapter.realpath(file) === file, 'E_TREE_RETAINED_DIRECTORY');
+  return retainedStamp(stat,retainedIdentityKeys);
+}
+
+async function retainedLocationWitness(manifestPath, fsAdapter) {
+  const root = path.dirname(manifestPath);
+  const location = await retainedLeaf(projectLocation.locationPathFor(manifestPath),manifestPath,fsAdapter,true);
+  const binding = location === null ? null : JSON.parse(location.bytes.toString('utf8'));
+  treeNeed(!binding || binding.logicalManifestPath === manifestPath, 'E_TREE_RETAINED_LOCATION');
+  return {
+    bindingDigest:location === null ? null : sha256hex(location.bytes),
+    logicalManifestPath:manifestPath,physicalManifestPath:binding?.physicalManifestPath || manifestPath,
+    rootIdentity:await retainedDirectory(root,manifestPath,fsAdapter),
+  };
+}
+
+async function retainedMemberList(source, manifestPath, fsAdapter) {
+  const model = await treeModel();
+  const identity = await import('./projectTreeIdentity.mjs');
+  const scene = source.relativePath, target = treeAbsolute(manifestPath,scene), parent = path.posix.dirname(scene);
+  const ownerKey = identity.projectTreeTrashReservationKey(scene);
+  const names = await fsAdapter.readdir(path.dirname(target));
+  treeNeed(names.length <= model.TREE_COHORT_LIMITS.files, 'E_TREE_COHORT_BUDGET');
+  const relative = [];
+  for (const name of names) {
+    const member = parent + '/' + name;
+    if (identity.projectTreeTrashReservationKey(identity.projectTreeTrashCompanionOwner(member)) !== ownerKey) continue;
+    const role = model.retainedSceneMemberRole(member,scene,manifestPath);
+    treeNeed(role, 'E_TREE_RETAINED_FOREIGN_ENTRY');
+    relative.push({relativePath:member,role});
+  }
+  const backupDirectory = 'backups/' + sha256hex(target);
+  const backups = treeAbsolute(manifestPath,backupDirectory);
+  if (await treeDirectoryState(backups,manifestPath,fsAdapter)) {
+    const files = await fsAdapter.readdir(backups);
+    treeNeed(files.length + relative.length <= model.TREE_COHORT_LIMITS.files, 'E_TREE_COHORT_BUDGET');
+    for (const name of files) {
+      const member = backupDirectory + '/' + name;
+      const role = model.retainedSceneMemberRole(member,scene,manifestPath);
+      treeNeed(role, 'E_TREE_RETAINED_FOREIGN_ENTRY');
+      relative.push({relativePath:member,role});
+    }
+  }
+  return relative.sort((a,b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
+}
+
+async function captureRetainedMembers(source, manifestPath, fsAdapter) {
+  const list = await retainedMemberList(source,manifestPath,fsAdapter);
+  let total = 0;
+  const members = [];
+  for (const row of list) {
+    const captured = await retainedLeaf(treeAbsolute(manifestPath,row.relativePath),manifestPath,fsAdapter);
+    total += captured.bytes.length;
+    treeNeed(total <= MAX_ARTIFACT_BYTES, 'E_TREE_COHORT_BUDGET');
+    members.push({...row, identity:captured.identity,digest:sha256hex(captured.bytes),contentBase64:captured.bytes.toString('base64')});
+  }
+  treeNeed(canonicalize(await retainedMemberList(source,manifestPath,fsAdapter)) === canonicalize(list),
+    'E_TREE_RETAINED_PHYSICAL_STALE');
+  return members;
+}
+
+// The latest inverse must also expire after ordinary Save to a neighboring
+// registered scene, including Save that did not change the manifest raw bytes.
+async function retainedSaveFence(manifest, source, manifestPath, fsAdapter) {
+  const owned = Object.values(manifest.treeIdentity?.nodes || {}).filter(node =>
+    node?.present === true && ['scene','chapter-file'].includes(node.kind) && node.bindingKey?.startsWith('file:roman/'));
+  treeNeed(owned.length <= 2048, 'E_TREE_COHORT_BUDGET');
+  const files = owned.map(node => node.bindingKey.slice(5)).filter(relative => relative !== source.relativePath)
+    .map(relative => commitPathFor(treeAbsolute(manifestPath,relative))).sort();
+  const head = crypto.createHash('sha256');
+  for (const file of [...files,noteStatePath(manifestPath),commentStatePath(manifestPath)]) {
+    const value = await retainedLeaf(file,manifestPath,fsAdapter,true);
+    head.update(canonicalBytes([file, value && [value.identity,sha256hex(value.bytes)]]));
+  }
+  return head.digest('hex');
+}
+
+async function captureRetainedSceneDelete({ manifestPath, projectId, source, beforeManifestText, expectedTreeRevision,
+  operationId, verifyManifestContinuation, fsAdapter = fsp }) {
+  const location = await projectLocation.getProjectLocation({manifestPath,projectId,fsAdapter});
+  const logical = location.manifestPath, reader = location.fsAdapter;
+  const before = await readVerifiedProjectTreeMutationInInvocation({manifestPath:logical,projectId,fsAdapter:reader});
+  const raw = await readOptionalText(logical,reader);
+  treeNeed(raw === beforeManifestText && before.treeRevision === expectedTreeRevision, 'E_TREE_RETAINED_CONTEXT_STALE');
+  const manifest = JSON.parse(raw);
+  const model = await treeModel();
+  const input = {
+    schemaVersion:model.RETAINED_SCENE_PLAN_SCHEMA,projectId,manifestPath:logical,source,beforeManifestText:raw,
+    expectedTreeRevision,operationId,previousReceiptText:before.receipt ? canonicalBytes(before.receipt) : null,
+    previousHeadReceiptText:before.retainedHeadReceipt ? canonicalBytes(before.retainedHeadReceipt) : null,
+    location:await retainedLocationWitness(logical,reader),
+    parentIdentity:await retainedDirectory(path.dirname(treeAbsolute(logical,source.relativePath)),logical,reader),
+    members:await captureRetainedMembers(source,logical,reader),
+    saveFence:await retainedSaveFence(manifest,source,logical,reader),
+  };
+  treeNeed(input.location.physicalManifestPath === manifestPath, 'E_TREE_RETAINED_LOCATION');
+  const plan = model.planRetainedSceneDelete(input);
+  const marker = await readVerifiedProjectTransactionInInvocation({
+    manifestPath:logical,scenePath:treeAbsolute(logical,source.relativePath),fsAdapter:reader,verifyManifestContinuation,
+  });
+  const captured = input.members.find(row => row.role === 'sceneCommit');
+  treeNeed(marker.transactionId === JSON.parse(treeText(captured.contentBase64)).transactionId, 'E_TREE_RETAINED_MARKER');
+  await location.assertCurrent();
+  return plan;
+}
+
+function treeMutationReceipt(packet) {
+  return { schemaVersion:retainedKind(packet.plan.kind) ? RETAINED_TREE_RECEIPT_SCHEMA_VERSION : TREE_RECEIPT_SCHEMA_VERSION,
+    projectId:packet.projectId,transactionId:packet.transactionId,treeRevision:packet.plan.expectedTreeRevision + 1,
+    kind:packet.plan.kind,packetDigest:sha256hex(canonicalize(packet)) };
+}
+
+async function assertRetainedPhysical(plan, manifestPath, fsAdapter, allowSaved = false) {
+  const input = retainedOperation(plan);
+  treeNeed(canonicalize(await retainedLocationWitness(manifestPath,fsAdapter)) === canonicalize(input.location),
+    'E_TREE_RETAINED_LOCATION');
+  const scope = path.dirname(treeAbsolute(manifestPath,input.source.relativePath));
+  treeNeed(canonicalize(await retainedDirectory(scope,manifestPath,fsAdapter)) === canonicalize(input.parentIdentity),
+    'E_TREE_RETAINED_PHYSICAL_STALE');
+  const current = await captureRetainedMembers(input.source,manifestPath,fsAdapter);
+  if (canonicalize(current) === canonicalize(input.members)) return;
+  treeNeed(allowSaved && plan.kind === 'retained-scene-undo', 'E_TREE_RETAINED_PHYSICAL_STALE');
+  const beforeMarker = input.members.find(row => row.role === 'sceneCommit');
+  const marker = current.find(row => row.role === 'sceneCommit');
+  const scene = current.find(row => row.role === 'scene');
+  treeNeed(marker && scene, 'E_TREE_RETAINED_PHYSICAL_STALE');
+  if (marker.digest === beforeMarker.digest) {
+    // Following Undo, stock snapshot maintenance may change backup members.
+    // It may not replace either active leaf underneath the retained marker.
+    treeNeed(canonicalize(marker) === canonicalize(beforeMarker)
+      && canonicalize(scene) === canonicalize(input.members.find(row=>row.role==='scene')), 'E_TREE_RETAINED_PHYSICAL_STALE');
+    return;
+  }
+  const checked = await readCommitRecordState({scenePath:treeAbsolute(manifestPath,input.source.relativePath),manifestPath,
+    observedScene:treeText(scene.contentBase64),fsAdapter});
+  treeNeed(checked.status === 'VALID' && checked.source === treeText(marker.contentBase64)
+    && checked.record.transactionId !== JSON.parse(treeText(beforeMarker.contentBase64)).transactionId, 'E_TREE_RETAINED_PHYSICAL_STALE');
+  // Main still has to verify this new ordinary Save marker's manifest
+  // ancestry. A worker-side read of a packet never supplies that authority.
+  return checked.record.manifestDigest;
+}
+
+async function ownRetainedLeaves(plan, manifestPath, fsAdapter, operation) {
+  const input = retainedOperation(plan);
+  const opened = [];
+  try {
+    for (const row of input.members) {
+      const file = treeAbsolute(manifestPath,row.relativePath);
+      await assertResourceBoundary(file,manifestPath,fsAdapter);
+      const handle = await fsAdapter.open(file,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      opened.push({file,handle,identity:row.identity});
+    }
+    const assertCurrent = async () => {
+      for (const {file,handle,identity} of opened) {
+        const stamp = canonicalize(identity);
+        treeNeed(canonicalize(retainedStamp(await handle.stat({bigint:true}),retainedFileKeys)) === stamp
+          && canonicalize(retainedStamp(await fsAdapter.lstat(file,{bigint:true}),retainedFileKeys)) === stamp,
+        'E_TREE_RETAINED_PHYSICAL_STALE');
+      }
+      await assertRetainedPhysical(plan,manifestPath,fsAdapter);
+    };
+    await assertCurrent();
+    return await operation(assertCurrent);
+  } finally {
+    const settled = await Promise.allSettled(opened.map(({handle})=>handle.close()));
+    const failure = settled.find(row=>row.status==='rejected');
+    if (failure) throw failure.reason;
+  }
+}
+
+async function readRetainedLineagePacket(id, manifestPath, fsAdapter, retained = true) {
+  treeNeed(isDigest(id), 'E_TREE_RETAINED_HEAD');
+  const file = recoveryPacketPathFor(manifestPath,id);
+  const limit = retained ? MAX_ARTIFACT_BYTES : MAX_NOVEL_WORD_RETURN_BYTES;
+  const raw = await readTreeEnvelopeSource(file,manifestPath,fsAdapter,limit);
+  treeNeed(raw !== null, 'E_TREE_COHORT_PACKET_MISSING');
+  const packet = await validateTreePacket(JSON.parse(raw),manifestPath);
+  treeNeed(packet.transactionId === id && (!retained || retainedKind(packet.plan.kind))
+    && raw === canonicalBytes(packet), 'E_TREE_RETAINED_PREDECESSOR');
+  return packet;
+}
+
+async function verifyRetainedHead(manifest, receipt, packet, manifestPath, fsAdapter, archive = null, verifyRestored = true) {
+  const readPacket = (id, retained = true) => archive ? archive.readPacket(id)
+    : readRetainedLineagePacket(id,manifestPath,fsAdapter,retained);
+  const assertPhysical = (plan,allowSaved = false) => archive ? archive.assertPhysical(plan,allowSaved)
+    : assertRetainedPhysical(plan,manifestPath,fsAdapter,allowSaved);
+  const model = await treeModel();
+  const head = model.readRetainedSceneHead(manifest);
+  if (!head) {
+    treeNeed(!retainedKind(receipt?.kind), 'E_TREE_RETAINED_HEAD');
+    return {};
+  }
+  treeNeed(receipt && packet && receipt.treeRevision >= head.treeRevision
+    && canonicalize(model.readRetainedSceneHead(JSON.parse(packet.plan.manifestText))) === canonicalize(head), 'E_TREE_RETAINED_HEAD');
+  let current = packet.transactionId === head.operationId ? packet : await readPacket(head.operationId);
+  const headReceipt = treeMutationReceipt(current), live = new Set(), seen = new Set(), physical = [];
+  const continuedRestoredSaves = new Set();
+  const headBefore = current.plan.beforeManifestText;
+  for (let count = 0, expected = headReceipt; ; count++) {
+    treeNeed(count < RETAINED_HISTORY_LIMIT && !seen.has(current.transactionId) && retainedKind(current.plan.kind)
+      && current.projectId === manifest.projectId && current.transactionId === expected.transactionId
+      && canonicalize(treeMutationReceipt(current)) === canonicalize(expected), 'E_TREE_RETAINED_PREDECESSOR');
+    if (count === 0) treeNeed(head.treeRevision === expected.treeRevision && head.phase === expected.kind
+      && (receipt.treeRevision === expected.treeRevision ? canonicalize(receipt) === canonicalize(expected)
+        : !retainedKind(receipt.kind)), 'E_TREE_RETAINED_HEAD');
+    seen.add(current.transactionId);
+    const input = retainedOperation(current.plan), node = manifest.treeIdentity?.nodes?.[input.source.nodeId];
+    if (!live.has(input.source.nodeId)) {
+      live.add(input.source.nodeId);
+      if (current.plan.kind === 'retained-scene-delete') {
+        treeNeed(node?.present === false && node.bindingKey === 'virtual:trashed:' + input.source.nodeId
+          && node.trashReservation?.relativePath === input.source.relativePath, 'E_TREE_RETAINED_HEAD');
+        await assertPhysical(current.plan);
+        physical.push(...input.members.map(row=>row.relativePath));
+      } else if (verifyRestored && node?.present === true && node.bindingKey === 'file:' + input.source.relativePath) {
+        const source = await assertPhysical(current.plan,true);
+        if (source) continuedRestoredSaves.add(source);
+      }
+    }
+    const {previousHeadReceiptText:prior,previousReceiptText:previous} = current.plan.input;
+    if (previous !== null && previous !== prior) {
+      const expectedPrevious = JSON.parse(previous);
+      const predecessor = await readPacket(expectedPrevious.transactionId,false);
+      treeNeed(!retainedKind(predecessor.plan.kind) && canonicalBytes(treeMutationReceipt(predecessor)) === previous,
+        'E_TREE_RETAINED_PREDECESSOR');
+    }
+    if (prior === null) break;
+    expected = JSON.parse(prior);
+    treeNeed(expected.treeRevision < treeMutationReceipt(current).treeRevision, 'E_TREE_RETAINED_PREDECESSOR');
+    current = await readPacket(expected.transactionId);
+  }
+  return {retainedHeadReceipt:headReceipt,retainedHeadBeforeDigest:sha256hex(headBefore),
+    retainedHistoryDepth:seen.size,retainedMemberPaths:physical,continuedRestoredSaves:[...continuedRestoredSaves]};
+}
+
+async function retainedAndUnclaimedLeaves(plan,manifestPath,fsAdapter) {
+  const model = await treeModel();
+  const leaves = model.unclaimedTreeReservationLeaves(plan);
+  if (!leaves.size) return leaves;
+  const before = JSON.parse(plan.beforeManifestText);
+  const head = model.readRetainedSceneHead(before);
+  if (!head) return leaves;
+  treeNeed(canonicalize(head) === canonicalize(model.readRetainedSceneHead(JSON.parse(plan.manifestText))),
+    'E_TREE_RETAINED_HEAD');
+  const headPacket = await readRetainedLineagePacket(head.operationId,manifestPath,fsAdapter);
+  const state = await verifyRetainedHead(before,treeMutationReceipt(headPacket),headPacket,manifestPath,fsAdapter,null,false);
+  const { projectTreeTrashCompanionOwner } = await import('./projectTreeIdentity.mjs');
+  for (const relativePath of state.retainedMemberPaths) {
+    if (leaves.has(projectTreeTrashCompanionOwner(relativePath))) leaves.add(relativePath);
+  }
+  return leaves;
+}
+
+async function verifyArchivedRetainedScenes({ entries }) {
+  const name = 'project.craftsman.json';
+  const members = new Map(entries.map(entry => [entry.relativePath,entry.buffer]));
+  const rawManifest = members.get(name);
+  if (!rawManifest || !Object.hasOwn(JSON.parse(rawManifest.toString('utf8')), 'retainedSceneHeadV1')) return null;
+  const manifest = JSON.parse(rawManifest.toString('utf8'));
+  treeNeed(members.size === entries.length && Buffer.isBuffer(rawManifest)
+    && rawManifest.length <= MAX_ARTIFACT_BYTES, 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+  const boundary = path.parse(path.resolve(name)).root;
+  const rootManifest = path.join(boundary,name);
+  const bytes = relative => {
+    const data = members.get(relative);
+    treeNeed(Buffer.isBuffer(data) && data.length <= MAX_ARTIFACT_BYTES, 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+    return data;
+  };
+  treeNeed(!members.has(journalPathFor(name)), 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+  const rawReceipt = bytes(treeCommitPathFor(name)), receipt = JSON.parse(rawReceipt.toString('utf8'));
+  const packetMember = id => {
+    treeNeed(isDigest(id), 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+    return bytes(path.relative(boundary,recoveryPacketPathFor(rootManifest,id)));
+  };
+  const rawPacket = packetMember(receipt.transactionId);
+  const top = JSON.parse(rawPacket.toString('utf8'));
+  treeNeed(path.isAbsolute(top.manifestPath) && path.basename(top.manifestPath) === name, 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+  const manifestPath = top.manifestPath;
+  const packetAt = async (id, data=packetMember(id)) => {
+    const packet = await validateTreePacket(JSON.parse(data.toString('utf8')),manifestPath);
+    treeNeed(packet.transactionId === id && data.equals(Buffer.from(canonicalBytes(packet))), 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+    return packet;
+  };
+  const latest = await packetAt(receipt.transactionId,rawPacket);
+  treeNeed(rawReceipt.equals(Buffer.from(canonicalBytes(treeMutationReceipt(latest)))), 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+  const model = await treeModel(), identity = await import('./projectTreeIdentity.mjs');
+  const state = await verifyRetainedHead(manifest,receipt,latest,manifestPath,null,{
+    readPacket:packetAt,
+    async assertPhysical(plan, allowSaved) {
+      // Restored files are ordinary active files. Their archived raw history is
+      // still checked in the immutable packet, even after a later ordinary Save.
+      if (allowSaved) return;
+      const input = retainedOperation(plan);
+      const owner = input.source.relativePath, ownerKey = identity.projectTreeTrashReservationKey(owner);
+      const backup = 'backups/' + sha256hex(treeAbsolute(manifestPath,owner)) + '/';
+      const occupied = [...members.keys()].filter(relative =>
+        identity.projectTreeTrashReservationKey(identity.projectTreeTrashCompanionOwner(relative)) === ownerKey
+        || relative.startsWith(backup));
+      treeNeed(occupied.length === input.members.length, 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+      for (const row of input.members) {
+        treeNeed(occupied.includes(row.relativePath) && model.retainedSceneMemberRole(row.relativePath,owner,manifestPath) === row.role
+          && bytes(row.relativePath).equals(Buffer.from(row.contentBase64,'base64')), 'E_TREE_RETAINED_ARCHIVE_MEMBER');
+      }
+    },
+  });
+  return {projectId:manifest.projectId,head:state.retainedHeadReceipt};
+}
+
+async function verifyRetainedTransition(plan, from, to, verifyManifestContinuation) {
+  if (from === to) return;
+  const input = retainedOperation(plan);
+  treeNeed(typeof verifyManifestContinuation === 'function', 'E_TREE_RETAINED_CONTINUATION');
+  const request = { manifestPath:input.location.logicalManifestPath,fromDigest:sha256hex(from),toDigest:sha256hex(to),captureCurrent:true };
+  const result = await verifyManifestContinuation(request);
+  treeNeed(result?.ok === true && result.projectId === plan.projectId
+    && result.manifestPath === request.manifestPath && result.fromDigest === request.fromDigest && result.toDigest === request.toDigest
+    && typeof result.isCurrent === 'function' && result.isCurrent(), 'E_TREE_RETAINED_CONTINUATION');
+}
+
+async function retainedManifestSide(plan, side, manifestPath, fsAdapter, publishManifest, verifyManifestContinuation, revision, check) {
+  const current = await readOptionalText(manifestPath,fsAdapter);
+  const before = plan.beforeManifestText, after = plan.manifestText;
+  const next = side === 'after' ? after : before;
+  treeNeed(current === before || current === after, 'E_TREE_COHORT_MANIFEST_CAS');
+  await check();
+  if (current !== next) {
+    await publishManifestExact({publishManifest,manifestPath,expectedText:current,nextText:next,revision,
+      reason:'project-tree-retained-' + side});
+    treeNeed(await readOptionalText(manifestPath,fsAdapter) === next, 'E_TREE_COHORT_MANIFEST_CAS');
+    await verifyRetainedTransition(plan,current,next,verifyManifestContinuation);
+  }
+  if (side === 'after') await verifyRetainedTransition(plan,before,after,verifyManifestContinuation);
+  await check();
+  treeNeed(await readOptionalText(manifestPath,fsAdapter) === next, 'E_TREE_COHORT_MANIFEST_CAS');
+}
+
+async function retainedProtocolLeaf(file, manifestPath, fsAdapter, expected) {
+  const snapshot = await retainedLeaf(file,manifestPath,fsAdapter,true);
+  treeNeed((snapshot ? snapshot.bytes.toString('utf8') : null) === expected, 'E_TREE_RETAINED_PROTOCOL_STALE');
+  return snapshot?.identity || null;
+}
+
+async function assertRetainedProtocolLeaf(file, manifestPath, fsAdapter, expected, identity) {
+  const current = await retainedProtocolLeaf(file,manifestPath,fsAdapter,expected);
+  treeNeed(canonicalize(current) === canonicalize(identity), 'E_TREE_RETAINED_PROTOCOL_STALE');
+}
+
+async function writeRetainedProtocolLeaf({file,manifestPath,fsAdapter,revision,before,after,identity,check}) {
+  let publicationIdentity;
+  const content = Buffer.from(after,'utf8');
+  await durableSaveTransaction({filePath:file,content,revision,fsAdapter,
+    async publishWithGuard(from, _to, verifyTarget) {
+      // The coordinator supplies a physical staging name. Use the same
+      // guarded namespace as the transaction even under a location binding.
+      const staging = path.join(path.dirname(file),path.basename(from));
+      const prepared = await retainedLeaf(staging,manifestPath,fsAdapter);
+      treeNeed(prepared.bytes.equals(content), 'E_TREE_RETAINED_PROTOCOL_STALE');
+      publicationIdentity = retainedIdentityKeys.map(key=>prepared.identity[key]);
+      await check();
+      await assertRetainedProtocolLeaf(file,manifestPath,fsAdapter,before,identity);
+      if (identity === null) {
+        await fsAdapter.link(staging,file);
+        const linked = await fsAdapter.lstat(file,{bigint:true});
+        treeNeed(linked.isFile() && linked.nlink === 2n
+          && retainedIdentityKeys.every((key,index)=>String(linked[key]) === publicationIdentity[index]),
+        'E_TREE_RETAINED_PROTOCOL_STALE');
+        await fsAdapter.unlink(staging);
+      } else {
+        if (verifyTarget) await verifyTarget();
+        await fsAdapter.rename(staging,file);
+      }
+    },
+  });
+  const published = await retainedProtocolLeaf(file,manifestPath,fsAdapter,after);
+  treeNeed(retainedIdentityKeys.every((key,index)=>published[key] === publicationIdentity[index]),
+    'E_TREE_RETAINED_PROTOCOL_STALE');
+  return published;
+}
+
+async function persistRetainedPacket(packet,fsAdapter,check) {
+  const {manifestPath,revision} = packet;
+  const file = recoveryPacketPathFor(manifestPath,packet.transactionId);
+  const bytes = canonicalBytes(packet);
+  const saved = await retainedLeaf(file,manifestPath,fsAdapter,true);
+  if (saved) {
+    treeNeed(saved.bytes.equals(Buffer.from(bytes)), 'E_TREE_COHORT_PACKET_CONFLICT');
+    return saved.identity;
+  }
+  await check();
+  await ensureCompanionDirectory(file,manifestPath,fsAdapter);
+  return writeRetainedProtocolLeaf({file,manifestPath,fsAdapter,revision,before:null,after:bytes,identity:null,check});
+}
+
+async function commitRetainedScene({manifestPath, revision, plan, publishManifest, verifyManifestContinuation, revalidate, fsAdapter}) {
+  treeNeed(typeof revalidate === 'function' && typeof publishManifest === 'function' && plan.input.manifestPath === manifestPath
+    && Number.isSafeInteger(revision) && revision >= 0, 'E_TREE_COHORT_AUTHORITY');
+  const model = await treeModel();
+  model.validateProjectTreeCohort(plan);
+  await revalidate();
+  const current = await readVerifiedProjectTreeMutationInInvocation({manifestPath,projectId:plan.projectId,fsAdapter});
+  treeNeed((current.retainedHistoryDepth || 0) < RETAINED_HISTORY_LIMIT, 'E_TREE_COHORT_BUDGET');
+  const prior = current.receipt ? canonicalBytes(current.receipt) : null;
+  const priorHead = current.retainedHeadReceipt ? canonicalBytes(current.retainedHeadReceipt) : null;
+  const input = retainedOperation(plan);
+  treeNeed(prior === plan.input.previousReceiptText && priorHead === plan.input.previousHeadReceiptText
+    && current.treeRevision === plan.expectedTreeRevision
+    && (plan.kind !== 'retained-scene-undo' || current.lastMutation?.canUndo === true), 'E_TREE_RETAINED_UNDO_STALE');
+  return ownRetainedLeaves(plan,manifestPath,fsAdapter,async physical => {
+    const check = async () => { await revalidate(); await physical(); await revalidate(); };
+    await check();
+    const before = await readOptionalText(manifestPath,fsAdapter);
+    treeNeed(before === plan.beforeManifestText
+      && await retainedSaveFence(JSON.parse(before),input.source,manifestPath,fsAdapter) === input.saveFence, 'E_TREE_RETAINED_CONTEXT_STALE');
+    const receiptFile = treeCommitPathFor(manifestPath), journalFile = journalPathFor(manifestPath);
+    const previousIdentity = await retainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,prior);
+    const marker = JSON.parse(treeText(input.members.find(row=>row.role==='sceneCommit').contentBase64));
+    const markerSource = input.beforeManifestText;
+    const markerCurrent = sha256hex(markerSource);
+    if (marker.manifestDigest !== markerCurrent) {
+      const request = {manifestPath:input.location.logicalManifestPath,fromDigest:marker.manifestDigest,toDigest:markerCurrent,captureCurrent:true};
+      const verified = await verifyManifestContinuation?.(request);
+      treeNeed(verified?.ok && verified.projectId === plan.projectId && verified.manifestPath === request.manifestPath
+        && verified.fromDigest === request.fromDigest && verified.toDigest === request.toDigest && verified.isCurrent?.(),
+      'E_TREE_RETAINED_CONTINUATION');
+    }
+    if (plan.kind === 'retained-scene-undo') await verifyRetainedTransition(plan,markerSource,before,verifyManifestContinuation);
+    const packet = {schemaVersion:RETAINED_TREE_PACKET_SCHEMA_VERSION,manifestPath,revision,plan,
+      projectId:plan.projectId,transactionId:plan.operationId,entries:plan.entries};
+    const receipt = treeMutationReceipt(packet), receiptText = canonicalBytes(receipt);
+    const journal = {schemaVersion:RETAINED_TREE_JOURNAL_SCHEMA_VERSION,manifestPath,transactionId:packet.transactionId,
+      previousReceiptText:prior,receiptText,packet};
+    const journalText = canonicalBytes(journal);
+    await parseTreeJournal(journalText,manifestPath);
+    const packetFile = recoveryPacketPathFor(manifestPath,packet.transactionId);
+    const beforeJournal = async () => {
+      await check();
+      await assertRetainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,prior,previousIdentity);
+      await retainedProtocolLeaf(packetFile,manifestPath,fsAdapter,null);
+      treeNeed(await readOptionalText(manifestPath,fsAdapter) === before
+        && await retainedSaveFence(JSON.parse(before),input.source,manifestPath,fsAdapter) === input.saveFence,
+      'E_TREE_RETAINED_CONTEXT_STALE');
+    };
+    const journalIdentity = await writeRetainedProtocolLeaf({file:journalFile,manifestPath,fsAdapter,revision,
+      before:null,after:journalText,identity:null,check:beforeJournal});
+    const ownsJournal = async () => {
+      await check();
+      await assertRetainedProtocolLeaf(journalFile,manifestPath,fsAdapter,journalText,journalIdentity);
+      await assertRetainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,prior,previousIdentity);
+    };
+    await retainedManifestSide(plan,'after',manifestPath,fsAdapter,publishManifest,verifyManifestContinuation,revision,ownsJournal);
+    const packetIdentity = await persistRetainedPacket(packet,fsAdapter,ownsJournal);
+    const prepareReceipt = async () => {
+      await ownsJournal();
+      await assertRetainedProtocolLeaf(packetFile,manifestPath,fsAdapter,canonicalBytes(packet),packetIdentity);
+      treeNeed(await readOptionalText(manifestPath,fsAdapter) === plan.manifestText, 'E_TREE_COHORT_RECEIPT_BINDING');
+    };
+    const receiptIdentity = await writeRetainedProtocolLeaf({file:receiptFile,manifestPath,fsAdapter,revision,
+      before:prior,after:receiptText,identity:previousIdentity,check:prepareReceipt});
+    await physical();
+    treeNeed(await readOptionalText(manifestPath,fsAdapter) === plan.manifestText, 'E_TREE_COHORT_RECEIPT_BINDING');
+    const result = {success:true,changed:true,code:'TREE_COHORT_COMMITTED',transactionId:packet.transactionId,
+      treeRevision:receipt.treeRevision,lastMutation:{id:packet.transactionId,kind:plan.kind,
+        canUndo:plan.kind==='retained-scene-delete',unavailableReason:plan.kind==='retained-scene-delete' ? null : 'TREE_UNDO_CONSUMED'}};
+    try {
+      await revalidate('retained-committed');
+      await physical();
+      await assertRetainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,receiptText,receiptIdentity);
+      await assertRetainedProtocolLeaf(journalFile,manifestPath,fsAdapter,journalText,journalIdentity);
+      await removeDurably(journalFile,fsAdapter);
+    } catch (error) {
+      // The exact receipt and after-image already survived readback. A later
+      // owner, draft or cleanup failure cannot turn this into a pre-effect refusal.
+      return {...result,cleanupPending:true};
+    }
+    return result;
+  });
+}
+
+async function recoverRetainedScene(journal, {manifestPath,publishManifest,verifyManifestContinuation,revalidate,fsAdapter}) {
+  const {packet,receiptText,previousReceiptText} = journal, {plan,revision} = packet;
+  const source = canonicalBytes(journal);
+  return ownRetainedLeaves(plan,manifestPath,fsAdapter,async physical => {
+    const receiptFile = treeCommitPathFor(manifestPath), journalFile = journalPathFor(manifestPath);
+    const receiptAtStart = await readOptionalText(receiptFile,fsAdapter);
+    const receiptIdentity = await retainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,receiptAtStart);
+    const journalIdentity = await retainedProtocolLeaf(journalFile,manifestPath,fsAdapter,source);
+    const check = async () => {
+      await revalidate();
+      await physical();
+      await assertRetainedProtocolLeaf(receiptFile,manifestPath,fsAdapter,receiptAtStart,receiptIdentity);
+      await assertRetainedProtocolLeaf(journalFile,manifestPath,fsAdapter,source,journalIdentity);
+      await revalidate();
+    };
+    await check();
+    const committed = receiptAtStart === receiptText;
+    treeNeed(committed || receiptAtStart === previousReceiptText, 'E_TREE_COHORT_COMMIT_CONFLICT');
+    if (previousReceiptText !== null) {
+      const previous = JSON.parse(previousReceiptText);
+      const previousPacket = await readRetainedLineagePacket(previous.transactionId,manifestPath,fsAdapter,retainedKind(previous.kind));
+      treeNeed(canonicalBytes(treeMutationReceipt(previousPacket)) === previousReceiptText, 'E_TREE_RETAINED_PREDECESSOR');
+      await verifyRetainedHead(JSON.parse(plan.beforeManifestText),previous,previousPacket,manifestPath,fsAdapter);
+    }
+    await retainedManifestSide(plan,committed ? 'after' : 'before',manifestPath,fsAdapter,publishManifest,verifyManifestContinuation,revision,check);
+    if (committed) await persistRetainedPacket(packet,fsAdapter,check);
+    await check();
+    await removeDurably(journalFile,fsAdapter);
+    return {recovered:true,outcome:committed ? 'COMMITTED_ROLLED_FORWARD' : 'UNCOMMITTED_ROLLED_BACK',
+      transactionId:packet.transactionId,mode:'tree'};
+  });
+}
+
 function validateTreePacketShape(packet, manifestPath) {
-  treeNeed(packet?.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && packet.manifestPath === manifestPath
+  const schema = retainedKind(packet?.plan?.kind) ? RETAINED_TREE_PACKET_SCHEMA_VERSION : TREE_JOURNAL_SCHEMA_VERSION;
+  treeNeed(packet?.schemaVersion === schema && packet.manifestPath === manifestPath
     && typeof packet.projectId === 'string' && packet.projectId === packet.plan?.projectId
     && Number.isSafeInteger(packet.revision) && packet.revision >= 0, 'E_TREE_COHORT_JOURNAL');
 }
 function validateTreePacketBinding(packet, manifestPath) {
   validateTreePacketShape(packet, manifestPath);
+  if (retainedKind(packet.plan.kind)) {
+    treeNeed(Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId'
+      && packet.plan.input.manifestPath === manifestPath && packet.transactionId === packet.plan.operationId
+      && canonicalize(packet.entries) === canonicalize(packet.plan.entries)
+      && Buffer.byteLength(canonicalBytes(packet)) <= MAX_ARTIFACT_BYTES, 'E_TREE_RETAINED_PACKET');
+    return;
+  }
   const id = sha256hex(`${packet.projectId}\n${packet.plan.planDigest}\n${packet.revision}`);
   treeNeed(packet.transactionId === id && canonicalize(packet.entries) === canonicalize(buildTreeEntries(packet.plan, manifestPath, packet.revision, id)), 'E_TREE_COHORT_JOURNAL_BINDING');
   treeNeed(Buffer.byteLength(isNovelTreePacket(packet)||isNovelWordReturnPacket(packet) ? canonicalBytes(packet) : canonicalize(packet))
@@ -2590,6 +3153,7 @@ async function validateTreePacket(packet, manifestPath) {
     treeNeed(bindingPath === manifestPath && Object.keys(packet).sort().join(',') === 'entries,manifestPath,plan,projectId,revision,schemaVersion,transactionId',
       'E_TREE_TRASH_PACKET_BINDING');
   }
+  if (packet.plan.kind === 'retained-scene-undo') await validateTreePacket(packet.plan.input.deletePacket, manifestPath);
   if (packet.plan.kind === 'undo') await validateTreePacket(packet.plan.input.retainedPacket, manifestPath);
   if(packet.plan.kind==='word-mixed-return'&&packet.plan.input.history) {
     // Schema 6's independently regenerated meaning already validates this
@@ -2683,6 +3247,14 @@ async function buildVerifiedTreePacket(plan, manifestPath, revision, internallyO
 }
 function validateTreeJournalEnvelope(journal, source, manifestPath) {
   treeNeed(Buffer.byteLength(source) <= treeEnvelopeLimit(journal.packet), 'E_TREE_COHORT_BUDGET');
+  if (retainedKind(journal.packet.plan.kind)) {
+    treeNeed(retainedJournal(journal) && journal.manifestPath === manifestPath && journal.transactionId === journal.packet.transactionId
+      && Object.keys(journal).sort().join(',') === 'manifestPath,packet,previousReceiptText,receiptText,schemaVersion,transactionId'
+      && journal.previousReceiptText === journal.packet.plan.input.previousReceiptText
+      && journal.receiptText === canonicalBytes(treeMutationReceipt(journal.packet))
+      && source === canonicalBytes(journal) && Buffer.byteLength(source) <= MAX_ARTIFACT_BYTES, 'E_TREE_RETAINED_JOURNAL');
+    return journal;
+  }
   treeNeed(journal.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && journal.transactionId === journal.packet.transactionId
     && journal.manifestPath === manifestPath && (journal.previousReceiptText === null || typeof journal.previousReceiptText === 'string'), 'E_TREE_COHORT_JOURNAL');
   const receipt = JSON.parse(journal.receiptText);
@@ -2790,6 +3362,7 @@ async function preserveTreeConflict(journal, error, fsAdapter) {
 async function recoverTreeCohort({ manifestPath, publishManifest, verifyManifestContinuation, revalidate, fsAdapter, source }) {
   treeNeed(typeof revalidate === 'function' && typeof publishManifest === 'function', 'E_TREE_COHORT_AUTHORITY');
   const journal = await parseTreeJournal(source, manifestPath);
+  if (retainedJournal(journal)) return recoverRetainedScene(journal,{manifestPath,publishManifest,verifyManifestContinuation,revalidate,fsAdapter});
   treeNeed(!isMarkedSceneTrash(journal.packet.plan), 'E_TREE_TRASH_RECOVERY_REQUIRES_WRITER');
   await revalidate();
   const currentReceipt = await readOptionalText(treeCommitPathFor(manifestPath), fsAdapter);
@@ -2822,20 +3395,24 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
   treeNeed(typeof parsed.projectId === 'string' && (!projectId || parsed.projectId === projectId), 'E_TREE_COHORT_PROJECT');
   if (await readOptionalText(journalPathFor(manifestPath), fsAdapter) !== null) treeError('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
   const source = await treeRead(treeCommitPathFor(manifestPath), manifestPath, fsAdapter);
-  if (source === null) return { treeRevision: 0, lastMutation: null, receipt: null, retainedPacket: null };
+  if (source === null) {
+    treeNeed(!Object.hasOwn(parsed,'retainedSceneHeadV1'), 'E_TREE_RETAINED_RECEIPT_MISSING');
+    return { treeRevision: 0, lastMutation: null, receipt: null, retainedPacket: null };
+  }
   let receipt; try { receipt = JSON.parse(treeText(source)); } catch { treeError('E_TREE_COHORT_RECEIPT'); }
-  treeNeed(receipt.schemaVersion === TREE_RECEIPT_SCHEMA_VERSION && receipt.projectId === parsed.projectId
+  const schema = retainedKind(receipt?.kind) ? RETAINED_TREE_RECEIPT_SCHEMA_VERSION : TREE_RECEIPT_SCHEMA_VERSION;
+  treeNeed(receipt?.schemaVersion === schema && receipt.projectId === parsed.projectId
     && isDigest(receipt.transactionId) && isDigest(receipt.packetDigest) && Number.isSafeInteger(receipt.treeRevision) && receipt.treeRevision > 0, 'E_TREE_COHORT_RECEIPT');
   const target=recoveryPacketPathFor(manifestPath,receipt.transactionId);
   if(invocation){invocation.successPaths ||= new Set();invocation.successPaths.add(target);}
   const packetSource = await readTreeEnvelopeSource(target, manifestPath, fsAdapter,
-    receipt.kind === LEGACY_SCENE_CREATE_KIND ? MAX_ARTIFACT_BYTES + 1 : MAX_NOVEL_WORD_RETURN_BYTES);
+    retainedKind(receipt.kind) || receipt.kind === LEGACY_SCENE_CREATE_KIND ? MAX_ARTIFACT_BYTES + 1 : MAX_NOVEL_WORD_RETURN_BYTES);
   treeNeed(packetSource !== null, 'E_TREE_COHORT_PACKET_MISSING');
   const owned=invocation?.successPackets?.get(target)?.packet
     ||(invocation?.origin?.packet.transactionId===receipt.transactionId?invocation.origin.packet:null);
   const packet = owned || await validateTreePacket(JSON.parse(packetSource), manifestPath);
   let packetCanonical=canonicalize(packet);
-  if (isMarkedSceneTrash(packet.plan) || packet.plan.kind === LEGACY_SCENE_CREATE_KIND) {
+  if (retainedKind(packet.plan.kind) || isMarkedSceneTrash(packet.plan) || packet.plan.kind === LEGACY_SCENE_CREATE_KIND) {
     treeNeed(packetSource === packetCanonical + '\n'
       && source === treeB64(canonicalBytes(receipt))
       && Object.keys(receipt).sort().join(',') === 'kind,packetDigest,projectId,schemaVersion,transactionId,treeRevision',
@@ -2852,6 +3429,19 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
     invocation.successPackets.set(target,freezeTreeValue({packet,source:packetSource}));
   }
   packetCanonical=null; // Same checked value; no serialized graph retained over I/O.
+  const retained = Object.hasOwn(parsed,'retainedSceneHeadV1') || retainedKind(receipt.kind)
+    ? await verifyRetainedHead(parsed,receipt,packet,manifestPath,fsAdapter) : {};
+  if (retainedKind(receipt.kind)) {
+    const input = retainedOperation(packet.plan);
+    const canUndo = receipt.kind === 'retained-scene-delete' && manifest === packet.plan.manifestText
+      && await retainedSaveFence(parsed,input.source,manifestPath,fsAdapter) === input.saveFence;
+    treeNeed(await readOptionalText(manifestPath,fsAdapter) === manifest
+      && await readOptionalText(treeCommitPathFor(manifestPath),fsAdapter) === treeText(source)
+      && await readOptionalText(journalPathFor(manifestPath),fsAdapter) === null,'E_TREE_RETAINED_CONTEXT_STALE');
+    return {treeRevision:receipt.treeRevision,lastMutation:{id:receipt.transactionId,kind:receipt.kind,canUndo,
+      unavailableReason:canUndo ? null : receipt.kind === 'retained-scene-undo' ? 'TREE_UNDO_CONSUMED' : 'E_TREE_RETAINED_UNDO_STALE'},
+      receipt,retainedPacket:packet,...retained};
+  }
   let canUndo = !['undo','word-mixed-return','word-generic-import'].includes(receipt.kind), unavailableReason = canUndo ? null : receipt.kind === 'word-generic-import' ? 'IMPORT_COHORT_INVERSE_UNPROVEN' : receipt.kind === 'word-mixed-return' ? 'EDITORIAL_SCENE_HISTORY_ONLY' : 'TREE_UNDO_CONSUMED';
   if (receipt.kind === LEGACY_SCENE_CREATE_KIND) { canUndo = false; unavailableReason = LEGACY_SCENE_CREATE_UNDO; }
   if (receipt.kind === 'trash-scene') {
@@ -2871,7 +3461,7 @@ async function readVerifiedProjectTreeMutationInInvocation({ manifestPath, proje
   if (canUndo) try { await inspectTreePacket(packet, manifestPath, fsAdapter, 'after',invocation); }
   catch (error) { canUndo = false; unavailableReason = error.code || error.message; }
   return { treeRevision: receipt.treeRevision, lastMutation: { id: receipt.transactionId, kind: receipt.kind, canUndo, unavailableReason,
-    ...(wordReturnHistory?{wordReturnHistory}: {}) }, receipt, retainedPacket: packet };
+    ...(wordReturnHistory?{wordReturnHistory}: {}) }, receipt, retainedPacket: packet, ...retained };
 }
 
 // Archive Copy uses an immutable member reader. The logical source names are
@@ -3016,6 +3606,7 @@ async function prepareWordHistory({manifestPath,revision,publishManifest,revalid
   return {treeCohort:plan,current,privateRead,metadata};
 }
 async function commitTreeCohort({ manifestPath, revision, treeCohort: plan, publishManifest, verifyManifestContinuation, revalidate, afterTreeFilesPublish, fsAdapter },prepared=null) {
+  if (retainedKind(plan?.kind)) return commitRetainedScene({manifestPath,revision,plan,publishManifest,verifyManifestContinuation,revalidate,fsAdapter});
   treeNeed(!isMarkedSceneTrash(plan), 'E_TREE_TRASH_WRITE_REQUIRES_WRITER');
   treeNeed(typeof revalidate === 'function' && typeof publishManifest === 'function', 'E_TREE_COHORT_AUTHORITY');
   treeNeed(Number.isSafeInteger(revision) && revision >= 0 && plan?.input?.manifestPath === manifestPath ||
@@ -3131,6 +3722,8 @@ module.exports = Object.freeze({
   recoverProjectTransaction: bindTransaction(recoverProjectTransaction, '', ownLocationRecoveryInput),
   repairCorruptProjectCommit: bindTransaction(repairCorruptProjectCommit),
   readVerifiedProjectTreeMutation: bindTransaction(readVerifiedProjectTreeMutation, 'tree'),
+  captureRetainedSceneDelete,
+  verifyArchivedRetainedScenes,
   treeCommitPathFor,
   verifyArchivedProjectRenamePacket,
   verifyArchivedLegacySceneCreate,

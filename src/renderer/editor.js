@@ -10953,6 +10953,8 @@ async function handleUndoTreeMutation(expectedProjection = treeMutationProjectio
     if (result?.ok && currentProjectId === projection.projectId) {
       await loadTree();
       if (projection.lastMutation?.kind === 'manual-map-promote-scene') void refreshManualMapWorkbench({ force: true });
+    } else if (currentProjectId === projection.projectId && projection.lastMutation.kind === 'retained-scene-delete') {
+      await loadTree();
     } else if (currentProjectId === projection.projectId
       && (result?.error?.reason === 'E_MAP_PROMOTION_UNDO_ACTIVE_SCENE' || result?.error?.code === 'E_MAP_PROMOTION_UNDO_ACTIVE_SCENE')) {
       updateStatusText('Откройте другую сцену, чтобы отменить создание этой.', { visible: true });
@@ -10972,33 +10974,39 @@ function appendTreeUndoMenuItem(items) {
 }
 
 async function handleDeleteNode(node) {
+  if (treeMutationPending) return;
   const projectId = currentProjectId;
   const nodeId = getEffectiveDocumentId(node);
   const documentId = currentDocumentId;
   const containsDocument = (candidate, id) => getEffectiveDocumentId(candidate) === id
     || (candidate.children || []).some(child => containsDocument(child, id));
   if (!window.confirm('Переместить в корзину?')) return;
-  const samePresentation = () => currentProjectId === projectId && currentDocumentId === documentId;
-  const result = await dispatchUiCommand(EXTRA_COMMAND_IDS.TREE_DELETE_NODE, { projectId, nodeId },
-    { isCurrentPresentation: samePresentation });
-  if (currentProjectId !== projectId) return;
-  if (!result || result.ok === false) {
-    if (result?.error?.reason === 'E_TREE_TRASH_ACTIVE_DRAFT' && samePresentation()) {
-      updateStatusText('Сначала сохраните черновик, затем переместите сцену в корзину.', { visible: true });
+  treeMutationPending = true;
+  try {
+    const samePresentation = () => currentProjectId === projectId && currentDocumentId === documentId;
+    const result = await dispatchUiCommand(EXTRA_COMMAND_IDS.TREE_DELETE_NODE, { projectId, nodeId },
+      { isCurrentPresentation: samePresentation });
+    if (currentProjectId !== projectId) return;
+    if (!result || result.ok === false) {
+      if (result?.error?.reason === 'E_TREE_TRASH_ACTIVE_DRAFT' && samePresentation()) {
+        updateStatusText('Сначала сохраните черновик, затем переместите сцену в корзину.', { visible: true });
+      }
+      return;
     }
-    return;
+    await loadTree();
+    if (currentProjectId !== projectId) return;
+    const locallyRetained = currentDocumentId === documentId && documentId && localDirty && containsDocument(node, documentId);
+    const retained = result.value?.draftRetained === true && currentDocumentId
+      && result.value.retainedDocumentId === currentDocumentId;
+    if (retained || locallyRetained) {
+      updateStatusText('Сцена в корзине. Черновик в редакторе. Сохраните его через «Сохранить как».', { visible: true });
+      return;
+    }
+    if (!currentDocumentId && !localDirty) collapseSelection();
+    updateInspectorSnapshot();
+  } finally {
+    treeMutationPending = false;
   }
-  await loadTree();
-  if (currentProjectId !== projectId) return;
-  const locallyRetained = currentDocumentId === documentId && documentId && localDirty && containsDocument(node, documentId);
-  const retained = result.value?.draftRetained === true && currentDocumentId
-    && result.value.retainedDocumentId === currentDocumentId;
-  if (retained || locallyRetained) {
-    updateStatusText('Сцена в корзине. Черновик в редакторе. Сохраните его через «Сохранить как».', { visible: true });
-    return;
-  }
-  if (!currentDocumentId && !localDirty) collapseSelection();
-  updateInspectorSnapshot();
 }
 
 function collectSceneMoveDestinations(sourceNodeId, root = treeRoot) {

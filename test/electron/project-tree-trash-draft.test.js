@@ -9,6 +9,7 @@ const { buildParagraphDocumentFromText, composeObservablePayload, parseObservabl
   require('../../src/core/document-content-envelope-v1.cjs');
 
 const vm = require('node:vm');
+const { commitPathFor, treeCommitPathFor } = require('../../src/core/project-transaction-v1.cjs');
 
 const harnessPath = require.resolve('../support/atlas-reader-main.cjs');
 const harness = fs.readFileSync(harnessPath, 'utf8');
@@ -127,6 +128,7 @@ async function trashRenderer(fixture) {
     currentProjectId: fixture.projectId,
     currentDocumentId: fixture.leftId,
     localDirty: false,
+    treeMutationPending: false,
     getEffectiveDocumentId: node => node.nodeId,
     updateStatusText: message => observed.messages.push(message),
     async loadTree() { ++observed.refreshes; },
@@ -155,9 +157,9 @@ function assertDraft(fixture) {
   assert.equal(fixture.host.editor.documentId, fixture.leftId);
   assert.deepEqual(paragraphs(fixture.host.editor.content), [newText]);
 }
-function assertMovedBytes(fixture) {
-  assert.equal(fs.existsSync(fixture.original), false);
-  assert.deepEqual(paragraphs(fs.readFileSync(fixture.destination, 'utf8')), [retainedText]);
+function assertRetainedBytes(fixture) {
+  assert.equal(fs.existsSync(fixture.destination), false);
+  assert.deepEqual(paragraphs(fs.readFileSync(fixture.original, 'utf8')), [retainedText]);
 }
 function assertRefused(result) {
   assert.equal(result.ok, false, JSON.stringify(result));
@@ -201,14 +203,14 @@ test('Trash refuses a dirty active scene or its chapter without moving either sa
   assert.equal((await fixture.ok('cmd.project.save')).ok, true);
   const retry = await fixture.remove(fixture.leftId);
   assert.equal(retry.ok, true, JSON.stringify(retry));
-  assert.deepEqual(paragraphs(fs.readFileSync(fixture.destination, 'utf8')), [newText]);
-  assert.equal(fs.existsSync(fixture.original), false);
+  assert.deepEqual(paragraphs(fs.readFileSync(fixture.original, 'utf8')), [newText]);
+  assert.equal(fs.existsSync(fixture.destination), false);
 });
 
-test('Trash guards a new draft that arrives during the final destination lookup', async t => {
+test('Retained Delete guards a new draft that arrives during the saved marker read', async t => {
   const fixture = await openTrashCase(t);
   await saveInitial(fixture);
-  const held = holdFileOperation(t, 'access', file => file === fixture.destination);
+  const held = holdFileOperation(t, 'readFile', file => file === commitPathFor(fixture.original));
   const request = fixture.remove(fixture.leftId);
   await waitUntilHeld(request, held);
   try {
@@ -223,11 +225,13 @@ test('Trash guards a new draft that arrives during the final destination lookup'
   assert.equal(fs.existsSync(fixture.destination), false);
 });
 
-test('A completed Trash rename retains a fresh draft and registered Save As writes it only to the chosen path', async t => {
+test('A committed retained Delete keeps a late draft and Save As writes it only to the chosen path', async t => {
   const fixture = await openTrashCase(t);
   await saveInitial(fixture);
-  const held = holdFileOperation(t, 'rename',
-    (from, to) => from === fixture.original && to === fixture.destination, true);
+  const receiptPath = treeCommitPathFor(path.join(fixture.book,'project.craftsman.json'));
+  const originalMarker = fs.readFileSync(commitPathFor(fixture.original));
+  const held = holdFileOperation(t, 'unlink', target =>
+    target.startsWith(receiptPath + '.p2-') && fs.existsSync(receiptPath), true);
   const publications = [];
   const send = fixture.host.window.webContents.send.bind(fixture.host.window.webContents);
   fixture.host.window.webContents.send = (channel, payload) => {
@@ -239,7 +243,7 @@ test('A completed Trash rename retains a fresh draft and registered Save As writ
   const request = renderer.sandbox.handleDeleteNode(node);
   await waitUntilHeld(request, held);
   try {
-    assertMovedBytes(fixture);
+    assertRetainedBytes(fixture);
     await fixture.edit(newText, 2);
     renderer.sandbox.localDirty = true;
     assertDraft(fixture);
@@ -257,7 +261,7 @@ test('A completed Trash rename retains a fresh draft and registered Save As writ
   assert.equal(publications.some(({ channel, payload }) =>
     (channel === 'editor:set-text' && payload?.content === '')
     || (channel === 'set-dirty' && payload?.state === false)), false);
-  assertMovedBytes(fixture);
+  assertRetainedBytes(fixture);
   assertDraft(fixture);
   const exact = Buffer.from(fixture.host.editor.content);
   const recovery = path.join(path.dirname(fixture.original), '99 Восстановлённый черновик.txt');
@@ -269,20 +273,21 @@ test('A completed Trash rename retains a fresh draft and registered Save As writ
   };
   assertRefused(await fixture.invoke('cmd.project.save', {}));
   assert.equal(pickerOpened, true);
-  assert.equal(fs.existsSync(fixture.original), false);
+  assertRetainedBytes(fixture);
+  assert.deepEqual(fs.readFileSync(commitPathFor(fixture.original)),originalMarker);
   assert.deepEqual(Buffer.from(fixture.host.editor.content), exact);
   fixture.dialog.showSaveDialog = async () => ({ canceled: false, filePath: recovery });
   const resultSave = await fixture.invoke('cmd.project.saveAs', {});
   assert.equal(resultSave.ok, true, JSON.stringify(resultSave));
   assert.deepEqual(fs.readFileSync(recovery), exact);
-  assertMovedBytes(fixture);
+  assertRetainedBytes(fixture);
   fixture.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [recovery] });
   assert.equal((await fixture.invoke('cmd.project.open', {})).ok, true);
   assert.deepEqual(Buffer.from(fixture.host.editor.content), exact);
   assert.notEqual(fixture.host.editor.documentId, fixture.leftId);
 });
 
-test('Clean Trash clears the old selection without a later unscoped status publication', async t => {
+test('Clean retained Delete clears its old selection without a later unscoped publication', async t => {
   const fixture = await openTrashCase(t);
   await saveInitial(fixture);
   const publications = [];
@@ -291,9 +296,16 @@ test('Clean Trash clears the old selection without a later unscoped status publi
     publications.push({ channel, payload });
     send(channel, payload);
   };
+  const prior = await fixture.tree();
+  const originalMarker = fs.readFileSync(commitPathFor(fixture.original));
   const result = await fixture.remove(fixture.leftId);
   assert.equal(result.ok, true, JSON.stringify(result));
-  assertMovedBytes(fixture);
+  const current = await fixture.tree();
+  assert.deepEqual([current.treeRevision,current.lastMutation.kind,current.lastMutation.canUndo],
+    [prior.treeRevision + 1,'retained-scene-delete',true]);
+  assert.equal(result.value.lastMutation.id,current.lastMutation.id);
+  assertRetainedBytes(fixture);
+  assert.deepEqual(fs.readFileSync(commitPathFor(fixture.original)),originalMarker);
   assert.equal(fixture.host.editor.documentId, '');
   assert.equal(fixture.host.editor.content, '');
   const clear = publications.findIndex(({ channel, payload }) => channel === 'editor:set-text' && payload?.treeTrashClear);
@@ -365,15 +377,32 @@ test('A new child opened before a chapter rename finishes keeps its draft and lo
   assert.equal(fs.existsSync(dir), false);
 });
 
-test('A new scene outside the moved target stays bound to its own Save path and receives no stale status', async t => {
-  const { fixture, renderer, siblingPath, siblingBefore } = await openSiblingDuringTrash(t, false);
-  assert.notEqual(renderer.observed.result.value.draftRetained, true);
-  assert.deepEqual(renderer.observed.messages, []);
-  assert.deepEqual(fs.readFileSync(siblingPath), siblingBefore);
-  assertMovedBytes(fixture);
-  assert.equal((await fixture.ok('cmd.project.save')).ok, true);
-  assert.deepEqual(paragraphs(fs.readFileSync(siblingPath, 'utf8')), [newText]);
-  assertMovedBytes(fixture);
+test('A newer open and draft revoke a retained Delete before its WAL and keep the sibling Save path', async t => {
+  const initial = await openTrashCase(t);
+  await saveInitial(initial);
+  const sibling = await initial.ok('cmd.project.tree.createNode', {
+    projectId: initial.projectId, parentNodeId: initial.chapter.nodeId, kind: 'scene', name: 'Вторая сцена',
+  });
+  const fixture = await rebindAfterCreate(initial, sibling.nodeId);
+  const siblingPath = fixture.binding(sibling.nodeId);
+  const siblingBefore = fs.readFileSync(siblingPath);
+  const prior = await fixture.tree();
+  const held = holdFileOperation(t, 'readFile', file => file === fixture.original);
+  const pending = fixture.remove(fixture.leftId);
+  await waitUntilHeld(pending, held);
+  try {
+    assert.equal((await fixture.ok('cmd.project.document.open', {projectId:fixture.projectId,nodeId:sibling.nodeId})).documentId,sibling.nodeId);
+    await fixture.edit(newText,2);
+  } finally { held.release(); }
+  assertRefused(await pending);
+  assert.equal((await fixture.tree()).treeRevision,prior.treeRevision);
+  assert.equal(fixture.host.editor.documentId,sibling.nodeId);
+  assert.deepEqual(paragraphs(fixture.host.editor.content),[newText]);
+  assert.deepEqual(fs.readFileSync(siblingPath),siblingBefore);
+  assertRetainedBytes(fixture);
+  assert.equal((await fixture.ok('cmd.project.save')).ok,true);
+  assert.deepEqual(paragraphs(fs.readFileSync(siblingPath,'utf8')),[newText]);
+  assertRetainedBytes(fixture);
 });
 
 test('The renderer accepts a clean Trash clear only for the current local authoring scope', () => {

@@ -97,6 +97,8 @@ const {
   readVerifiedProjectTransaction,
   readVerifiedCopiedNotesLineage,
   readVerifiedProjectTreeMutation,
+  captureRetainedSceneDelete,
+  verifyArchivedRetainedScenes,
   verifyArchivedProjectRenamePacket,
   verifyArchivedPlainProjectSave,
   readVerifiedProjectDocxNovelCohort,
@@ -17154,6 +17156,10 @@ async function bootstrapStage10ApplicationForProject(projectRoot, manifest, mode
   await assertCurrent();
   const projectId = normalizeStableProjectId(manifest?.projectId);
   if (!projectId) return null;
+  if (mode !== 'create') {
+    await assertRetainedSceneAdmission(path.join(projectRoot,PROJECT_MANIFEST_FILENAME),manifest);
+    await assertCurrent();
+  }
   const [
     { createStage10ApplicationBootstrap },
     { createStage10MainPersistenceAdapter },
@@ -18977,12 +18983,18 @@ async function normalizeProjectManifest(manifest, projectName = DEFAULT_PROJECT_
   return normalizedManifest;
 }
 
-async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME) {
+async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME, requireRetainedAdmission = false) {
   const manifestPath = getProjectManifestPath(projectName);
+  let raw, sourceManifest;
   try {
-    const raw = await fs.readFile(manifestPath, 'utf8');
+    raw = await fs.readFile(manifestPath, 'utf8');
     const parsed = JSON.parse(raw);
-    const sourceManifest = isPlainObjectValue(parsed) ? parsed : null;
+    sourceManifest = isPlainObjectValue(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+  if (requireRetainedAdmission && sourceManifest) await assertRetainedSceneAdmission(manifestPath,sourceManifest);
+  try {
     const sourceSchemaVersion = Number(sourceManifest?.schemaVersion);
     return {
       raw,
@@ -18999,7 +19011,7 @@ async function readProjectManifest(projectName = DEFAULT_PROJECT_NAME) {
 async function ensureProjectManifest(projectName = DEFAULT_PROJECT_NAME, notesWriter = null) {
   const manifestPath = getProjectManifestPath(projectName);
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const existingManifestRecord = await readProjectManifest(projectName);
+    const existingManifestRecord = await readProjectManifest(projectName,true);
     if (existingManifestRecord?.sourceSchemaVersion > PROJECT_MANIFEST_SCHEMA_VERSION) {
       throw Object.assign(new Error('PROJECT_READONLY_SCHEMA'), { code: 'PROJECT_READONLY_SCHEMA' });
     }
@@ -25756,11 +25768,14 @@ async function bindProjectScenePathReservation(filePath) {
       if (recoveryPhysicalIdentity(manifestPath).key !== before.key) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
       manifest = JSON.parse(recoveryText(raw));
     }
-    observed = { key: before.key, parent: before.parent, projectId: manifest?.projectId,
+    observed = { key: before.key, parent: before.parent, projectId: manifest?.projectId, manifest,
       paths: identity.readProjectTreeTrashReservations(manifest?.treeIdentity) };
     return observed;
   };
   const bound = readBinding();
+  if (bound.manifest) await assertRetainedSceneAdmission(manifestPath,bound.manifest);
+  readBinding();
+  if (observed.key !== bound.key) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
   const isReserved = () => {
     const current = readBinding();
     if (current.parent !== bound.parent || current.projectId !== bound.projectId) {
@@ -25981,6 +25996,7 @@ async function collectProjectTextFiles(rootPath, output = []) {
 }
 
 async function resolveProjectContinueTarget(projectBinding, settings = {}) {
+  await assertRetainedSceneAdmission(projectBinding.manifestPath,projectBinding.manifest);
   const identity = await loadProjectTreeIdentityModule();
   const reservations = identity.readProjectTreeTrashReservations(projectBinding.manifest?.treeIdentity);
   const available = relative => !reservations.has(identity.projectTreeTrashReservationKey(relative));
@@ -26551,6 +26567,15 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
+  let binding = await findProjectBindingByProjectId(normalized.projectId);
+  if (!binding) return makeProjectLifecycleError('E_PROJECT_NOT_FOUND', 'PROJECT_NOT_FOUND');
+  try {
+    await assertRetainedSceneAdmission(binding.manifestPath,binding.manifest);
+  } catch (error) {
+    const code = error?.code || 'E_TREE_RETAINED_HEAD';
+    return makeProjectLifecycleError(code,code);
+  }
+  if (intent !== projectLifecycleOpenIntent) return makeProjectLifecycleError('E_PROJECT_OPEN_CONTEXT_STALE', 'E_PROJECT_OPEN_CONTEXT_STALE');
   const canProceed = await confirmDiscardChanges();
   if (!canProceed) return { ok: false, cancelled: true };
   const sourceContext = recoveryContext();
@@ -26571,10 +26596,11 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
       throw recoveryFailure('E_PROJECT_OPEN_CONTEXT_STALE');
     }
   };
-  let binding = await findProjectBindingByProjectId(normalized.projectId);
+  binding = await findProjectBindingByProjectId(normalized.projectId);
   if (!binding) return makeProjectLifecycleError('E_PROJECT_NOT_FOUND', 'PROJECT_NOT_FOUND');
   let recovered;
   try {
+    if (await assertRetainedSceneAdmission(binding.manifestPath,binding.manifest)) assertSourceCurrent();
     recovered = await recoverLibraryOpenTarget(binding, assertSourceCurrent);
     if (recovered) {
       assertSourceCurrent();
@@ -26741,6 +26767,52 @@ function normalizeProjectRootWithinDocuments(value) {
   return normalizeProjectLibraryPrivatePath(value, documentsRoot);
 }
 
+async function assertRetainedSceneAdmission(manifestPath, manifest, { requireIdleTransaction = false } = {}) {
+  const hasHead = Object.hasOwn(manifest || {}, 'retainedSceneHeadV1');
+  const pending = await readPendingProjectTransactionBinding({
+    manifestPath, includeDigest: true, retainedOnly: !hasHead && !requireIdleTransaction,
+  });
+  if (pending.pending) throw treeCohortError('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+  if (!hasHead) {
+    const file = treeCommitPathFor(manifestPath);
+    const id = recoveryPhysicalIdentity(file);
+    if (!id.exists) return null;
+    const source = recoveryText((await readRecoverySnapshot(file,() => {})).raw);
+    let current;
+    try { current = JSON.parse(source); }
+    catch (error) {
+      if (source.includes('yalken.project-transaction.retained-scene-receipt.v1')) throw error;
+      return null;
+    }
+    if (current?.schemaVersion === 'yalken.project-transaction.retained-scene-receipt.v1'
+      || current?.kind === 'retained-scene-delete' || current?.kind === 'retained-scene-undo') {
+      throw treeCohortError('E_TREE_RETAINED_HEAD');
+    }
+    return null;
+  }
+  const before = await readRecoverySnapshot(manifestPath, () => {});
+  const raw = recoveryText(before.raw);
+  const parsed = JSON.parse(raw);
+  if (parsed.projectId !== manifest.projectId || !isDeepStrictEqual(parsed.retainedSceneHeadV1,manifest.retainedSceneHeadV1)) {
+    throw treeCohortError('E_TREE_RETAINED_CONTEXT_STALE');
+  }
+  const state = await readVerifiedProjectTreeMutation({manifestPath,projectId:manifest.projectId});
+  if (!state.retainedHeadBeforeDigest || !state.retainedHeadReceipt) throw treeCohortError('E_TREE_RETAINED_HEAD');
+  const authority = await getMainProjectManifestAuthority();
+  const toDigest = computeHash(raw);
+  const transitionPath = state.transactionManifestPath || manifestPath;
+  for (const fromDigest of new Set([state.retainedHeadBeforeDigest,...state.continuedRestoredSaves])) {
+    if (fromDigest === toDigest) continue;
+    const continuation = await authority.verifyManifestContinuation({projectId:manifest.projectId,manifestPath:transitionPath,
+      fromDigest,toDigest,captureCurrent:true});
+    if (continuation?.ok !== true || continuation.projectId !== manifest.projectId || continuation.manifestPath !== transitionPath
+      || continuation.fromDigest !== fromDigest || continuation.toDigest !== toDigest
+      || !continuation.isCurrent?.()) throw treeCohortError('E_TREE_RETAINED_CONTINUATION');
+  }
+  assertRecoverySnapshot(before);
+  return state;
+}
+
 async function readProjectManifestRawAtPath(manifestPath) {
   const raw = await fs.readFile(manifestPath, 'utf8');
   const parsed = JSON.parse(raw);
@@ -26766,21 +26838,23 @@ function makeProjectLifecycleReceipt(commandId, projectId, extra = {}) {
   };
 }
 
-async function writeProjectLifecycleJournal(entry, expectedArchiveImportJournal, assertArchiveImportCurrent) {
+async function writeProjectLifecycleJournal(entry, expectedJournal, assertCurrent) {
   const payload = { schemaVersion: 'project-lifecycle-journal.v1', updatedAtUtc: new Date().toISOString(), ...entry };
   const text = `${JSON.stringify(payload, null, 2)}\n`;
   const writeResult = await queueDiskOperation(async () => {
     const current = await readProjectLifecycleJournal();
-    if (expectedArchiveImportJournal !== undefined
-      && (expectedArchiveImportJournal === null ? current !== null
-        : !sameProjectArchiveImportJournal(current, expectedArchiveImportJournal))) {
+    if (expectedJournal !== undefined
+      && (expectedJournal === null ? current !== null : !sameProjectArchiveImportJournal(current, expectedJournal))) {
+      if (payload.commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID) {
+        throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
+      }
       throw projectArchiveImportJournalStale();
     }
     if (payload.schemaVersion === 'project-lifecycle-journal.v2' || current?.schemaVersion === 'project-lifecycle-journal.v2') {
       if (current && (payload.schemaVersion !== current.schemaVersion || !sameProjectLocationJournal(current, payload))
         || !current && payload.phase !== 'prepared') throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
     }
-    if (assertArchiveImportCurrent) await assertArchiveImportCurrent();
+    if (assertCurrent) await assertCurrent();
     const result = await fileManager.writeFileAtomic(getProjectLifecycleJournalPath(), text);
     if (result?.success === true && payload.schemaVersion === 'project-lifecycle-journal.v2') {
       const handle = await fs.open(getProjectLifecycleJournalPath(), 'r');
@@ -26811,7 +26885,7 @@ async function readProjectLifecycleJournal() {
 }
 
 function sameProjectLocationJournal(a, b) {
-  return ['schemaVersion', 'commandId', 'projectId', 'sourceRoot', 'targetRoot', 'tempRoot'].every(key => a[key] === b[key])
+  return ['schemaVersion', 'commandId', 'projectId', 'targetProjectId', 'sourceRoot', 'targetRoot', 'tempRoot'].every(key => a[key] === b[key])
     && stableRtkReviewTransportJson(a.location) === stableRtkReviewTransportJson(b.location);
 }
 
@@ -26836,12 +26910,14 @@ async function recoverProjectLifecycleJournal() {
       return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { code: error.code || error.message, objectsPreserved: true });
     }
   }
-  // Archive publication may have completed without its return or registration.
-  // A journal (including an older one without object identities) is not a
-  // recursive-delete permit. Keep all objects for explicit reconciliation.
-  if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID && journal.phase === 'location-conflict-preserved') {
+  // A recorded Duplicate may already have published. Its v1 journal cannot
+  // establish which directory or retained history is safe to remove.
+  if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID
+    && (Object.hasOwn(journal, 'sourceRoot') || Object.hasOwn(journal, 'targetProjectId')
+      || journal.phase === 'location-conflict-preserved')) {
     return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
   }
+  // Archive publication may also have completed without its return or registration.
   if (commandId === IMPORT_PROJECT_ARCHIVE_COMMAND_ID) {
     return makeProjectLifecycleError('E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', 'PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED', {
       projectId: normalizeStableProjectId(journal.projectId), phase: journal.phase,
@@ -26863,9 +26939,10 @@ async function recoverProjectLifecycleJournal() {
     const authority = await getMainProjectManifestAuthority();
     return await authority.withProjectLease(projectId, async (lease) => {
       await lease.assertOwned();
-      if (
-        commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID
-      ) {
+      if (commandId === PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID) {
+        if (targetRoot && archiveCopyLocalStamp(targetRoot)) {
+          return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
+        }
         if (tempRoot) {
           await lease.publish(() => fs.rm(tempRoot, { recursive: true, force: true }));
         }
@@ -27008,6 +27085,29 @@ async function resolveMutableProjectBinding(projectId) {
 }
 
 function projectLocationFailure(code) { return Object.assign(new Error(code), { code }); }
+
+function retainedProjectRelocationUnavailable() {
+  const error = projectLocationFailure('E_PROJECT_RETAINED_RELOCATION_UNAVAILABLE');
+  error.reason = 'PROJECT_RETAINED_RELOCATION_UNAVAILABLE';
+  return error;
+}
+
+async function checkRetainedProjectRelocationBeforeSave(binding) {
+  try {
+    const source = await readRecoverySnapshot(binding.manifestPath, () => {});
+    const manifest = JSON.parse(recoveryText(source.raw));
+    if (manifest.projectId !== binding.projectId) throw projectLocationFailure('E_PROJECT_LOCATION_PROJECT');
+    if (await assertRetainedSceneAdmission(binding.manifestPath, manifest)) {
+      throw retainedProjectRelocationUnavailable();
+    }
+    assertRecoverySnapshot(source);
+    return null;
+  } catch (error) {
+    const code = error?.code || 'E_PROJECT_LOCATION_INVALID';
+    return makeProjectLifecycleError(code, error?.reason || code);
+  }
+}
+
 const projectLocationIdentity = stat => ({ dev: String(stat.dev), ino: String(stat.ino) });
 const sameProjectLocationIdentity = (identity, stat) => identity?.dev === String(stat.dev) && identity?.ino === String(stat.ino);
 
@@ -27104,6 +27204,9 @@ async function recoverProjectLocationMove(journal, authority, lease) {
   const currentJournal = await readProjectLifecycleJournal();
   if (!currentJournal || !sameProjectLocationJournal(currentJournal, journal)) throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
   const validated = validateProjectLocationMoveJournal(journal), record = journal.location;
+  // The v2 WAL can describe an interrupted move. It cannot certify a new
+  // location for retained history after the WAL is cleared.
+  if (Object.hasOwn(validated.before, 'retainedSceneHeadV1')) throw retainedProjectRelocationUnavailable();
   const rows = [];
   for (const root of [journal.sourceRoot, journal.tempRoot, journal.targetRoot]) {
     const stat = await inspectProjectLocationRoot(root);
@@ -27223,28 +27326,39 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
     return makeProjectLifecycleError('E_PROJECT_TARGET_EXISTS', 'PROJECT_TARGET_EXISTS');
   }
   const targetParent = path.dirname(targetRoot);
-  await fs.mkdir(targetParent, { recursive: true });
-  const tempRoot = makeProjectLifecycleTempPath(sourceRoot, 'project-lifecycle-move');
-  const sourceStat = await inspectProjectLocationRoot(sourceRoot), parentStat = await inspectProjectLocationRoot(targetParent);
+  const sourceStat = await inspectProjectLocationRoot(sourceRoot);
   const manifestStat = await fs.lstat(projectBinding.manifestPath);
-  if (!sourceStat || !parentStat || !manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1
+  if (!sourceStat || !manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1
     || manifestStat.size > 32 * 1024 * 1024) throw projectLocationFailure('E_PROJECT_LOCATION_BOUNDARY');
+  const source = await readRecoverySnapshot(projectBinding.manifestPath, options.assertSessionCurrent);
+  const raw = recoveryText(source.raw);
+  const manifest = JSON.parse(raw);
+  if (manifest.projectId !== projectBinding.projectId) throw projectLocationFailure('E_PROJECT_LOCATION_PROJECT');
   const location = await getProjectLocation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
   const pending = await readPendingProjectTransactionBinding({ manifestPath: projectBinding.manifestPath });
   if (pending.pending) throw projectLocationFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-  await readVerifiedProjectTreeMutation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
-  const rawRecord = await readProjectManifestRawAtPath(projectBinding.manifestPath);
-  const nextManifest = mutateManifest({ ...rawRecord.manifest });
+  const tree = await readVerifiedProjectTreeMutation({ manifestPath: projectBinding.manifestPath, projectId: projectBinding.projectId });
+  if (tree.retainedHeadReceipt) throw retainedProjectRelocationUnavailable();
+
+  await location.assertCurrent();
+  await options.lease.assertOwned();
+  options.assertSessionCurrent();
+  assertRecoverySnapshot(source);
+  await fs.mkdir(targetParent, { recursive: true });
+  const tempRoot = makeProjectLifecycleTempPath(sourceRoot, 'project-lifecycle-move');
+  const parentStat = await inspectProjectLocationRoot(targetParent);
+  if (!parentStat) throw projectLocationFailure('E_PROJECT_LOCATION_BOUNDARY');
+  const nextManifest = mutateManifest({ ...manifest });
   const afterManifestText = `${JSON.stringify(nextManifest, null, 2)}\n`;
   const afterLocationText = `${JSON.stringify(createLocationRecord(location, projectBinding.projectId,
     path.join(targetRoot, PROJECT_MANIFEST_FILENAME)), null, 2)}\n`;
   const journal = { schemaVersion: 'project-lifecycle-journal.v2', commandId, projectId: projectBinding.projectId,
     phase: 'prepared', sourceRoot, targetRoot, tempRoot,
-    location: { beforeManifestText: rawRecord.raw, afterManifestText,
+    location: { beforeManifestText: raw, afterManifestText,
       beforeLocationText: location.bindingText, afterLocationText,
       sourceIdentity: projectLocationIdentity(sourceStat), targetParentIdentity: projectLocationIdentity(parentStat) } };
   validateProjectLocationMoveJournal(journal);
-  const recovery = await createProjectLifecycleRecovery(projectBinding, commandId, rawRecord.raw, options);
+  const recovery = await createProjectLifecycleRecovery(projectBinding, commandId, raw, options);
   await location.assertCurrent();
   await writeProjectLifecycleJournal(journal);
   try {
@@ -27254,7 +27368,7 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
     // Publish the semantic name change at the old physical location so the
     // external authority records a continuation in the original namespace.
     await authority.commitManifestText({ projectId: projectBinding.projectId, lease: options.lease,
-      targetPath: projectBinding.manifestPath, expectedText: rawRecord.raw, nextText: afterManifestText,
+      targetPath: projectBinding.manifestPath, expectedText: raw, nextText: afterManifestText,
       label: 'project location manifest' });
     await publishProjectLocationText(sourceRoot, location.bindingText, afterLocationText, options.lease);
     options.assertSessionCurrent();
@@ -27344,14 +27458,18 @@ async function handleProjectLifecycleRenameCommand(payload = {}, options = {}) {
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const resolved = await resolveMutableProjectBinding(normalized.projectId);
   if (!resolved.ok) return resolved;
   const binding = resolved.binding;
   const targetRoot = joinPathSegmentsWithinRoot(fileManager.getDocumentsPath(), [nextProjectName], {
     resolveSymlinks: false,
   });
+  if (targetRoot !== binding.projectRoot) {
+    const refusal = await checkRetainedProjectRelocationBeforeSave(binding);
+    if (refusal) return refusal;
+  }
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const result = await moveProjectDirectoryWithManifestMutation({
     commandId: PROJECT_LIFECYCLE_RENAME_COMMAND_ID,
     projectBinding: binding,
@@ -27424,17 +27542,37 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
       if (await fileExists(targetRoot)) {
         return makeProjectLifecycleError('E_PROJECT_TARGET_EXISTS', 'PROJECT_TARGET_EXISTS');
       }
-      const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-lifecycle-duplicate');
-      const rawRecord = await readProjectManifestRawAtPath(binding.manifestPath);
-      const recovery = await createProjectLifecycleRecovery(
-        binding,
-        PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
-        rawRecord.raw,
-        options,
-      );
+      const { manifestPath } = binding;
+      const sourcePaths = [manifestPath, locationPathFor(manifestPath), treeCommitPathFor(manifestPath), journalPathFor(manifestPath)];
+      const sourceIdentities = sourcePaths.map(file => recoveryPhysicalIdentity(file).key);
+      const manifestStamp = archiveCopyLocalStamp(manifestPath);
+      if (!manifestStamp) throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+      const raw = recoveryText(await readArchiveCopyLocalBytes(manifestPath, manifestStamp));
+      const manifest = JSON.parse(raw);
+      if (raw !== binding.manifestRaw || manifest?.projectId !== binding.projectId) {
+        throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+      }
+
+      // A Duplicate creates a new project ID. The retained cohort and its
+      // receipt authorize only the original saved book.
+      if (await assertRetainedSceneAdmission(manifestPath, manifest, { requireIdleTransaction: true })) {
+        return makeProjectLifecycleError('E_PROJECT_RETAINED_DUPLICATE_UNAVAILABLE', 'PROJECT_RETAINED_DUPLICATE_UNAVAILABLE');
+      }
+      const sourceLocation = await getProjectLocation({ manifestPath, projectId: binding.projectId });
+      const assertSourceCurrent = async () => {
+        await sourceLease.assertOwned();
+        await sourceLocation.assertCurrent();
+        if (sourcePaths.some((file, i) => recoveryPhysicalIdentity(file).key !== sourceIdentities[i])) {
+          throw projectLocationFailure('E_PROJECT_DUPLICATE_SOURCE_CHANGED');
+        }
+      };
+      if (await readProjectLifecycleJournal()) throw projectLocationFailure('E_PROJECT_LOCATION_JOURNAL_STALE');
+      await assertSourceCurrent();
+      const recovery = await createProjectLifecycleRecovery(binding, PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID, raw, options);
       const newProjectId = createStableProjectId();
-      const sourceLocation = await getProjectLocation({ manifestPath: binding.manifestPath, projectId: binding.projectId });
-      await writeProjectLifecycleJournal({
+      const tempRoot = makeProjectLifecycleTempPath(targetRoot, 'project-lifecycle-duplicate');
+      const journal = {
+        schemaVersion: 'project-lifecycle-journal.v1',
         commandId: PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
         projectId: binding.projectId,
         targetProjectId: newProjectId,
@@ -27442,17 +27580,19 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
         sourceRoot: binding.projectRoot,
         targetRoot,
         tempRoot,
-      });
+      };
+      await writeProjectLifecycleJournal(journal, null, assertSourceCurrent);
       try {
         if (typeof options.beforeCopy === 'function') {
           await options.beforeCopy({ sourceRoot: binding.projectRoot, tempRoot, targetRoot });
         }
+        await assertSourceCurrent();
         await copyDirectoryContents(binding.projectRoot, tempRoot, { overwriteExisting: true });
         const tempManifestPath = joinPathSegmentsWithinRoot(tempRoot, [PROJECT_MANIFEST_FILENAME], {
           resolveSymlinks: false,
         });
         const nextManifest = {
-          ...rawRecord.manifest,
+          ...manifest,
           schemaVersion: PROJECT_MANIFEST_SCHEMA_VERSION,
           projectId: newProjectId,
           projectName: duplicateName,
@@ -27468,18 +27608,24 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
         return await authority.withProjectLease(newProjectId, async (targetLease) => {
           await targetLease.assertOwned();
           await retireCopiedProjectLocation(tempManifestPath, binding.projectId, newProjectId, sourceLocation.bindingText,
-            async () => { await sourceLease.assertOwned(); await targetLease.assertOwned(); await sourceLocation.assertCurrent(); });
+            async () => { await targetLease.assertOwned(); await assertSourceCurrent(); });
           await writeProjectManifestRawAtomic(tempManifestPath, nextManifest, {
-            expectedText: rawRecord.raw,
+            expectedText: raw,
             expectedProjectId: binding.projectId,
             lease: targetLease,
           });
           if (typeof options.afterManifestBeforeFinalMove === 'function') {
             await options.afterManifestBeforeFinalMove({ sourceRoot: binding.projectRoot, tempRoot, targetRoot });
           }
-          await sourceLease.assertOwned();
-          await targetLease.publish(() => fs.rename(tempRoot, targetRoot));
-          await sourceLease.assertOwned();
+          await targetLease.publish(async () => {
+            // The staged bytes may have been read during a change even if the
+            // source's current names now match. Gate the actual copied metadata.
+            await assertRetainedSceneAdmission(tempManifestPath, nextManifest, { requireIdleTransaction: true });
+            await assertSourceCurrent();
+            await targetLease.assertOwned();
+            await fs.rename(tempRoot, targetRoot);
+          });
+          await assertSourceCurrent();
           const targetManifestPath = joinPathSegmentsWithinRoot(targetRoot, [PROJECT_MANIFEST_FILENAME], {
             resolveSymlinks: false,
           });
@@ -27488,14 +27634,16 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
             throw new Error('PROJECT_DUPLICATE_MANIFEST_READBACK_MISMATCH');
           }
           await targetLease.assertOwned();
-          await clearProjectLifecycleJournal();
           const nextBinding = {
             projectId: newProjectId,
             projectRoot: targetRoot,
             manifestPath: targetManifestPath,
             manifest: await normalizeProjectManifest(nextManifest, duplicateName),
           };
-          await replaceProjectLibraryIndexBinding('', nextBinding, { status: 'available', markOpened: false });
+          if (!await replaceProjectLibraryIndexBinding('', nextBinding, { status: 'available', markOpened: false })) {
+            throw projectLocationFailure('E_PROJECT_DUPLICATE_LIBRARY');
+          }
+          await clearProjectLocationJournal(journal);
           return {
             ok: true,
             duplicated: true,
@@ -27510,19 +27658,8 @@ async function handleProjectLifecycleDuplicateCommand(payload = {}, options = {}
           };
         });
       } catch (error) {
-        if (sourceLocation.bound && (String(error.code || '').startsWith('E_PROJECT_LOCATION_') || error.code === 'EEXIST')) {
-          await writeProjectLifecycleJournal({ commandId: PROJECT_LIFECYCLE_DUPLICATE_COMMAND_ID,
-            projectId: binding.projectId, targetProjectId: newProjectId, phase: 'location-conflict-preserved',
-            sourceRoot: binding.projectRoot, targetRoot, tempRoot });
-          return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
-        }
-        await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
-        await clearProjectLifecycleJournal();
         logDevError('project lifecycle duplicate', error);
-        return makeProjectLifecycleError('E_PROJECT_DUPLICATE_FAILED', 'PROJECT_DUPLICATE_FAILED', {
-          message: error && typeof error.message === 'string' ? error.message : 'UNKNOWN',
-          recovery,
-        });
+        return makeProjectLifecycleError('E_PROJECT_LOCATION_RECOVERY_REQUIRED', 'PROJECT_LOCATION_RECOVERY_REQUIRED', { objectsPreserved: true });
       }
     });
   } catch (error) {
@@ -27558,11 +27695,16 @@ async function handleProjectLifecycleMoveLocationCommand(payload = {}, options =
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const resolved = await resolveMutableProjectBinding(normalized.projectId);
   if (!resolved.ok) return resolved;
   const binding = resolved.binding;
+  const supplied = typeof payload.targetParentPath === 'string' ? payload.targetParentPath.trim() : '';
+  if (!supplied || normalizeProjectRootWithinDocuments(supplied) !== path.dirname(binding.projectRoot)) {
+    const refusal = await checkRetainedProjectRelocationBeforeSave(binding);
+    if (refusal) return refusal;
+  }
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const targetParent = await resolveProjectMoveTargetParent(payload);
   if (targetParent === null) return { ok: false, cancelled: true };
   if (!targetParent) return makeProjectLifecycleError('E_PROJECT_TARGET_OUTSIDE_ROOT', 'PROJECT_TARGET_OUTSIDE_ROOT');
@@ -27616,6 +27758,7 @@ async function resolveProjectLibraryBindingFromEntry(entry) {
   }
   try {
     const rawRecord = await readProjectManifestRawAtPath(entry.manifestPath);
+    await assertRetainedSceneAdmission(entry.manifestPath,rawRecord.manifest);
     const manifest = await normalizeProjectManifest(rawRecord.manifest, entry.projectName || path.basename(entry.projectRoot));
     if (manifest.projectId !== entry.projectId) {
       return makeProjectLifecycleError('E_PROJECT_ID_MISMATCH', 'PROJECT_ID_MISMATCH');
@@ -29446,8 +29589,6 @@ async function handleProjectLifecycleTrashCommand(payload = {}, options = {}) {
   if (await hasPendingAutosaveRecovery()) {
     return makeProjectLifecycleError('E_PROJECT_RECOVERY_PENDING', 'PROJECT_RECOVERY_PENDING');
   }
-  const canProceed = await confirmDiscardChanges();
-  if (!canProceed) return { ok: false, cancelled: true };
   const found = await findProjectLibraryEntryByProjectId(normalized.projectId);
   if (!found.ok) return found;
   if (found.entry.status === 'missing') return makeProjectLifecycleError('E_PROJECT_MISSING', 'PROJECT_MISSING');
@@ -29465,6 +29606,10 @@ async function handleProjectLifecycleTrashCommand(payload = {}, options = {}) {
   }
   const resolved = await resolveProjectLibraryBindingFromEntry(found.entry);
   if (!resolved.ok) return resolved;
+  const refusal = await checkRetainedProjectRelocationBeforeSave(resolved.binding);
+  if (refusal) return refusal;
+  const canProceed = await confirmDiscardChanges();
+  if (!canProceed) return { ok: false, cancelled: true };
   const trashRoot = joinPathSegmentsWithinRoot(fileManager.getDocumentsPath(), ['trash'], { resolveSymlinks: false });
   const targetRoot = await getUniqueProjectLifecycleRoot(
     trashRoot,
@@ -29808,6 +29953,7 @@ async function readProjectLibraryManifestCandidate(projectRoot, status, document
     const raw = await fs.readFile(manifestPath, 'utf8');
     const parsed = JSON.parse(raw);
     if (!normalizeStableProjectId(parsed?.projectId)) return null;
+    await assertRetainedSceneAdmission(manifestPath,parsed);
     const manifest = await normalizeProjectManifest(parsed, path.basename(normalizedRoot));
     const stored = getProjectLibraryStoredEntry(indexEntries, normalizedRoot);
     const continuity = readSessionContinuityV1(settings);
@@ -36989,9 +37135,12 @@ async function captureProjectArchiveSource(source) {
       await lease.assertOwned(); await source.assertCapture();
       const snapshot = await collectProjectArchiveSourceEntries(source.projectRoot);
       const rawManifest = snapshot.files.find(entry => entry.relativePath === PROJECT_MANIFEST_FILENAME);
-      if (!rawManifest || JSON.parse(rawManifest.buffer.toString('utf8')).projectId !== source.projectId) {
+      const manifest = rawManifest && JSON.parse(rawManifest.buffer.toString('utf8'));
+      if (manifest?.projectId !== source.projectId) {
         throw Object.assign(new Error('project_archive_snapshot_stale'), { code: 'E_PROJECT_ARCHIVE_SNAPSHOT_STALE' });
       }
+      await assertRetainedSceneAdmission(path.join(source.projectRoot,PROJECT_MANIFEST_FILENAME),manifest);
+      if (Object.hasOwn(manifest,'retainedSceneHeadV1')) await verifyArchivedRetainedScenes({entries:snapshot.files});
       await source.assertCapture(); await lease.assertOwned();
       return snapshot;
     });
@@ -38327,6 +38476,9 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   let archivePayload, graphPackagePreview, restoreHistory;
   try {
     archivePayload = readProjectArchivePayload(loaded.bytes);
+    if (await verifyArchivedRetainedScenes({entries:archivePayload.entries})) {
+      throw projectArchiveGraphError('E_PROJECT_ARCHIVE_RETAINED_LOCATION_UNVERIFIED','archive_retained_location_unverified');
+    }
     if (!payload.confirmed || payload.mode === 'restore') restoreHistory = readArchiveRestoreHistoryMembers(archivePayload);
     if (archivePayload.graphAttachments) {
       graphPackagePreview = await validateProjectArchiveGraphAttachments(archivePayload);
@@ -40799,7 +40951,7 @@ async function buildProjectTreeRootsWithIdentities(projectName = currentProjectN
 
 async function buildProjectTreeRootsWithIdentitiesReadOnly() {
   const activeProjectName = currentProjectName || DEFAULT_PROJECT_NAME;
-  const manifestRecord = await readProjectManifest(activeProjectName);
+  const manifestRecord = await readProjectManifest(activeProjectName,true);
   if (!manifestRecord || !manifestRecord.manifest) {
     const error = new Error('PROJECT_MANIFEST_UNAVAILABLE');
     error.code = 'E_PROJECT_MANIFEST_UNAVAILABLE';
@@ -40858,6 +41010,7 @@ async function resolveProjectTreeNodeIdentity(nodeId, expectedProjectId = '', bi
     throw error;
   }
   const { manifestPath, manifest, manifestRaw } = binding || await ensureProjectManifest(currentProjectName || DEFAULT_PROJECT_NAME);
+  if (binding) await assertRetainedSceneAdmission(manifestPath,manifest);
   const normalizedExpectedProjectId = typeof expectedProjectId === 'string' ? expectedProjectId.trim() : '';
   if (normalizedExpectedProjectId && normalizedExpectedProjectId !== manifest.projectId) {
     const error = new Error('TREE_NODE_PROJECT_MISMATCH');
@@ -41636,10 +41789,14 @@ async function readTreeOrderedEntries(parentPath, binding) {
   }
   const owners = new Map(Object.values(nodes).filter(node => node.present !== false)
     .map(node => [node.bindingKey, node]));
+  const retained = Object.hasOwn(binding.manifest,'retainedSceneHeadV1')
+    ? await assertRetainedSceneAdmission(path.join(binding.projectRoot,PROJECT_MANIFEST_FILENAME),binding.manifest) : null;
+  const parked = new Set(retained?.retainedMemberPaths);
   return (await readDirectoryEntries(parentPath))
     .filter(entry => entry.isDirectory || (entry.isFile && entry.name.endsWith('.txt')))
     .filter(entry => {
       const relativePath = path.relative(binding.projectRoot, entry.path).split(path.sep).join('/');
+      if (parked.has(relativePath)) return false;
       const owner = owners.get(`file:${relativePath}`);
       if (!owner) throw treeCohortError('E_TREE_COHORT_OWNER_REQUIRED');
       // Fixed roman sections keep their names and never acquire an authored
@@ -44280,8 +44437,9 @@ async function readTreeCohortPath(root, relativePath, allowDirectory = false, op
   return { bytes };
 }
 
-async function captureTreeCohortInventory(projectRoot, transactionRoot = projectRoot, treeIdentity) {
+async function captureTreeCohortInventory(projectRoot, transactionRoot = projectRoot, treeIdentity, retainedMemberPaths = []) {
   const inventory = [], scenePaths = [];
+  const retained = new Set(retainedMemberPaths);
   const identity = treeIdentity ? await loadProjectTreeIdentityModule() : null;
   const reserved = identity?.readProjectTreeTrashReservations(treeIdentity);
   let byteCount = 0;
@@ -44291,6 +44449,7 @@ async function captureTreeCohortInventory(projectRoot, transactionRoot = project
     inventory.push({ relativePath, role, contentBase64: data?.directory ? null : data.bytes.toString('base64') });
   };
   const visit = async relativePath => {
+    if (retained.has(relativePath)) return;
     if (reserved?.size) {
       const ownerPath = identity.projectTreeTrashCompanionOwner(relativePath);
       const reservation = reserved.get(identity.projectTreeTrashReservationKey(ownerPath));
@@ -45016,7 +45175,7 @@ async function runTreeCohortIntent(commandId, payload, build, options = {}) {
         const inventory = promotion || promotionUndo
           ? await readMapScenePromotionInventory(context.projectRoot, promotionUndo ? state.retainedPacket : null)
           : await captureTreeCohortInventory(context.projectRoot,
-            path.dirname(state.transactionManifestPath || context.manifestPath), JSON.parse(beforeManifestText).treeIdentity);
+            path.dirname(state.transactionManifestPath || context.manifestPath), JSON.parse(beforeManifestText).treeIdentity, state.retainedMemberPaths);
         const activeBeforeContent = context.filePath && isPathInside(context.projectRoot, context.filePath)
           ? await fs.readFile(context.filePath, 'utf8') : null;
         const cohort = await loadProjectTreeCohortModule();
@@ -45302,12 +45461,166 @@ guardedHandle('ui:rename-node', async (_, payload) => {
   return dispatchLegacyUiTreeDocumentCommand('cmd.project.tree.renameNode', payload);
 });
 
+
+async function handleRetainedSceneMutation(commandId, payload, deleteNode = null, admitted = () => {}) {
+  const deleting = deleteNode !== null;
+  const manifestPath = getProjectManifestPath(currentProjectName || DEFAULT_PROJECT_NAME);
+  const scopeRoot = path.dirname(manifestPath);
+  const window = mainWindow, owner = activeStage10ApplicationBootstrap, subject = currentLifecycleSubjectId();
+  const session = commentAuthoringSessionId, entryFile = currentFilePath, generation = lastSignaledEditGeneration;
+  const needsCleanEditor = !deleting || deleteNode.nodePath === entryFile;
+  const assertOwner = (allowLateDraft = false) => {
+    admitted();
+    userBookmarkCapability(commandId);
+    if (mainWindow !== window || window?.isDestroyed() || owner !== activeStage10ApplicationBootstrap
+      || getProjectRootPath() !== scopeRoot || subject !== currentLifecycleSubjectId()
+      || session !== commentAuthoringSessionId || entryFile !== currentFilePath) {
+      throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE');
+    }
+    if (!allowLateDraft && (autoSaveInProgress || activeAutoSavePromise || activePendingRecording
+      || generation !== lastSignaledEditGeneration
+      || needsCleanEditor && (isDirty || generation !== lastAcknowledgedEditGeneration))) {
+      throw treeCohortError('E_TREE_TRASH_ACTIVE_DRAFT');
+    }
+  };
+  const failed = code => ({ok:false,error:code,code,reason:code});
+  let committed = null, detached = null, sourceIdentity = null;
+  treeBackupCaptureDepth++;
+  try {
+    assertOwner();
+    if (activeBackupPromise) await activeBackupPromise;
+    assertOwner();
+    const before = await readProjectManifestRawAtPath(manifestPath);
+    if (before.manifest.projectId !== payload.projectId || before.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
+      throw treeCohortError('E_TREE_COHORT_PROJECT_READ_ONLY');
+    }
+    const beforeTree = await readVerifiedProjectTreeMutation({manifestPath,projectId:payload.projectId});
+    assertOwner();
+    if (!deleting && (!beforeTree.lastMutation?.canUndo || beforeTree.lastMutation.id !== payload.mutationId
+      || beforeTree.treeRevision !== payload.expectedTreeRevision || beforeTree.lastMutation.kind !== 'retained-scene-delete')) {
+      throw treeCohortError('E_TREE_RETAINED_UNDO_STALE');
+    }
+    if (deleting) sourceIdentity = await readRecoverySnapshot(deleteNode.nodePath,assertOwner);
+    const editor = window && entryFile && isPathInside(scopeRoot,entryFile) ? await requestEditorSnapshot() : null;
+    assertOwner();
+    if (editor && (editor.projectId !== payload.projectId || !editor.documentId || editor.generation !== generation
+      || editor.commentAuthoringPending || editor.manuscriptNoteAuthoringPending)) {
+      throw treeCohortError('E_TREE_TRASH_ACTIVE_DRAFT');
+    }
+    let source = null;
+    if (deleting) {
+      const current = await resolveTreeCohortNode(deleteNode.nodeId,payload.projectId,{
+        manifest:before.manifest,manifestPath,projectRoot:scopeRoot,
+      });
+      if (current.nodePath !== deleteNode.nodePath || current.kind !== 'scene'
+        || current.nodePath === entryFile && editor?.documentId !== current.nodeId) throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE');
+      const parent = path.posix.dirname(current.relativePath);
+      const parentId = Object.entries(before.manifest.treeIdentity?.nodes || {}).find(([,node]) =>
+        node.present === true && node.bindingKey === 'file:' + parent)?.[0];
+      if (!parentId) throw treeCohortError('E_TREE_RETAINED_SOURCE');
+      source = {nodeId:current.nodeId,parentNodeId:parentId,relativePath:current.relativePath};
+    }
+    assertOwner();
+    const result = await queueDiskOperation(async () => {
+      assertOwner();
+      return withNotesWriter(scopeRoot,payload.projectId,() => assertOwner(true),async (lease,notesGuard) => {
+        const authority = await getMainProjectManifestAuthority();
+        const guard = async phase => {
+          const afterCommit = phase === 'retained-committed';
+          assertOwner(afterCommit);
+          if (sourceIdentity) assertRecoverySnapshot(sourceIdentity);
+          await lease.assertOwned();
+          (await notesGuard())();
+          assertOwner(afterCommit);
+        };
+        await guard();
+        const fresh = await readProjectManifestRawAtPath(manifestPath);
+        const state = await readVerifiedProjectTreeMutation({manifestPath,projectId:payload.projectId});
+        if (fresh.raw !== before.raw || state.treeRevision !== beforeTree.treeRevision
+          || !isDeepStrictEqual(state.receipt,beforeTree.receipt)) throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE');
+        const operationId = crypto.randomBytes(32).toString('hex');
+        const verifyManifestContinuation = request => authority.verifyManifestContinuation({...request,projectId:payload.projectId});
+        const fsAdapter = guardPhysicalNotesPublication(scopeRoot,notesGuard);
+        const cohort = await loadProjectTreeCohortModule();
+        const plan = deleting ? await captureRetainedSceneDelete({
+          manifestPath,projectId:payload.projectId,source,beforeManifestText:fresh.raw,expectedTreeRevision:state.treeRevision,
+          operationId,verifyManifestContinuation,fsAdapter,
+        }) : cohort.planRetainedSceneUndo({
+          schemaVersion:cohort.RETAINED_SCENE_PLAN_SCHEMA,projectId:payload.projectId,operationId,
+          manifestPath:state.transactionManifestPath || manifestPath,expectedTreeRevision:state.treeRevision,beforeManifestText:fresh.raw,
+          previousReceiptText:JSON.stringify(canonicalizeComparableValue(state.receipt)) + '\n',
+          previousHeadReceiptText:JSON.stringify(canonicalizeComparableValue(state.retainedHeadReceipt)) + '\n',
+          deletePacket:state.retainedPacket,
+        });
+        await guard();
+        const outcome = await commitProjectTransaction({manifestPath,revision:generation,treeCohort:plan,
+          revalidate:guard,fsAdapter,verifyManifestContinuation,
+          publishManifest:({manifestPath:targetPath,expectedText,nextText,reason}) => {
+            assertOwner();
+            if (targetPath !== manifestPath) throw treeCohortError('E_TREE_COHORT_MANIFEST_PATH');
+            return authority.commitManifestText({projectId:payload.projectId,lease,targetPath,expectedText,nextText,
+              assertBeforePublish:assertOwner,label:reason});
+          },
+        });
+        committed = {ok:true,projectId:payload.projectId,changed:true,treeRevision:outcome.treeRevision,
+          transactionId:outcome.transactionId,lastMutation:outcome.lastMutation};
+        if (deleting) Object.assign(committed,{nodeId:source.nodeId,removed:true});
+        assertOwner(true);
+        if (deleting && deleteNode.nodePath === entryFile) {
+          currentFilePath = null;
+          detached = {documentId:source.nodeId,generation,session};
+        }
+        if (outcome.cleanupPending) throw treeCohortError('E_TREE_RETAINED_COMMITTED_RECOVERY_REQUIRED');
+        return committed;
+      });
+    }, 'retained scene tree mutation');
+    const stillDetached = () => detached && mainWindow === window && currentFilePath === null
+      && owner === activeStage10ApplicationBootstrap && getProjectRootPath() === scopeRoot && commentAuthoringSessionId === session;
+    const mayClear = () => stillDetached() && !isDirty && !autoSaveInProgress && !activePendingRecording
+      && generation === lastSignaledEditGeneration && generation === lastAcknowledgedEditGeneration;
+    if (mayClear()) {
+      await saveLastFile({ beforeWrite:() => { if (!mayClear()) throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE'); } });
+      if (mayClear()) {
+        currentReviewSurfacePayload = {};
+        currentReviewSurfacePayloadSource = 'none';
+        currentReviewSurfacePayloadContentHash = '';
+        window?.webContents.send('editor:set-text',{
+          content:'',title:'',documentId:'',projectId:payload.projectId,kind:'empty',metaEnabled:false,
+          treeTrashClear:{projectId:payload.projectId,documentId:detached.documentId,expectedGeneration:generation},
+        });
+      }
+    }
+    return stillDetached() && !mayClear() ? {...result,draftRetained:true,retainedDocumentId:detached.documentId} : result;
+  } catch (error) {
+    logDevError('retained scene tree mutation',error);
+    if (committed) {
+      if (error.code !== 'E_TREE_RETAINED_COMMITTED_RECOVERY_REQUIRED'
+        && detached && mainWindow === window && currentFilePath === null && session === commentAuthoringSessionId
+        && generation !== lastSignaledEditGeneration) return {...committed,draftRetained:true,retainedDocumentId:detached.documentId};
+      const needsRecovery = error.code === 'E_TREE_RETAINED_COMMITTED_RECOVERY_REQUIRED';
+      return {...failed(needsRecovery ? error.code : 'E_TREE_RETAINED_COMMITTED_NOT_ADOPTED'),
+        committed:true,treeRevision:committed.treeRevision,transactionId:committed.transactionId,
+        ...(needsRecovery ? {recoveryRequired:true} : {})};
+    }
+    try {
+      if ((await readPendingProjectTransactionBinding({manifestPath})).retainedScene) {
+        return {...failed('E_TREE_RETAINED_RECOVERY_REQUIRED'),recoveryRequired:true};
+      }
+    } catch (ignored) {
+      return {...failed('E_TREE_RETAINED_RECOVERY_REQUIRED'),recoveryRequired:true};
+    }
+    return failed(error.code || 'E_TREE_RETAINED_FAILED');
+  } finally { treeBackupCaptureDepth--; }
+}
+
 async function handleUiDeleteNodeCommand(payload) {
   const commandId = 'cmd.project.tree.deleteNode';
   const safePayload = normalizeLegacyUiBridgePayload(payload);
   const projectRoot = getProjectRootPath(), projectOwner = activeStage10ApplicationBootstrap, window = mainWindow;
   const projectCurrent = () => getProjectRootPath() === projectRoot
     && activeStage10ApplicationBootstrap === projectOwner && mainWindow === window;
+  const sourceSession = commentAuthoringSessionId, sourceSubject = currentLifecycleSubjectId(), sourceFile = currentFilePath;
+  const sourceGeneration = lastSignaledEditGeneration;
   const refuse = error => ({ ok: false, error });
   const draftPending = () => isDirty || lastSignaledEditGeneration !== lastAcknowledgedEditGeneration
     || autoSaveInProgress || activePendingRecording;
@@ -45316,6 +45629,24 @@ async function handleUiDeleteNodeCommand(payload) {
   let resolvedNode, nodePath;
   try {
     userBookmarkCapability(commandId);
+    const manifestPath = getProjectManifestPath();
+    const admission = await readProjectManifestRawAtPath(manifestPath);
+    const record = admission.manifest.treeIdentity?.nodes?.[safePayload.nodeId];
+    if (record?.kind === 'scene' && record.bindingKey?.startsWith('file:roman/')) {
+      if (safePayload.projectId !== admission.manifest.projectId) return refuse('E_TREE_NODE_PROJECT_MISMATCH');
+      const assertAdmission = () => {
+        if (!projectCurrent() || sourceSession !== commentAuthoringSessionId || sourceSubject !== currentLifecycleSubjectId()
+          || sourceFile !== currentFilePath) throw treeCohortError(staleError);
+      };
+      assertAdmission();
+      if (sourceGeneration !== lastSignaledEditGeneration) throw treeCohortError(staleError);
+      resolvedNode = await resolveTreeCohortNode(safePayload.nodeId,safePayload.projectId,{
+        manifest:admission.manifest,manifestPath,projectRoot,
+      });
+      assertAdmission();
+      if (sourceGeneration !== lastSignaledEditGeneration) throw treeCohortError(staleError);
+      return handleRetainedSceneMutation(commandId,safePayload,{nodeId:resolvedNode.nodeId,nodePath:resolvedNode.nodePath},assertAdmission);
+    }
     resolvedNode = await resolveProjectTreeNodeIdentity(safePayload.nodeId, safePayload.projectId);
     if (!projectCurrent() || resolvedNode.projectRoot !== projectRoot) return refuse(staleError);
     const guard = sanitizePayloadWithinProjectRoot({ path: resolvedNode.nodePath }, ['path']);
@@ -45326,7 +45657,6 @@ async function handleUiDeleteNodeCommand(payload) {
   }
   const affectsEditor = () => currentFilePath && isPathInside(nodePath, currentFilePath);
   if (affectsEditor() && draftPending()) return refuse(draftError);
-
   let moved;
   try {
     moved = await queueDiskOperation(async () => {
@@ -45334,6 +45664,15 @@ async function handleUiDeleteNodeCommand(payload) {
       if (affectsEditor() && draftPending()) return refuse(draftError);
       const currentNode = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, resolvedNode.projectId);
       if (!projectCurrent() || currentNode.nodePath !== nodePath) return refuse(staleError);
+      const assertRetainedOutside = async () => {
+        const {manifest} = await readProjectManifestRawAtPath(currentNode.manifestPath);
+        const retained = await assertRetainedSceneAdmission(currentNode.manifestPath,manifest);
+        if (retained?.retainedMemberPaths.some(relative => isPathInside(nodePath,path.join(projectRoot,relative)))) {
+          throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+        }
+        if (!projectCurrent()) throw treeCohortError(staleError);
+      };
+      await assertRetainedOutside();
       let deletedSceneIds = [];
       try {
         deletedSceneIds = await collectFreeEditDeletedSceneIds(nodePath);
@@ -45363,6 +45702,11 @@ async function handleUiDeleteNodeCommand(payload) {
         if (authored.projectId !== resolvedNode.projectId || !authored.documentId) return refuse(staleError);
         active = { file, session, documentId: authored.documentId, generation: authored.generation };
       }
+      await assertRetainedOutside();
+      if (affectsEditor() && (!active || active.file !== currentFilePath || active.session !== commentAuthoringSessionId)) {
+        return refuse(staleError);
+      }
+      if (affectsEditor() && draftPending()) return refuse(draftError);
       userBookmarkCapability(commandId);
       await fs.rename(nodePath, targetPath);
       // Detach any editor still bound within the moved subtree before a queued Save
@@ -45533,8 +45877,21 @@ async function handleUiTreeUndoCommand(payload) {
   if (!Number.isSafeInteger(safe.expectedTreeRevision) || typeof safe.mutationId !== 'string') return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_UNDO_TOKEN_REQUIRED');
   let requireClean = false;
   let compareEmptyRenameUndoScene = false;
+  const root = getProjectRootPath(), owner = activeStage10ApplicationBootstrap, window = mainWindow;
+  const session = commentAuthoringSessionId, file = currentFilePath, subject = currentLifecycleSubjectId();
+  const generation = lastSignaledEditGeneration;
   try {
     const current = await readVerifiedProjectTreeMutation({ manifestPath: getProjectManifestPath(), projectId: safe.projectId });
+    if (current.lastMutation?.kind === 'retained-scene-delete') {
+      if (generation !== lastSignaledEditGeneration) throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE');
+      return handleRetainedSceneMutation('cmd.project.tree.undoLastMutation',safe,null,() => {
+        if (root !== getProjectRootPath() || owner !== activeStage10ApplicationBootstrap || window !== mainWindow
+          || session !== commentAuthoringSessionId || file !== currentFilePath || subject !== currentLifecycleSubjectId()) {
+          throw treeCohortError('E_TREE_TRASH_CONTEXT_STALE');
+        }
+      });
+    }
+    if (current.lastMutation?.kind === 'retained-scene-undo') return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_UNDO_CONSUMED');
     if (current.lastMutation?.kind === 'legacy-create-and-order-scene') {
       return makeTreeMoveError('E_TREE_UNDO_UNAVAILABLE', 'TREE_CREATE_INVERSE_UNPROVEN');
     }
@@ -46694,7 +47051,7 @@ async function handleTreeRecoveredCopySaveAs() {
         const node = await resolveTreeCohortNode(fence.documentId, fence.projectId, { projectRoot: fence.projectRoot, manifestPath, manifest: raw.manifest });
         guard();
         const inventory = await captureTreeCohortInventory(fence.projectRoot,
-          path.dirname(state.transactionManifestPath || manifestPath), raw.manifest.treeIdentity);
+          path.dirname(state.transactionManifestPath || manifestPath), raw.manifest.treeIdentity, state.retainedMemberPaths);
         guard();
         const cohort = await loadProjectTreeCohortModule();
         guard();
