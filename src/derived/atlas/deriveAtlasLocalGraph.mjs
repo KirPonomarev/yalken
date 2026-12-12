@@ -1,5 +1,5 @@
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
-import { deriveAtlasTemporalContinuity } from './deriveAtlasTemporalContinuity.mjs';
+import { ATLAS_TEMPORAL_CONTINUITY_VIEW_ID, deriveAtlasTemporalContinuity } from './deriveAtlasTemporalContinuity.mjs';
 import {
   ATLAS_LOCAL_GRAPH_CLUSTER_SCHEMA_VERSION,
   ATLAS_LOCAL_GRAPH_EDGE_SCHEMA_VERSION,
@@ -191,7 +191,7 @@ export function buildAtlasLocalGraphFromTemporalContinuity({ temporal, limits = 
   };
 }
 
-export function deriveAtlasLocalGraph(input = {}, readMentionIndex) {
+export function deriveAtlasLocalGraph(input = {}, readMentionIndex, overviewTemporal) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   if (!projectId) {
@@ -223,9 +223,18 @@ export function deriveAtlasLocalGraph(input = {}, readMentionIndex) {
           { capabilityId: 'atlas.localGraph' },
         );
       }
-      const temporalResult = deriveAtlasTemporalContinuity({
+      const temporalParams = { projectId: params.projectId, languageCode: params.languageCode };
+      // Overview may hand off its successful Temporal result from this calculation.
+      // Graph limits stay local, and an unmatched result follows the ordinary reader.
+      const canReuseTemporal = overviewTemporal?.ok === true
+        && overviewTemporal.value?.projectId === temporalParams.projectId
+        && overviewTemporal.meta?.viewId === ATLAS_TEMPORAL_CONTINUITY_VIEW_ID
+        && overviewTemporal.meta.coreStateHash === meta.coreStateHash
+        && overviewTemporal.meta.capabilityHash === meta.capabilityHash
+        && overviewTemporal.meta.paramsHash === hashCanonicalValue(temporalParams);
+      const temporalResult = canReuseTemporal ? overviewTemporal : deriveAtlasTemporalContinuity({
         coreState,
-        params: { projectId: params.projectId, languageCode: params.languageCode },
+        params: temporalParams,
         capabilitySnapshot,
       }, readMentionIndex);
       if (!temporalResult.ok) {
