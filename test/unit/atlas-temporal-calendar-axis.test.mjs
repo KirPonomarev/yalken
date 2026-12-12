@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { promises as fs, readFileSync } from 'node:fs';
+import { Session } from 'node:inspector/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileFunction, constants, createContext, runInContext } from 'node:vm';
 import envelope from '../../src/core/ipc-envelope-v1.cjs';
+import documentEnvelope from '../../src/core/document-content-envelope-v1.cjs';
 import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
 import { deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
@@ -18,6 +20,7 @@ import { applyCoreSequence, CORE_COMMAND_IDS, createInitialCoreState, hashCoreSt
 import { deriveAtlasTemporalLayout } from '../../src/derived/atlas/deriveAtlasTemporalLayout.mjs';
 import { hashCanonicalValue } from '../../src/derived/deriveView.mjs';
 import { composeFlowDocument, composeFlowReadProjection } from '../../src/renderer/commands/flowMode.mjs';
+import openMain from '../support/atlas-reader-main.cjs';
 
 const projectId = 'temporal-axis-project';
 const sceneIds = ['scene-a', 'scene-b', 'scene-c', 'scene-d'];
@@ -221,6 +224,8 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     WORKSPACE_QUERY_IDS, WORKSPACE_QUERY_BRIDGE_ALLOWED_QUERY_IDS: new Set(WORKSPACE_QUERY_ID_LIST),
     __dirname: path.dirname(mainFile), pathToFileURL,
     atlasAnalyticsScheduler: scheduler, crypto, path, normalizeProjectId: projectIdDomain.normalizeProjectId,
+    ROMAN_META_KINDS: new Set(['scene', 'chapter-file']),
+    loadDocumentContentEnvelopeModule: async () => documentEnvelope,
     validateIpcEnvelope: envelope.validateIpcEnvelope, evaluateWriterLocalQueryAccess: profiles.evaluateWriterLocalQueryAccess,
     getWriterLocalRuntimeProfile: () => profiles.createWriterAuthoredAlternativeProfileProjection({ isPackaged: true, platform: 'darwin' }),
     guardedProtocolHandle(name, callback) {
@@ -312,6 +317,87 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     },
   };
 }
+
+test('Overview reads both source revisions and one Core snapshot with one mention index', async t => {
+  const host = await openMain(t);
+  t.after(() => fs.rm(host.root, { recursive: true, force: true }));
+  const book = await host.main.handleProjectLifecycleCreateCommand({ projectName: 'Overview reads' });
+  assert.equal(book.ok, true, JSON.stringify(book));
+  const { projectId, documentId } = book;
+  const scene = await host.main.resolveProjectTreeNodeIdentity(documentId, projectId);
+  const query = (id, payload) => host.invoke('ui:workspace-query-bridge', id, { projectId, ...payload });
+  const overview = () => query(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { limit: 5 });
+  const initial = await overview();
+  assert.equal(initial.ok, true, JSON.stringify(initial.error));
+  await fs.writeFile(scene.nodePath, 'Anna arrives.');
+
+  const reads = [];
+  const readFile = fs.readFile;
+  const reader = t.mock.method(fs, 'readFile', (file, options) => {
+    if (file === scene.nodePath) reads.push(options ?? 'buffer');
+    return readFile(file, options);
+  });
+  const coverage = new Session();
+  coverage.connect();
+  let edited, builds;
+  try {
+    await coverage.post('Profiler.enable');
+    await coverage.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+    edited = await overview();
+    const { result } = await coverage.post('Profiler.takePreciseCoverage');
+    const url = new URL('../../src/derived/atlas/deriveAtlasMentionIndex.mjs', import.meta.url).href;
+    builds = result.filter(script => script.url === url).flatMap(script => script.functions)
+      .filter(fn => fn.functionName === 'buildAtlasMentionIndex').map(fn => fn.ranges[0].count);
+  } finally {
+    coverage.disconnect();
+    reader.mock.restore();
+  }
+  assert.equal(edited.ok, true, JSON.stringify(edited.error));
+  assert.equal(edited.analyticsScheduler.mode, 'completed');
+  assert.notEqual(edited.analyticsScheduler.sourceRevision, initial.analyticsScheduler.sourceRevision);
+  assert.deepEqual({ reads, builds }, { reads: ['utf8', 'buffer', 'utf8'], builds: [1] });
+
+  const tree = await query(queryRegistry.WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+  assert.equal(tree.ok, true, JSON.stringify(tree.error));
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  assert.equal(flatten(tree.root).find(node => node.nodeId === documentId).derivedCounters.wordCount, 2);
+  await fs.writeFile(scene.nodePath, '[doc-v2 length=1]\n{');
+  const invalid = await overview();
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, 'E_DOC_PAYLOAD_INVALID');
+  await fs.writeFile(scene.nodePath, 'Anna arrives.');
+
+  const other = await host.main.handleProjectLifecycleCreateCommand({ projectName: 'Another book' });
+  assert.equal(other.ok, true, JSON.stringify(other));
+  assert.notEqual(other.projectId, projectId);
+  const previous = await overview();
+  assert.equal(previous.ok, false);
+  assert.equal(previous.error.code, 'E_ATLAS_ANALYTICS_PROJECT_MISMATCH');
+  const current = await query(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId: other.projectId });
+  assert.equal(current.atlasOverview.projectId, other.projectId);
+  assert.equal(current.analyticsScheduler.mode, 'completed');
+});
+
+test('Overview discards a snapshot when a neighboring scene changes before publication', async () => {
+  const wireIds = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+  const state = authoredState(dates.map(date => calendarDate(date)), undefined, wireIds);
+  const fixture = timelineWireFixture(state, wireIds);
+  const first = await fixture.overview();
+  fixture.bytes.set(wireIds[1], Buffer.from('Edited scene'));
+  const gate = fixture.pauseNextSnapshot();
+  const pending = fixture.overview();
+  await Promise.race([gate.entered, pending.then(result => assert.fail(JSON.stringify(result)))]);
+  fixture.bytes.set(wireIds[2], Buffer.from('External change'));
+  gate.release();
+  const stale = await pending;
+  assert.equal(stale.error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+  assert.equal(Object.hasOwn(stale, 'atlasOverview'), false);
+  assert.deepEqual(fixture.scheduler.inspect().retainedJobs, []);
+  const fresh = await fixture.overview();
+  assert.equal(fresh.analyticsScheduler.mode, 'completed');
+  assert.notEqual(fresh.analyticsScheduler.sourceRevision, first.analyticsScheduler.sourceRevision);
+  assert.equal((await fixture.overview()).analyticsScheduler.mode, 'retained');
+});
 
 test('Overview coalesces with the current job after a superseded final revision read', async () => {
   const wireIds = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));

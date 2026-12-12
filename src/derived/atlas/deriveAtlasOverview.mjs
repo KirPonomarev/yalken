@@ -1,4 +1,5 @@
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
+import { deriveAtlasMentionIndex } from './deriveAtlasMentionIndex.mjs';
 import { deriveAtlasObservationAggregate } from './deriveAtlasObservationAggregate.mjs';
 import { deriveAtlasTemporalContinuity } from './deriveAtlasTemporalContinuity.mjs';
 import { deriveAtlasLocalGraph } from './deriveAtlasLocalGraph.mjs';
@@ -380,11 +381,19 @@ export function deriveAtlasOverview(input = {}) {
           { capabilityId: 'atlas.overview' },
         );
       }
+      // Child views may share this index only within the same Overview snapshot.
+      let mentionIndex;
+      const readMentionIndex = (sourceProjectId, sourceMeta) => {
+        if (sourceProjectId !== params.projectId || sourceMeta.coreStateHash !== meta.coreStateHash
+          || sourceMeta.capabilityHash !== meta.capabilityHash) return undefined;
+        mentionIndex ??= deriveAtlasMentionIndex({ coreState, params: { projectId: params.projectId }, capabilitySnapshot });
+        return mentionIndex;
+      };
       const aggregate = deriveAtlasObservationAggregate({
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!aggregate.ok) {
         return unavailable(params.projectId, aggregate.error?.reason || 'ATLAS_OBSERVATION_AGGREGATE_UNAVAILABLE', aggregate.error || null);
       }
@@ -392,7 +401,7 @@ export function deriveAtlasOverview(input = {}) {
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!temporal.ok) {
         return unavailable(params.projectId, temporal.error?.reason || 'ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE', temporal.error || null);
       }
@@ -404,7 +413,7 @@ export function deriveAtlasOverview(input = {}) {
           limits: { maxNodes: 96, maxEdges: 192 },
         },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!localGraph.ok) {
         return unavailable(params.projectId, localGraph.error?.reason || 'ATLAS_LOCAL_GRAPH_UNAVAILABLE', localGraph.error || null);
       }
