@@ -722,7 +722,7 @@ test('periodic backup failure is visible after a durable Save and preserves the 
   });
 });
 
-async function openRegisteredSaveDocument(t, { relative, kind }) {
+async function openRegisteredSaveDocument(t, { relative, kind, withSibling = false }) {
   const host = await openMain(t, { completeStartup: true });
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   await host.startup.ready;
@@ -750,6 +750,7 @@ async function openRegisteredSaveDocument(t, { relative, kind }) {
   const original = manifest.treeIdentity.nodes[documentId];
   const initialFile = path.join(book, original.bindingKey.slice('file:'.length));
   const scenePath = relative ? path.join(book, relative) : initialFile;
+  let siblingId;
   if (scenePath !== initialFile) {
     const { createDeterministicTreeNodeId } = await import('../../src/core/projectTreeIdentity.mjs');
     const chapter = path.dirname(scenePath);
@@ -758,6 +759,13 @@ async function openRegisteredSaveDocument(t, { relative, kind }) {
       { bindingKey, kind: 'chapter-folder', present: true };
     fs.mkdirSync(chapter, { recursive: true });
     fs.renameSync(initialFile, scenePath);
+    if (withSibling) {
+      const siblingPath = path.join(chapter, 'scene-0002.txt');
+      const siblingKey = 'file:' + path.relative(book, siblingPath).split(path.sep).join('/');
+      siblingId = createDeterministicTreeNodeId(projectId, siblingKey);
+      manifest.treeIdentity.nodes[siblingId] = { bindingKey: siblingKey, kind: 'scene', present: true };
+      fs.writeFileSync(siblingPath, 'Synthetic saved sibling.');
+    }
   }
   if (scenePath !== initialFile || original.kind !== kind) {
     manifest.treeIdentity.nodes[documentId] = {
@@ -777,7 +785,7 @@ async function openRegisteredSaveDocument(t, { relative, kind }) {
     assert.equal(accepted.ok, true, JSON.stringify(accepted));
     return generation;
   }
-  return { host, events, command, invoke, edit, projectId, documentId, scenePath, manifestPath };
+  return { host, events, command, invoke, edit, projectId, documentId, siblingId, scenePath, manifestPath };
 }
 
 test('Library Open and ordinary Save use the registered document kind at either path', { timeout: 30000 }, async t => {
@@ -946,4 +954,80 @@ test('registered scene Save retains a committed revision when the receiver chang
   assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(content));
   assert.equal(fs.existsSync(manifestPath + '.wp201-transaction.json'), false);
   assert.equal(events.some(row => row.channel === 'set-dirty' || row.payload?.type === 'ordinary-scene-save'), false);
+});
+
+test('registered scene Save discards an unknown position only for verified unchanged content', { timeout: 30000 }, async t => {
+  for (const control of ['unchanged scene', 'registered sibling', 'changed draft', 'changed book profile',
+    'pending journal', 'late byte-equal scene substitution']) {
+    await t.test(control, async st => {
+      const fixture = await openRegisteredSaveDocument(st, { ...registeredSceneOutsideImported, withSibling: true });
+      const { host, events, manifestPath, scenePath, projectId, documentId, siblingId } = fixture;
+      assert.match(siblingId, /^tree-node-[a-f0-9]{32}$/u);
+      const markerPath = scenePath + '.wp201-commit.json', journalPath = manifestPath + '.wp201-transaction.json';
+      const settingsPath = path.join(host.root, 'userData', 'settings.json');
+      const content = 'Synthetic established scene 🧭 and saved caret.';
+      host.editor = { ...host.editor, selectionRange: { start: 5, end: 9 } };
+      await fixture.edit(content);
+      await fixture.command('cmd.project.save', {});
+      const prior = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+      const beforeManifest = readPhysical(manifestPath), beforeMarker = readPhysical(markerPath);
+      assert.equal(JSON.parse(fs.readFileSync(settingsPath, 'utf8')).sessionSelectionWitnessV1.documentId, documentId);
+      if (control === 'pending journal') fs.writeFileSync(journalPath, 'Synthetic unresolved prior journal bytes.');
+
+      events.length = 0;
+      if (control === 'changed book profile') {
+        const { createDefaultBookProfile } = await import('../../src/core/bookProfile.mjs');
+        host.editor = { ...host.editor, bookProfile: createDefaultBookProfile({ marginTopMm: 25 }) };
+      }
+      host.editor = { ...host.editor, documentId: control === 'registered sibling' ? siblingId : 'tree-node-' + '0'.repeat(32),
+        selectionRange: { start: 14, end: 18 } };
+      const draft = control === 'changed draft' ? content + ' Uncommitted text.' : content;
+      const generation = await fixture.edit(draft);
+      const beforeSettings = readPhysical(settingsPath);
+      const open = fs.promises.open;
+      let heldScene = readPhysical(scenePath), substitutions = 0;
+      if (control === 'late byte-equal scene substitution') {
+        fs.promises.open = async function (file, ...args) {
+          if (typeof file === 'string' && file.startsWith(journalPath + '.p2-') && !substitutions) {
+            const replacement = scenePath + '.synthetic-sibling';
+            const old = heldScene;
+            fs.writeFileSync(replacement, content, { flag: 'wx' });
+            fs.renameSync(replacement, scenePath);
+            heldScene = readPhysical(scenePath);
+            assert.notDeepEqual(heldScene, old);
+            substitutions++;
+          }
+          return open.call(this, file, ...args);
+        };
+      }
+      let result;
+      try { result = await fixture.invoke('cmd.project.save', {}); }
+      finally { fs.promises.open = open; }
+
+      const acknowledgements = events.filter(row => row.channel === 'set-dirty' && row.payload.ack?.kind === 'SAVED');
+      assert.deepEqual(readPhysical(manifestPath), beforeManifest);
+      assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(content));
+      assert.equal(fs.readFileSync(path.join(path.dirname(scenePath), 'scene-0002.txt'), 'utf8'), 'Synthetic saved sibling.');
+      if (control === 'unchanged scene') {
+        assert.equal(result.ok, true, JSON.stringify(result));
+        const next = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+        assert.deepEqual([next.revision, next.sceneDigest, next.manifestDigest], [generation, prior.sceneDigest, prior.manifestDigest]);
+        assert.notEqual(next.transactionId, prior.transactionId);
+        assert.deepEqual(acknowledgements.map(row => row.payload.ack.savedGeneration), [generation]);
+        const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        assert.equal(settings.sessionSelectionWitnessV1, undefined);
+        assert.deepEqual(settings.sessionContinuityV1.selectionRange, { start: 0, end: 0 });
+      } else {
+        assert.equal(result.ok, false, JSON.stringify(result));
+        assert.deepEqual(acknowledgements, []);
+        assert.deepEqual(readPhysical(scenePath), heldScene);
+        assert.deepEqual(readPhysical(markerPath), beforeMarker);
+        assert.deepEqual(readPhysical(settingsPath), beforeSettings);
+        assert.deepEqual([host.editor.content, host.editor.generation], [draft, generation]);
+      }
+      if (control === 'pending journal') assert.equal(fs.readFileSync(journalPath, 'utf8'), 'Synthetic unresolved prior journal bytes.');
+      else assert.equal(fs.existsSync(journalPath), false);
+      assert.equal(substitutions, control === 'late byte-equal scene substitution' ? 1 : 0);
+    });
+  }
 });

@@ -2466,11 +2466,21 @@ async function copyAndSaveNativeMove(root, h, donor) {
   try { assert.deepEqual(await h.save(draft), { ok: true }); } finally { contents.send = send; }
   const snapshots = events.filter(row => row.channel === 'editor:snapshot-request');
   const acknowledgements = events.filter(row => row.channel === 'set-dirty' && row.payload.ack?.kind === 'SAVED');
+  const outcomes = events.filter(row => row.channel === 'status-update' && row.payload?.type === 'ordinary-scene-save');
   assert.equal(snapshots.length, 1);
-  assert.deepEqual(Object.keys(snapshots[0].payload), ['requestId']);
+  const [snapshot] = snapshots;
+  assert.deepEqual(Object.keys(snapshot.payload), ['requestId', 'ordinarySaveAttempt']);
+  assert.match(snapshot.payload.requestId, /^[a-f0-9]{16}$/u);
+  assert.ok(Number.isSafeInteger(snapshot.payload.ordinarySaveAttempt) && snapshot.payload.ordinarySaveAttempt > 0);
   assert.deepEqual(acknowledgements.map(row => row.payload.ack.savedGeneration), [h.host.editor.generation]);
-  assert.equal(events.some(row => row.channel === 'status-update' && row.payload?.type === 'ordinary-scene-save'), false);
-  assert.ok(events.some(row => row.channel === 'status-update' && typeof row.payload === 'string' && row.payload.startsWith('Сохранено')));
+  assert.equal(outcomes.length, 1);
+  const [outcome] = outcomes;
+  assert.deepEqual([outcome.payload.attempt, outcome.payload.outcome, outcome.payload.projectId,
+    outcome.payload.documentId, outcome.payload.generation],
+  [snapshot.payload.ordinarySaveAttempt, 'saved', projectId, donor.documentId, h.host.editor.generation]);
+  assert.match(outcome.payload.message, /^Сохранено/u);
+  assert.ok(events.indexOf(snapshot) < events.indexOf(acknowledgements[0])
+    && events.indexOf(acknowledgements[0]) < events.indexOf(outcome));
   const scenePath = path.join(book, donor.scene), manifestPath = manifestAt(book);
   const record = await readVerifiedProjectTransaction({ manifestPath, scenePath });
   assert.deepEqual([record.schemaVersion, record.scenePath, record.manifestPath, record.revision, record.sceneDigest, record.manifestDigest],
