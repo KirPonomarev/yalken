@@ -24504,9 +24504,15 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         }
         temporary.delete(from);
       },
-      async unlink(target) {
+      async unlink(target, expectedStage) {
         if (target !== journalPath) {
-          if (plain) assertTemporary(target);
+          if (plain) {
+            await lease.assertOwned();
+            assertForward();
+            if (!publishedMarker || !isTemporaryFor(target, nodePath)) throw pendingError();
+            assertTemporary(target);
+            readStaged(target, expectedStage);
+          }
           await fs.unlink(target);
           temporary.delete(target);
           return;
@@ -26612,6 +26618,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId });
     let prior, recoveryScene;
     const recoverableStages = new Map();
+    let rollbackFile = null;
     if (plain) {
       const typed = journal.plainSingleReplace;
       if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !plainMarker.raw) {
@@ -26625,7 +26632,12 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       recoveryScene = recoveryText(Buffer.from(journalRecord[alreadyCommitted ? 'after' : 'before'].sceneBase64, 'base64'));
       // Core verifies the new WAL's durable physical witnesses before any effect.
       // Keep independent Main snapshots for the lease-bound native operations.
-      for (const name of [typed.sceneStageName, typed.markerStageName]) {
+      const stageNames = [typed.sceneStageName, typed.markerStageName];
+      if (typed.rollbackStageName) {
+        rollbackFile = path.join(path.dirname(journal.scenePath), typed.rollbackStageName);
+        stageNames.push(typed.rollbackStageName);
+      }
+      for (const name of stageNames) {
         const file = path.join(path.dirname(journal.scenePath), name);
         recoverableStages.set(file, await readRecoverySnapshot(file, assertTarget));
       }
@@ -26633,9 +26645,6 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const notesPath = path.join(projectRoot, 'notes.craftsman.json');
     const notes = await readRecoverySnapshot(notesPath, assertTarget);
     let notesPublished = false, notesRefusal = null, journalRetired = false, publishedScene = null;
-    const rollbackStages = new Map();
-    const sceneTemporary = from => path.dirname(from) === path.dirname(journal.scenePath)
-      && from.startsWith(journal.scenePath + '.p2-') && from.endsWith('.tmp');
     const refusePlainEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     const assertEffectCurrent = () => {
       assertOwner();
@@ -26672,35 +26681,30 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
           | fsSync.constants.O_APPEND | fsSync.constants.O_TRUNC;
         const writable = typeof flags === 'number' ? (flags & writeFlags) !== 0 : !['r', 'rs', 'sr'].includes(flags);
         if (writable) {
-          if (plain && (flags !== 'wx' || !sceneTemporary(target))) throw refusePlainEffect();
+          if (plain) throw refusePlainEffect();
           (await assertEffect())();
         }
-        const handle = await fs.open(target, flags, ...args);
-        if (plain && writable) {
-          try { rollbackStages.set(target, await handle.stat({ bigint: true })); }
-          catch (error) { await handle.close(); throw error; }
-        }
-        return handle;
+        return fs.open(target, flags, ...args);
       },
       async rename(from, to, expectedStage) {
         (await assertEffect())();
         if (to === manifestPath) assertRecoverySnapshot(manifest);
         let staged;
         if (plain) {
-          if (to !== journal.scenePath || !sceneTemporary(from)) throw refusePlainEffect();
-          const admitted = rollbackStages.get(from);
+          if (to !== journal.scenePath || from !== rollbackFile) throw refusePlainEffect();
+          const admitted = recoverableStages.get(from);
+          if (!admitted?.raw) throw refusePlainEffect();
+          assertRecoverySnapshot(admitted);
           staged = fsSync.lstatSync(from, { bigint: true });
-          const physical = recoveryPhysicalIdentity(from);
-          if (!admitted || admitted.dev !== staged.dev || admitted.ino !== staged.ino
-            || admitted.birthtimeNs !== staged.birthtimeNs || !staged.isFile() || staged.nlink !== 1n) throw refusePlainEffect();
+          if (!staged.isFile() || staged.nlink !== 1n) throw refusePlainEffect();
           const raw = fsSync.readFileSync(from, { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW });
-          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))
-            || recoveryPhysicalIdentity(from).key !== physical.key) throw refusePlainEffect();
+          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))) throw refusePlainEffect();
+          assertRecoverySnapshot(admitted);
         }
         await fs.rename(from, to);
         if (plain) {
           publishedScene = staged;
-          rollbackStages.delete(from);
+          recoverableStages.delete(from);
         }
         if (to === notesPath) notesPublished = true;
       },

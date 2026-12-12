@@ -34,7 +34,9 @@ const NOTE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v5';
 const NOTE_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v5';
 
 const JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v1';
-const PLAIN_REPLACE_WAL_VERSION = 'yalken.project-transaction.plain-single-replace-journal.v1';
+const PREVIOUS_PLAIN_REPLACE_WAL_VERSION = 'yalken.project-transaction.plain-single-replace-journal.v1';
+const PLAIN_REPLACE_WAL_VERSION = 'yalken.project-transaction.plain-single-replace-journal.v2';
+const isPlainReplaceJournal = version => version === PLAIN_REPLACE_WAL_VERSION || version === PREVIOUS_PLAIN_REPLACE_WAL_VERSION;
 const COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v1';
 const RESOURCE_JOURNAL_SCHEMA_VERSION = 'yalken.project-transaction.journal.v2';
 const RESOURCE_COMMIT_SCHEMA_VERSION = 'yalken.project-transaction.commit.v2';
@@ -637,18 +639,22 @@ function validatePlainReplaceWal(raw, journal, before, after) {
   const proof = journal.plainSingleReplace;
   requirePlainReplace(plainObjectKeys(proof, ['projectId', 'nodeId', 'projectRootIdentity', 'sceneDirectoryIdentity',
     'manifestIdentity', 'beforeSceneIdentity', 'priorMarkerIdentity', 'journalIdentity', 'priorCommitBase64',
-    'sceneStage', 'markerStage']));
+    'sceneStage', 'markerStage', ...(journal.schemaVersion === PLAIN_REPLACE_WAL_VERSION ? ['rollbackStage'] : [])]));
   assertPlainReplaceSubject(proof, journal.scenePath, journal.manifestPath, before.manifest, TRANSACTION_PHASES.RECOVER);
   requirePlainReplace([proof.projectRootIdentity, proof.sceneDirectoryIdentity, proof.journalIdentity]
     .every(identity => plainIdentityShape(identity, plainIdentityKeys))
     && [proof.manifestIdentity, proof.beforeSceneIdentity, proof.priorMarkerIdentity]
       .every(identity => plainIdentityShape(identity, plainFileKeys)));
-  for (const [stage, target] of [[proof.sceneStage, journal.scenePath], [proof.markerStage, commitPathFor(journal.scenePath)]]) {
+  const stages = [[proof.sceneStage, journal.scenePath], [proof.markerStage, commitPathFor(journal.scenePath)]];
+  if (journal.schemaVersion === PLAIN_REPLACE_WAL_VERSION) stages.push([proof.rollbackStage, journal.scenePath]);
+  for (const [stage, target] of stages) {
     requirePlainReplace(plainObjectKeys(stage, ['name', 'identity']) && plainStageName(target, stage.name)
       && plainIdentityShape(stage.identity, plainFileKeys));
   }
-  requirePlainReplace(!samePlainIdentity(proof.beforeSceneIdentity, proof.sceneStage.identity)
-    && !samePlainIdentity(proof.priorMarkerIdentity, proof.markerStage.identity)
+  const inodes = [proof.beforeSceneIdentity, proof.priorMarkerIdentity, proof.manifestIdentity, proof.journalIdentity,
+    ...stages.map(([stage]) => stage.identity)].map(identity => canonicalize(plainReplaceInode(identity)));
+  requirePlainReplace(new Set(stages.map(([stage]) => stage.name)).size === stages.length
+    && new Set(inodes).size === inodes.length
     && typeof proof.priorCommitBase64 === 'string' && proof.priorCommitBase64.length <= 11000);
   const priorText = decodeOptionalText(proof.priorCommitBase64, 'plainSingleReplace.priorCommitBase64');
   requirePlainReplace(encodeOptionalText(priorText) === proof.priorCommitBase64);
@@ -662,7 +668,7 @@ function parseJournal(sourceText, { scenePath, manifestPath }) {
   } catch {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_JSON', TRANSACTION_PHASES.RECOVER);
   }
-  if (!journal || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(journal.schemaVersion)) {
+  if (!journal || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, PREVIOUS_PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(journal.schemaVersion)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   }
   if (journal.scenePath !== scenePath || journal.manifestPath !== manifestPath) {
@@ -682,7 +688,7 @@ function parseJournal(sourceText, { scenePath, manifestPath }) {
   if (before.manifest === null || after.scene === null || after.manifest === null) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SHAPE', TRANSACTION_PHASES.RECOVER);
   }
-  if (journal.schemaVersion === PLAIN_REPLACE_WAL_VERSION) validatePlainReplaceWal(sourceText, journal, before, after);
+  if (isPlainReplaceJournal(journal.schemaVersion)) validatePlainReplaceWal(sourceText, journal, before, after);
   const continuation = journal.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && journal.mode === 'SCENE_RESOURCE_CONTINUATION_V1';
   if (journal.schemaVersion === TREE_JOURNAL_SCHEMA_VERSION && !continuation) throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   const retainedResources = continuation ? normalizeRetainedResources(journal.retainedResources, scenePath, manifestPath) : [];
@@ -964,7 +970,7 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
     return Object.freeze({ pending: true, mode: 'tree', manifestPath, transactionId: journal.transactionId,
       ...(retainedJournal(journal) ? { retainedScene:true } : {}) });
   }
-  if (!candidate || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(candidate.schemaVersion)) {
+  if (!candidate || ![JOURNAL_SCHEMA_VERSION, PLAIN_REPLACE_WAL_VERSION, PREVIOUS_PLAIN_REPLACE_WAL_VERSION, RESOURCE_JOURNAL_SCHEMA_VERSION, COMMENT_JOURNAL_SCHEMA_VERSION, ANCHOR_JOURNAL_SCHEMA_VERSION, NOTE_JOURNAL_SCHEMA_VERSION, MEDIA_JOURNAL_SCHEMA_VERSION, TREE_JOURNAL_SCHEMA_VERSION].includes(candidate.schemaVersion)) {
     throw new ProjectTransactionError('E_PROJECT_TRANSACTION_JOURNAL_SCHEMA', TRANSACTION_PHASES.RECOVER);
   }
   if (candidate.manifestPath !== manifestPath || typeof candidate.scenePath !== 'string') {
@@ -977,12 +983,13 @@ async function readPendingProjectTransactionBinding({ manifestPath, fsAdapter = 
     scenePath: journal.scenePath,
     manifestPath: journal.manifestPath,
     transactionId: journal.transactionId,
-    ...(journal.schemaVersion === PLAIN_REPLACE_WAL_VERSION ? {
+    ...(isPlainReplaceJournal(journal.schemaVersion) ? {
       plainSingleReplace: Object.freeze({
         projectId: journal.plainSingleReplace.projectId,
         nodeId: journal.plainSingleReplace.nodeId,
         sceneStageName: journal.plainSingleReplace.sceneStage.name,
         markerStageName: journal.plainSingleReplace.markerStage.name,
+        ...(journal.plainSingleReplace.rollbackStage ? { rollbackStageName: journal.plainSingleReplace.rollbackStage.name } : {}),
       }),
     } : {}),
     ...(includeDigest ? { journalDigest: sha256hex(source) } : {}),
@@ -1122,13 +1129,15 @@ async function stagePlainReplaceLeaf(target, manifestPath, fsAdapter, previous, 
   return { name, file, held };
 }
 
+function plainReplaceStageProof(stage) {
+  return Object.freeze({ ...plainReplaceInode(stage.held.identity), digest: sha256hex(stage.held.bytes) });
+}
+
 async function publishPlainReplaceLeaf(stage, target, manifestPath, fsAdapter, check) {
   const options = { limit: MAX_NOVEL_WORD_RETURN_BYTES };
   requirePlainReplace(samePlainReplaceLeaf(await readPlainReplaceLeaf(stage.file, manifestPath, fsAdapter, options), stage.held));
   await check();
-  await fsAdapter.rename(stage.file, target, Object.freeze({
-    ...plainReplaceInode(stage.held.identity), digest: sha256hex(stage.held.bytes),
-  }));
+  await fsAdapter.rename(stage.file, target, plainReplaceStageProof(stage));
   await fsyncDirectory(path.dirname(target), fsAdapter);
   const live = await readPlainReplaceLeaf(target, manifestPath, fsAdapter, options);
   requirePlainReplace(samePlainIdentity(live.identity, stage.held.identity) && live.bytes.equals(stage.held.bytes));
@@ -1157,6 +1166,7 @@ async function commitPlainSingleReplace({ journal, before, after, scope, priorSo
   requirePlainReplace(manifest.bytes.equals(Buffer.from(before.manifest)) && scene.bytes.equals(Buffer.from(before.scene))
     && marker.bytes.equals(Buffer.from(priorSource)));
   let liveScene = scene, liveMarker = marker, liveWal = null;
+  let stagedRollback = null, rollbackRetired = false;
   const check = async () => {
     const checkOwner = await assertCurrent();
     checkOwner();
@@ -1165,6 +1175,10 @@ async function commitPlainSingleReplace({ journal, before, after, scope, priorSo
       && samePlainReplaceLeaf(await read(scenePath), liveScene)
       && samePlainReplaceLeaf(await read(markerPath), liveMarker));
     if (liveWal) requirePlainReplace(samePlainReplaceLeaf(await read(journalPath, { limit: MAX_NOVEL_WORD_RETURN_BYTES }), liveWal));
+    if (stagedRollback) {
+      const current = await read(stagedRollback.file, { optional: true });
+      requirePlainReplace(rollbackRetired ? current === null : samePlainReplaceLeaf(current, stagedRollback.held));
+    }
     checkOwner();
   };
   await check();
@@ -1172,6 +1186,10 @@ async function commitPlainSingleReplace({ journal, before, after, scope, priorSo
   await check();
   const stagedMarker = await stagePlainReplaceLeaf(markerPath, manifestPath, fsAdapter, marker,
     () => plainCommitRecordText({ ...journal, after }));
+  await check();
+  stagedRollback = await stagePlainReplaceLeaf(scenePath, manifestPath, fsAdapter, scene, () => before.scene);
+  // The adjacent stage names, as well as their bytes, must survive the WAL publication.
+  await fsyncDirectory(path.dirname(scenePath), fsAdapter);
   await check();
   const wal = await stagePlainReplaceLeaf(journalPath, manifestPath, fsAdapter, null, journalIdentity => {
     const record = {
@@ -1188,21 +1206,26 @@ async function commitPlainSingleReplace({ journal, before, after, scope, priorSo
         priorCommitBase64: marker.bytes.toString('base64'),
         sceneStage: { name: stagedScene.name, identity: stagedScene.held.identity },
         markerStage: { name: stagedMarker.name, identity: stagedMarker.held.identity },
+        rollbackStage: { name: stagedRollback.name, identity: stagedRollback.held.identity },
       },
     };
     const source = canonicalBytes(record);
     parseJournal(source, { scenePath, manifestPath });
     return source;
   });
-  // This is the only WAL publication. Both business images were fsynced and
-  // the WAL now carries their physical provenance before either can become live.
+  // All three stage identities are durable before this sole WAL publication.
   liveWal = await publishPlainReplaceLeaf(wal, journalPath, manifestPath, fsAdapter, async () => {
-    requirePlainReplace(samePlainReplaceLeaf(await read(stagedScene.file), stagedScene.held)
-      && samePlainReplaceLeaf(await read(stagedMarker.file), stagedMarker.held));
+    for (const stage of [stagedScene, stagedMarker]) {
+      requirePlainReplace(samePlainReplaceLeaf(await read(stage.file), stage.held));
+    }
     await check();
   });
   liveScene = await publishPlainReplaceLeaf(stagedScene, scenePath, manifestPath, fsAdapter, check);
   liveMarker = await publishPlainReplaceLeaf(stagedMarker, markerPath, manifestPath, fsAdapter, check);
+  await check();
+  await fsAdapter.unlink(stagedRollback.file, plainReplaceStageProof(stagedRollback));
+  rollbackRetired = true;
+  await fsyncDirectory(path.dirname(scenePath), fsAdapter);
   await check();
   await fsAdapter.unlink(journalPath);
   await fsyncDirectory(path.dirname(journalPath), fsAdapter);
@@ -1213,7 +1236,8 @@ async function recoverPlainSingleReplace({ source, journal, fsAdapter, revalidat
   const expectedScope = expectedSceneRecovery?.plainSingleReplace;
   requirePlainReplace(typeof revalidate === 'function'
     && expectedScope?.projectId === binding.projectId && expectedScope.nodeId === binding.nodeId
-    && expectedSceneRecovery.transactionId === journal.transactionId);
+    && expectedScope.sceneStageName === binding.sceneStage.name && expectedScope.markerStageName === binding.markerStage.name
+    && expectedScope.rollbackStageName === binding.rollbackStage?.name && expectedSceneRecovery.transactionId === journal.transactionId);
   const journalPath = journalPathFor(manifestPath);
   const markerPath = commitPathFor(scenePath);
   const read = (file, options) => readPlainReplaceLeaf(file, manifestPath, fsAdapter, options);
@@ -1225,9 +1249,12 @@ async function recoverPlainSingleReplace({ source, journal, fsAdapter, revalidat
   requirePlainReplace(manifest.bytes.equals(Buffer.from(before.manifest)) && before.manifest === expectedSceneRecovery.manifestContent
     && samePlainIdentity(manifest.identity, binding.manifestIdentity));
   const scene = await read(scenePath);
-  const beforeLive = samePlainIdentity(scene.identity, binding.beforeSceneIdentity) && scene.bytes.equals(Buffer.from(before.scene));
+  const beforeBytes = Buffer.from(before.scene);
+  const beforeLive = samePlainIdentity(scene.identity, binding.beforeSceneIdentity) && scene.bytes.equals(beforeBytes);
+  const rolledBackLive = binding.rollbackStage && samePlainIdentity(scene.identity, binding.rollbackStage.identity)
+    && scene.bytes.equals(beforeBytes);
   const afterLive = samePlainIdentity(scene.identity, binding.sceneStage.identity) && scene.bytes.equals(Buffer.from(after.scene));
-  requirePlainReplace((beforeLive || afterLive) && scene.bytes.equals(Buffer.from(expectedSceneRecovery.sceneContent)));
+  requirePlainReplace((beforeLive || rolledBackLive || afterLive) && scene.bytes.equals(Buffer.from(expectedSceneRecovery.sceneContent)));
   const priorText = decodeOptionalText(binding.priorCommitBase64, 'plainSingleReplace.priorCommitBase64');
   const prior = parsePlainReplacePrior(priorText, journal);
   await assertPlainMarkerManifest(prior, manifestPath, before.manifest, verifyManifestContinuation);
@@ -1241,6 +1268,10 @@ async function recoverPlainSingleReplace({ source, journal, fsAdapter, revalidat
     { file: path.join(path.dirname(scenePath), binding.sceneStage.name), proof: binding.sceneStage, bytes: Buffer.from(after.scene) },
     { file: path.join(path.dirname(markerPath), binding.markerStage.name), proof: binding.markerStage, bytes: Buffer.from(committedText) },
   ];
+  const rollback = binding.rollbackStage && {
+    file: path.join(path.dirname(scenePath), binding.rollbackStage.name), proof: binding.rollbackStage, bytes: beforeBytes,
+  };
+  if (rollback) staged.push(rollback);
   for (const stage of staged) {
     stage.held = await read(stage.file, { optional: true });
     if (stage.held) requirePlainReplace(samePlainIdentity(stage.held.identity, stage.proof.identity)
@@ -1261,8 +1292,10 @@ async function recoverPlainSingleReplace({ source, journal, fsAdapter, revalidat
   };
   await check();
   if (!committed && afterLive) {
-    const rollback = await stagePlainReplaceLeaf(scenePath, manifestPath, fsAdapter, scene, () => before.scene);
+    // A previous typed WAL without this witness cannot authorize a new rollback inode.
+    requirePlainReplace(rollback?.held);
     liveScene = await publishPlainReplaceLeaf(rollback, scenePath, manifestPath, fsAdapter, check);
+    rollback.held = null;
   }
   for (const stage of staged) if (stage.held) {
     await check();
@@ -1316,7 +1349,7 @@ async function recoverProjectTransaction({ scenePath, manifestPath, publishManif
   const source = expectedSceneRecovery ? treeSource : await readOptionalText(journalPath, fsAdapter);
   if (source === null) return Object.freeze({ recovered: false, outcome: 'NO_JOURNAL' });
   const journal = parseJournal(source, { scenePath, manifestPath });
-  if (journal.schemaVersion === PLAIN_REPLACE_WAL_VERSION) {
+  if (isPlainReplaceJournal(journal.schemaVersion)) {
     return recoverPlainSingleReplace({ source, journal, fsAdapter, revalidate, expectedSceneRecovery, verifyManifestContinuation });
   }
   requirePlainReplace(expectedSceneRecovery?.plainSingleReplace === undefined);

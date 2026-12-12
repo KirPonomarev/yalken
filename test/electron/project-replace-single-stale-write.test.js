@@ -13,7 +13,7 @@ const { commitPathFor, journalPathFor, readVerifiedProjectTransaction, verifyArc
   readPendingProjectTransactionBinding, recoverProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
 
 const replaceId = 'cmd.project.edit.replaceSingleSafe';
-const plainReplaceWal = 'yalken.project-transaction.plain-single-replace-journal.v1';
+const plainReplaceWal = 'yalken.project-transaction.plain-single-replace-journal.v2';
 const original = 'alpha beta';
 const replacement = 'delta beta';
 const newer = 'alpha beta with a newer edit';
@@ -115,12 +115,54 @@ test('ordinary project search replacement commits through the registered command
   });
   assert.equal(result.receipt.recovery.snapshotCreated, true);
   assert.equal(fs.readFileSync(result.receipt.recovery.snapshotPath, 'utf8'), original);
+  assert.equal(fs.readdirSync(path.dirname(scenePath)).some(leaf => leaf.startsWith(path.basename(scenePath) + '.')
+    && leaf.endsWith('.tmp')), false);
   const markdown = await import('../../src/io/markdown/index.mjs');
   assert.equal((await markdown.readMarkdownWithTransactionRecovery(scenePath)).text, replacement);
   assert.equal((await query('delta')).results[0]?.preview.matchText, 'delta');
   assert.ok(sends.some(({ channel, message }) => channel === 'editor:set-text' && message.content === replacement));
 });
 
+
+function observePlainRecovery(options) {
+  if (!options.recoveryProbe) return null;
+  const fsp = require('node:fs/promises');
+  const { open, rename, unlink } = fsp;
+  const journal = journalPathFor(options.manifestPath);
+  const sceneDirectory = path.dirname(options.scenePath);
+  const effects = { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false, retirementInterrupted: false };
+  fsp.rename = async (from, target) => {
+    await rename(from, target);
+    if (target === options.scenePath) effects.sceneRenames += 1;
+  };
+  fsp.open = async (file, flags, ...args) => {
+    const handle = await open(file, flags, ...args);
+    if (file === sceneDirectory && flags === 'r') {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        if (effects.sceneRenames !== 1 || !fs.existsSync(journal)
+          || fs.readFileSync(options.scenePath, 'utf8') !== options.expected) return;
+        effects.restoredDirectorySynced = true;
+        if (options.recoveryProbe === 'interrupt-retirement') {
+          effects.retirementInterrupted = true;
+          throw Object.assign(Error('Synthetic interruption after sync of rollback before WAL retirement'), { code: 'EIO' });
+        }
+      };
+    }
+    return handle;
+  };
+  fsp.unlink = async target => {
+    await unlink(target);
+    if (target === journal) effects.journalRetirements += 1;
+  };
+  return {
+    read(sends) {
+      return { ...effects, saveAcks: sends.filter(row => row.channel === 'set-dirty' && row.message.ack?.kind === 'SAVED').length };
+    },
+    restore() { fsp.open = open; fsp.rename = rename; fsp.unlink = unlink; },
+  };
+}
 
 async function openAndSaveFromCold(options) {
   const cleanups = [];
@@ -136,6 +178,7 @@ async function openAndSaveFromCold(options) {
     sends.push({ channel, message });
     return send(channel, message);
   };
+  const recovery = observePlainRecovery(options);
   try {
     const editorBeforeOpen = { ...host.editor };
     const opened = await commands('lifecycle.open', { projectId: options.projectId });
@@ -144,7 +187,7 @@ async function openAndSaveFromCold(options) {
       assert.equal(opened.ok, false, JSON.stringify(opened));
       assert.deepEqual(host.editor, editorBeforeOpen);
       assertNoPublication(sends);
-      return { pid: process.pid, pendingAtLibraryOpen, refusal: opened.value.code };
+      return { pid: process.pid, pendingAtLibraryOpen, refusal: opened.value.code, recovery: recovery?.read(sends) };
     }
     assert.equal(opened.value?.ok, true, JSON.stringify(opened));
     if (opened.value.documentId !== options.documentId) {
@@ -205,8 +248,9 @@ async function openAndSaveFromCold(options) {
       assert.equal(manifest.treeIdentity.nodes[options.documentId]?.present, true);
     }
     return { pid: process.pid, documentId: options.documentId, originalTransaction: held.transactionId,
-      pendingAtLibraryOpen, ack: ack?.message.ack ?? null };
+      pendingAtLibraryOpen, ack: ack?.message.ack ?? null, recovery: recovery?.read(sends) };
   } finally {
+    recovery?.restore();
     for (const cleanup of cleanups) cleanup();
   }
 }
@@ -218,7 +262,7 @@ function coldRegisteredProject(options) {
     "const {commitPathFor, journalPathFor, readVerifiedProjectTransaction} = require('./src/core/project-transaction-v1.cjs');",
     "const signalChannel = 'ui:save-lifecycle-signal-bridge';",
     'const digest = ' + digest.toString() + ';',
-    edit.toString(), assertNoPublication.toString(), openReadyMain.toString(), openAndSaveFromCold.toString(),
+    edit.toString(), assertNoPublication.toString(), openReadyMain.toString(), observePlainRecovery.toString(), openAndSaveFromCold.toString(),
     "openAndSaveFromCold(JSON.parse(process.argv[1])).then(value => { console.log('P14_COLD_RESULT ' + JSON.stringify(value)); }, error => { console.error(error); process.exitCode = 1; });",
   ];
   const child = spawnSync(process.execPath, ['-e', bindings.join('\n'), JSON.stringify(options)], {
@@ -316,14 +360,33 @@ async function interruptPlainReplace(f, { committed }) {
   assert.equal(proof.sceneStage.identity.ino, String(fs.lstatSync(f.scenePath, { bigint: true }).ino));
   const marker = committed ? f.markerPath : path.join(path.dirname(f.markerPath), proof.markerStage.name);
   assert.equal(proof.markerStage.identity.ino, String(fs.lstatSync(marker, { bigint: true }).ino));
+  const rollback = path.join(path.dirname(f.scenePath), proof.rollbackStage.name);
+  if (committed) assert.equal(fs.existsSync(rollback), false);
+  else {
+    assert.equal(fs.readFileSync(rollback, 'utf8'), original);
+    assert.equal(proof.rollbackStage.identity.ino, String(fs.lstatSync(rollback, { bigint: true }).ino));
+    assert.notEqual(proof.rollbackStage.identity.ino, proof.beforeSceneIdentity.ino);
+    assert.notEqual(proof.rollbackStage.identity.ino, proof.sceneStage.identity.ino);
+  }
   return wal;
 }
 
 async function afterPlainWalSync(f, effect) {
   const fsp = require('node:fs/promises'), open = fsp.open;
+  const syncedSceneStages = new Map();
   let observed = false;
   fsp.open = async function(file, flags, ...args) {
     const handle = await open(file, flags, ...args);
+    if (flags === 'r' && file === path.dirname(f.scenePath) && !fs.existsSync(f.journalPath)) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        const stages = fs.readdirSync(file)
+          .filter(name => name.startsWith(path.basename(f.scenePath) + '.p2-') && name.endsWith('.tmp'))
+          .map(name => [name, fs.lstatSync(path.join(file, name), { bigint: true }).ino]);
+        await sync();
+        for (const [name, inode] of stages) syncedSceneStages.set(name, String(inode));
+      };
+    }
     if (!observed && flags === 'r' && file === path.dirname(f.journalPath) && fs.existsSync(f.journalPath)) {
       const sync = handle.sync.bind(handle);
       handle.sync = async () => {
@@ -336,6 +399,10 @@ async function afterPlainWalSync(f, effect) {
         const stage = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.sceneStage.name);
         assert.equal(fs.readFileSync(stage, 'utf8'), replacement);
         assert.equal(wal.plainSingleReplace.sceneStage.identity.ino, String(fs.lstatSync(stage, { bigint: true }).ino));
+        const rollback = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.rollbackStage.name);
+        assert.equal(syncedSceneStages.get(wal.plainSingleReplace.rollbackStage.name), wal.plainSingleReplace.rollbackStage.identity.ino);
+        assert.equal(fs.readFileSync(rollback, 'utf8'), original);
+        assert.equal(wal.plainSingleReplace.rollbackStage.identity.ino, String(fs.lstatSync(rollback, { bigint: true }).ino));
         await effect(wal);
       };
     }
@@ -348,10 +415,69 @@ async function afterPlainWalSync(f, effect) {
   } finally { fsp.open = open; }
 }
 
+function durablePlainRole(file) {
+  const { dev, ino, birthtimeNs, mode, nlink, size, mtimeNs, ctimeNs } = fs.lstatSync(file, { bigint: true });
+  return { stamp: [dev, ino, birthtimeNs], attributes: [mode, nlink, size, mtimeNs, ctimeNs], bytes: fs.readFileSync(file) };
+}
+
 function durablePlainRoles(f) {
-  return [f.scenePath, f.markerPath, f.manifestPath, f.journalPath].map(file => {
-    const { dev, ino, birthtimeNs } = fs.lstatSync(file, { bigint: true });
-    return { stamp: [dev, ino, birthtimeNs], bytes: fs.readFileSync(file) };
+  return [f.scenePath, f.markerPath, f.manifestPath, f.journalPath].map(durablePlainRole);
+}
+
+for (const foreign of [false, true]) {
+  const name = foreign ? 'preserves a byte-equal foreign A' : 'resumes its own synced A without writing it again';
+  test('ordinary Library Open ' + name + ' after interruption before plain Replace rollback WAL retirement', async t => {
+    const f = await fixture(t);
+    const prior = await readVerifiedProjectTransaction({ scenePath: f.scenePath, manifestPath: f.manifestPath });
+    const wal = await interruptPlainReplace(f, { committed: false });
+    const forward = durablePlainRoles(f);
+    const pendingMarker = path.join(path.dirname(f.markerPath), wal.plainSingleReplace.markerStage.name);
+    const originalStage = durablePlainRole(pendingMarker);
+    const open = { root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId,
+      scenePath: f.scenePath, manifestPath: f.manifestPath, expected: original };
+    const interrupted = coldRegisteredProject({ ...open, recoveryProbe: 'interrupt-retirement', refuseLibrary: 'EIO' });
+    assert.equal(interrupted.pendingAtLibraryOpen, true);
+    assert.deepEqual(interrupted.recovery, { sceneRenames: 1, journalRetirements: 0, restoredDirectorySynced: true,
+      retirementInterrupted: true, saveAcks: 0 });
+    const restored = durablePlainRoles(f);
+    assert.equal(restored[0].bytes.toString(), original);
+    assert.notDeepEqual(restored[0].stamp, forward[0].stamp);
+    assert.equal(restored[0].stamp[1].toString(), wal.plainSingleReplace.rollbackStage.identity.ino);
+    assert.deepEqual(restored.slice(1), forward.slice(1));
+    assert.deepEqual(durablePlainRole(pendingMarker), originalStage);
+    t.diagnostic('Restored original scene after directory sync with the prior marker and WAL still held');
+
+    if (foreign) {
+      const saved = fs.lstatSync(f.scenePath);
+      const intruder = f.scenePath + '.foreign';
+      const held = fs.openSync(f.scenePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        fs.writeFileSync(intruder, restored[0].bytes, { flag: 'wx', mode: saved.mode & 0o777 });
+        fs.utimesSync(intruder, saved.atime, saved.mtime);
+        fs.renameSync(intruder, f.scenePath);
+        const before = durablePlainRoles(f);
+        assert.deepEqual(before[0].bytes, restored[0].bytes);
+        assert.notDeepEqual(before[0].stamp, restored[0].stamp);
+        const refused = coldRegisteredProject({ ...open, recoveryProbe: 'observe', refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' });
+        assert.equal(refused.pendingAtLibraryOpen, true);
+        assert.deepEqual(refused.recovery, { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false,
+          retirementInterrupted: false, saveAcks: 0 });
+        assert.deepEqual(durablePlainRoles(f), before);
+        assert.deepEqual(durablePlainRole(pendingMarker), originalStage);
+      } finally { fs.closeSync(held); }
+      return;
+    }
+
+    const opened = coldRegisteredProject({ ...open, recoveryProbe: 'observe' });
+    assert.equal(opened.pendingAtLibraryOpen, true);
+    assert.equal(opened.originalTransaction, prior.transactionId);
+    assert.deepEqual(opened.recovery, { sceneRenames: 0, journalRetirements: 1, restoredDirectorySynced: false,
+      retirementInterrupted: false, saveAcks: 0 });
+    assert.equal(fs.existsSync(f.journalPath), false);
+    assert.equal(fs.existsSync(pendingMarker), false);
+    assert.deepEqual([f.scenePath, f.markerPath, f.manifestPath].map(durablePlainRole), restored.slice(0, 3));
+    assert.equal(fs.readdirSync(path.dirname(f.scenePath)).some(leaf => leaf.endsWith('.tmp')
+      && leaf.startsWith(path.basename(f.scenePath) + '.')), false);
   });
 }
 
@@ -392,6 +518,28 @@ for (const committed of [false, true]) {
   });
 }
 
+test('cold plain Replace recovery refuses a byte-equal foreign rollback stage before any scene write', async t => {
+  const f = await fixture(t);
+  const wal = await interruptPlainReplace(f, { committed: false });
+  const stage = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.rollbackStage.name);
+  const originalRole = durablePlainRole(stage);
+  const temporary = stage + '.foreign';
+  fs.writeFileSync(temporary, originalRole.bytes, { flag: 'wx' });
+  fs.renameSync(temporary, stage);
+  const changedStage = durablePlainRole(stage);
+  const before = durablePlainRoles(f);
+  assert.deepEqual(changedStage.bytes, originalRole.bytes);
+  assert.notDeepEqual(changedStage.stamp, originalRole.stamp);
+  const refused = coldRegisteredProject({ root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId,
+    scenePath: f.scenePath, manifestPath: f.manifestPath, recoveryProbe: 'observe',
+    refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' });
+  assert.equal(refused.pendingAtLibraryOpen, true);
+  assert.deepEqual(refused.recovery, { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false,
+    retirementInterrupted: false, saveAcks: 0 });
+  assert.deepEqual(durablePlainRoles(f), before);
+  assert.deepEqual(durablePlainRole(stage), changedStage);
+});
+
 for (const role of ['marker', 'WAL']) {
   test('cold plain Replace recovery retains a byte-equal foreign ' + role + ' after the marker cut', async t => {
     const f = await fixture(t);
@@ -412,20 +560,24 @@ for (const role of ['marker', 'WAL']) {
   });
 }
 
-test('plain Replace preserves a byte-equal foreign stage and leaves the original scene before publication', async t => {
+for (const [stageRole, title, expected] of [
+  ['sceneStage', 'stage', replacement],
+  ['rollbackStage', 'rollback stage', original],
+]) test('plain Replace preserves a byte-equal foreign ' + title + ' and leaves the original scene before publication', async t => {
   const f = await fixture(t);
   let stagedPath, foreignInode;
   const reply = await afterPlainWalSync(f, wal => {
-    stagedPath = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.sceneStage.name);
+    const stage = wal.plainSingleReplace[stageRole];
+    stagedPath = path.join(path.dirname(f.scenePath), stage.name);
     const foreign = stagedPath + '.foreign';
     fs.writeFileSync(foreign, fs.readFileSync(stagedPath), { flag: 'wx' });
     foreignInode = fs.lstatSync(foreign, { bigint: true }).ino;
     fs.renameSync(foreign, stagedPath);
-    assert.notEqual(String(foreignInode), wal.plainSingleReplace.sceneStage.identity.ino);
+    assert.notEqual(String(foreignInode), stage.identity.ino);
   });
   assertRefused(reply.value, 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED');
   assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
-  assert.equal(fs.readFileSync(stagedPath, 'utf8'), replacement);
+  assert.equal(fs.readFileSync(stagedPath, 'utf8'), expected);
   assert.equal(fs.lstatSync(stagedPath, { bigint: true }).ino, foreignInode);
   assertNoPublication(f.sends);
   const before = durablePlainRoles(f);
