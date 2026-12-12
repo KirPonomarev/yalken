@@ -9,8 +9,11 @@ const test = require('node:test');
 const { pathToFileURL } = require('node:url');
 const vm = require('node:vm');
 const openMain = require('../support/atlas-reader-main.cjs');
+const { commitPathFor, journalPathFor, readVerifiedProjectTransaction, verifyArchivedPlainProjectSave,
+  readPendingProjectTransactionBinding, recoverProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
 
 const replaceId = 'cmd.project.edit.replaceSingleSafe';
+const plainReplaceWal = 'yalken.project-transaction.plain-single-replace-journal.v2';
 const original = 'alpha beta';
 const replacement = 'delta beta';
 const newer = 'alpha beta with a newer edit';
@@ -24,15 +27,25 @@ async function edit(host, content, generation) {
   assert.equal(signal.ok, true, JSON.stringify(signal));
 }
 
-async function fixture(t) {
+async function fixture(t, { unmarked = false } = {}) {
   const host = await openMain(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   const created = await host.invoke('ui:command-bridge', 'cmd.project.lifecycle.create', { projectName: 'Synthetic Search Replace' });
   assert.equal(created.value?.created, true, JSON.stringify(created));
-  const projectId = created.value.projectId;
+  const { projectId, documentId } = created.value;
+  const sends = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = (channel, message) => {
+    if (channel === 'editor:set-text' || channel === 'set-dirty') sends.push({ channel, message });
+    return send(channel, message);
+  };
   await edit(host, original, 1);
   const saved = await host.invoke('ui:command-bridge', 'cmd.project.save', {});
   assert.equal(saved.ok, true, JSON.stringify(saved));
+  const ack = sends.find(({ channel, message }) => channel === 'set-dirty' && message.ack?.kind === 'SAVED');
+  assert.equal(ack?.message.ack.savedGeneration, 1);
+  assert.equal(ack.message.state, false);
+  sends.length = 0;
   const query = async term => host.invoke(queryChannel, 'query.projectSearch', { projectId, query: term });
   const found = await query('alpha');
   assert.equal(found.projectId, projectId);
@@ -45,14 +58,11 @@ async function fixture(t) {
     .find(file => fs.readFileSync(path.join(root, file), 'utf8') === original);
   assert.ok(relative, 'Save did not publish the search source');
   const scenePath = path.join(root, relative);
-  const sends = [];
-  const send = host.window.webContents.send;
-  host.window.webContents.send = (channel, message) => {
-    if (channel === 'editor:set-text' || channel === 'set-dirty') sends.push({ channel, message });
-    return send(channel, message);
-  };
+  const manifestPath = path.join(root, 'Synthetic Search Replace', 'project.craftsman.json');
+  const markerPath = commitPathFor(scenePath), journalPath = journalPathFor(manifestPath);
+  if (unmarked) fs.unlinkSync(markerPath);
   return {
-    host, scenePath, query, sends,
+    host, scenePath, manifestPath, markerPath, journalPath, documentId, query, sends,
     payload: {
       projectId, searchResultId: result.id, source: result.source,
       range: { from: result.preview.from, to: result.preview.to },
@@ -84,18 +94,722 @@ function coldReadScene(scenePath) {
 }
 
 test('ordinary project search replacement commits through the registered command and remains readable', async t => {
-  const { host, scenePath, payload, query, sends } = await fixture(t);
+  const { host, scenePath, manifestPath, payload, query, sends } = await fixture(t);
+  const before = { scene: fs.readFileSync(scenePath), manifest: fs.readFileSync(manifestPath) };
+  const prior = await readVerifiedProjectTransaction({ scenePath, manifestPath });
+  assert.equal(prior.revision, 1);
+  assert.equal(prior.sceneDigest, digest(original));
   const bridge = await host.invoke('ui:command-bridge', replaceId, payload);
   const result = bridge.value;
   assert.equal(result?.applied, true, JSON.stringify(bridge));
   assert.equal(result.receipt.contentHashBefore, digest(original));
   assert.equal(result.receipt.contentHashAfter, digest(replacement));
+  const current = await readVerifiedProjectTransaction({ scenePath, manifestPath });
+  assert.notEqual(current.transactionId, prior.transactionId);
+  assert.equal(current.transactionId, result.receipt.recovery.transactionId);
+  assert.equal(current.sceneDigest, digest(replacement));
+  assert.equal(current.manifestDigest, digest(fs.readFileSync(manifestPath)));
+  await verifyArchivedPlainProjectSave({
+    scenePath, manifestPath, projectId: payload.projectId, marker: fs.readFileSync(commitPathFor(scenePath)),
+    before, after: { scene: fs.readFileSync(scenePath), manifest: fs.readFileSync(manifestPath) },
+  });
   assert.equal(result.receipt.recovery.snapshotCreated, true);
   assert.equal(fs.readFileSync(result.receipt.recovery.snapshotPath, 'utf8'), original);
+  assert.equal(fs.readdirSync(path.dirname(scenePath)).some(leaf => leaf.startsWith(path.basename(scenePath) + '.')
+    && leaf.endsWith('.tmp')), false);
   const markdown = await import('../../src/io/markdown/index.mjs');
   assert.equal((await markdown.readMarkdownWithTransactionRecovery(scenePath)).text, replacement);
   assert.equal((await query('delta')).results[0]?.preview.matchText, 'delta');
   assert.ok(sends.some(({ channel, message }) => channel === 'editor:set-text' && message.content === replacement));
+});
+
+
+function observePlainRecovery(options) {
+  if (!options.recoveryProbe) return null;
+  const fsp = require('node:fs/promises');
+  const { open, rename, unlink } = fsp;
+  const journal = journalPathFor(options.manifestPath);
+  const sceneDirectory = path.dirname(options.scenePath);
+  const effects = { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false, retirementInterrupted: false };
+  fsp.rename = async (from, target) => {
+    await rename(from, target);
+    if (target === options.scenePath) effects.sceneRenames += 1;
+  };
+  fsp.open = async (file, flags, ...args) => {
+    const handle = await open(file, flags, ...args);
+    if (file === sceneDirectory && flags === 'r') {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        if (effects.sceneRenames !== 1 || !fs.existsSync(journal)
+          || fs.readFileSync(options.scenePath, 'utf8') !== options.expected) return;
+        effects.restoredDirectorySynced = true;
+        if (options.recoveryProbe === 'interrupt-retirement') {
+          effects.retirementInterrupted = true;
+          throw Object.assign(Error('Synthetic interruption after sync of rollback before WAL retirement'), { code: 'EIO' });
+        }
+      };
+    }
+    return handle;
+  };
+  fsp.unlink = async target => {
+    await unlink(target);
+    if (target === journal) effects.journalRetirements += 1;
+  };
+  return {
+    read(sends) {
+      return { ...effects, saveAcks: sends.filter(row => row.channel === 'set-dirty' && row.message.ack?.kind === 'SAVED').length };
+    },
+    restore() { fsp.open = open; fsp.rename = rename; fsp.unlink = unlink; },
+  };
+}
+
+async function openAndSaveFromCold(options) {
+  const cleanups = [];
+  const host = await openReadyMain({ after: callback => cleanups.push(callback), diagnostic() {} },
+    { root: options.root, completeStartup: true });
+  assert.ok(host.startup);
+  await host.startup.ready;
+  const pendingAtLibraryOpen = fs.existsSync(journalPathFor(options.manifestPath));
+  const commands = (name, payload = {}) => host.invoke('ui:command-bridge', 'cmd.project.' + name, payload);
+  const sends = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = (channel, message) => {
+    sends.push({ channel, message });
+    return send(channel, message);
+  };
+  const recovery = observePlainRecovery(options);
+  try {
+    const editorBeforeOpen = { ...host.editor };
+    const opened = await commands('lifecycle.open', { projectId: options.projectId });
+    if (options.refuseLibrary) {
+      assert.equal(opened.value?.code, options.refuseLibrary, JSON.stringify(opened));
+      assert.equal(opened.ok, false, JSON.stringify(opened));
+      assert.deepEqual(host.editor, editorBeforeOpen);
+      assertNoPublication(sends);
+      return { pid: process.pid, pendingAtLibraryOpen, refusal: opened.value.code, recovery: recovery?.read(sends) };
+    }
+    assert.equal(opened.value?.ok, true, JSON.stringify(opened));
+    if (opened.value.documentId !== options.documentId) {
+      const scene = await commands('document.open', { projectId: options.projectId, nodeId: options.documentId });
+      assert.equal(scene.value?.ok ?? scene.ok, true, JSON.stringify(scene));
+    }
+    const adopted = sends.filter(row => row.channel === 'editor:set-text'
+      && row.message.projectId === options.projectId && row.message.documentId === options.documentId);
+    assert.equal(adopted.at(-1)?.message.content, options.expected);
+    const authorityUrl = require('node:url').pathToFileURL(path.resolve('src/product/mainProjectManifestAuthority.mjs')).href;
+    const { createMainProjectManifestAuthority } = await import(authorityUrl);
+    const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(options.root, 'userData', 'stage10-integrity-anchors') });
+    const readback = () => readVerifiedProjectTransaction({ scenePath: options.scenePath, manifestPath: options.manifestPath,
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId: options.projectId }) });
+    const held = await readback();
+    assert.equal(held.sceneDigest, digest(options.expected));
+
+    let ack, saved;
+    if (options.nextText !== undefined) {
+      const generation = held.revision + 1;
+      await edit(host, options.nextText, generation);
+      if (options.refuseSave) {
+        const markerPath = commitPathFor(options.scenePath);
+        const foreign = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        foreign.sceneDigest = digest('Unrelated synthetic predecessor');
+        const raw = JSON.stringify(foreign) + '\n';
+        const manifest = fs.readFileSync(options.manifestPath);
+        fs.writeFileSync(markerPath, raw);
+        saved = await commands('save');
+        const error = saved.error ?? saved.value?.error;
+        assert.equal(saved.ok, false, JSON.stringify(saved));
+        assert.equal(error?.code, 'E_PROJECT_SAVE_FAILED', JSON.stringify(saved));
+        assert.equal(error.reason, 'PROJECT_TRANSACTION_FAILED');
+        assert.equal(error.details?.causeCode, 'E_PROJECT_COMMIT_CORRUPT');
+        assert.equal(sends.some(({ channel, message }) => channel === 'set-dirty'
+          && message.ack?.kind === 'SAVED' && message.ack.savedGeneration === generation), false);
+        assert.equal(host.editor.content, options.nextText);
+        assert.equal(host.editor.generation, generation);
+        assert.equal(fs.readFileSync(options.scenePath, 'utf8'), options.expected);
+        assert.deepEqual(fs.readFileSync(options.manifestPath), manifest);
+        assert.equal(fs.readFileSync(markerPath, 'utf8'), raw);
+        return { pid: process.pid, documentId: options.documentId, originalTransaction: held.transactionId,
+          pendingAtLibraryOpen, refusal: error.details.causeCode };
+      }
+      saved = await commands('save');
+      assert.equal(saved.ok, true, JSON.stringify(saved));
+      ack = sends.find(({ channel, message }) => channel === 'set-dirty'
+        && message.ack?.kind === 'SAVED' && message.ack.savedGeneration === generation);
+      assert.equal(ack?.message.state, false);
+      const current = await readback();
+      assert.equal(current.revision, generation);
+      assert.notEqual(current.transactionId, held.transactionId);
+      assert.equal(current.sceneDigest, digest(options.nextText));
+      assert.equal(current.manifestDigest, digest(fs.readFileSync(options.manifestPath)));
+      assert.equal(fs.readFileSync(options.scenePath, 'utf8'), options.nextText);
+      const manifest = JSON.parse(fs.readFileSync(options.manifestPath, 'utf8'));
+      assert.equal(manifest.projectId, options.projectId);
+      assert.equal(manifest.treeIdentity.nodes[options.documentId]?.present, true);
+    }
+    return { pid: process.pid, documentId: options.documentId, originalTransaction: held.transactionId,
+      pendingAtLibraryOpen, ack: ack?.message.ack ?? null, recovery: recovery?.read(sends) };
+  } finally {
+    recovery?.restore();
+    for (const cleanup of cleanups) cleanup();
+  }
+}
+
+function coldRegisteredProject(options) {
+  const bindings = [
+    "const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');",
+    "const {createHash} = require('node:crypto');",
+    "const {commitPathFor, journalPathFor, readVerifiedProjectTransaction} = require('./src/core/project-transaction-v1.cjs');",
+    "const signalChannel = 'ui:save-lifecycle-signal-bridge';",
+    'const digest = ' + digest.toString() + ';',
+    edit.toString(), assertNoPublication.toString(), openReadyMain.toString(), observePlainRecovery.toString(), openAndSaveFromCold.toString(),
+    "openAndSaveFromCold(JSON.parse(process.argv[1])).then(value => { console.log('P14_COLD_RESULT ' + JSON.stringify(value)); }, error => { console.error(error); process.exitCode = 1; });",
+  ];
+  const child = spawnSync(process.execPath, ['-e', bindings.join('\n'), JSON.stringify(options)], {
+    encoding: 'utf8', timeout: 20000,
+  });
+  if (child.error) throw child.error;
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  const lines = child.stdout.split('\n').filter(line => line.startsWith('P14_COLD_RESULT '));
+  assert.equal(lines.length, 1, child.stdout);
+  const result = JSON.parse(lines[0].slice('P14_COLD_RESULT '.length));
+  assert.notEqual(result.pid, process.pid);
+  return result;
+}
+
+test('registered plain Replace survives Library Open and the first ordinary Save in a fresh process', async t => {
+  const f = await fixture(t);
+  const { projectId } = f.payload;
+  const found = await f.host.invoke(queryChannel, 'query.projectTree', { projectId, tab: 'roman' });
+  const chapter = found.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
+  const sibling = await f.host.invoke('ui:command-bridge', 'cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Retained synthetic scene',
+  });
+  assert.equal(sibling.value?.ok, true, JSON.stringify(sibling));
+  const manifest = JSON.parse(fs.readFileSync(f.manifestPath, 'utf8'));
+  const otherLeaf = manifest.treeIdentity.nodes[sibling.value.nodeId].bindingKey.slice('file:'.length);
+  const otherPath = path.join(path.dirname(f.manifestPath), otherLeaf);
+  const siblingBytes = fs.readFileSync(otherPath);
+  const sceneLeaf = manifest.treeIdentity.nodes[f.documentId].bindingKey.slice('file:'.length);
+  const scenePath = path.join(path.dirname(f.manifestPath), sceneLeaf);
+  assert.equal(fs.readFileSync(scenePath, 'utf8'), original);
+  assert.equal(fs.existsSync(commitPathFor(scenePath)), true);
+  const [hit] = (await f.query('alpha')).results;
+  const applied = await f.host.invoke('ui:command-bridge', replaceId, { ...f.payload, searchResultId: hit.id, source: hit.source });
+  assert.equal(applied.value?.applied, true, JSON.stringify(applied));
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(f.host.root, 'userData', 'stage10-integrity-anchors') });
+  const commit = await readVerifiedProjectTransaction({ scenePath, manifestPath: f.manifestPath,
+    verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }) });
+  assert.equal(commit.transactionId, applied.value.receipt.recovery.transactionId);
+  assert.equal(commit.sceneDigest, digest(replacement));
+  const opened = coldRegisteredProject({ root: f.host.root, projectId, documentId: f.documentId, scenePath,
+    manifestPath: f.manifestPath, expected: replacement, nextText: 'delta beta plus a cold edit 🧭' });
+  assert.equal(opened.originalTransaction, commit.transactionId);
+  assert.equal(opened.ack?.savedGeneration, commit.revision + 1);
+  assert.deepEqual(fs.readFileSync(otherPath), siblingBytes);
+  const currentManifest = JSON.parse(fs.readFileSync(f.manifestPath, 'utf8'));
+  assert.equal(currentManifest.treeIdentity.nodes[sibling.value.nodeId].bindingKey, 'file:' + otherLeaf);
+  assert.equal(fs.existsSync(f.journalPath), false);
+});
+
+test('a refused first Save after cold plain Replace preserves the new draft and prior disk state', async t => {
+  const f = await fixture(t);
+  const applied = await f.host.invoke('ui:command-bridge', replaceId, f.payload);
+  assert.equal(applied.value?.applied, true, JSON.stringify(applied));
+  const result = coldRegisteredProject({ root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId,
+    scenePath: f.scenePath, manifestPath: f.manifestPath, expected: replacement, nextText: 'delta beta plus an unsaved draft',
+    refuseSave: true });
+  assert.equal(result.refusal, 'E_PROJECT_COMMIT_CORRUPT');
+  assert.equal(fs.readFileSync(f.scenePath, 'utf8'), replacement);
+});
+
+async function interruptPlainReplace(f, { committed }) {
+  const fsp = require('node:fs/promises'), { rename, unlink } = fsp;
+  const beforeMarker = fs.readFileSync(f.markerPath);
+  let reached = false;
+  fsp.rename = async (from, target) => {
+    if (!committed && target === f.markerPath) {
+      reached = fs.existsSync(f.journalPath) && fs.readFileSync(f.scenePath, 'utf8') === replacement;
+      throw Object.assign(Error('Synthetic cut before commit marker rename'), { code: 'EIO' });
+    }
+    return rename(from, target);
+  };
+  fsp.unlink = async target => {
+    if (committed && target === f.journalPath) {
+      reached = JSON.parse(fs.readFileSync(f.markerPath, 'utf8')).sceneDigest === digest(replacement);
+      throw Object.assign(Error('Synthetic cut after commit marker'), { code: 'EIO' });
+    }
+    return unlink(target);
+  };
+  let attempt;
+  try {
+    attempt = await f.host.invoke('ui:command-bridge', replaceId, f.payload);
+  } finally { fsp.rename = rename; fsp.unlink = unlink; }
+  assert.equal(reached, true, JSON.stringify(attempt));
+  assertRefused(attempt.value, 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED');
+  assertNoPublication(f.sends);
+  const wal = JSON.parse(fs.readFileSync(f.journalPath, 'utf8'));
+  const proof = wal.plainSingleReplace;
+  assert.equal(wal.schemaVersion, plainReplaceWal);
+  assert.equal(proof.projectId, f.payload.projectId);
+  assert.equal(proof.nodeId, f.documentId);
+  assert.equal(wal.before.manifestBase64, wal.after.manifestBase64);
+  assert.deepEqual(Buffer.from(proof.priorCommitBase64, 'base64'), beforeMarker);
+  assert.equal(proof.journalIdentity.ino, String(fs.lstatSync(f.journalPath, { bigint: true }).ino));
+  assert.equal(proof.sceneStage.identity.ino, String(fs.lstatSync(f.scenePath, { bigint: true }).ino));
+  const marker = committed ? f.markerPath : path.join(path.dirname(f.markerPath), proof.markerStage.name);
+  assert.equal(proof.markerStage.identity.ino, String(fs.lstatSync(marker, { bigint: true }).ino));
+  const rollback = path.join(path.dirname(f.scenePath), proof.rollbackStage.name);
+  if (committed) assert.equal(fs.existsSync(rollback), false);
+  else {
+    assert.equal(fs.readFileSync(rollback, 'utf8'), original);
+    assert.equal(proof.rollbackStage.identity.ino, String(fs.lstatSync(rollback, { bigint: true }).ino));
+    assert.notEqual(proof.rollbackStage.identity.ino, proof.beforeSceneIdentity.ino);
+    assert.notEqual(proof.rollbackStage.identity.ino, proof.sceneStage.identity.ino);
+  }
+  return wal;
+}
+
+async function afterPlainWalSync(f, effect) {
+  const fsp = require('node:fs/promises'), open = fsp.open;
+  const syncedSceneStages = new Map();
+  let observed = false;
+  fsp.open = async function(file, flags, ...args) {
+    const handle = await open(file, flags, ...args);
+    if (flags === 'r' && file === path.dirname(f.scenePath) && !fs.existsSync(f.journalPath)) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        const stages = fs.readdirSync(file)
+          .filter(name => name.startsWith(path.basename(f.scenePath) + '.p2-') && name.endsWith('.tmp'))
+          .map(name => [name, fs.lstatSync(path.join(file, name), { bigint: true }).ino]);
+        await sync();
+        for (const [name, inode] of stages) syncedSceneStages.set(name, String(inode));
+      };
+    }
+    if (!observed && flags === 'r' && file === path.dirname(f.journalPath) && fs.existsSync(f.journalPath)) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        if (observed) return;
+        observed = true;
+        const wal = JSON.parse(fs.readFileSync(f.journalPath, 'utf8'));
+        assert.equal(wal.schemaVersion, plainReplaceWal);
+        assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
+        const stage = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.sceneStage.name);
+        assert.equal(fs.readFileSync(stage, 'utf8'), replacement);
+        assert.equal(wal.plainSingleReplace.sceneStage.identity.ino, String(fs.lstatSync(stage, { bigint: true }).ino));
+        const rollback = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.rollbackStage.name);
+        assert.equal(syncedSceneStages.get(wal.plainSingleReplace.rollbackStage.name), wal.plainSingleReplace.rollbackStage.identity.ino);
+        assert.equal(fs.readFileSync(rollback, 'utf8'), original);
+        assert.equal(wal.plainSingleReplace.rollbackStage.identity.ino, String(fs.lstatSync(rollback, { bigint: true }).ino));
+        await effect(wal);
+      };
+    }
+    return handle;
+  };
+  try {
+    const reply = await f.host.invoke('ui:command-bridge', replaceId, f.payload);
+    assert.equal(observed, true, JSON.stringify(reply));
+    return reply;
+  } finally { fsp.open = open; }
+}
+
+function durablePlainRole(file) {
+  const { dev, ino, birthtimeNs, mode, nlink, size, mtimeNs, ctimeNs } = fs.lstatSync(file, { bigint: true });
+  return { stamp: [dev, ino, birthtimeNs], attributes: [mode, nlink, size, mtimeNs, ctimeNs], bytes: fs.readFileSync(file) };
+}
+
+function durablePlainRoles(f) {
+  return [f.scenePath, f.markerPath, f.manifestPath, f.journalPath].map(durablePlainRole);
+}
+
+for (const foreign of [false, true]) {
+  const name = foreign ? 'preserves a byte-equal foreign A' : 'resumes its own synced A without writing it again';
+  test('ordinary Library Open ' + name + ' after interruption before plain Replace rollback WAL retirement', async t => {
+    const f = await fixture(t);
+    const prior = await readVerifiedProjectTransaction({ scenePath: f.scenePath, manifestPath: f.manifestPath });
+    const wal = await interruptPlainReplace(f, { committed: false });
+    const forward = durablePlainRoles(f);
+    const pendingMarker = path.join(path.dirname(f.markerPath), wal.plainSingleReplace.markerStage.name);
+    const originalStage = durablePlainRole(pendingMarker);
+    const open = { root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId,
+      scenePath: f.scenePath, manifestPath: f.manifestPath, expected: original };
+    const interrupted = coldRegisteredProject({ ...open, recoveryProbe: 'interrupt-retirement', refuseLibrary: 'EIO' });
+    assert.equal(interrupted.pendingAtLibraryOpen, true);
+    assert.deepEqual(interrupted.recovery, { sceneRenames: 1, journalRetirements: 0, restoredDirectorySynced: true,
+      retirementInterrupted: true, saveAcks: 0 });
+    const restored = durablePlainRoles(f);
+    assert.equal(restored[0].bytes.toString(), original);
+    assert.notDeepEqual(restored[0].stamp, forward[0].stamp);
+    assert.equal(restored[0].stamp[1].toString(), wal.plainSingleReplace.rollbackStage.identity.ino);
+    assert.deepEqual(restored.slice(1), forward.slice(1));
+    assert.deepEqual(durablePlainRole(pendingMarker), originalStage);
+    t.diagnostic('Restored original scene after directory sync with the prior marker and WAL still held');
+
+    if (foreign) {
+      const saved = fs.lstatSync(f.scenePath);
+      const intruder = f.scenePath + '.foreign';
+      const held = fs.openSync(f.scenePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        fs.writeFileSync(intruder, restored[0].bytes, { flag: 'wx', mode: saved.mode & 0o777 });
+        fs.utimesSync(intruder, saved.atime, saved.mtime);
+        fs.renameSync(intruder, f.scenePath);
+        const before = durablePlainRoles(f);
+        assert.deepEqual(before[0].bytes, restored[0].bytes);
+        assert.notDeepEqual(before[0].stamp, restored[0].stamp);
+        const refused = coldRegisteredProject({ ...open, recoveryProbe: 'observe', refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' });
+        assert.equal(refused.pendingAtLibraryOpen, true);
+        assert.deepEqual(refused.recovery, { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false,
+          retirementInterrupted: false, saveAcks: 0 });
+        assert.deepEqual(durablePlainRoles(f), before);
+        assert.deepEqual(durablePlainRole(pendingMarker), originalStage);
+      } finally { fs.closeSync(held); }
+      return;
+    }
+
+    const opened = coldRegisteredProject({ ...open, recoveryProbe: 'observe' });
+    assert.equal(opened.pendingAtLibraryOpen, true);
+    assert.equal(opened.originalTransaction, prior.transactionId);
+    assert.deepEqual(opened.recovery, { sceneRenames: 0, journalRetirements: 1, restoredDirectorySynced: false,
+      retirementInterrupted: false, saveAcks: 0 });
+    assert.equal(fs.existsSync(f.journalPath), false);
+    assert.equal(fs.existsSync(pendingMarker), false);
+    assert.deepEqual([f.scenePath, f.markerPath, f.manifestPath].map(durablePlainRole), restored.slice(0, 3));
+    assert.equal(fs.readdirSync(path.dirname(f.scenePath)).some(leaf => leaf.endsWith('.tmp')
+      && leaf.startsWith(path.basename(f.scenePath) + '.')), false);
+  });
+}
+
+for (const committed of [false, true]) {
+  test('a fresh Main process preserves the correct plain Replace at the ' + (committed ? 'committed' : 'uncommitted') + ' WAL cut', async t => {
+    const f = await fixture(t);
+    const { projectId } = f.payload;
+    const before = await readVerifiedProjectTransaction({ scenePath: f.scenePath, manifestPath: f.manifestPath });
+    const wal = await interruptPlainReplace(f, { committed });
+    const expected = committed ? replacement : original;
+    const opened = coldRegisteredProject({ root: f.host.root, projectId, documentId: f.documentId, scenePath: f.scenePath,
+      manifestPath: f.manifestPath, expected });
+    assert.equal(opened.originalTransaction, committed ? wal.transactionId : before.transactionId);
+    assert.equal(fs.readFileSync(f.scenePath, 'utf8'), expected);
+    assert.equal(fs.existsSync(f.journalPath), false);
+    t.diagnostic('WP201 WAL present at ordinary Library Open: ' + String(opened.pendingAtLibraryOpen));
+  });
+}
+
+for (const committed of [false, true]) {
+  test('cold plain Replace recovery refuses a byte-equal foreign scene at the ' + (committed ? 'committed' : 'uncommitted') + ' WAL cut', async t => {
+    const f = await fixture(t);
+    const wal = await interruptPlainReplace(f, { committed });
+    const displaced = fs.lstatSync(f.scenePath);
+    const foreign = f.scenePath + '.foreign';
+    fs.writeFileSync(foreign, fs.readFileSync(f.scenePath), { flag: 'wx', mode: displaced.mode & 0o777 });
+    fs.utimesSync(foreign, displaced.atime, displaced.mtime);
+    fs.renameSync(foreign, f.scenePath);
+    const before = durablePlainRoles(f);
+    assert.equal(before[0].bytes.toString(), replacement);
+    assert.notEqual(before[0].stamp[1].toString(), wal.plainSingleReplace.sceneStage.identity.ino);
+    const refused = coldRegisteredProject({
+      root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId, scenePath: f.scenePath,
+      manifestPath: f.manifestPath, refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED',
+    });
+    assert.equal(refused.pendingAtLibraryOpen, true);
+    assert.deepEqual(durablePlainRoles(f), before);
+  });
+}
+
+test('cold plain Replace recovery refuses a byte-equal foreign rollback stage before any scene write', async t => {
+  const f = await fixture(t);
+  const wal = await interruptPlainReplace(f, { committed: false });
+  const stage = path.join(path.dirname(f.scenePath), wal.plainSingleReplace.rollbackStage.name);
+  const originalRole = durablePlainRole(stage);
+  const temporary = stage + '.foreign';
+  fs.writeFileSync(temporary, originalRole.bytes, { flag: 'wx' });
+  fs.renameSync(temporary, stage);
+  const changedStage = durablePlainRole(stage);
+  const before = durablePlainRoles(f);
+  assert.deepEqual(changedStage.bytes, originalRole.bytes);
+  assert.notDeepEqual(changedStage.stamp, originalRole.stamp);
+  const refused = coldRegisteredProject({ root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId,
+    scenePath: f.scenePath, manifestPath: f.manifestPath, recoveryProbe: 'observe',
+    refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' });
+  assert.equal(refused.pendingAtLibraryOpen, true);
+  assert.deepEqual(refused.recovery, { sceneRenames: 0, journalRetirements: 0, restoredDirectorySynced: false,
+    retirementInterrupted: false, saveAcks: 0 });
+  assert.deepEqual(durablePlainRoles(f), before);
+  assert.deepEqual(durablePlainRole(stage), changedStage);
+});
+
+for (const role of ['marker', 'WAL']) {
+  test('cold plain Replace recovery retains a byte-equal foreign ' + role + ' after the marker cut', async t => {
+    const f = await fixture(t);
+    await interruptPlainReplace(f, { committed: true });
+    const target = role === 'marker' ? f.markerPath : f.journalPath;
+    const originalRole = fs.lstatSync(target, { bigint: true });
+    const foreign = target + '.foreign';
+    fs.writeFileSync(foreign, fs.readFileSync(target), { flag: 'wx' });
+    fs.renameSync(foreign, target);
+    assert.notEqual(fs.lstatSync(target, { bigint: true }).ino, originalRole.ino);
+    const before = durablePlainRoles(f);
+    const refused = coldRegisteredProject({
+      root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId, scenePath: f.scenePath,
+      manifestPath: f.manifestPath, refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED',
+    });
+    assert.equal(refused.pendingAtLibraryOpen, true);
+    assert.deepEqual(durablePlainRoles(f), before);
+  });
+}
+
+for (const [stageRole, title, expected] of [
+  ['sceneStage', 'stage', replacement],
+  ['rollbackStage', 'rollback stage', original],
+]) test('plain Replace preserves a byte-equal foreign ' + title + ' and leaves the original scene before publication', async t => {
+  const f = await fixture(t);
+  let stagedPath, foreignInode;
+  const reply = await afterPlainWalSync(f, wal => {
+    const stage = wal.plainSingleReplace[stageRole];
+    stagedPath = path.join(path.dirname(f.scenePath), stage.name);
+    const foreign = stagedPath + '.foreign';
+    fs.writeFileSync(foreign, fs.readFileSync(stagedPath), { flag: 'wx' });
+    foreignInode = fs.lstatSync(foreign, { bigint: true }).ino;
+    fs.renameSync(foreign, stagedPath);
+    assert.notEqual(String(foreignInode), stage.identity.ino);
+  });
+  assertRefused(reply.value, 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED');
+  assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
+  assert.equal(fs.readFileSync(stagedPath, 'utf8'), expected);
+  assert.equal(fs.lstatSync(stagedPath, { bigint: true }).ino, foreignInode);
+  assertNoPublication(f.sends);
+  const before = durablePlainRoles(f);
+  const refused = coldRegisteredProject({
+    root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId, scenePath: f.scenePath,
+    manifestPath: f.manifestPath, refuseLibrary: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED',
+  });
+  assert.equal(refused.pendingAtLibraryOpen, true);
+  assert.equal(fs.lstatSync(stagedPath, { bigint: true }).ino, foreignInode);
+  assert.deepEqual(durablePlainRoles(f), before);
+});
+
+test('plain Library recovery reports an uncertain result if the retired WAL parent cannot be synced', async t => {
+  const f = await fixture(t);
+  const command = (name, payload) => f.host.invoke('ui:command-bridge', 'cmd.project.' + name, payload);
+  const other = await command('lifecycle.create', { projectName: 'Synthetic active book at recovery sync cut' });
+  assert.equal(other.value?.created, true, JSON.stringify(other));
+  assert.equal((await command('lifecycle.open', { projectId: f.payload.projectId })).value?.ok, true);
+  f.sends.length = 0;
+  await interruptPlainReplace(f, { committed: true });
+  assert.equal((await command('lifecycle.open', { projectId: other.value.projectId })).value?.opened, true);
+  const before = durablePlainRoles(f).slice(0, 3);
+  const priorEditor = { ...f.host.editor };
+  f.sends.length = 0;
+  const fsp = require('node:fs/promises'), { unlink, open } = fsp;
+  let removed = false, fault = false;
+  fsp.unlink = async file => {
+    await unlink(file);
+    if (file === f.journalPath) removed = true;
+  };
+  fsp.open = async (target, flags, ...args) => {
+    const handle = await open(target, flags, ...args);
+    if (removed && flags === 'r' && target === path.dirname(f.journalPath)) {
+      handle.sync = async () => { fault = true; throw Object.assign(Error('Synthetic cold WAL sync failure'), { code: 'EIO' }); };
+    }
+    return handle;
+  };
+  let reply;
+  try { reply = await command('lifecycle.open', { projectId: f.payload.projectId }); }
+  finally { fsp.unlink = unlink; fsp.open = open; }
+  assert.equal(removed && fault, true, JSON.stringify(reply));
+  assert.equal(reply.value?.code, 'E_PROJECT_TRANSACTION_RECOVERY_UNCERTAIN', JSON.stringify(reply));
+  assert.deepEqual(f.host.editor, priorEditor);
+  assertNoPublication(f.sends);
+  assert.equal(fs.existsSync(f.journalPath), false);
+  assert.deepEqual([f.scenePath, f.markerPath, f.manifestPath].map(file => fs.readFileSync(file)), before.map(role => role.bytes));
+});
+
+test('ordinary WP201 recovery cannot consume the scoped Replace WAL and unknown versions remain pending', async t => {
+  const f = await fixture(t);
+  await interruptPlainReplace(f, { committed: false });
+  const before = durablePlainRoles(f);
+  await assert.rejects(recoverProjectTransaction({
+    scenePath: f.scenePath, manifestPath: f.manifestPath, publishManifest: () => assert.fail('manifest publication'),
+  }), { code: 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED' });
+  assert.deepEqual(durablePlainRoles(f), before);
+  const wal = JSON.parse(before[3].bytes);
+  wal.schemaVersion = 'yalken.project-transaction.plain-single-replace-journal.unknown';
+  fs.writeFileSync(f.journalPath, JSON.stringify(wal));
+  const unknown = durablePlainRoles(f);
+  await assert.rejects(readPendingProjectTransactionBinding({ manifestPath: f.manifestPath, includeDigest: true }),
+    { code: 'E_PROJECT_TRANSACTION_JOURNAL_SCHEMA' });
+  const refused = coldRegisteredProject({
+    root: f.host.root, projectId: f.payload.projectId, documentId: f.documentId, scenePath: f.scenePath,
+    manifestPath: f.manifestPath, refuseLibrary: 'E_PROJECT_TRANSACTION_JOURNAL_SCHEMA',
+  });
+  assert.equal(refused.pendingAtLibraryOpen, true);
+  assert.deepEqual(durablePlainRoles(f), unknown);
+});
+
+for (const foreign of [false, true]) {
+  test('Library Open from another book ' + (foreign ? 'refuses a foreign marker and leaves the WAL' : 'recovers the registered plain WAL'), async t => {
+    const f = await fixture(t);
+    const command = (name, payload) => f.host.invoke('ui:command-bridge', 'cmd.project.' + name, payload);
+    const other = await command('lifecycle.create', { projectName: 'Synthetic other active book' });
+    assert.equal(other.value?.created, true, JSON.stringify(other));
+    assert.equal((await command('lifecycle.open', { projectId: f.payload.projectId })).value?.ok, true);
+    f.sends.length = 0;
+    await interruptPlainReplace(f, { committed: false });
+    const otherOpen = await command('lifecycle.open', { projectId: other.value.projectId });
+    assert.equal(otherOpen.value?.ok, true, JSON.stringify(otherOpen));
+    assert.equal(f.host.editor.projectId, other.value.projectId);
+    const journal = fs.readFileSync(f.journalPath);
+    let foreignInode;
+    if (foreign) {
+      const bad = JSON.parse(fs.readFileSync(f.markerPath, 'utf8'));
+      bad.scenePath = path.join(path.dirname(f.manifestPath), 'roman', 'foreign.txt');
+      const staged = f.markerPath + '.foreign';
+      fs.writeFileSync(staged, JSON.stringify(bad) + '\n', { flag: 'wx' });
+      foreignInode = fs.lstatSync(staged).ino;
+      fs.renameSync(staged, f.markerPath);
+    }
+    const beforeMarker = fs.readFileSync(f.markerPath);
+    f.sends.length = 0;
+    const opened = await command('lifecycle.open', { projectId: f.payload.projectId });
+    if (foreign) {
+      assert.equal(opened.value?.code, 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED', JSON.stringify(opened));
+      assert.equal(f.host.editor.projectId, other.value.projectId);
+      assert.equal(fs.readFileSync(f.scenePath, 'utf8'), replacement);
+      assert.equal(fs.lstatSync(f.markerPath).ino, foreignInode);
+      assert.deepEqual(fs.readFileSync(f.markerPath), beforeMarker);
+      assert.deepEqual(fs.readFileSync(f.journalPath), journal);
+      assertNoPublication(f.sends);
+      return;
+    }
+    assert.equal(opened.value?.ok, true, JSON.stringify(opened));
+    assert.equal(f.host.editor.projectId, f.payload.projectId);
+    assert.equal(f.host.editor.documentId, f.documentId);
+    assert.equal(f.host.editor.content, original);
+    assert.equal(fs.existsSync(f.journalPath), false);
+    const verified = await readVerifiedProjectTransaction({ scenePath: f.scenePath, manifestPath: f.manifestPath });
+    assert.equal(verified.sceneDigest, digest(original));
+  });
+}
+
+test('a corrupt marked scene refuses Single Replace before staging any recovery data', async t => {
+  const f = await fixture(t);
+  const corrupt = '{"revision":1}\n';
+  fs.writeFileSync(f.markerPath, corrupt);
+  const directory = path.dirname(f.scenePath);
+  const before = fs.readdirSync(directory).sort();
+  const result = await f.host.invoke('ui:command-bridge', replaceId, f.payload);
+  assertRefused(result.value, 'REPLACE_SINGLE_SAFE_MARKER_INVALID');
+  assert.equal(result.value.code, 'E_PROJECT_COMMIT_CORRUPT');
+  assert.equal(fs.readFileSync(f.markerPath, 'utf8'), corrupt);
+  assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
+  assert.equal(fs.existsSync(f.journalPath), false);
+  assert.deepEqual(fs.readdirSync(directory).sort(), before);
+  assertNoPublication(f.sends);
+});
+
+for (const role of ['scene', 'marker', 'journal']) {
+  test('registered plain Replace leaves a late foreign ' + role + ' untouched before the WAL', async t => {
+    const f = await fixture(t);
+    const target = { scene: f.scenePath, marker: f.markerPath, journal: f.journalPath }[role];
+    const bytes = role === 'journal' ? Buffer.from('Independent pending write') : fs.readFileSync(target);
+    const marker = fs.readFileSync(f.markerPath), scene = fs.readFileSync(f.scenePath);
+    const fsp = require('node:fs/promises'), open = fsp.open;
+    let foreignInode;
+    fsp.open = async (file, flags, ...args) => {
+      const handle = await open(file, flags, ...args);
+      if (flags === 'wx' && typeof file === 'string' && file.startsWith(f.journalPath + '.p2-')) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          const next = target + '.synthetic-foreign';
+          fs.writeFileSync(next, bytes, { flag: 'wx' });
+          foreignInode = fs.lstatSync(next).ino;
+          fs.renameSync(next, target);
+        };
+      }
+      return handle;
+    };
+    let result;
+    try { result = await f.host.invoke('ui:command-bridge', replaceId, f.payload); }
+    finally { fsp.open = open; }
+    assert.ok(foreignInode, JSON.stringify(result));
+    assertRefused(result.value, {
+      scene: 'REPLACE_SINGLE_SAFE_STALE_SOURCE_HASH', marker: 'REPLACE_SINGLE_SAFE_MARKER_INVALID',
+      journal: 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING',
+    }[role]);
+    assert.equal(fs.lstatSync(target).ino, foreignInode);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+    assert.deepEqual(fs.readFileSync(f.scenePath), scene);
+    assert.deepEqual(fs.readFileSync(f.markerPath), marker);
+    assert.equal(fs.existsSync(f.journalPath), role === 'journal');
+    assertNoPublication(f.sends);
+  });
+}
+
+for (const role of ['marker', 'journal']) {
+  test('plain Replace retains a late byte-equal foreign ' + role + ' after WAL publication', async t => {
+    const f = await fixture(t);
+    const target = role === 'marker' ? f.markerPath : f.journalPath;
+    let foreignInode, bytes;
+    const result = await afterPlainWalSync(f, async () => {
+      const foreign = target + '.synthetic-foreign';
+      bytes = fs.readFileSync(target);
+      fs.writeFileSync(foreign, bytes, { flag: 'wx' });
+      foreignInode = fs.lstatSync(foreign).ino;
+      fs.renameSync(foreign, target);
+    });
+    assert.ok(foreignInode, JSON.stringify(result));
+    assertRefused(result.value, 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED');
+    assert.equal(fs.lstatSync(target).ino, foreignInode);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+    assert.equal(fs.existsSync(f.journalPath), true);
+    assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
+    assertNoPublication(f.sends);
+  });
+}
+
+test('plain Replace preserves a newer draft and retains its WAL if ownership changes after staging', async t => {
+  const f = await fixture(t);
+  const marker = fs.readFileSync(f.markerPath);
+  const result = await afterPlainWalSync(f, () => edit(f.host, newer, 2));
+  assertRefused(result.value, 'REPLACE_SINGLE_SAFE_RECOVERY_REQUIRED');
+  assert.equal(f.host.editor.content, newer);
+  assert.equal(f.host.editor.generation, 2);
+  assert.equal(fs.readFileSync(f.scenePath, 'utf8'), original);
+  assert.deepEqual(fs.readFileSync(f.markerPath), marker);
+  assert.equal(fs.existsSync(f.journalPath), true);
+  assertNoPublication(f.sends);
+});
+
+test('plain Replace remains uncertain if its WAL is unlinked and the parent sync fails', async t => {
+  const f = await fixture(t);
+  const fsp = require('node:fs/promises'), { open, unlink } = fsp;
+  let removed = false, fault = false;
+  fsp.unlink = async file => {
+    await unlink(file);
+    if (file === f.journalPath) removed = true;
+  };
+  fsp.open = async (file, flags, ...args) => {
+    const handle = await open(file, flags, ...args);
+    if (removed && flags === 'r' && file === path.dirname(f.journalPath)) {
+      handle.sync = async () => {
+        fault = true;
+        throw Object.assign(Error('Synthetic plain scene parent sync failure'), { code: 'EIO' });
+      };
+    }
+    return handle;
+  };
+  let result;
+  try { result = await f.host.invoke('ui:command-bridge', replaceId, f.payload); }
+  finally { fsp.open = open; fsp.unlink = unlink; }
+  assert.equal(removed && fault, true);
+  assertRefused(result.value, 'REPLACE_SINGLE_SAFE_RESULT_UNCERTAIN');
+  assert.equal(fs.existsSync(f.journalPath), false);
+  const current = await readVerifiedProjectTransaction({ scenePath: f.scenePath, manifestPath: f.manifestPath });
+  assert.equal(current.sceneDigest, digest(replacement));
+  assertNoPublication(f.sends);
 });
 
 test('an already stale search hash refuses replacement without disk or editor changes', async t => {
@@ -162,7 +876,7 @@ test('an existing unresolved or corrupt recovery intent is preserved without sta
 });
 
 test('a scene changed after staging aborts before rename and remains readable with its snapshot', async t => {
-  const { host, scenePath, payload, sends } = await fixture(t);
+  const { host, scenePath, payload, sends } = await fixture(t, { unmarked: true });
   const markdown = await import('../../src/io/markdown/index.mjs');
   let staged;
   let renamed = false;
@@ -198,7 +912,7 @@ for (const [label, currentScene, reason] of [
   ['an unchanged scene', original, 'REPLACE_SINGLE_SAFE_RECOVERY_PENDING'],
 ]) {
   test(`late replacement preserves a different transaction intent with ${label}`, async t => {
-    const { host, scenePath, payload, sends } = await fixture(t);
+    const { host, scenePath, payload, sends } = await fixture(t, { unmarked: true });
     const markdown = await import('../../src/io/markdown/index.mjs');
     let otherIntent;
     const result = await host.main.handleReplaceSingleSafeCommand(payload, {
@@ -227,7 +941,7 @@ for (const [label, currentScene, reason] of [
 }
 
 test('a scene edited during the transaction ownership read is not replaced', async t => {
-  const { host, scenePath, payload, sends } = await fixture(t);
+  const { host, scenePath, payload, sends } = await fixture(t, { unmarked: true });
   const markdown = await import('../../src/io/markdown/index.mjs');
   let changed = false;
   const result = await host.main.handleReplaceSingleSafeCommand(payload, {
@@ -269,7 +983,7 @@ test('a dirty draft before the queue blocks replacement without a write or a cle
 });
 
 test('a committed replacement preserves a draft edited before post-commit publication', async t => {
-  const { host, scenePath, payload, sends } = await fixture(t);
+  const { host, scenePath, payload, sends } = await fixture(t, { unmarked: true });
   const markdown = await import('../../src/io/markdown/index.mjs');
   const result = await host.main.handleReplaceSingleSafeCommand(payload, {
     async loadMarkdownIoModule() {
@@ -292,7 +1006,7 @@ test('a committed replacement preserves a draft edited before post-commit public
 });
 
 test('a later durable edit is not replaced in the editor by an older successful receipt', async t => {
-  const { host, scenePath, payload, sends } = await fixture(t);
+  const { host, scenePath, payload, sends } = await fixture(t, { unmarked: true });
   const markdown = await import('../../src/io/markdown/index.mjs');
   const result = await host.main.handleReplaceSingleSafeCommand(payload, {
     async loadMarkdownIoModule() {
@@ -434,17 +1148,32 @@ function replaceRenderer(result, projectId, documentId, invoke, feedback = []) {
   return { calls, refreshes, context, document, trigger, searchInput, open, publish };
 }
 
-async function annotatedFixture(t) {
+// The registered Main harness owns Electron's shell. Reusing its existing
+// synthetic directories allows a fresh process to exercise ordinary Library Open.
+async function openReadyMain(t, { root, completeStartup = false } = {}) {
   const Module = require('node:module');
-  const hostPath = require.resolve('../support/atlas-reader-main.cjs');
-  const hostSource = fs.readFileSync(hostPath, 'utf8');
+  const hostPath = path.resolve('test/support/atlas-reader-main.cjs');
+  let hostSource = fs.readFileSync(hostPath, 'utf8');
   const pendingLoad = 'h.url = url.href; return new Promise(() => {});';
   assert.equal(hostSource.split(pendingLoad).length, 2);
+  hostSource = hostSource.replace(pendingLoad, 'h.url = url.href; return Promise.resolve();');
+  if (root) {
+    const installRoot = "const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'wse-main-'));";
+    assert.equal(hostSource.split(installRoot).length, 2);
+    assert.equal(hostSource.split('fs.mkdirSync(userData);').length, 2);
+    assert.equal(fs.realpathSync(root), root);
+    hostSource = hostSource.replace(installRoot, 'const root = arguments[1].root;')
+      .replace('fs.mkdirSync(userData);', 'fs.mkdirSync(userData, { recursive: true });');
+  }
   const readyHost = new Module(hostPath, module);
   readyHost.filename = hostPath;
   readyHost.paths = Module._nodeModulePaths(path.dirname(hostPath));
-  readyHost._compile(hostSource.replace(pendingLoad, 'h.url = url.href; return Promise.resolve();'), hostPath);
-  const host = await readyHost.exports(t);
+  readyHost._compile(hostSource, hostPath);
+  return readyHost.exports(t, { root, completeStartup });
+}
+
+async function annotatedFixture(t) {
+  const host = await openReadyMain(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   const command = (name, payload = {}) => host.invoke('ui:command-bridge', `cmd.project.${name}`, payload);
   const query = (name, payload) => host.invoke(queryChannel, name, payload);
@@ -811,6 +1540,7 @@ test('ordinary unrelated Notes edits do not prevent a later atomic Single Replac
 
 test('legacy Single Replace refuses when Notes appears during its final scene staging', async t => {
   const f = await annotatedFixture(t);
+  fs.unlinkSync(f.markerPath);
   const before = f.snapshot();
   fs.unlinkSync(f.notesPath);
   const fsp = require('node:fs/promises'), open = fsp.open;
@@ -994,6 +1724,7 @@ test('legacy Single Replace preserves a late valid WP201 journal for the footnot
   assert.equal((await f.command('document.open', { ...f.binding, nodeId: f.siblingNodeId })).ok, true);
   await edit(f.host, 'emerald in the adjacent scene', f.host.editor.generation + 1);
   assert.equal((await f.command('save')).ok, true);
+  fs.unlinkSync(commitPathFor(f.siblingPath));
   const before = f.snapshot();
   f.sends.length = 0;
   const { planManuscriptNoteAnchorSave } = require('../../src/core/word-manuscript-notes-v1.cjs');
