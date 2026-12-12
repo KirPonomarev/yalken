@@ -24397,13 +24397,18 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     const assertTemporary = file => {
       const expected = temporary.get(file);
       const current = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-      if (!expected || !current?.isFile() || current.dev !== expected.dev || current.ino !== expected.ino) throw pendingError();
+      if (!expected || !current?.isFile() || current.dev !== expected.dev || current.ino !== expected.ino
+        || current.birthtimeNs !== expected.birthtimeNs) throw pendingError();
     };
-    const readStaged = file => {
+    const readStaged = (file, proof) => {
       const physical = recoveryPhysicalIdentity(file);
       const stat = fsSync.lstatSync(file, { bigint: true });
       if (!stat.isFile() || stat.nlink !== 1n) throw pendingError();
-      return { dev: stat.dev, ino: stat.ino, parent: physical.parent, raw: fsSync.readFileSync(file) };
+      const raw = fsSync.readFileSync(file, plain ? { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW } : undefined);
+      if (plain && (!matchesPlainReplaceStage(stat, raw, proof) || recoveryPhysicalIdentity(file).key !== physical.key)) {
+        throw pendingError();
+      }
+      return { dev: stat.dev, ino: stat.ino, parent: physical.parent, raw };
     };
     const assertPublished = (file, staged) => {
       const physical = recoveryPhysicalIdentity(file);
@@ -24438,7 +24443,9 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       ...fs,
       ...(plain && {
         async open(file, flags, ...args) {
-          if (flags === 'r') return fs.open(file, flags, ...args);
+          if (flags === 'r' || flags === (fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW)) {
+            return fs.open(file, flags, ...args);
+          }
           if (flags !== 'wx' || !targets.some(target => isTemporaryFor(file, target))) throw markerError();
           await lease.assertOwned();
           (publishedJournal ? assertForward : assertBeforeJournal)();
@@ -24460,14 +24467,14 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
             assertTemporary(from);
           }
           if (to === journalPath) {
-            ownedJournal = readStaged(from);
+            ownedJournal = readStaged(from, args[0]);
             assertBeforeJournal();
             assertSnapshotCurrent();
           } else {
             assertForward();
             assertMarker(marker);
-            if (to === markerPath) ownedMarker = readStaged(from);
-            if (plain && to === nodePath) ownedScene = readStaged(from);
+            if (to === markerPath) ownedMarker = readStaged(from, args[0]);
+            if (plain && to === nodePath) ownedScene = readStaged(from, args[0]);
           }
         } catch (error) {
           renameRefusal = error;
@@ -24489,7 +24496,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           assertTemporary(from);
           await fs.unlink(from);
         } else {
-          await fs.rename(from, to, ...args);
+          await fs.rename(from, to);
           if (to === journalPath) publishedJournal = true;
           if (to === nodePath) publishedScene = true;
           if (to === notesPath) publishedNotes = true;
@@ -24528,7 +24535,9 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
         scenePath: nodePath, sceneContent: nextText, expectedSceneContent: sourceText,
         manifestPath, manifestContent: manifestRaw, expectedManifestContent: manifestRaw,
         revision: generation,
-        ...(plain ? { fsAdapter } : { noteState, freshNoteRebase: true, notesGuard,
+        ...(plain ? { fsAdapter, plainSingleReplace: {
+          projectId, nodeId: resolvedNode.nodeId, priorCommitDigest: computeHash(marker.raw),
+        } } : { noteState, freshNoteRebase: true, notesGuard,
           fsAdapter: guardPhysicalNotesPublication(path.dirname(manifestPath), notesGuard, fsAdapter) }),
         verifyManifestContinuation,
         async assertRetryCurrent() {
@@ -26511,6 +26520,11 @@ async function handleProjectLifecycleCreateCommand(payload = {}) {
   };
 }
 
+function matchesPlainReplaceStage(stat, raw, proof) {
+  return proof?.dev === String(stat.dev) && proof.ino === String(stat.ino)
+    && proof.birthtimeNs === String(stat.birthtimeNs) && proof.digest === computeHash(raw);
+}
+
 async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   const { projectId, projectRoot, manifestPath } = binding;
   const journalFile = journalPathFor(manifestPath);
@@ -26526,7 +26540,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   if (!journal.pending || journal.mode === 'tree') return null;
   const journalRecord = JSON.parse(journalText);
   const annotated = journalRecord.noteState?.mode === 'MANUSCRIPT_POINT_REBASE_V1';
-  const plain = journalRecord.schemaVersion === 'yalken.project-transaction.journal.v1';
+  const plain = journal.plainSingleReplace !== undefined;
   if (!annotated && !plain) return null;
   assertOpenCurrent();
   if (binding.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
@@ -26596,47 +26610,30 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     }
     const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId });
-    const sceneLeaf = path.relative(projectRoot, journal.scenePath).split(path.sep).join('/');
     let prior, recoveryScene;
+    const recoverableStages = new Map();
     if (plain) {
-      const expectedFields = ['schemaVersion', 'transactionId', 'revision', 'scenePath', 'manifestPath', 'before', 'after'];
-      const expectedManifest = manifest.raw.toString('base64');
-      const nodes = Object.entries(binding.manifest.treeIdentity?.nodes || {}).filter(([, entry]) => entry.kind === 'scene'
-        && entry.present === true && entry.bindingKey === 'file:' + sceneLeaf);
-      if (nodes.length !== 1 || !reservation.scoped || !scene.raw || !plainMarker.raw
-        || Object.keys(journalRecord).length !== expectedFields.length || expectedFields.some(field => !Object.hasOwn(journalRecord, field))
-        || journalRecord.scenePath !== location.toLogical(journal.scenePath) || journalRecord.manifestPath !== location.toLogical(manifestPath)
-        || journalRecord.before?.manifestBase64 !== expectedManifest || journalRecord.after?.manifestBase64 !== expectedManifest
-        || typeof journalRecord.before?.sceneBase64 !== 'string' || typeof journalRecord.after?.sceneBase64 !== 'string'
-        || ![journalRecord.before.sceneBase64, journalRecord.after.sceneBase64].includes(scene.raw.toString('base64'))) {
+      const typed = journal.plainSingleReplace;
+      if (typed.projectId !== projectId || !reservation.scoped || !scene.raw || !plainMarker.raw) {
         throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
       }
-      const node = await resolveProjectTreeNodeIdentity(nodes[0][0], projectId, binding);
+      const node = await resolveProjectTreeNodeIdentity(typed.nodeId, projectId, binding);
       if (node.kind !== 'scene' || node.nodePath !== journal.scenePath) throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
       assertRecoverySnapshot(plainMarker);
       prior = JSON.parse(recoveryText(plainMarker.raw));
       const alreadyCommitted = prior.transactionId === journal.transactionId;
       recoveryScene = recoveryText(Buffer.from(journalRecord[alreadyCommitted ? 'after' : 'before'].sceneBase64, 'base64'));
-      const manifestDigest = computeHash(manifest.raw);
-      if (!/^[a-f0-9]{64}$/u.test(prior.transactionId || '') || !Number.isSafeInteger(prior.revision) || prior.revision < 0
-        || prior.scenePath !== journalRecord.scenePath || prior.manifestPath !== journalRecord.manifestPath
-        || prior.sceneDigest !== computeHash(recoveryScene) || prior.noteState || prior.commentState || prior.resources
-        || (alreadyCommitted && (prior.revision !== journalRecord.revision || prior.manifestDigest !== manifestDigest))) {
-        throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-      }
-      if (prior.manifestDigest !== manifestDigest) {
-        const continuation = await verifyManifestContinuation({
-          manifestPath, fromDigest: prior.manifestDigest, toDigest: manifestDigest,
-        });
-        if (!continuation?.ok || continuation.manifestPath !== manifestPath
-          || continuation.fromDigest !== prior.manifestDigest || continuation.toDigest !== manifestDigest) {
-          throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
-        }
+      // Core verifies the new WAL's durable physical witnesses before any effect.
+      // Keep independent Main snapshots for the lease-bound native operations.
+      for (const name of [typed.sceneStageName, typed.markerStageName]) {
+        const file = path.join(path.dirname(journal.scenePath), name);
+        recoverableStages.set(file, await readRecoverySnapshot(file, assertTarget));
       }
     }
     const notesPath = path.join(projectRoot, 'notes.craftsman.json');
     const notes = await readRecoverySnapshot(notesPath, assertTarget);
     let notesPublished = false, notesRefusal = null, journalRetired = false, publishedScene = null;
+    const rollbackStages = new Map();
     const sceneTemporary = from => path.dirname(from) === path.dirname(journal.scenePath)
       && from.startsWith(journal.scenePath + '.p2-') && from.endsWith('.tmp');
     const refusePlainEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
@@ -26649,7 +26646,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
         assertRecoverySnapshot(manifest);
         if (publishedScene) {
           const current = fsSync.lstatSync(journal.scenePath, { bigint: true });
-          if (current.dev !== publishedScene.dev || current.ino !== publishedScene.ino || !current.isFile()
+          if (current.dev !== publishedScene.dev || current.ino !== publishedScene.ino
+            || current.birthtimeNs !== publishedScene.birthtimeNs || !current.isFile()
             || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refusePlainEffect();
         } else assertRecoverySnapshot(scene);
       }
@@ -26677,24 +26675,45 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
           if (plain && (flags !== 'wx' || !sceneTemporary(target))) throw refusePlainEffect();
           (await assertEffect())();
         }
-        return fs.open(target, flags, ...args);
+        const handle = await fs.open(target, flags, ...args);
+        if (plain && writable) {
+          try { rollbackStages.set(target, await handle.stat({ bigint: true })); }
+          catch (error) { await handle.close(); throw error; }
+        }
+        return handle;
       },
-      async rename(from, to) {
+      async rename(from, to, expectedStage) {
         (await assertEffect())();
         if (to === manifestPath) assertRecoverySnapshot(manifest);
         let staged;
         if (plain) {
           if (to !== journal.scenePath || !sceneTemporary(from)) throw refusePlainEffect();
+          const admitted = rollbackStages.get(from);
           staged = fsSync.lstatSync(from, { bigint: true });
-          if (!staged.isFile() || staged.nlink !== 1n || fsSync.readFileSync(from, 'utf8') !== recoveryScene) throw refusePlainEffect();
+          const physical = recoveryPhysicalIdentity(from);
+          if (!admitted || admitted.dev !== staged.dev || admitted.ino !== staged.ino
+            || admitted.birthtimeNs !== staged.birthtimeNs || !staged.isFile() || staged.nlink !== 1n) throw refusePlainEffect();
+          const raw = fsSync.readFileSync(from, { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW });
+          if (!matchesPlainReplaceStage(staged, raw, expectedStage) || !raw.equals(Buffer.from(recoveryScene))
+            || recoveryPhysicalIdentity(from).key !== physical.key) throw refusePlainEffect();
         }
         await fs.rename(from, to);
-        if (plain) publishedScene = staged;
+        if (plain) {
+          publishedScene = staged;
+          rollbackStages.delete(from);
+        }
         if (to === notesPath) notesPublished = true;
       },
       async unlink(target) {
         (await assertEffect())();
-        if (plain && target !== journalFile) throw refusePlainEffect();
+        if (plain && target !== journalFile) {
+          const stage = recoverableStages.get(target);
+          if (!stage?.raw) throw refusePlainEffect();
+          assertRecoverySnapshot(stage);
+          await fs.unlink(target);
+          recoverableStages.delete(target);
+          return;
+        }
         await fs.unlink(target);
         if (target === journalFile) journalRetired = true;
       },
@@ -26720,6 +26739,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       revalidate: assertEffect,
       expectedSceneRecovery: {
         transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
+        ...(plain ? { plainSingleReplace: journal.plainSingleReplace } : {}),
       },
       verifyManifestContinuation,
       publishManifest: ({ manifestPath: targetPath, expectedText, nextText, reason }) => {
