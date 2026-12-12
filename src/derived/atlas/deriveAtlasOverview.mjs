@@ -414,7 +414,7 @@ export function deriveAtlasOverview(input = {}, buildIndex = deriveAtlasMentionI
           limits: { maxNodes: 96, maxEdges: 192 },
         },
         capabilitySnapshot,
-      }, readMentionIndex);
+      }, readMentionIndex, temporal);
       if (!localGraph.ok) {
         return unavailable(params.projectId, localGraph.error?.reason || 'ATLAS_LOCAL_GRAPH_UNAVAILABLE', localGraph.error || null);
       }
