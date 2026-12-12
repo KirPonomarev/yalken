@@ -620,6 +620,8 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   const query = { state: states.includes(q.state) ? q.state : 'UNAVAILABLE', request: integer(q.request),
     reply: integer(q.reply), accept: integer(q.accept), epoch: integer(q.epoch), generation: integer(q.generation),
     sceneHash: sha(q.sceneHash), bundle: sha(q.bundle), frame: sha(q.frame), detachUnconfirmed: q.detachUnconfirmed === true };
+  const prefixFrame = sha(prefixes[0]?.query?.frame);
+  if (prefixFrame && query.frame && prefixFrame !== query.frame) return { ...provenance, grade: 'FOREIGN' };
   const widget = ['EXPECTED', 'MISSING', 'OTHER', 'FOREIGN'].includes(row.widget) ? row.widget : 'UNOBSERVED';
   const ids = Object.fromEntries(['project', 'scene', 'peer', 'note', 'peerNote'].map(k => [k, id(row[k])]));
   const owned = Object.values(ids).every(Boolean) && ids.scene !== ids.peer && ids.note !== ids.peerNote &&
@@ -630,7 +632,7 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     physical.noteOffset === 82 && physical.peerOffset === 25;
   const adopted = query.state === 'ACCEPTED' && count(query.request) && query.reply === query.request &&
     query.accept === query.request && query.generation === row.ack && query.epoch === row.epoch && !query.detachUnconfirmed &&
-    query.frame && query.bundle && query.bundle === sealed.roles?.['src/renderer/editor.bundle.js']?.sha256 &&
+    prefixFrame && query.frame && query.bundle && query.bundle === sealed.roles?.['src/renderer/editor.bundle.js']?.sha256 &&
     query.sceneHash === physical.scene;
   const complete = capture === 'FINAL' && prefixes.length === 1 && owned && durable && adopted &&
     widget === 'EXPECTED' && row.onScreen === true;

@@ -477,11 +477,11 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
       afterDigest: sha(7), v5: true, authority: true, noteOffset: 82, peerOffset: 25, notesExact: true, peerExact: true },
     query, widget: 'EXPECTED', onScreen: true };
   const fail = { phase: 'mac16-history-first-failure', phaseName: 'warm', checkpoint: 'current-setup', operand: 'widget-missing' };
-  async function observe(value, stop = fail, { prefixOnly = false, realExit = false, modulePins = modules } = {}) {
+  async function observe(value, stop = fail, { prefixOnly = false, prefixQuery = value.query, realExit = false, modulePins = modules } = {}) {
     const rows = [{ phase: 'mac16-history-package', head, tree, asarSha256: asar },
       { phase: 'mac16-history-prepared', projectId: row.project, sceneId: row.scene, siblingId: row.peer,
         noteId: row.note, siblingNoteId: row.peerNote, transactionId: sha(8) }, ...Array(47).fill({ phase: 'mac16-history-caret' }),
-      { ...value, phase: 'mac16-post-save-capture', widget: 'UNOBSERVED' }, ...(prefixOnly ? [] : [value]), stop,
+      { ...value, phase: 'mac16-post-save-capture', query: prefixQuery, widget: 'UNOBSERVED' }, ...(prefixOnly ? [] : [value]), stop,
       { phase: 'mac16-history-eof', phaseName: 'warm', pid: 456, outcome: null, alreadyExited: false }];
     const result = await runProductConsumer('mac16', seal, async () => seal, async () => {
       if (!realExit) return { ...processResult(rows, 1), modules: modulePins };
@@ -493,15 +493,25 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
       return { pid: child.pid, stdout: child.stdout, code: child.status, signal: child.signal, modules: modulePins };
     });
     assert.equal(result.status, 'FAIL');
-    assert.ok(result.receipts.length <= 40);
+    assert.equal(result.exit, 1);
+    assert.equal(result.receipts.length, 40);
     assert.ok(result.receipts.some(r => r.operand === stop.operand));
     const receipt = result.receipts.find(r => r.phase === row.phase);
     assert.ok(receipt, 'original failure must retain the post-Save diagnostic');
     assert.equal(receipt.normalEof, false);
     return receipt;
   }
-  const complete = await observe(row, { ...fail, operand: 'eof-outcome' }, { realExit: true });
+  const eofFailure = { ...fail, operand: 'eof-outcome' };
+  const complete = await observe(row, eofFailure, { realExit: true });
   assert.equal(complete.grade, 'OBSERVED');
+  const changedFrame = { ...row, query: { ...query, frame: sha(9) } };
+  const foreign = await observe(changedFrame, eofFailure, { realExit: true, prefixQuery: query });
+  assert.equal(foreign.grade, 'FOREIGN');
+  for (const frame of [undefined, 'malformed']) {
+    const incomplete = { ...query, frame };
+    assert.equal((await observe(row, eofFailure, { prefixQuery: incomplete })).grade, 'PARTIAL');
+    assert.equal((await observe({ ...row, query: incomplete }, eofFailure, { prefixQuery: query })).grade, 'PARTIAL');
+  }
   const prefix = await observe(row, fail, { prefixOnly: true });
   assert.equal((await observe(row, fail, { modulePins: null })).grade, 'UNBOUND');
   assert.deepEqual([prefix.grade, prefix.capture, prefix.widget], ['PARTIAL', 'BEFORE_WIDGET', 'UNOBSERVED']);
