@@ -158,7 +158,7 @@ test('Gregorian coordinates reject a non-leap February 29 without rewriting the 
   assertSelection(leapDay, chronologicalIds, sceneIds.slice(0, 3));
 });
 
-function timelineWireFixture(core, wireIds) {
+function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAtlasAnalyticsScheduler()) {
   const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
   const main = readFileSync(mainFile, 'utf8');
   function between(start, end) {
@@ -182,7 +182,6 @@ function timelineWireFixture(core, wireIds) {
   const sha = value => crypto.createHash('sha256').update(value).digest('hex');
   const manifestRevision = 'sha256:' + sha(manifestText);
   const sceneRevision = id => 'sha256:' + sha(bytes.get(id));
-  const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
   const rawReads = [];
   const manifestReads = [];
   const forwarded = [];
@@ -313,6 +312,77 @@ function timelineWireFixture(core, wireIds) {
     },
   };
 }
+
+test('Overview coalesces with the current job after a superseded final revision read', async () => {
+  const wireIds = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+  const state = authoredState(dates.map(date => calendarDate(date)), undefined, wireIds);
+  const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
+  const first = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const replacement = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const joined = Promise.withResolvers();
+  let submissions = 0;
+  const fixture = timelineWireFixture(state, wireIds, {
+    ...scheduler,
+    schedule(input) {
+      const ordinal = ++submissions;
+      const gate = [first, null, replacement][ordinal - 1];
+      const result = scheduler.schedule({
+        ...input,
+        async getCurrentRevision() {
+          const revision = await input.getCurrentRevision();
+          if (gate) {
+            gate.entered.resolve();
+            await gate.release.promise;
+          }
+          return revision;
+        },
+      });
+      if (ordinal === 4) joined.resolve();
+      return result;
+    },
+  });
+  const overview = limit => fixture.invoke(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId, limit });
+  const retainedIds = () => scheduler.inspect().retainedJobs.map(job => job.jobId);
+  try {
+    const firstReply = overview(5);
+    await first.entered.promise;
+    const firstId = scheduler.inspect().activeJobs[0].jobId;
+    const other = await overview(3);
+    assert.equal(other.analyticsScheduler.mode, 'completed');
+    assert.deepEqual(other.atlasOverview.sceneCoverage.map(row => row.sceneId), wireIds.slice(0, 3));
+    const otherId = other.analyticsScheduler.jobId;
+
+    const replacementReply = overview(5);
+    await replacement.entered.promise;
+    const replacementId = scheduler.inspect().activeJobs[0].jobId;
+    assert.equal(new Set([firstId, otherId, replacementId]).size, 3);
+    first.release.resolve();
+    const cancelled = await firstReply;
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.error.code, 'E_ATLAS_ANALYTICS_JOB_CANCELLED');
+    assert.equal(cancelled.error.details.jobId, firstId);
+    assert.equal(Object.hasOwn(cancelled, 'atlasOverview'), false);
+    assert.deepEqual(retainedIds(), [otherId]);
+
+    const repeatReply = overview(5);
+    await joined.promise;
+    assert.equal(scheduler.inspect().counters.coalesced, 1);
+    assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [replacementId]);
+    replacement.release.resolve();
+    const [current, repeat] = await Promise.all([replacementReply, repeatReply]);
+    assert.equal(current.analyticsScheduler.mode, 'completed');
+    assert.equal(repeat.analyticsScheduler.mode, 'coalesced');
+    assert.equal(repeat.analyticsScheduler.jobId, replacementId);
+    assert.equal(current.analyticsScheduler.jobId, replacementId);
+    assert.deepEqual(current.atlasOverview.sceneCoverage.map(row => row.sceneId), wireIds);
+    assert.deepEqual(repeat.atlasOverview, current.atlasOverview);
+    assert.deepEqual(retainedIds(), [otherId, replacementId]);
+    assert.deepEqual(scheduler.inspect().activeJobs, []);
+  } finally {
+    first.release.resolve();
+    replacement.release.resolve();
+  }
+});
 
 test('the registered Timeline query binds selected scene time to raw revisions', async () => {
   const wireIds = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));

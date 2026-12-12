@@ -239,6 +239,10 @@ function createAtlasAnalyticsScheduler(options = {}) {
           }),
         };
       }
+      // Another request can take this lane while the final revision read is pending.
+      if (controller.signal.aborted || activeByLane.get(laneKey) !== job) {
+        return { ok: false, error: schedulerError('E_ATLAS_ANALYTICS_JOB_CANCELLED', job.cancelReason || 'JOB_SUPERSEDED', { jobId }) };
+      }
       const retainedValue = {
         jobId,
         projectId,
