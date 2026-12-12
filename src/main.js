@@ -20929,14 +20929,17 @@ function findUnreadRegisteredAtlasSceneId(registry, scenes, identity) {
   return '';
 }
 
-async function buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage = false } = {}) {
+async function buildProductCoreStateForCurrentProject({
+  requireRegisteredSceneCoverage = false,
+  includeNavigatorCounters = true,
+} = {}) {
   const {
     projectId,
     roots,
     manifestPath,
     manifest,
     manifestRaw,
-  } = await buildProjectTreeRootsWithIdentitiesReadOnly();
+  } = await buildProjectTreeRootsWithIdentitiesReadOnly({ includeNavigatorCounters });
   if (typeof manifestRaw !== 'string' || manifestRaw.length === 0) {
     throw makeAtlasProductSceneProjectionError(
       'E_ATLAS_PRODUCT_MANIFEST_REVISION_SOURCE_INVALID',
@@ -21118,12 +21121,15 @@ async function buildProductCoreStateForCurrentProject({ requireRegisteredSceneCo
   };
 }
 
-async function buildAtlasOverviewCoreState() {
-  return buildProductCoreStateForCurrentProject();
+async function buildAtlasOverviewCoreState(options) {
+  return buildProductCoreStateForCurrentProject(options);
 }
 
-async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineSceneId = '') {
-  const { projectId, roots, manifestPath, manifest } = await buildProjectTreeRootsWithIdentitiesReadOnly();
+async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineSceneId = '', queryId = '') {
+  const overview = queryId === ATLAS_OVERVIEW_QUERY_ID;
+  const { projectId, roots, manifestPath, manifest } = await buildProjectTreeRootsWithIdentitiesReadOnly({
+    includeNavigatorCounters: !overview,
+  });
   if (requestedProjectId && requestedProjectId !== projectId) {
     const error = new Error('ATLAS_ANALYTICS_PROJECT_MISMATCH');
     error.code = 'E_ATLAS_ANALYTICS_PROJECT_MISMATCH';
@@ -21131,6 +21137,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
   }
   const projectRoot = path.dirname(manifestPath);
   const manifestText = await fs.readFile(manifestPath, 'utf8');
+  const envelope = overview ? await loadDocumentContentEnvelopeModule() : null;
   const sceneDigests = [];
   let timelineSceneDigest = null;
   for (const node of collectAtlasOverviewSceneNodes(roots)) {
@@ -21153,6 +21160,11 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
         text = bytes.toString('utf8');
       } else {
         text = await fs.readFile(guard.payload.path, 'utf8');
+      }
+      // Overview skips Navigator word counts, but still rejects malformed text units.
+      if (overview && ROMAN_META_KINDS.has(node.kind)) {
+        const { issue } = envelope.parseObservablePayload(text);
+        if (issue) throw Object.assign(new Error(issue.message), { code: issue.code });
       }
       sceneDigests.push([node.nodeId, computeHash(text)]);
     } catch (error) {
@@ -21221,7 +21233,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   let source;
   try {
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
-    source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId);
+    source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     graphRequest?.assertCurrent();
   } catch (error) {
@@ -21272,7 +21284,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       return result;
     },
     getCurrentRevision: async () => {
-      const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId);
+      const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId, queryId);
       graphRequest?.assertCurrent();
       return latest.timelineSource?.revision ?? latest.sourceRevision;
     },
@@ -21990,7 +22002,7 @@ async function handleWorkspaceAtlasOverviewQuery(payload = {}) {
   const safePayload = normalizeAtlasOverviewPayload(payload);
   const overviewModule = await loadAtlasOverviewModule();
   try {
-    const { projectId, coreState } = await buildAtlasOverviewCoreState();
+    const { projectId, coreState } = await buildAtlasOverviewCoreState({ includeNavigatorCounters: false });
     if (safePayload.projectId && safePayload.projectId !== projectId) {
       return {
         ok: true,
@@ -41243,7 +41255,7 @@ async function buildProjectTreeRootsWithIdentities(projectName = currentProjectN
   };
 }
 
-async function buildProjectTreeRootsWithIdentitiesReadOnly() {
+async function buildProjectTreeRootsWithIdentitiesReadOnly({ includeNavigatorCounters = true } = {}) {
   const activeProjectName = currentProjectName || DEFAULT_PROJECT_NAME;
   const manifestRecord = await readProjectManifest(activeProjectName,true);
   if (!manifestRecord || !manifestRecord.manifest) {
@@ -41285,7 +41297,7 @@ async function buildProjectTreeRootsWithIdentitiesReadOnly() {
     ? { ...manifest, treeIdentity: result.value }
     : manifest;
   annotateProjectTreeIdentities(Object.values(roots), projectRoot, result.bindings);
-  await annotateProjectTreeDerivedCounters(Object.values(roots), activeProjectName);
+  if (includeNavigatorCounters) await annotateProjectTreeDerivedCounters(Object.values(roots), activeProjectName);
   return {
     projectId: manifest.projectId,
     roots,
