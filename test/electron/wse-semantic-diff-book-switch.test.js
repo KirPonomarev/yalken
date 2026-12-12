@@ -703,7 +703,7 @@ function storyEventRenderer(host, book, text, hashCanonicalValue) {
   };
 }
 
-async function coldStoryOpen({ root, projectId, sceneId, fragment, reportOpen = false }) {
+async function coldStoryOpen({ root, projectId, sceneId, fragment, reportOpen = false, entityManifest }) {
   const assert = require('node:assert/strict');
   const fs = require('node:fs');
   const path = require('node:path');
@@ -738,6 +738,15 @@ async function coldStoryOpen({ root, projectId, sceneId, fragment, reportOpen = 
     assert.equal(opened.ok, true, JSON.stringify(opened));
     const document = await host.invoke('ui:command-bridge', 'cmd.project.document.open', { projectId, nodeId: sceneId });
     assert.equal(document.ok, true, JSON.stringify(document));
+    if (entityManifest) {
+      const manifest = JSON.parse(fs.readFileSync(entityManifest, 'utf8'));
+      assert.equal(manifest.projectId, projectId);
+      assert.deepEqual([host.editor.projectId, host.editor.documentId], [projectId, sceneId]);
+      process.stdout.write(JSON.stringify({
+        entities: manifest.atlas.entities, content: host.editor.content,
+      }));
+      return;
+    }
     const frame = { url: host.url, detached: false };
     host.window.webContents.mainFrame = frame;
     const { createEnvelope } = require('./src/core/ipc-envelope-v1.cjs');
@@ -753,6 +762,172 @@ async function coldStoryOpen({ root, projectId, sceneId, fragment, reportOpen = 
     if (temporaryRoot) fs.rmSync(temporaryRoot, { recursive: true, force: true });
   }
 }
+
+test('Atlas Flow creates the chosen entity kind in the current saved book', { timeout: 25000 }, async t => {
+  const { host, create, command, ok } = await causalBook(t);
+  const adjacent = await create('Atlas Flow adjacent book');
+  const adjacentBefore = adjacent.snapshot();
+  const book = await create('Atlas Flow entity kinds');
+  const rawScenes = () => [book.source, book.target].map(scene => fs.readFileSync(scene.file));
+  const unchangedScenes = rawScenes();
+  const entities = () => JSON.parse(fs.readFileSync(book.manifest, 'utf8')).atlas.entities;
+  const priorEntities = entities();
+  const shell = new Element('root'), flow = new Element('section');
+  shell.append(flow);
+  const calls = [];
+  let holdReply, recent;
+  let refreshes = 0;
+  const env = vm.createContext({
+    Element, HTMLElement: Element, document: { createElement: tag => new Element(tag) },
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' }, crypto: { randomUUID },
+    atlasJourneyHost: flow, currentAtlasSurface: 'journey', currentRightTab: 'atlas',
+    atlasJourneyEntityDraftOwner: null, atlasJourneyDraft: {}, atlasStableUiIdSeq: 0,
+    atlasJourneyState: { commandSeq: 0 }, atlasCommandPublicationSequence: 0, atlasJourneyDraftRevision: 0,
+    atlasPublicationEpoch: 0, manualMapDraftRevision: 0, manualMapDraftOwnership: null,
+    currentTreeContentPublicationId: '', atlasCurrentSceneState: {}, ATLAS_DEFERRED_SURFACE_IDS: [],
+    atlasSurfaceButtons: [], atlasStoryEventPanel: null, isAtlasWorkspaceAuthoredVisible: () => false,
+    normalizeAtlasSurface: surface => surface, syncAtlasSurfaceCompositionState() {},
+    getIdeaMeaningAuthorForm: () => null, getProjectLanguageAuthorForm: () => null,
+    getSceneLanguageAuthorForm: () => null, getRangeLanguageAuthorForm: () => null,
+    getAtlasJourneyEntities: () => [], getAtlasJourneyMentions: () => [],
+    getAtlasSuppressionContext: () => null, isAtlasSuppressionCurrent: () => false,
+    applyAtlasResolvedSurfaceBinding() {},
+    async refreshAtlasCurrentScene() { refreshes++; },
+    async refreshAtlasProductSurfaces() {},
+    dispatchUiCommand(id, payload) {
+      assert.equal(id, 'atlas.entity.create');
+      calls.push(structuredClone(payload));
+      const result = command(id, { ...payload, editorMode: 'tiptap' });
+      recent = { payload: calls.at(-1), result, visible: holdReply ? result.then(async value => {
+        await holdReply;
+        return value;
+      }) : result };
+      return recent.visible;
+    },
+  });
+  const names = ['captureAtlasPublication', 'invalidateAtlasPublications', 'setCurrentAtlasSurface',
+    'makeStableUiId', 'reconcileAtlasJourneyDraft', 'getAtlasJourneyEntityName', 'findAtlasJourneyEntity',
+    'findAtlasJourneyMention', 'appendAtlasJourneyField', 'appendAtlasJourneySelect',
+    'makeAtlasCommandButton', 'runProductJourneyCommand', 'renderAtlasJourneyState'];
+  vm.runInContext(names.map(name => rendererFunction(name)).join('\n'), env);
+  const adopt = () => {
+    env.invalidateAtlasPublications(true);
+    Object.assign(env, { currentProjectId: host.editor.projectId, currentDocumentId: host.editor.documentId,
+      currentDocumentTitle: host.editor.title, localEditGeneration: host.editor.generation });
+    env.renderAtlasJourneyState();
+  };
+  const field = name => flow.querySelector(`[data-atlas-journey-field="${name}"]`);
+  const createButton = () => flow.querySelector('[data-atlas-journey-action="create-entity"]');
+  const typeName = value => {
+    const input = field('entityName');
+    input.value = value;
+    input.send('input');
+  };
+  const choose = value => {
+    const select = field('entityKind');
+    assert.ok(select.children.some(option => option.value === value));
+    select.value = value;
+    select.send('change');
+  };
+  const submit = () => {
+    recent = null;
+    createButton().send('click');
+    assert.ok(recent, 'the visible Create entity button dispatched through registered Main');
+    return recent;
+  };
+  const accepted = async ({ payload, visible }, name, kind) => {
+    assert.deepEqual([payload.projectId, payload.name, payload.entityKind], [book.projectId, name, kind]);
+    assert.equal(ok(await visible).value.receipt.status, 'APPLIED');
+    await new Promise(resolve => setImmediate(resolve));
+    const saved = entities()[payload.entityId];
+    assert.deepEqual([saved.id, saved.name, saved.entityKind], [payload.entityId, name, kind]);
+    return saved;
+  };
+
+  adopt();
+  typeName('Mira 000');
+  const character = await accepted(submit(), 'Mira 000', 'character');
+  t.diagnostic('Existing visible default stored character under the current book ID');
+  const kindSelect = field('entityKind');
+  assert.ok(kindSelect, 'Atlas Flow must offer a kind choice for Object and Place');
+  assert.equal(kindSelect.tagName, 'select');
+  assert.equal(kindSelect.parentElement.tagName, 'label');
+  assert.equal(kindSelect.parentElement.children[0].textContent, 'Entity kind');
+  assert.equal(kindSelect.value, 'character');
+  assert.deepEqual(kindSelect.children.map(option => [option.value, option.textContent]),
+    [['character', 'Character'], ['object', 'Object'], ['place', 'Place']]);
+
+  const beforeChoice = book.snapshot();
+  choose('object');
+  env.renderAtlasJourneyState();
+  assert.equal(field('entityKind').value, 'object', 'the choice survives a same-visit renderer refresh');
+  typeName('Amber instrument 29');
+  field('entityKind').value = 'unknown';
+  field('entityKind').send('change');
+  createButton().send('click');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(book.snapshot(), beforeChoice, 'choosing a type and invalid input write no author data');
+  choose('object');
+  const object = await accepted(submit(), 'Amber instrument 29', 'object');
+
+  choose('place');
+  typeName('River House 00');
+  let release;
+  holdReply = new Promise(resolve => { release = resolve; });
+  const pendingPlace = submit();
+  let place;
+  try {
+    assert.equal(ok(await pendingPlace.result).value.receipt.status, 'APPLIED');
+    env.setCurrentAtlasSurface('currentScene', { refresh: false });
+    env.setCurrentAtlasSurface('journey', { refresh: false });
+    env.renderAtlasJourneyState();
+    assert.equal(field('entityKind').value, 'character', 'a new Flow visit starts with its own default');
+    assert.equal(flow.dataset.atlasJourneyStatus, 'idle');
+    const previousRefreshes = refreshes;
+    release();
+    place = await accepted(pendingPlace, 'River House 00', 'place');
+    assert.equal(refreshes, previousRefreshes, 'an earlier visit cannot publish a late result into this visit');
+    assert.equal(flow.dataset.atlasJourneyStatus, 'idle');
+  } finally { release(); }
+
+  typeName('Unsubmitted project draft');
+  choose('place');
+  const staleButton = createButton(), staleField = field('entityKind'), staleName = field('entityName');
+  const manifestBeforeSwitch = fs.readFileSync(book.manifest);
+  ok(await command('cmd.project.lifecycle.open', { projectId: adjacent.projectId }));
+  adopt();
+  assert.equal(field('entityKind').value, 'character');
+  assert.equal(field('entityName').value, '');
+  staleField.value = 'object';
+  staleField.send('change');
+  staleName.value = 'Foreign draft';
+  staleName.send('input');
+  staleButton.send('click');
+  assert.equal(calls.length, 3, 'a previous book cannot submit a stale form');
+  assert.equal(field('entityKind').value, 'character');
+  assert.equal(field('entityName').value, '');
+  assert.deepEqual(adjacent.snapshot(), adjacentBefore);
+  assert.deepEqual(fs.readFileSync(book.manifest), manifestBeforeSwitch);
+  assert.deepEqual(rawScenes(), unchangedScenes);
+  const expected = { ...priorEntities, [character.id]: character, [object.id]: object, [place.id]: place };
+  assert.deepEqual(entities(), expected, 'the registered path preserved the original entities and added exactly three');
+
+  ok(await command('cmd.project.lifecycle.open', { projectId: book.projectId }));
+  await book.save(book.source, book.source.text + ' Mira 000 reaches River House 00.');
+  const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
+  const saved = await readVerifiedProjectTransaction({ scenePath: book.source.file, manifestPath: book.manifest });
+  assert.equal(saved.revision, host.editor.generation);
+  assert.equal(saved.sceneDigest, createHash('sha256').update(fs.readFileSync(book.source.file)).digest('hex'));
+  assert.equal(saved.manifestDigest, createHash('sha256').update(fs.readFileSync(book.manifest)).digest('hex'));
+  assert.notDeepEqual(fs.readFileSync(book.source.file), unchangedScenes[0]);
+  assert.deepEqual(fs.readFileSync(book.target.file), unchangedScenes[1]);
+  const cold = JSON.parse(execFileSync(process.execPath, ['-e',
+    '(' + coldStoryOpen + ')(JSON.parse(process.argv[1])).catch(error => { console.error(error); process.exitCode = 1; })',
+    JSON.stringify({ root: host.root, projectId: book.projectId, sceneId: book.source.sceneId, entityManifest: book.manifest }),
+  ], { encoding: 'utf8', timeout: 20000 }));
+  assert.deepEqual(cold, { entities: expected, content: fs.readFileSync(book.source.file, 'utf8') });
+  assert.deepEqual(adjacent.snapshot(), adjacentBefore);
+});
 
 test('Atlas shows only the confirmed events in the selected fragment', async t => {
   const { host, create, command, ok, hashCanonicalValue } = await causalBook(t, true);

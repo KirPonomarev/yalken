@@ -1133,8 +1133,10 @@ let atlasJourneyState = {
   commandSeq: 0,
 };
 let atlasStableUiIdSeq = 0;
+let atlasJourneyEntityDraftOwner = null;
 let atlasJourneyDraft = {
   entityName: '',
+  entityKind: 'character',
   aliasValue: '',
   sourceEntityId: '',
   targetEntityId: '',
@@ -14946,6 +14948,7 @@ function refreshActiveAtlasSurface(options = {}) {
 function setCurrentAtlasSurface(surfaceId, options = {}) {
   const previous = currentAtlasSurface;
   currentAtlasSurface = normalizeAtlasSurface(surfaceId);
+  if (previous === 'journey' && currentAtlasSurface !== previous) atlasJourneyEntityDraftOwner = null;
   if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
     atlasBookLocateIntent.revoked = true;
   }
@@ -15044,6 +15047,7 @@ function applyRightTab(tab) {
   currentRightTab = tab;
   if (environmentChanged && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   if (environmentChanged && tab !== 'atlas') {
+    atlasJourneyEntityDraftOwner = null;
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
     atlasStoryClockFragmentScope = null;
@@ -18743,6 +18747,7 @@ function makeAtlasCommandButton(label, commandId, payload, options = {}) {
     button.setAttribute('aria-label', `${label}. ${options.reason}`);
   }
   button.addEventListener('click', () => {
+    if (options.isCurrent && (!button.isConnected || button.disabled || !options.isCurrent())) return;
     const correction = typeof window !== 'undefined' && ['WRITER_LOCAL_ATLAS_ENTITY_CORRECTIONS_V10', 'WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)
       && ['atlas.observation.reassign', 'atlas.entity.merge', 'atlas.entity.splitRestore'].includes(commandId);
     if ((correction || ['atlas.evidence.reattach', 'atlas.observation.suppress'].includes(commandId)) && (button.disabled || !button.isConnected)) return;
@@ -18761,7 +18766,7 @@ function makeAtlasCommandButton(label, commandId, payload, options = {}) {
       }
       throw error;
     }
-    void runProductJourneyCommand(commandId, nextPayload);
+    void runProductJourneyCommand(commandId, nextPayload, options.isCurrent);
   });
   return button;
 }
@@ -19045,6 +19050,7 @@ function appendAtlasJourneyField(parent, config = {}) {
   input.placeholder = config.placeholder || '';
   input.dataset.atlasJourneyField = config.fieldName || '';
   input.addEventListener('input', () => {
+    if (config.isCurrent && (!input.isConnected || !config.isCurrent())) return;
     atlasJourneyDraftRevision += 1;
     atlasJourneyDraft = {
       ...atlasJourneyDraft,
@@ -19065,11 +19071,14 @@ function appendAtlasJourneySelect(parent, config = {}) {
   const select = document.createElement('select');
   select.className = 'right-rail-atlas-journey-field__control';
   select.dataset.atlasJourneyField = config.fieldName || '';
-  const emptyOption = document.createElement('option');
-  emptyOption.value = '';
-  emptyOption.textContent = config.emptyLabel || 'Unavailable';
-  select.appendChild(emptyOption);
-  for (const option of Array.isArray(config.options) ? config.options : []) {
+  if (config.emptyLabel !== null) {
+    const emptyOption = document.createElement('option');
+    emptyOption.value = '';
+    emptyOption.textContent = config.emptyLabel || 'Unavailable';
+    select.appendChild(emptyOption);
+  }
+  const options = Array.isArray(config.options) ? config.options : [];
+  for (const option of options) {
     const element = document.createElement('option');
     element.value = option.value || '';
     element.textContent = option.label || option.value || '';
@@ -19080,6 +19089,8 @@ function appendAtlasJourneySelect(parent, config = {}) {
   const suppressionPublication = config.fieldName === 'mentionId' ? captureAtlasPublication() : null;
   const suppressionSurface = config.fieldName === 'mentionId' ? currentAtlasSurface : null;
   select.addEventListener('change', () => {
+    if (config.isCurrent && (!select.isConnected || !config.isCurrent()
+      || !options.some(option => option.value === select.value))) return;
     if (suppressionOwner && (!select.isConnected || !isAtlasSuppressionCurrent(suppressionOwner)
       || !suppressionPublication() || currentAtlasSurface !== suppressionSurface)) return;
     atlasJourneyDraftRevision += 1;
@@ -19104,7 +19115,7 @@ function appendAtlasJourneySelect(parent, config = {}) {
       atlasJourneyDraft.suppressionIntentKey = '';
       atlasJourneyDraft.suppressionPending = false;
     }
-    renderAtlasJourneyState();
+    if (config.refresh !== false) renderAtlasJourneyState();
   });
   field.append(caption, select);
   parent.appendChild(field);
@@ -19859,7 +19870,7 @@ async function runAtlasCorrectionCommand(commandId, payload) {
   return result;
 }
 
-async function runProductJourneyCommand(commandId, payload = {}) {
+async function runProductJourneyCommand(commandId, payload = {}, isCurrentPresentation = null) {
   if (typeof window !== 'undefined' && ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)
     && ['atlas.languageTag.set', 'atlas.languageTag.clear'].includes(commandId)) return runSceneLanguageCommand(commandId);
   if (typeof window !== 'undefined' && ['WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)
@@ -19870,7 +19881,7 @@ async function runProductJourneyCommand(commandId, payload = {}) {
   if (commandId === 'atlas.evidence.reattach') return runAtlasReattachmentCommand();
   const nextCommandSeq = Math.max(atlasCommandPublicationSequence, Number(atlasJourneyState.commandSeq || 0)) + 1;
   atlasCommandPublicationSequence = nextCommandSeq;
-  const context = captureAtlasPublication();
+  const context = captureAtlasPublication(isCurrentPresentation);
   const current = () => context() && nextCommandSeq === atlasCommandPublicationSequence;
   atlasJourneyState = {
     status: 'running',
@@ -19910,6 +19921,18 @@ async function runProductJourneyCommand(commandId, payload = {}) {
 
 function renderAtlasJourneyState() {
   if (!(atlasJourneyHost instanceof HTMLElement)) return;
+  const matchesEntityOwner = owner => owner && owner.projectId === currentProjectId && owner.documentId === currentDocumentId
+    && owner.publicationEpoch === atlasPublicationEpoch;
+  if (!matchesEntityOwner(atlasJourneyEntityDraftOwner)) {
+    atlasJourneyEntityDraftOwner = { projectId: currentProjectId, documentId: currentDocumentId, publicationEpoch: atlasPublicationEpoch };
+    atlasJourneyDraft = { ...atlasJourneyDraft, entityName: '', entityKind: 'character' };
+    if (atlasJourneyState.lastCommandId === 'atlas.entity.create') {
+      atlasJourneyState = { ...atlasJourneyState, status: 'idle', lastCommandId: '', lastResult: '' };
+    }
+  }
+  const entityOwner = atlasJourneyEntityDraftOwner;
+  const ownsEntityDraft = () => Boolean(currentProjectId) && currentRightTab === 'atlas' && currentAtlasSurface === 'journey'
+    && entityOwner === atlasJourneyEntityDraftOwner && matchesEntityOwner(entityOwner);
   reconcileAtlasJourneyDraft();
   const authorForm = typeof window !== 'undefined' && ['WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getIdeaMeaningAuthorForm() : null;
   const sceneLanguageForm = typeof window !== 'undefined' && ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getSceneLanguageAuthorForm() : null;
@@ -19966,6 +19989,20 @@ function renderAtlasJourneyState() {
     label: 'Entity name',
     value: atlasJourneyDraft.entityName,
     placeholder: currentDocumentTitle || atlasCurrentSceneState.sceneTitle || 'Name',
+    isCurrent: ownsEntityDraft,
+  });
+  const entityKind = appendAtlasJourneySelect(fields, {
+    fieldName: 'entityKind',
+    label: 'Entity kind',
+    value: atlasJourneyDraft.entityKind,
+    emptyLabel: null,
+    refresh: false,
+    options: [
+      { value: 'character', label: 'Character' },
+      { value: 'object', label: 'Object' },
+      { value: 'place', label: 'Place' },
+    ],
+    isCurrent: ownsEntityDraft,
   });
   appendAtlasJourneyField(fields, {
     fieldName: 'aliasValue',
@@ -20012,8 +20049,13 @@ function renderAtlasJourneyState() {
   actionBar.appendChild(makeAtlasCommandButton('Create entity', 'atlas.entity.create', () => ({
     entityId: makeStableUiId('atlas-entity'),
     name: getAtlasJourneyEntityName(),
-    entityKind: 'character',
-  }), { actionId: 'create-entity', disabled: !currentProjectId, reason: currentProjectId ? '' : 'Project is not open' }));
+    entityKind: atlasJourneyDraft.entityKind,
+  }), {
+    actionId: 'create-entity',
+    disabled: !currentProjectId,
+    reason: currentProjectId ? '' : 'Project is not open',
+    isCurrent: () => ownsEntityDraft() && entityKind.value === atlasJourneyDraft.entityKind,
+  }));
   actionBar.appendChild(makeAtlasCommandButton('Add alias', 'atlas.alias.add', () => ({
     entityId: atlasJourneyDraft.sourceEntityId || '',
     aliasId: makeStableUiId('atlas-alias'),
