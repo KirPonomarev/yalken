@@ -24126,9 +24126,14 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     );
   }
 
-  let sourceText = '';
+  let sourceText, scene, manifest;
   try {
-    sourceText = await fs.readFile(resolvedNode.nodePath, 'utf8');
+    scene = await readRecoverySnapshot(resolvedNode.nodePath, requireEditorOwner);
+    sourceText = recoveryText(scene.raw);
+    manifest = await readRecoverySnapshot(resolvedNode.manifestPath, requireEditorOwner);
+    if (recoveryText(manifest.raw) !== resolvedNode.manifestRaw) {
+      throw replacementError('REPLACE_SINGLE_SAFE_STALE_TARGET', 'E_REPLACE_SINGLE_SAFE_STALE');
+    }
   } catch (error) {
     return makeReplaceSingleSafeError(
       error && typeof error.code === 'string' ? error.code : 'E_REPLACE_SINGLE_SAFE_READ_FAILED',
@@ -24204,6 +24209,14 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     };
   }
 
+  let marker;
+  try {
+    marker = await readRecoverySnapshot(commitPathFor(resolvedNode.nodePath), requireEditorOwner);
+  } catch (error) {
+    return makeReplaceSingleSafeError(error.reason ? error.code : 'E_PROJECT_COMMIT_CORRUPT',
+      error.reason || 'REPLACE_SINGLE_SAFE_MARKER_INVALID');
+  }
+
   let markdownIo;
   try {
     markdownIo = typeof options.loadMarkdownIoModule === 'function'
@@ -24257,9 +24270,18 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     try { assertRecoverySnapshot(intent); } catch { throw pendingError(); }
   }
 
-  async function commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal, notesGuard }) {
+  const markerPath = commitPathFor(nodePath);
+  const markerError = () => replacementError('REPLACE_SINGLE_SAFE_MARKER_INVALID', 'E_PROJECT_COMMIT_CORRUPT');
+  const assertMarker = marker => {
+    try { assertRecoverySnapshot(marker); } catch { throw markerError(); }
+  };
+  const assertScene = () => {
+    try { assertRecoverySnapshot(scene); } catch { throw staleSource(); }
+  };
+
+  async function commitSceneReplacement({ authority, lease, assertCurrent, assertNotes, noteState, marker, journal, notesGuard }) {
+    const plain = !noteState;
     const markdownIntent = captureAbsentIntent(markdownIo.buildTransactionIntentPath(nodePath));
-    const marker = await readRecoverySnapshot(commitPathFor(nodePath), assertCurrent);
     const comments = await (await loadRtkNonTextReturnModule()).readCommentAuthoringState({ projectRoot, projectId });
     const commentPath = path.join(projectRoot, '.yalken', 'word-review', 'non-text-return-state.v1.json');
     const comment = comments.text === null ? null : await readRecoverySnapshot(commentPath, assertCurrent);
@@ -24282,13 +24304,26 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       assertCurrent();
       assertNotes();
       assertComments();
-      assertRecoverySnapshot(scene);
-      assertRecoverySnapshot(marker);
+      assertScene();
+      assertMarker(marker);
       assertAbsentIntent(journal);
       assertAbsentIntent(markdownIntent);
     };
     await lease.assertOwned();
     assertBeforeJournal();
+    if (plain) {
+      let prior;
+      try {
+        prior = await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath, verifyManifestContinuation });
+      } catch {
+        assertBeforeJournal();
+        throw markerError();
+      }
+      await lease.assertOwned();
+      assertBeforeJournal();
+      if (prior.scenePath !== nodePath || prior.manifestPath !== manifestPath || prior.sceneDigest !== contentHashBefore
+        || prior.resources?.length || prior.commentState || prior.noteState) throw markerError();
+    }
     const snapshots = await markdownIo.listRecoverySnapshots(nodePath);
     const historyLimit = 20;
     const historyPins = new Map();
@@ -24353,29 +24388,46 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       catch { throw replacementError('REPLACE_SINGLE_SAFE_SNAPSHOT_STALE'); }
     };
 
-    let publishedJournal = false, publishedScene = false, publishedNotes = false, retiredJournal = false;
-    let ownedJournal, ownedMarker, renameRefusal;
+    let publishedJournal = false, publishedScene = false, publishedNotes = false, publishedMarker = false, retiredJournal = false;
+    let ownedJournal, ownedScene, ownedMarker, renameRefusal;
+    const temporary = new Map();
+    const targets = [journalPath, nodePath, markerPath];
+    const isTemporaryFor = (file, target) => path.dirname(file) === path.dirname(target)
+      && file.startsWith(target + '.p2-') && file.endsWith('.tmp');
+    const assertTemporary = file => {
+      const expected = temporary.get(file);
+      const current = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!expected || !current?.isFile() || current.dev !== expected.dev || current.ino !== expected.ino) throw pendingError();
+    };
     const readStaged = file => {
+      const physical = recoveryPhysicalIdentity(file);
       const stat = fsSync.lstatSync(file, { bigint: true });
       if (!stat.isFile() || stat.nlink !== 1n) throw pendingError();
-      return { dev: stat.dev, ino: stat.ino, raw: fsSync.readFileSync(file) };
+      return { dev: stat.dev, ino: stat.ino, parent: physical.parent, raw: fsSync.readFileSync(file) };
     };
     const assertPublished = (file, staged) => {
+      const physical = recoveryPhysicalIdentity(file);
       const stat = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       if (!staged || !stat?.isFile() || stat.nlink !== 1n || stat.dev !== staged.dev || stat.ino !== staged.ino
-        || !fsSync.readFileSync(file).equals(staged.raw)) throw pendingError();
+        || physical.parent !== staged.parent || !fsSync.readFileSync(file).equals(staged.raw)) throw pendingError();
     };
     const assertForward = () => {
       assertCurrent();
-      assertPublished(journalPath, ownedJournal);
+      if (retiredJournal) assertAbsentIntent(journal);
+      else assertPublished(journalPath, ownedJournal);
       assertSnapshotCurrent();
       assertAbsentIntent(markdownIntent);
       assertComments();
-      if (publishedScene) {
+      if (plain) {
+        if (publishedMarker) assertPublished(markerPath, ownedMarker);
+        else assertMarker(marker);
+        if (publishedScene) assertPublished(nodePath, ownedScene);
+        else assertScene();
+      } else if (publishedScene) {
         if (!recoveryPhysicalIdentity(nodePath).exists || fsSync.readFileSync(nodePath, 'utf8') !== nextText) {
           throw staleSource();
         }
-      } else assertRecoverySnapshot(scene);
+      } else assertScene();
       if (publishedNotes) {
         if (!recoveryPhysicalIdentity(notesPath).exists || fsSync.readFileSync(notesPath, 'utf8') !== noteState.afterText) {
           throw replacementError('REPLACE_SINGLE_SAFE_NOTES_STALE');
@@ -24384,43 +24436,101 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
     };
     const fsAdapter = {
       ...fs,
+      ...(plain && {
+        async open(file, flags, ...args) {
+          if (flags === 'r') return fs.open(file, flags, ...args);
+          if (flags !== 'wx' || !targets.some(target => isTemporaryFor(file, target))) throw markerError();
+          await lease.assertOwned();
+          (publishedJournal ? assertForward : assertBeforeJournal)();
+          const handle = await fs.open(file, flags, ...args);
+          try {
+            temporary.set(file, await handle.stat({ bigint: true }));
+            return handle;
+          } catch (error) {
+            await handle.close();
+            throw error;
+          }
+        },
+      }),
       async rename(from, to, ...args) {
         try {
           await lease.assertOwned();
+          if (plain) {
+            if (!targets.includes(to) || !isTemporaryFor(from, to)) throw pendingError();
+            assertTemporary(from);
+          }
           if (to === journalPath) {
             ownedJournal = readStaged(from);
             assertBeforeJournal();
             assertSnapshotCurrent();
           } else {
-            if (to === marker.filePath) ownedMarker = readStaged(from);
             assertForward();
-            assertRecoverySnapshot(marker);
+            assertMarker(marker);
+            if (to === markerPath) ownedMarker = readStaged(from);
+            if (plain && to === nodePath) ownedScene = readStaged(from);
           }
         } catch (error) {
           renameRefusal = error;
           throw error;
         }
-        await fs.rename(from, to, ...args);
-        if (to === journalPath) publishedJournal = true;
-        if (to === nodePath) publishedScene = true;
-        if (to === notesPath) publishedNotes = true;
+        if (plain && to === journalPath) {
+          // A new WAL must not replace a competing intent.
+          try { await fs.link(from, to); }
+          catch (error) {
+            const observed = fsSync.lstatSync(to, { bigint: true, throwIfNoEntry: false });
+            publishedJournal = observed?.dev === ownedJournal.dev && observed.ino === ownedJournal.ino;
+            if (!publishedJournal && error.code === 'EEXIST') {
+              renameRefusal = pendingError();
+              throw renameRefusal;
+            }
+            throw error;
+          }
+          publishedJournal = true;
+          assertTemporary(from);
+          await fs.unlink(from);
+        } else {
+          await fs.rename(from, to, ...args);
+          if (to === journalPath) publishedJournal = true;
+          if (to === nodePath) publishedScene = true;
+          if (to === notesPath) publishedNotes = true;
+          if (to === markerPath) publishedMarker = true;
+        }
+        temporary.delete(from);
       },
       async unlink(target) {
-        if (target !== journalPath) return fs.unlink(target);
+        if (target !== journalPath) {
+          if (plain) assertTemporary(target);
+          await fs.unlink(target);
+          temporary.delete(target);
+          return;
+        }
         await lease.assertOwned();
         assertForward();
-        assertPublished(marker.filePath, ownedMarker);
-        await fs.unlink(target);
+        assertPublished(markerPath, ownedMarker);
+        try { await fs.unlink(target); }
+        catch (error) {
+          if (plain) retiredJournal = !fsSync.lstatSync(target, { throwIfNoEntry: false });
+          throw error;
+        }
         retiredJournal = true;
       },
     };
+    if (plain) {
+      // Core can report ambiguous prior state, but this Apply must not create
+      // repair packets or publish anything beyond its scene, marker and WAL.
+      for (const effect of ['writeFile', 'mkdir', 'rmdir', 'rm', 'copyFile', 'truncate', 'link']) {
+        fsAdapter[effect] = async () => { throw markerError(); };
+      }
+    }
 
     try {
       const result = await commitProjectTransaction({
         scenePath: nodePath, sceneContent: nextText, expectedSceneContent: sourceText,
         manifestPath, manifestContent: manifestRaw, expectedManifestContent: manifestRaw,
-        revision: generation, noteState, freshNoteRebase: true, notesGuard,
-        fsAdapter: guardPhysicalNotesPublication(path.dirname(manifestPath), notesGuard, fsAdapter), verifyManifestContinuation,
+        revision: generation,
+        ...(plain ? { fsAdapter } : { noteState, freshNoteRebase: true, notesGuard,
+          fsAdapter: guardPhysicalNotesPublication(path.dirname(manifestPath), notesGuard, fsAdapter) }),
+        verifyManifestContinuation,
         async assertRetryCurrent() {
           await lease.assertOwned();
           return publishedJournal ? assertForward : assertBeforeJournal;
@@ -24429,6 +24539,17 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           return authority.commitManifestText({ projectId, lease, targetPath, expectedText, nextText: content });
         },
       });
+      if (plain) {
+        await lease.assertOwned();
+        assertForward();
+        const current = await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath, verifyManifestContinuation });
+        await lease.assertOwned();
+        assertForward();
+        if (!retiredJournal || current.transactionId !== result.transactionId || current.revision !== generation
+          || current.sceneDigest !== computeHash(nextText) || current.manifestDigest !== computeHash(manifestRaw)) {
+          throw markerError();
+        }
+      }
       if (historyPins.size) {
         const history = [snapshotPath, ...snapshots.filter(file => file !== snapshotPath)];
         const retained = history.slice(0, historyLimit);
@@ -24465,18 +24586,14 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
       requireEditorOwner();
       const authority = await getMainProjectManifestAuthority();
       return authority.withProjectLease(projectId, lease => lease.publish(async () => {
-        const manifest = await readRecoverySnapshot(manifestPath, requireEditorOwner);
-        if (recoveryText(manifest.raw) !== manifestRaw) {
-          throw replacementError('REPLACE_SINGLE_SAFE_STALE_TARGET', 'E_REPLACE_SINGLE_SAFE_STALE');
-        }
         const assertCurrent = () => {
           requireEditorOwner();
           assertRecoverySnapshot(manifest);
         };
         const journal = captureAbsentIntent(journalPath);
         if (await markdownIo.readTransactionIntent(nodePath)) throw pendingError();
-        const scene = await readRecoverySnapshot(nodePath, assertCurrent);
-        if (recoveryText(scene.raw) !== sourceText) throw staleSource();
+        assertScene();
+        assertMarker(marker);
         const notes = await readRecoverySnapshot(notesPath, assertCurrent);
         const assertNotes = () => {
           try { assertRecoverySnapshot(notes); }
@@ -24486,10 +24603,10 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
           beforeText: notes.raw === null ? null : recoveryText(notes.raw), projectId,
           sceneId: getProjectRelativeFilePath(nodePath, manifestPath), beforeContent: sourceText, afterContent: nextText,
         });
-        if (noteState) {
-          const notesGuard = await bindNotesWriterGuard(path.dirname(manifestPath), projectId, lease, assertCurrent);
-          (await notesGuard())();
-          return commitAnnotatedReplacement({ authority, lease, assertCurrent, assertNotes, noteState, scene, journal, notesGuard });
+        if (noteState || marker.raw !== null) {
+          const notesGuard = noteState ? await bindNotesWriterGuard(path.dirname(manifestPath), projectId, lease, assertCurrent) : null;
+          if (notesGuard) (await notesGuard())();
+          return commitSceneReplacement({ authority, lease, assertCurrent, assertNotes, noteState, marker, journal, notesGuard });
         }
         assertCurrent();
         assertNotes();
@@ -24514,6 +24631,7 @@ async function handleReplaceSingleSafeCommand(payload = {}, options = {}) {
                 assertNotes();
                 try { assertRecoverySnapshot(scene); } catch { throw staleSource(); }
                 assertAbsentIntent(journal);
+                assertMarker(marker);
                 if (!ownsStagedIntent(intent)) throw pendingError();
               } catch (error) {
                 refusedBeforeRename = true;
@@ -26406,7 +26524,10 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     },
   } });
   if (!journal.pending || journal.mode === 'tree') return null;
-  if (JSON.parse(journalText).noteState?.mode !== 'MANUSCRIPT_POINT_REBASE_V1') return null;
+  const journalRecord = JSON.parse(journalText);
+  const annotated = journalRecord.noteState?.mode === 'MANUSCRIPT_POINT_REBASE_V1';
+  const plain = journalRecord.schemaVersion === 'yalken.project-transaction.journal.v1';
+  if (!annotated && !plain) return null;
   assertOpenCurrent();
   if (binding.sourceSchemaVersion !== PROJECT_MANIFEST_SCHEMA_VERSION) {
     throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
@@ -26427,6 +26548,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     }
   };
   const assertTarget = () => { assertOpenCurrent(); assertRoot(); };
+  const plainJournal = plain ? await readRecoverySnapshot(journalFile, assertTarget) : null;
+  const plainMarker = plain ? await readRecoverySnapshot(commitPathFor(journal.scenePath), assertTarget) : null;
   const assertUniqueTarget = async () => {
     const candidates = await collectProjectLibraryManifestCandidates(documentsRoot, [], {}, new Date().toISOString());
     assertTarget();
@@ -26450,8 +26573,8 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
   const assertOwner = await persistence.prepareLibrarySceneRecoveryOwner(projectId, assertTarget);
   assertOwner();
   return authority.withProjectLease(projectId, lease => lease.publish(async proof => {
-    const notesGuard = await bindNotesWriterGuard(projectRoot, projectId, lease, assertTarget);
-    (await notesGuard())();
+    const notesGuard = annotated ? await bindNotesWriterGuard(projectRoot, projectId, lease, assertTarget) : null;
+    if (notesGuard) (await notesGuard())();
     await assertUniqueTarget();
     assertOwner();
     const manifest = await readRecoverySnapshot(manifestPath, assertTarget);
@@ -26467,17 +26590,69 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     assertOwner();
     assertRecoverySnapshot(manifest);
     assertRecoverySnapshot(scene);
-    const journalSource = await readRecoverySnapshot(journalFile, assertTarget);
-    if (computeHash(journalSource.raw) !== journal.journalDigest) {
+    const journalSource = plainJournal || await readRecoverySnapshot(journalFile, assertTarget);
+    assertRecoverySnapshot(journalSource);
+    if (journalSource.raw === null || computeHash(journalSource.raw) !== journal.journalDigest) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
+    }
+    const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId });
+    const sceneLeaf = path.relative(projectRoot, journal.scenePath).split(path.sep).join('/');
+    let prior, recoveryScene;
+    if (plain) {
+      const expectedFields = ['schemaVersion', 'transactionId', 'revision', 'scenePath', 'manifestPath', 'before', 'after'];
+      const expectedManifest = manifest.raw.toString('base64');
+      const nodes = Object.entries(binding.manifest.treeIdentity?.nodes || {}).filter(([, entry]) => entry.kind === 'scene'
+        && entry.present === true && entry.bindingKey === 'file:' + sceneLeaf);
+      if (nodes.length !== 1 || !reservation.scoped || !scene.raw || !plainMarker.raw
+        || Object.keys(journalRecord).length !== expectedFields.length || expectedFields.some(field => !Object.hasOwn(journalRecord, field))
+        || journalRecord.scenePath !== location.toLogical(journal.scenePath) || journalRecord.manifestPath !== location.toLogical(manifestPath)
+        || journalRecord.before?.manifestBase64 !== expectedManifest || journalRecord.after?.manifestBase64 !== expectedManifest
+        || typeof journalRecord.before?.sceneBase64 !== 'string' || typeof journalRecord.after?.sceneBase64 !== 'string'
+        || ![journalRecord.before.sceneBase64, journalRecord.after.sceneBase64].includes(scene.raw.toString('base64'))) {
+        throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+      }
+      const node = await resolveProjectTreeNodeIdentity(nodes[0][0], projectId, binding);
+      if (node.kind !== 'scene' || node.nodePath !== journal.scenePath) throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+      assertRecoverySnapshot(plainMarker);
+      prior = JSON.parse(recoveryText(plainMarker.raw));
+      const alreadyCommitted = prior.transactionId === journal.transactionId;
+      recoveryScene = recoveryText(Buffer.from(journalRecord[alreadyCommitted ? 'after' : 'before'].sceneBase64, 'base64'));
+      const manifestDigest = computeHash(manifest.raw);
+      if (!/^[a-f0-9]{64}$/u.test(prior.transactionId || '') || !Number.isSafeInteger(prior.revision) || prior.revision < 0
+        || prior.scenePath !== journalRecord.scenePath || prior.manifestPath !== journalRecord.manifestPath
+        || prior.sceneDigest !== computeHash(recoveryScene) || prior.noteState || prior.commentState || prior.resources
+        || (alreadyCommitted && (prior.revision !== journalRecord.revision || prior.manifestDigest !== manifestDigest))) {
+        throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+      }
+      if (prior.manifestDigest !== manifestDigest) {
+        const continuation = await verifyManifestContinuation({
+          manifestPath, fromDigest: prior.manifestDigest, toDigest: manifestDigest,
+        });
+        if (!continuation?.ok || continuation.manifestPath !== manifestPath
+          || continuation.fromDigest !== prior.manifestDigest || continuation.toDigest !== manifestDigest) {
+          throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_REQUIRED');
+        }
+      }
     }
     const notesPath = path.join(projectRoot, 'notes.craftsman.json');
     const notes = await readRecoverySnapshot(notesPath, assertTarget);
-    let notesPublished = false, notesRefusal = null, journalRetired = false;
+    let notesPublished = false, notesRefusal = null, journalRetired = false, publishedScene = null;
+    const sceneTemporary = from => path.dirname(from) === path.dirname(journal.scenePath)
+      && from.startsWith(journal.scenePath + '.p2-') && from.endsWith('.tmp');
+    const refusePlainEffect = () => recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     const assertEffectCurrent = () => {
       assertOwner();
       reservation.assertAvailable();
       if (!journalRetired) assertRecoverySnapshot(journalSource);
+      if (plain) {
+        assertRecoverySnapshot(plainMarker);
+        assertRecoverySnapshot(manifest);
+        if (publishedScene) {
+          const current = fsSync.lstatSync(journal.scenePath, { bigint: true });
+          if (current.dev !== publishedScene.dev || current.ino !== publishedScene.ino || !current.isFile()
+            || current.nlink !== 1n || fsSync.readFileSync(journal.scenePath, 'utf8') !== recoveryScene) throw refusePlainEffect();
+        } else assertRecoverySnapshot(scene);
+      }
       if (!notesPublished) {
         try { assertRecoverySnapshot(notes); }
         catch {
@@ -26498,23 +26673,35 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
         const writeFlags = fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR | fsSync.constants.O_CREAT
           | fsSync.constants.O_APPEND | fsSync.constants.O_TRUNC;
         const writable = typeof flags === 'number' ? (flags & writeFlags) !== 0 : !['r', 'rs', 'sr'].includes(flags);
-        if (writable) (await assertEffect())();
+        if (writable) {
+          if (plain && (flags !== 'wx' || !sceneTemporary(target))) throw refusePlainEffect();
+          (await assertEffect())();
+        }
         return fs.open(target, flags, ...args);
       },
       async rename(from, to) {
         (await assertEffect())();
         if (to === manifestPath) assertRecoverySnapshot(manifest);
+        let staged;
+        if (plain) {
+          if (to !== journal.scenePath || !sceneTemporary(from)) throw refusePlainEffect();
+          staged = fsSync.lstatSync(from, { bigint: true });
+          if (!staged.isFile() || staged.nlink !== 1n || fsSync.readFileSync(from, 'utf8') !== recoveryScene) throw refusePlainEffect();
+        }
         await fs.rename(from, to);
+        if (plain) publishedScene = staged;
         if (to === notesPath) notesPublished = true;
       },
       async unlink(target) {
         (await assertEffect())();
+        if (plain && target !== journalFile) throw refusePlainEffect();
         await fs.unlink(target);
         if (target === journalFile) journalRetired = true;
       },
     };
     for (const operation of ['writeFile', 'link', 'mkdir', 'rm', 'rmdir', 'copyFile', 'truncate']) {
       guardedFs[operation] = async (...args) => {
+        if (plain) throw refusePlainEffect();
         (await assertEffect())();
         return fs[operation](...args);
       };
@@ -26529,12 +26716,12 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
     const result = await recoverProjectTransaction({
       scenePath: journal.scenePath,
       manifestPath,
-      notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs),
+      ...(plain ? { fsAdapter: guardedFs } : { notesGuard, fsAdapter: guardPhysicalNotesPublication(projectRoot, notesGuard, guardedFs) }),
       revalidate: assertEffect,
       expectedSceneRecovery: {
         transactionId: journal.transactionId, journalDigest: journal.journalDigest, manifestContent, sceneContent,
       },
-      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }),
+      verifyManifestContinuation,
       publishManifest: ({ manifestPath: targetPath, expectedText, nextText, reason }) => {
         assertOwner();
         if (targetPath !== manifestPath) throw recoveryFailure('E_PROJECT_TRANSACTION_MANIFEST_PATH_MISMATCH');
@@ -26552,6 +26739,11 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
       throw recoveryFailure('E_PROJECT_TRANSACTION_RECOVERY_STALE');
     }
     (await assertEffect())();
+    if (plain) {
+      const commit = await readVerifiedProjectTransaction({ scenePath: journal.scenePath, manifestPath, verifyManifestContinuation });
+      (await assertEffect())();
+      if (commit.transactionId !== prior.transactionId || commit.sceneDigest !== computeHash(recoveryScene)) throw refusePlainEffect();
+    }
     return { ...recovered, assertComplete };
   }));
 }
