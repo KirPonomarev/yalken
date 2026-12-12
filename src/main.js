@@ -25863,7 +25863,7 @@ async function resolveProjectBindingForFile(filePath) {
 
 // File and Save As can target a different book in the managed library.
 async function bindProjectScenePathReservation(filePath) {
-  const unrestricted = { scoped: false, isReserved: () => false, assertAvailable() {} };
+  const unrestricted = { scoped: false, isReserved: () => false, assertAvailable() {}, readRegisteredDocument: () => null };
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return unrestricted;
   let projectRoot = getProjectRootPath();
   let target = filePath;
@@ -25909,14 +25909,31 @@ async function bindProjectScenePathReservation(filePath) {
   if (bound.manifest) await assertRetainedSceneAdmission(manifestPath,bound.manifest);
   readBinding();
   if (observed.key !== bound.key) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-  const isReserved = () => {
+  const readCurrentBinding = () => {
     const current = readBinding();
     if (current.parent !== bound.parent || current.projectId !== bound.projectId) {
       throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
     }
-    return current.paths.has(key);
+    return current;
   };
-  return { scoped: true, isReserved, assertAvailable() {
+  const isReserved = () => readCurrentBinding().paths.has(key);
+  const bindingKey = toProjectTreeBindingKey(projectRoot, target);
+  let registrySource, registeredDocument;
+  const readRegisteredDocument = () => {
+    const current = readCurrentBinding();
+    if (current.paths.has(key)) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
+    if (registrySource === current) return registeredDocument;
+    const registry = identity.normalizeProjectTreeIdentity(current.manifest?.treeIdentity);
+    if (!registry.ok) throw treeCohortError(registry.error.code);
+    const match = Object.entries(registry.value.nodes)
+      .find(([, record]) => record.present !== false && record.bindingKey === bindingKey);
+    registeredDocument = match ? Object.freeze({
+      projectId: current.projectId, documentId: match[0], kind: match[1].kind, filePath: target,
+    }) : null;
+    registrySource = current;
+    return registeredDocument;
+  };
+  return { scoped: true, isReserved, readRegisteredDocument, assertAvailable() {
     if (isReserved()) throw treeCohortError('E_TREE_SCENE_PATH_RESERVED');
   } };
 }
@@ -26183,12 +26200,17 @@ async function getReadOnlyProjectDocumentIdentityPayload(filePath, projectBindin
 
 async function openProjectDocumentFile(filePath, options = {}) {
   const previousFilePath = currentFilePath;
+  const openingWindow = mainWindow, openingContents = mainWindow?.webContents;
+  const openingSession = commentAuthoringSessionId, openingRoot = getProjectRootPath();
+  const openingOwner = activeStage10ApplicationBootstrap;
   const rememberSelection = Boolean(options.continuitySettings);
   let source = null;
   let assertAvailable = () => {};
+  let assertRegistration = () => {};
   const assertCurrent = expectedFile => {
     if (typeof options.assertCurrent === 'function') options.assertCurrent(expectedFile);
     assertAvailable();
+    assertRegistration(expectedFile);
     if (source) assertRecoverySnapshot(source);
   };
   assertCurrent(previousFilePath);
@@ -26205,14 +26227,34 @@ async function openProjectDocumentFile(filePath, options = {}) {
     return makeProjectLifecycleError('E_PROJECT_OPEN_READ_FAILED', 'PROJECT_OPEN_READ_FAILED');
   }
   if (source && !source.raw?.equals(Buffer.from(fileResult.content, 'utf8'))) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-  if (!rememberSelection) currentFilePath = filePath;
   const pendingFilePath = rememberSelection ? previousFilePath : filePath;
-  const context = getDocumentContextFromPath(filePath);
+  const context = getDocumentContextFromPath(filePath, openingRoot);
   const readOnlyProject = options.readOnlyProject === true;
   const projectBinding = isPlainObjectValue(options.projectBinding) ? options.projectBinding : null;
-  const documentIdentity = readOnlyProject && projectBinding
-    ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
-    : await getProjectDocumentIdentityPayload(filePath);
+  const useRegistration = !readOnlyProject && isPathInside(openingRoot, filePath);
+  const registered = useRegistration ? reservation.readRegisteredDocument() : null;
+  if (registered && (registered.filePath !== filePath
+    || (options.projectId && registered.projectId !== options.projectId)
+    || (projectBinding && registered.projectId !== projectBinding.projectId))) {
+    throw recoveryFailure('E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED');
+  }
+  if (useRegistration) {
+    assertRegistration = expectedFile => {
+      if (mainWindow !== openingWindow || !openingWindow || openingWindow.isDestroyed()
+        || mainWindow.webContents !== openingContents || openingContents.isDestroyed?.()
+        || commentAuthoringSessionId !== openingSession || getProjectRootPath() !== openingRoot
+        || activeStage10ApplicationBootstrap !== openingOwner || currentFilePath !== expectedFile
+        || !isDeepStrictEqual(registered, reservation.readRegisteredDocument())) {
+        throw recoveryFailure('E_PROJECT_DOCUMENT_OPEN_TARGET_CHANGED');
+      }
+    };
+    assertRegistration(previousFilePath);
+  }
+  if (!rememberSelection) currentFilePath = filePath;
+  const documentIdentity = registered ? { documentId: registered.documentId, projectId: registered.projectId }
+    : readOnlyProject && projectBinding
+      ? await getReadOnlyProjectDocumentIdentityPayload(filePath, projectBinding)
+      : await getProjectDocumentIdentityPayload(filePath);
   assertCurrent(pendingFilePath);
   const rememberedSelection = rememberSelection
     ? await readRememberedSessionSelection(options.continuitySettings, filePath, fileResult.content, projectBinding)
@@ -26222,7 +26264,9 @@ async function openProjectDocumentFile(filePath, options = {}) {
   const editorPayload = await attachProjectIdToEditorPayload({
     content: fileResult.content, title: context.title, ...documentIdentity,
     projectId: options.projectId || documentIdentity.projectId || projectBinding?.projectId || '',
-    kind: context.kind, metaEnabled: context.metaEnabled, selectionRange, readOnlyProject,
+    kind: registered?.kind ?? context.kind,
+    metaEnabled: registered ? ROMAN_META_KINDS.has(registered.kind) : context.metaEnabled,
+    selectionRange, readOnlyProject,
   }, filePath);
   assertCurrent(pendingFilePath);
   const continuityCommit = await saveLastFile({
@@ -26243,6 +26287,7 @@ async function openProjectDocumentFile(filePath, options = {}) {
   if (typeof options.beforeEditorPublication === 'function') {
     const commitPublication = await options.beforeEditorPublication();
     assertAvailable();
+    assertRegistration(pendingFilePath);
     commitPublication();
   }
   if (rememberedSelection && (editorPayload.documentId !== rememberedSelection.documentId
@@ -46959,59 +47004,83 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
   const initiatingWindow = mainWindow, initiatingContents = mainWindow.webContents;
   const saveOwner = activeStage10ApplicationBootstrap;
   const saveProjectId = normalizeStableProjectId(saveOwner?.getProjectId?.());
-  const isOrdinarySceneSave = presentOrdinarySceneOutcome && saveTargetPath && saveProjectId
-    && getDocumentContextFromPath(saveTargetPath, saveProjectRoot).kind === 'scene';
-  const ordinarySaveAttempt = isOrdinarySceneSave ? ++ordinarySceneSaveSequence : 0;
+  const saveInvocation = presentOrdinarySceneOutcome && saveTargetPath
+    && isPathInside(path.join(saveProjectRoot, PROJECT_SUBFOLDERS.roman), saveTargetPath)
+    ? ++ordinarySceneSaveSequence : 0;
   const saveStartGeneration = lastSignaledEditGeneration;
   const isCurrentSaveTarget = () => !projectArchiveOpenCapture && currentLifecycleSubjectId() === saveSubjectId
     && commentAuthoringSessionId === saveSessionId && getProjectRootPath() === saveProjectRoot
     && currentFilePath === saveTargetPath;
-  const ownsOrdinarySavePresentation = () => ordinarySaveAttempt === ordinarySceneSaveSequence
+  const ownsSaveReceiver = () => saveInvocation === ordinarySceneSaveSequence
     && mainWindow === initiatingWindow && !initiatingWindow.isDestroyed()
     && initiatingWindow.webContents === initiatingContents && !initiatingContents.isDestroyed?.()
-    && isCurrentSaveTarget() && activeStage10ApplicationBootstrap === saveOwner
-    && saveOwner.getProjectId() === saveProjectId;
+    && activeStage10ApplicationBootstrap === saveOwner && normalizeStableProjectId(saveOwner?.getProjectId?.()) === saveProjectId;
+  let reservation = null, registered = null;
+  const guardSaveTarget = () => {
+    if (!isCurrentSaveTarget() || (saveInvocation && !ownsSaveReceiver())
+      || (reservation && !isDeepStrictEqual(registered, reservation.readRegisteredDocument()))) {
+      throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+    }
+  };
+  const canPublishSave = () => {
+    try { guardSaveTarget(); return true; } catch { return false; }
+  };
+  if (saveInvocation) {
+    try {
+      const currentReservation = await bindProjectScenePathReservation(saveTargetPath);
+      guardSaveTarget();
+      registered = currentReservation.readRegisteredDocument();
+      if (registered && (registered.projectId !== saveProjectId || !saveProjectId || registered.filePath !== saveTargetPath)) {
+        throw recoveryFailure('E_SAVE_AUTHORING_TARGET_STALE');
+      }
+      reservation = currentReservation;
+    } catch (error) {
+      return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE', error);
+    }
+  }
+  const ordinarySaveAttempt = registered?.kind === 'scene' ? saveInvocation : 0;
   const reportEarlySaveFailure = () => {
+    if (saveInvocation && !canPublishSave()) return false;
     if (!ordinarySaveAttempt) {
       updateStatus('Ошибка');
       return true;
     }
-    if (!ownsOrdinarySavePresentation() || lastSignaledEditGeneration !== saveStartGeneration) return false;
+    if (lastSignaledEditGeneration !== saveStartGeneration) return false;
     initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome: 'failed-before-write',
       message: 'Ошибка сохранения', attempt: ordinarySaveAttempt, projectId: saveProjectId });
     return true;
   };
   const staleSaveReceipt = () => ({ success: false, code: 'E_SAVE_AUTHORING_TARGET_STALE' });
-  const guardSaveTarget = () => {
-    if (!isCurrentSaveTarget()) throw Object.assign(Error('SAVE_AUTHORING_TARGET_STALE'), { code: 'E_SAVE_AUTHORING_TARGET_STALE' });
-  };
   const mac05Observation = ordinarySaveAttempt ? beginMac05AckObservation('ORDINARY', ordinarySaveAttempt) : null;
   let snapshot;
   try {
     snapshot = ordinarySaveAttempt
       ? await requestEditorSnapshot(2500, null, null, false, false, ordinarySaveAttempt, ordinarySavePresentationId, mac05Observation)
       : await requestEditorSnapshot();
-    bindMac05AckSnapshot(mac05Observation, snapshot);
   } catch (error) {
     const canPresent = reportEarlySaveFailure();
     logDevError('handleSave', error);
     if (canPresent) await showCommentSaveFailure(error);
     return projectSaveFailure('SNAPSHOT_UNAVAILABLE', error);
   }
-  if (!isCurrentSaveTarget()) return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE');
+  if (!canPublishSave()) return projectSaveFailure('AUTHORING_TARGET_CHANGED_DURING_CAPTURE');
+  if (ordinarySaveAttempt && (snapshot.projectId !== registered.projectId || snapshot.documentId !== registered.documentId
+    || !/^tree-node-[a-f0-9]{32}$/u.test(registered.documentId) || !Number.isSafeInteger(snapshot.generation)
+    || snapshot.generation !== saveStartGeneration || snapshot.generation !== lastSignaledEditGeneration)) {
+    return projectSaveFailure('REGISTERED_SCENE_SNAPSHOT_MISMATCH');
+  }
+  bindMac05AckSnapshot(mac05Observation, snapshot);
   const content = snapshot.content;
   const wasUntitled = saveTargetPath === null;
   const reportSceneSave = (outcome, message) => {
+    if (saveInvocation && !canPublishSave()) return;
     if (!ordinarySaveAttempt) {
       updateStatus(message);
       return;
     }
-    if (!ownsOrdinarySavePresentation()
-      || snapshot.projectId !== saveProjectId || typeof snapshot.documentId !== 'string'
-      || !/^tree-node-[a-f0-9]{32}$/u.test(snapshot.documentId)
-      || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < lastSignaledEditGeneration) return;
+    if (snapshot.generation !== lastSignaledEditGeneration) return;
     initiatingContents.send('status-update', { type: 'ordinary-scene-save', outcome, message, attempt: ordinarySaveAttempt,
-      projectId: saveProjectId, documentId: snapshot.documentId, generation: snapshot.generation });
+      projectId: registered.projectId, documentId: registered.documentId, generation: snapshot.generation });
   };
 
   if (saveTargetPath) {
@@ -47025,7 +47094,7 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
     try { pulsePort = createPulseLocalHistoryPort('cmd.project.save'); } catch (error) { pulseCaptureError = error; }
     const saveResult = await queueDiskOperation(
       async () => {
-        if (!isCurrentSaveTarget()) return staleSaveReceipt();
+        if (!canPublishSave()) return staleSaveReceipt();
         const saved = await commitWriterProjectSnapshot(
         saveTargetPath,
         content,
@@ -47068,7 +47137,9 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
       if (saveResult.projectTransaction !== true) {
         await persistBookProfileForFile(saveTargetPath, snapshot.bookProfile, 'save project manifest');
       }
-      if (currentLifecycleSubjectId() !== saveSubjectId) return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
+      if (currentLifecycleSubjectId() !== saveSubjectId || (saveInvocation && !canPublishSave())) {
+        return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
+      }
       lastAutosaveHash = contentHash;
       const selectionCapture = saveResult.projectTransaction === true && saveResult.revision === snapshot.generation
         && saveResult.sceneDigest === contentHash
@@ -47080,7 +47151,9 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
             isCurrent: () => isCurrentSaveTarget() && lastSignaledEditGeneration <= snapshot.generation,
           }
         : null;
-      await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture });
+      await saveLastFile({ selectionRange: snapshot.selectionRange, selectionCapture,
+        ...(saveInvocation ? { beforeWrite: guardSaveTarget } : {}) });
+      if (saveInvocation && !canPublishSave()) return projectSaveFailure('SUBJECT_CHANGED_DURING_SAVE');
       const saveAck = await acknowledgeMainOwnedSave(saveResult, content, snapshot.generation, mac05Observation);
       if (saveAck.kind === SAVE_ACK_KINDS.SAVED && (!ordinarySaveAttempt || saveAck.savedGeneration === snapshot.generation)) {
         const status = saveResult.pulseHistoryOutcome?.state === 'unconfirmed'
@@ -47094,7 +47167,7 @@ async function handleSave({ presentOrdinarySceneOutcome = false, ordinarySavePre
     }
     logDevError('handleSave:projectTransactionResult', saveResult);
     reportSceneSave('failed', writerSaveFailureStatus(saveResult));
-    await showCommentSaveFailure(saveResult);
+    if (!saveInvocation || canPublishSave()) await showCommentSaveFailure(saveResult);
     return projectSaveFailure('PROJECT_TRANSACTION_FAILED', saveResult);
   }
 

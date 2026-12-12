@@ -721,3 +721,229 @@ test('periodic backup failure is visible after a durable Save and preserves the 
     assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath: scene }), savedC);
   });
 });
+
+async function openRegisteredSaveDocument(t, { relative, kind }) {
+  const host = await openMain(t, { completeStartup: true });
+  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  await host.startup.ready;
+  const events = [];
+  const send = host.window.webContents.send;
+  host.window.webContents.send = function (channel, payload) {
+    if (channel === 'editor:snapshot-request' || channel === 'status-update' ||
+        (channel === 'set-dirty' && payload?.ack)) {
+      events.push({ channel, payload: structuredClone(payload) });
+    }
+    return send.call(this, channel, payload);
+  };
+  const invoke = (id, payload) => host.invoke('ui:command-bridge', id, payload);
+  const command = async (id, payload) => {
+    const reply = await invoke(id, payload);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.value;
+  };
+
+  const projectName = 'Synthetic Registered Save';
+  const { projectId, documentId } = await command('cmd.project.lifecycle.create', { projectName });
+  const book = path.join(host.documents, 'craftsman', projectName);
+  const manifestPath = path.join(book, 'project.craftsman.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const original = manifest.treeIdentity.nodes[documentId];
+  const initialFile = path.join(book, original.bindingKey.slice('file:'.length));
+  const scenePath = relative ? path.join(book, relative) : initialFile;
+  if (scenePath !== initialFile) {
+    const { createDeterministicTreeNodeId } = await import('../../src/core/projectTreeIdentity.mjs');
+    const chapter = path.dirname(scenePath);
+    const bindingKey = 'file:' + path.relative(book, chapter).split(path.sep).join('/');
+    manifest.treeIdentity.nodes[createDeterministicTreeNodeId(projectId, bindingKey)] =
+      { bindingKey, kind: 'chapter-folder', present: true };
+    fs.mkdirSync(chapter, { recursive: true });
+    fs.renameSync(initialFile, scenePath);
+  }
+  if (scenePath !== initialFile || original.kind !== kind) {
+    manifest.treeIdentity.nodes[documentId] = {
+      ...original, bindingKey: 'file:' + path.relative(book, scenePath).split(path.sep).join('/'), kind,
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  }
+  const opened = await command('cmd.project.lifecycle.open', { projectId });
+  assert.deepEqual([opened.opened, opened.projectId, opened.documentId], [true, projectId, documentId]);
+  assert.deepEqual([host.editor.projectId, host.editor.documentId], [projectId, documentId]);
+  events.length = 0;
+
+  async function edit(content) {
+    const generation = host.editor.generation + 1;
+    host.editor = { ...host.editor, content, plainText: content, generation };
+    const accepted = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(accepted.ok, true, JSON.stringify(accepted));
+    return generation;
+  }
+  return { host, events, command, invoke, edit, projectId, documentId, scenePath, manifestPath };
+}
+
+test('Library Open and ordinary Save use the registered document kind at either path', { timeout: 30000 }, async t => {
+  const cases = [
+    { name: 'scene outside Imported', relative: 'roman/chapter-01/scene-0001.txt', kind: 'scene' },
+    { name: 'stock Imported scene', kind: 'scene' },
+    { name: 'registered chapter file inside Imported', kind: 'chapter-file' },
+  ];
+  for (const control of cases) {
+    await t.test(control.name, async st => {
+      const fixture = await openRegisteredSaveDocument(st, control);
+      const { host, projectId, documentId, manifestPath, scenePath, events } = fixture;
+      const openedKind = host.editor.kind;
+      const content = 'Synthetic registered document save 🧭 e\u0301.';
+      const generation = await fixture.edit(content);
+      const presentationId = randomUUID();
+      await fixture.command('cmd.project.save', { ordinarySavePresentationId: presentationId });
+      const wp201 = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+      assert.deepEqual([wp201.revision, wp201.sceneDigest, wp201.manifestDigest],
+        [generation, sha256(content), sha256(fs.readFileSync(manifestPath))]);
+      assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(content));
+      const acks = events.filter(row => row.channel === 'set-dirty');
+      assert.deepEqual(acks.map(row => [row.payload.state, row.payload.ack.kind, row.payload.ack.savedGeneration]),
+        [[false, 'SAVED', generation]]);
+      const requests = events.filter(row => row.channel === 'editor:snapshot-request' && 'ordinarySaveAttempt' in row.payload);
+      const outcomes = events.filter(row => row.channel === 'status-update' && row.payload?.type === 'ordinary-scene-save');
+      const count = control.kind === 'scene' ? 1 : 0;
+      assert.deepEqual([openedKind, requests.length, outcomes.length], [control.kind, count, count]);
+      if (count) {
+        const [request] = requests;
+        const [outcome] = outcomes;
+        assert.ok(Number.isSafeInteger(request.payload.ordinarySaveAttempt));
+        assert.equal(request.payload.ordinarySavePresentationId, presentationId);
+        assert.deepEqual(
+          [outcome.payload.attempt, outcome.payload.outcome, outcome.payload.projectId, outcome.payload.documentId, outcome.payload.generation],
+          [request.payload.ordinarySaveAttempt, 'saved', projectId, documentId, generation]);
+        assert.ok(events.indexOf(request) < events.indexOf(acks[0]) && events.indexOf(acks[0]) < events.indexOf(outcome));
+      }
+    });
+  }
+});
+
+const registeredSceneOutsideImported = { relative: 'roman/chapter-01/scene-0001.txt', kind: 'scene' };
+
+function holdFirstSaveSnapshot(host) {
+  const contents = host.window.webContents;
+  const send = contents.send;
+  let received, held = false;
+  const request = new Promise(resolve => { received = resolve; });
+  contents.send = function (channel, payload) {
+    if (!held && channel === 'editor:snapshot-request' && 'ordinarySaveAttempt' in payload) {
+      held = true;
+      received(payload);
+      return;
+    }
+    return send.call(this, channel, payload);
+  };
+  return {
+    request,
+    deliver(payload, snapshot = host.editor) {
+      return host.listeners.get('editor:snapshot-response')(host.event(), { requestId: payload.requestId, snapshot });
+    },
+    restore() { contents.send = send; },
+  };
+}
+
+test('registered scene Save refuses a foreign snapshot and a superseded receiver', { timeout: 30000 }, async t => {
+  for (const control of ['foreign document', 'receiver replaced while awaiting snapshot', 'registry kind changes while awaiting snapshot']) {
+    await t.test(control, async st => {
+      const fixture = await openRegisteredSaveDocument(st, registeredSceneOutsideImported);
+      const { host, events, manifestPath, scenePath, documentId } = fixture;
+      const content = 'Synthetic retained editor draft.';
+      const generation = await fixture.edit(content);
+      const before = [scenePath, manifestPath].map(readPhysical);
+      const savedReceiver = host.window.webContents;
+      const held = holdFirstSaveSnapshot(host);
+      try {
+        const save = fixture.invoke('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+        const request = await held.request;
+        const submitted = { ...host.editor };
+        if (control === 'foreign document') {
+          submitted.documentId = 'tree-node-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        } else if (control === 'receiver replaced while awaiting snapshot') {
+          host.window.webContents = { ...savedReceiver, id: savedReceiver.id + 1 };
+        } else {
+          const newManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          newManifest.treeIdentity.nodes[documentId].kind = 'chapter-file';
+          fs.writeFileSync(manifestPath, JSON.stringify(newManifest, null, 2));
+          before[1] = readPhysical(manifestPath);
+        }
+        await held.deliver(request, submitted);
+        const result = await save;
+        assert.equal(result.ok, false, JSON.stringify(result));
+        assert.equal(result.value?.error?.reason, control === 'foreign document'
+          ? 'REGISTERED_SCENE_SNAPSHOT_MISMATCH' : 'AUTHORING_TARGET_CHANGED_DURING_CAPTURE', JSON.stringify(result));
+      } finally {
+        host.window.webContents = savedReceiver;
+        held.restore();
+      }
+      assert.deepEqual([scenePath, manifestPath].map(readPhysical), before);
+      assert.equal(fs.existsSync(scenePath + '.wp201-commit.json'), false);
+      assert.equal(fs.existsSync(manifestPath + '.wp201-transaction.json'), false);
+      assert.deepEqual([host.editor.content, host.editor.generation], [content, generation]);
+      assert.equal(events.some(row => row.channel === 'set-dirty' || row.payload?.type === 'ordinary-scene-save'), false);
+    });
+  }
+});
+
+test('registered scene Save suppresses a late snapshot from an older attempt on the same document', { timeout: 30000 }, async t => {
+  const fixture = await openRegisteredSaveDocument(t, registeredSceneOutsideImported);
+  const { host, events, manifestPath, scenePath } = fixture;
+  const content = 'Synthetic exact-generation retry.';
+  const generation = await fixture.edit(content);
+  const held = holdFirstSaveSnapshot(host);
+  try {
+    const earlier = fixture.invoke('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+    const first = await held.request;
+    await fixture.command('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+    const paths = [scenePath, manifestPath, scenePath + '.wp201-commit.json'];
+    const committed = paths.map(readPhysical);
+    await held.deliver(first);
+    const late = await earlier;
+    assert.equal(late.ok, false, JSON.stringify(late));
+    assert.deepEqual(paths.map(readPhysical), committed);
+    const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    assert.deepEqual([receipt.revision, receipt.sceneDigest], [generation, sha256(content)]);
+    const outcomes = events.filter(row => row.payload?.type === 'ordinary-scene-save');
+    const acks = events.filter(row => row.channel === 'set-dirty');
+    assert.equal(outcomes.length, 1);
+    assert.ok(outcomes[0].payload.attempt > first.ordinarySaveAttempt);
+    assert.equal(outcomes[0].payload.generation, generation);
+    assert.equal(acks.length, 1);
+    assert.equal(acks[0].payload.ack.savedGeneration, generation);
+  } finally {
+    held.restore();
+  }
+});
+
+test('registered scene Save retains a committed revision when the receiver changes before ACK', { timeout: 30000 }, async t => {
+  const fixture = await openRegisteredSaveDocument(t, registeredSceneOutsideImported);
+  const { host, events, manifestPath, scenePath } = fixture;
+  const content = 'Synthetic initial durable scene revision.';
+  const generation = await fixture.edit(content);
+  const marker = scenePath + '.wp201-commit.json';
+  const receiver = host.window.webContents;
+  const rename = fs.promises.rename;
+  let changedReceiver = 0;
+  fs.promises.rename = async function (from, to, ...args) {
+    await rename.call(this, from, to, ...args);
+    if (to === marker) {
+      host.window.webContents = { ...receiver, id: receiver.id + 1 };
+      changedReceiver++;
+    }
+  };
+  try {
+    const result = await fixture.invoke('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.value?.error?.reason, 'SUBJECT_CHANGED_DURING_SAVE', JSON.stringify(result));
+  } finally {
+    fs.promises.rename = rename;
+    host.window.webContents = receiver;
+  }
+  assert.equal(changedReceiver, 1);
+  const committed = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+  assert.deepEqual([committed.revision, committed.sceneDigest], [generation, sha256(content)]);
+  assert.deepEqual(fs.readFileSync(scenePath), Buffer.from(content));
+  assert.equal(fs.existsSync(manifestPath + '.wp201-transaction.json'), false);
+  assert.equal(events.some(row => row.channel === 'set-dirty' || row.payload?.type === 'ordinary-scene-save'), false);
+});
