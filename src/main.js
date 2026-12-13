@@ -22895,6 +22895,69 @@ async function readAtlasBookKnowledgeSubset(safe, current, originFile) {
   return { ok: true, atlasContinuityLedgerSurface: result.value };
 }
 
+const ATLAS_SCENE_KNOWLEDGE_ASK_KEYS = ['explicitOpen', 'knowledgeAsk', 'projectId', 'rowLimit', 'selectedSceneId', 'subjectEntityId'];
+
+async function readAtlasSceneKnowledgeAsk(request, caller) {
+  const unavailable = reason => ({ ok: true, atlasContinuityLedgerSurface: { state: 'unavailable',
+    knowledgeAsk: { state: 'unavailable', reason, rows: [], totalMatched: null, returned: 0, truncated: null } } });
+  if (!isPlainObjectValue(request) || Reflect.ownKeys(request).length !== ATLAS_SCENE_KNOWLEDGE_ASK_KEYS.length
+    || !ATLAS_SCENE_KNOWLEDGE_ASK_KEYS.every(key => {
+      const property = Object.getOwnPropertyDescriptor(request, key);
+      return property?.enumerable && Object.hasOwn(property, 'value');
+    })) return unavailable('UNKNOWN_SELECTION');
+  const { projectId, selectedSceneId: sceneId, subjectEntityId, rowLimit } = request;
+  const selected = id => typeof id === 'string' && id.length > 0 && id.length <= 256
+    && id === id.trim() && id === id.normalize('NFC') && !/[\u0000-\u001f\u007f]/u.test(id);
+  if (request.knowledgeAsk !== 'SCENE_AUTHOR_KNOWLEDGE' || request.explicitOpen !== true
+    || !selected(projectId) || !selected(sceneId) || !selected(subjectEntityId)
+    || !Number.isSafeInteger(rowLimit) || rowLimit < 1 || rowLimit > 128) return unavailable('UNKNOWN_SELECTION');
+
+  const { current, file, generation } = captureAtlasBookKnowledgeOwner(projectId, caller);
+  const owner = activeStage10ApplicationBootstrap, runtime = owner?.getRuntime();
+  const head = runtime?.getCommandReceiptAuthorityHead()?.authorityHeadDigest;
+  const checkCurrent = () => {
+    current();
+    if (!head || owner !== activeStage10ApplicationBootstrap || runtime !== owner.getRuntime()
+      || head !== runtime.getCommandReceiptAuthorityHead()?.authorityHeadDigest) {
+      throw recoveryFailure('E_ATLAS_BOOK_KNOWLEDGE_STALE');
+    }
+  };
+  try {
+    checkCurrent();
+    const binding = await buildProductCoreStateForCurrentProject({ requireRegisteredSceneCoverage: true,
+      includeNavigatorCounters: false });
+    const project = binding.coreState.data.projects[projectId];
+    if (binding.projectId !== projectId || !project || !file || resolveAtlasCausalScenePath(binding, sceneId) !== file) {
+      return unavailable('UNKNOWN_SELECTION');
+    }
+    const entities = project.atlas?.entities;
+    const subject = entities && Object.hasOwn(entities, subjectEntityId) ? entities[subjectEntityId] : null;
+    if (subject?.id !== subjectEntityId || subject.entityKind !== 'character' || subject.mergeState === 'MERGED') {
+      return unavailable('UNKNOWN_SELECTION');
+    }
+    const sources = [];
+    const readSource = async (target, revision) => {
+      if (!target) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+      const source = await readRecoverySnapshot(target, checkCurrent);
+      if (!source.raw || 'sha256:' + computeHash(source.raw) !== revision) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+      sources.push(source);
+    };
+    await readSource(binding.manifestPath, project.manifestRevision);
+    for (const id of project.sceneOrder) await readSource(resolveAtlasCausalScenePath(binding, id), project.scenes[id]?.sceneRevision);
+    const { deriveAtlasSceneKnowledgeAsk } = await loadAtlasContinuityLedgerSurfaceModule();
+    const knowledgeAsk = deriveAtlasSceneKnowledgeAsk({ project, sceneId, subjectEntityId, generation, rowLimit });
+    checkCurrent();
+    for (const source of sources) assertRecoverySnapshot(source);
+    if (knowledgeAsk.state !== 'ready') return unavailable(knowledgeAsk.reason);
+    return { ok: true, atlasContinuityLedgerSurface: { state: 'ready', projectId, knowledgeAsk } };
+  } catch (error) {
+    logDevError('query.atlasContinuityLedgerSurface:scene-knowledge-ask', error);
+    return unavailable(['E_ATLAS_BOOK_KNOWLEDGE_STALE', 'E_RECOVERY_SOURCE_CHANGED',
+      'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_PAYLOAD_INVALID', 'ENOENT'].includes(error?.code)
+      ? 'UNKNOWN_STALE_SOURCE' : 'UNKNOWN_SOURCE_UNAVAILABLE');
+  }
+}
+
 async function readAtlasKnowledgeFragment(safe, request, descriptor, caller) {
   const unavailable = reason => ({ ok: true, atlasContinuityLedgerSurface: {
     ...makeAtlasContinuityLedgerSurfaceFallback(safe.projectId, reason),
@@ -43120,6 +43183,9 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
       profileId: profileAccess.profileId,
     };
   }
+
+  if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID
+    && Object.hasOwn(payload, 'knowledgeAsk')) return readAtlasSceneKnowledgeAsk(payload, _);
 
   if (queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID
     && (Object.hasOwn(payload, 'promiseFragment') || Object.hasOwn(payload, 'knowledgeScope')

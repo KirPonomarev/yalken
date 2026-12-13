@@ -211,6 +211,11 @@ function ledgerRenderer(initial, source, model) {
       currentDocumentTitle: 'Opening', getAtlasJourneyEntities: () => [{ entityId: 'anna', name: 'Anna' }] });
     functions.push('appendAtlasWseView');
   }
+  if (model.sceneKnowledgeAsk) {
+    Object.assign(env, { localEditGeneration: model.sceneKnowledgeAsk.generation, lastAckedGeneration: model.sceneKnowledgeAsk.generation,
+      getAtlasJourneyEntities: () => [{ entityId: 'anna', name: 'Anna', entityKind: 'character' }] });
+    functions.push('normalizeAtlasSceneKnowledgeAsk', 'readAtlasSceneKnowledgeAsk', 'askAtlasSceneKnowledge', 'locateAtlasSceneKnowledgeAsk');
+  }
   if (model.normalizeWseThreadsExplanationPresentation) functions.push('appendAtlasWseThreadsExplanation');
   const bookPort = model.bookPort;
   const pendingBookCommands = [];
@@ -2516,6 +2521,178 @@ test('Atlas shows and locates only a promise contained in the saved selection', 
   assert.deepEqual([jump(), sceneJump()], [null, null]);
   assert.deepEqual(ui.authoring(), { ...dirty, text: text + ' Saved.', dirty: false });
   assert.deepEqual(physical(), afterSave);
+});
+
+test('Atlas Ask counts complete saved scene knowledge and locates only a current answer', async t => {
+  const { host, create, command, ok, hashCanonicalValue } = await causalBook(t);
+  const book = await create('Saved scene Knowledge Ask');
+  const text = 'е\u0308';
+  const sceneId = book.target.sceneId;
+  const frame = host.window.webContents.mainFrame;
+  const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+  const invoke = (payload, senderFrame = frame) => host.handlers.get('ui:workspace-query-bridge')(
+    { sender: host.window.webContents, senderFrame }, createEnvelope('ui:workspace-query-bridge', ledgerQuery, payload));
+  const read = async (overrides = {}, senderFrame = frame) => (await invoke({
+    projectId: book.projectId, selectedSceneId: sceneId, subjectEntityId: 'anna',
+    explicitOpen: true, knowledgeAsk: 'SCENE_AUTHOR_KNOWLEDGE', rowLimit: 1, ...overrides,
+  }, senderFrame)).atlasContinuityLedgerSurface?.knowledgeAsk;
+  const record = async ({ id, scene, savedText, start, end, subject = 'anna', timed, claim = id }) => {
+    const quote = savedText.slice(start, end);
+    ok(await book.author('atlas.continuityFact.record', { factId: id, ledgerKind: 'knowledge', subjectEntityId: subject,
+      sceneId: scene, factLabel: claim, factValue: claim,
+      evidenceAnchor: { schemaVersion: 'atlas.evidenceAnchor.v1', anchorId: id + '-anchor', projectId: book.projectId,
+        sceneId: scene, entityId: subject, startOffset: start, endOffset: end, quote,
+        quoteHash: hashCanonicalValue(quote), sceneTextHash: hashCanonicalValue(savedText) },
+      ...(timed ? { timeKnowledge: { schemaVersion: 'atlas.authoredTimeKnowledgeIntent.v1', epistemicState: 'KNOWN', modality: 'ASSERTED',
+        storyTime: { certainty: 'EXACT', ordinal: 3 }, knowledgeTime: { certainty: 'EXACT', ordinal: 4 } } } : {}),
+    }));
+  };
+  const physical = () => [book.snapshot(), fs.readFileSync(book.target.file)];
+  ok(await book.author('atlas.association.record', await book.recordAssociation('ask-causal-neighbor')));
+  const causalNeighbor = await read({ selectedSceneId: book.source.sceneId });
+  assert.deepEqual(causalNeighbor?.rows.map(row => row.id), ['warning']);
+
+  const revisionModel = await import('../../src/renderer/atlasWseRevisionTimeObjectPresentationModel.mjs');
+  const stateModel = await import('../../src/renderer/atlasWseStateEvidencePresentationModel.mjs');
+  const { parseObservablePayload: parseDocumentContent } = require('../../src/core/document-content-envelope-v1.cjs');
+  const mounted = (documentId, visible, canonical) => {
+    assert.equal(parseDocumentContent(host.editor.content).text, canonical);
+    const ui = ledgerRenderer({ atlasContinuityLedgerSurface: { state: 'empty' } },
+      { projectId: book.projectId, sceneId: documentId, text: visible }, {
+        ...revisionModel, ...stateModel, hashCanonicalValue, window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
+        sceneKnowledgeAsk: { generation: host.editor.generation }, composeDocumentContent: () => host.editor.content, parseDocumentContent,
+      });
+    const ask = () => {
+      const button = ui.find('[data-atlas-scene-knowledge-ask]');
+      assert.ok(button && !button.disabled);
+      return button.send('click');
+    };
+    const locate = (id = '') => ui.find(id ? `[data-atlas-scene-knowledge-ask-fact="${id}"]` : '[data-atlas-scene-knowledge-ask-fact]');
+    return { ui, ask, locate };
+  };
+  const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
+  const verifiedSave = async file => {
+    const saved = await readVerifiedProjectTransaction({ scenePath: file, manifestPath: book.manifest });
+    assert.equal(saved.revision, host.editor.generation);
+    assert.equal(saved.sceneDigest, createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+    assert.equal(saved.manifestDigest, createHash('sha256').update(fs.readFileSync(book.manifest)).digest('hex'));
+  };
+  await book.save(book.target, text + '\n');
+  await verifiedSave(book.target.file);
+  await record({ id: 'without-time', scene: sceneId, savedText: text, start: 0, end: 2, claim: 'Untimed claim' });
+  const before = physical();
+  const answer = await read();
+  assert.ok(answer, 'registered saved-scene Ask is missing');
+  assert.deepEqual([answer.state, answer.totalMatched, answer.returned, answer.truncated], ['ready', 1, 1, false]);
+  assert.deepEqual(answer.rows.map(row => [
+    row.id, row.claim, row.epistemicState, row.modality, row.evidence.anchorId,
+    row.evidence.startOffset, row.evidence.endOffset, row.evidence.quote,
+  ]), [['without-time', 'Untimed claim', undefined, undefined, 'without-time-anchor', 0, 2, 'е\u0308']]);
+  const untimed = mounted(sceneId, text + '\n', text);
+  untimed.ui.useLiveLedger(payload => invoke(structuredClone(payload)));
+  await untimed.ask();
+  await untimed.ui.click(untimed.locate('without-time'));
+  assert.deepEqual(untimed.ui.authoring().selection, [0, 2]);
+  assert.deepEqual(untimed.ui.authoring().navigation, ['atlas-continuity-ledger']);
+  assert.deepEqual(physical(), before);
+
+  const tree = ok(await host.invoke('ui:workspace-query-bridge', WORKSPACE_QUERY_IDS.PROJECT_TREE, {
+    projectId: book.projectId, tab: 'roman',
+  }));
+  const chapter = tree.root.children.find(node => node.kind === 'roman-root').children.find(node => node.kind === 'chapter-folder');
+  const { nodeId: timedId } = ok(ok(await command('cmd.project.tree.createNode', {
+    projectId: book.projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Timed saved knowledge',
+  })).value);
+  const timedFile = (await host.main.resolveProjectTreeNodeIdentity(timedId, book.projectId)).nodePath;
+  const timedText = '🧭 Мира входит. Мира входит.';
+  await book.save({ sceneId: timedId }, timedText + '\n');
+  await verifiedSave(timedFile);
+  const atTimed = (overrides, senderFrame) => read({ selectedSceneId: timedId, ...overrides }, senderFrame);
+  const count = value => [value.state, value.totalMatched, value.returned, value.truncated, value.rows.map(row => row.id)];
+  assert.deepEqual(count(await atTimed()), ['ready', 0, 0, false, []]);
+  await record({ id: 'a-ben', scene: timedId, savedText: timedText, start: 3, end: 14, subject: 'ben', timed: true });
+  await record({ id: 'b', scene: timedId, savedText: timedText, start: 16, end: 27, timed: true });
+  const one = await atTimed();
+  assert.deepEqual(count(one), ['ready', 1, 1, false, ['b']]);
+  assert.deepEqual(one.rows.map(row => [row.entryId, row.modality, row.evidence.startOffset, row.evidence.endOffset]),
+    [['computed:time:b', 'ASSERTED', 16, 27]]);
+  await record({ id: 'a', scene: timedId, savedText: timedText, start: 3, end: 14, timed: true });
+  const two = await atTimed();
+  assert.deepEqual(count(two), ['ready', 2, 1, true, ['a']]);
+  assert.deepEqual(two.rows.map(row => [row.entryId, row.evidence.startOffset, row.evidence.endOffset]), [['computed:time:a', 3, 14]]);
+  assert.deepEqual(count(await atTimed({ rowLimit: 2 })), ['ready', 2, 2, false, ['a', 'b']]);
+  const unavailable = value => assert.deepEqual(count(value), ['unavailable', null, 0, null, []]);
+  for (const invalid of [{ projectId: 'foreign-project' }, { selectedSceneId: book.target.sceneId }, { subjectEntityId: 'not-an-entity' },
+    { knowledgeAsk: 'FREE_TEXT' }, { knowledgeFragment: {} }, { rowLimit: '1' }]) unavailable(await atTimed(invalid));
+  unavailable(await atTimed({}, { ...frame }));
+
+  const { ui, ask, locate } = mounted(timedId, timedText + '\n', timedText);
+  const stable = physical();
+  const timedBytes = fs.readFileSync(timedFile);
+  let requests = 0, transform = reply => reply;
+  ui.useLiveLedger(async payload => {
+    assert.equal(payload.knowledgeAsk, 'SCENE_AUTHOR_KNOWLEDGE');
+    const reply = await invoke(structuredClone(payload));
+    requests++;
+    return transform(reply);
+  });
+  await ask();
+  assert.equal(locate()?.dataset.atlasSceneKnowledgeAskFact, 'a');
+  for (const changedText of ['\n' + timedText, timedText.replace('Мира', 'Кира') + '\n']) {
+    ui.previewText(changedText);
+    await ui.click(locate('b'));
+    assert.deepEqual(ui.authoring().selection, [2, 2]);
+    assert.deepEqual(ui.authoring().navigation, []);
+  }
+  ui.previewText(timedText + '\n');
+  await ui.click(locate('b'));
+  assert.deepEqual(ui.authoring().selection, [16, 27]);
+  assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
+  assert.equal(requests, 2);
+  transform = reply => {
+    const forged = structuredClone(reply);
+    forged.atlasContinuityLedgerSurface.knowledgeAsk.rows[0].evidence.factId = 'b';
+    return forged;
+  };
+  await ui.click(locate());
+  assert.equal(locate(), null);
+  assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
+  transform = reply => reply;
+  await ask(); // Return to the ordinary scene view.
+  await ask();
+
+  const changed = ok(composeDocumentContentFromBase({ baseContent: host.editor.content, nextVisibleText: 'A new saved source' }));
+  try {
+    fs.writeFileSync(timedFile, changed.content);
+    const stale = await atTimed();
+    unavailable(stale);
+    assert.equal(stale.reason, 'UNKNOWN_STALE_SOURCE');
+    await ui.click(locate());
+    assert.equal(locate(), null);
+    assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
+  } finally { fs.writeFileSync(timedFile, timedBytes); }
+  assert.deepEqual(physical(), stable);
+  assert.deepEqual(fs.readFileSync(timedFile), timedBytes);
+
+  await ask();
+  let markReceived, release;
+  const received = new Promise(resolve => { markReceived = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  transform = async reply => {
+    assert.equal(reply.atlasContinuityLedgerSurface.knowledgeAsk.state, 'ready');
+    markReceived();
+    await held;
+    return reply;
+  };
+  const pending = ask();
+  try {
+    await Promise.race([received, pending.then(() => assert.fail('Ask finished before receiving its registered reply'))]);
+    ui.select({ ...book.target, text });
+  } finally { release(); }
+  await pending;
+  assert.equal(locate(), null);
+  assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
+  assert.deepEqual(physical(), stable);
 });
 
 test('Atlas Knowledge Matrix scopes authored knowledge to the exact saved fragment', async t => {

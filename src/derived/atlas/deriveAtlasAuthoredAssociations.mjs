@@ -20,7 +20,7 @@ function readAuthoredAssociationProject(coreState, projectId) {
   return project;
 }
 
-function readAuthoredAssociationSnapshot(project, projectId) {
+export function readAuthoredAssociationSnapshot(project, projectId) {
   const records = readAtlasAuthoredAssociationRecords(project.atlas, projectId), sceneOrder = project.sceneOrder;
   const snapshot = createAtlasBookSnapshot({ projectId, projectRevisionId: project.projectRevisionId, manifestRevision: project.manifestRevision,
     sceneOrder, sceneRevisionsById: Object.fromEntries(sceneOrder.map(id => [id, project.scenes[id]?.sceneRevision])),
