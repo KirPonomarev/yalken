@@ -5281,21 +5281,26 @@ function mac16NotesBinding(bytes) {
     if (!matches.next().done) throw new BindingError('ambiguous-' + stage);
     return first.value;
   }
-  // The emitted callback and catalog use braces and quoted strings. A
-  // different syntax (including a template or regex literal) requires review.
+  // These emitted bodies use strings and template interpolations but no
+  // slash tokens. Refuse an unfamiliar shape inside a candidate body.
   function body(start, stage) {
-    let depth = 1, quote;
-    for (let i = start; i < source.length; i += 1) {
-      const char = source[i];
-      if (quote) {
-        if (char === '\\') i += 1;
-        else if (char === quote) quote = undefined;
-      } else if (char === '"' || char === "'") quote = char;
-      else if (char === '/' || char === '`') break;
-      else if (char === '{') depth += 1;
-      else if (char === '}' && --depth === 0) return source.slice(start, i);
+    const limit = Math.min(start + 16 * 1024, source.length);
+    function close(at, delimiter, depth) {
+      if (depth > 32) throw new BindingError('unsupported-' + stage);
+      for (let i = at; i < limit; i += 1) {
+        const char = source[i];
+        if (char === delimiter) return i;
+        if (delimiter === '}') {
+          if (char === '/') break;
+          if (char === '{' || char === '"' || char === "'" || char === '`') {
+            i = close(i + 1, char === '{' ? '}' : char, depth + 1);
+          }
+        } else if (char === '\\') i += 1;
+        else if (delimiter === '`' && char === '$' && source[i + 1] === '{') i = close(i + 2, '}', depth + 1);
+      }
+      throw new BindingError('unsupported-' + stage);
     }
-    throw new BindingError('unsupported-' + stage);
+    return source.slice(start, close(start, '}', 0));
   }
   const pattern = (value) => new RegExp(value, 'gu');
   function point(index) {
@@ -5306,9 +5311,9 @@ function mac16NotesBinding(bytes) {
   try {
     const chain = one(source, pattern('async function ' + id + '\\(\\)\\{if\\(!' + identifier + '\\|\\|!' + id + '\\|\\|!' + id +
       '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\2,' + id + '=\\3,' + id + '=await ' + id +
-      '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + identifier +
+      '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + id +
       '\\(\\8!=null&&\\8\\.ok&&\\8\\.projectId===\\6\\?\\8:null\\)\\}'), 'chain');
-    const [, refresh, project, scene, request, latest, queryProject, queryScene, result, bridge, query] = chain;
+    const [, refresh, project, scene, request, latest, queryProject, queryScene, result, bridge, query, adopt] = chain;
     const bridgeSignature = one(source, pattern('async function ' + literal(bridge) + '\\(' + id + ',' + id + '=\\{\\}\\)\\{'), 'bridge');
     one(body(bridgeSignature.index + bridgeSignature[0].length, 'bridge'),
       pattern('window\\.electronAPI\\.invokeWorkspaceQueryBridge\\(\\{queryId:' + literal(bridgeSignature[1]) +
@@ -5322,6 +5327,30 @@ function mac16NotesBinding(bytes) {
     const notes = one(catalogBody, pattern('var ' + literal(table) + '=Object\\.freeze\\(\\{([^{}]*)\\}\\)'), 'catalog-table');
     one(notes[1], /(?:^|,)PROJECT_NOTES:"query\.projectNotes"(?=,|$)/gu, 'project-notes');
 
+    // Link the chosen consumer to the actual editor dispatch and the plugin
+    // that adopts its transaction metadata. The wrapper's name is incidental.
+    const wrapper = one(source, pattern('function ' + literal(adopt) + '\\(' + id + '\\)\\{' + id +
+      '\\(' + id + ',\\1,' + identifier + '\\)\\}'), 'adoption-wrapper');
+    const [, , apply, currentEditor] = wrapper;
+    const applicator = one(source, pattern('function ' + literal(apply) + '\\(' + id + ',' + id + ',' + id + '\\)\\{'), 'adoption-function');
+    const [, editor, projection] = applicator;
+    const applyStart = applicator.index + applicator[0].length;
+    const applyBody = body(applyStart, 'adoption-function');
+    one(applyBody, pattern('^if\\(!' + literal(editor) + '\\|\\|' + literal(editor) + '\\.isDestroyed\\)return;let ' +
+      identifier + '=' + literal(projection) + '==null\\?void 0:' + literal(projection) + '\\.manuscriptAuthoring,'), 'adoption-input');
+    one(applyBody, /\.className="manuscript-note-reference"/gu, 'adoption-widget');
+    const [, key, decorationSet] = one(applyBody, pattern('(?:^|;)' + literal(editor) + '\\.view\\.dispatch\\(' +
+      literal(editor) + '\\.state\\.tr\\.setMeta\\(' + id + ',' + id + '\\.create\\(' + literal(editor) +
+      '\\.state\\.doc,' + identifier + '\\)\\)\\.setMeta\\("addToHistory",!1\\)\\)$'), 'adoption-dispatch');
+    const plugin = one(source, pattern('(?:^|[;,])(?:var )?' + literal(key) + '=new ' + identifier +
+      '\\("manuscriptNoteReferences"\\),' + identifier + '=' + identifier +
+      '\\.create\\(\\{name:"manuscriptNoteReferences",'), 'adoption-plugin');
+    const pluginBody = body(plugin.index + plugin[0].length, 'adoption-plugin');
+    one(pluginBody, pattern('\\{key:' + literal(key) + ',state:\\{init:\\(\\)=>' + literal(decorationSet) +
+      '\\.empty,apply:\\(' + id + ',' + id + '\\)=>\\{var ' + id + ';return\\(\\3=\\1\\.getMeta\\(' +
+      literal(key) + '\\)\\)!=null\\?\\3:[^{}]*\\}\\},props:\\{decorations:' + id + '=>' +
+      literal(key) + '\\.getState\\(\\4\\)\\}\\}'), 'adoption-plugin-state');
+
     const callback = one(source, pattern('window\\.electronAPI\\.onSetDirty\\(' + id + '=>\\{'), 'ack-handler');
     const callbackStart = callback.index + callback[0].length;
     const callbackBody = body(callbackStart, 'ack-handler');
@@ -5334,17 +5363,21 @@ function mac16NotesBinding(bytes) {
         !pattern('(?:[;,])' + literal(dirty) + '=!1(?=[,;])').test(savedBody)) throw new BindingError('missing-clean-ack');
 
     const at = part => chain.index + one(chain[0], pattern(literal(part)), 'position').index;
-    const end = chain.index + chain[0].length - 1;
+    const refreshEnd = chain.index + chain[0].length - 1;
+    const applyEnd = applyStart + applyBody.length;
     return {
       hash: sha256(bytes), project, scene, request, latest, queryProject, queryScene, result,
-      dirty, message, generation: guard[2],
+      dirty, message, generation: guard[2], editor, currentEditor, projection, key,
       sites: {
         ack: point(callbackStart + call.index + dirty.length + 2),
         send: point(at(bridge + '(' + query + ',{projectId:' + queryProject + '})')),
         reply: point(at(request + '!==' + latest)),
-        accept: point(end),
+        applied: point(applyEnd),
+        accept: point(refreshEnd),
       },
-      returnEnd: point(end + 1),
+      returnEnds: { applied: point(applyEnd + 1), accept: point(refreshEnd + 1) },
+      applyCall: point(wrapper.index + wrapper[0].indexOf('{') + 1),
+      adoptCall: point(at(adopt + '(' + result + '!=null')),
     };
   } catch (error) {
     if (!(error instanceof BindingError)) throw error;
@@ -5356,6 +5389,10 @@ function mac16NotesObserver() {
   let frame, context, script, send, pin, binding, enabled = false, fault, active = false, finished = false;
   const token = 'mac16-' + randomUUID();
   const marks = [];
+  function atSite(location, site) {
+    return location?.scriptId === script && location.url === pin.url &&
+      location.lineNumber === site.lineNumber && location.columnNumber === site.columnNumber;
+  }
   function event(message) {
     if (!frame || finished) return;
     const p = message.params ?? {};
@@ -5382,12 +5419,12 @@ function mac16NotesObserver() {
       const kind = p.args[1]?.value, site = Object.hasOwn(binding.sites, kind) && binding.sites[kind];
       const stack = p.stackTrace?.callFrames ?? [];
       const index = stack.findIndex(f => f.scriptId === script && f.url === pin.url);
-      const at = stack[index], caller = stack[index + 1], raw = p.args[2]?.value;
+      const raw = p.args[2]?.value;
       assert.ok(site && marks.length < 16 && p.type === 'debug' && p.executionContextId === context &&
-        at?.lineNumber === site.lineNumber && at.columnNumber === site.columnNumber && typeof raw === 'string' && raw.length < 1024);
+        atSite(stack[index], site) && typeof raw === 'string' && raw.length < 1024);
       const data = JSON.parse(raw);
-      marks.push({ ...data, kind, fromAck: caller?.scriptId === script && caller.url === pin.url &&
-        caller.lineNumber === binding.sites.ack.lineNumber && caller.columnNumber === binding.sites.ack.columnNumber });
+      marks.push({ ...data, kind, fromAck: atSite(stack[index + 1], binding.sites.ack),
+        fromAdoption: atSite(stack[index + 1], binding.applyCall) && atSite(stack[index + 2], binding.adoptCall) });
     } catch { fault ??= 'FOREIGN'; }
   }
   async function arm(driver, ownerFrame, owner, notesBinding) {
@@ -5396,36 +5433,43 @@ function mac16NotesObserver() {
     const setup = (method, params) => send(method, params, workTimeout(armDeadline, 1000));
     try {
       assert.ok(binding?.hash && driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
-      const { project, scene, generation, request, latest, queryProject, queryScene, result, dirty, message } = binding;
+      const { project, scene, generation, request, latest, queryProject, queryScene, result, dirty, message,
+        editor, currentEditor, projection, key } = binding;
       const literal = JSON.stringify;
       const ownerFields = `owner:${project}===${literal(pin.project)}&&${scene}===${literal(pin.scene)},` +
         `epoch:document.querySelector("#status")?.ordinarySaveDocumentEpoch,generation:${generation}`;
       const requestFields = `,request:${request},latest:${latest},requestOwner:` +
         `${queryProject}===${literal(pin.project)}&&${queryScene}===${literal(pin.scene)}`;
-      const responseFields = `,ok:${result}?.ok===true&&${result}.projectId===${queryProject}` +
-        `&&${result}.manuscriptAuthoring?.projectId===${queryProject}&&${result}.manuscriptAuthoring.available===true` +
-        `&&${result}.manuscriptAuthoring.sceneId===${literal(pin.leaf)}` +
-        `&&${result}.manuscriptAuthoring.sourceTextSha256===${literal(pin.textHash)}` +
-        `,sceneHash:${result}?.manuscriptAuthoring?.expectedSceneSha256,notes:${result}?.notes?.length===2` +
+      const responseFields = (value, receivedProject) => `,ok:${value}?.ok===true&&${value}.projectId===${receivedProject}` +
+        `&&${value}.manuscriptAuthoring?.projectId===${receivedProject}&&${value}.manuscriptAuthoring.available===true` +
+        `&&${value}.manuscriptAuthoring.sceneId===${literal(pin.leaf)}` +
+        `&&${value}.manuscriptAuthoring.sourceTextSha256===${literal(pin.textHash)}` +
+        `,sceneHash:${value}?.manuscriptAuthoring?.expectedSceneSha256,notes:${value}?.notes?.length===2` +
         '&&' + [pin.selectedNote, pin.peerNote].map(({ id, leaf, offset, body, textHash }) =>
-          result + '.notes.some(v=>v.id===' + literal(id) + '&&v.deleted!==true&&v.manuscript?.kind==="footnote"&&v.body===' +
+          value + '.notes.some(v=>v.id===' + literal(id) + '&&v.deleted!==true&&v.manuscript?.kind==="footnote"&&v.body===' +
           literal(body) + '&&v.manuscript.reference?.sceneId===' + literal(leaf) +
           '&&v.manuscript.reference.offsetUtf16===' + offset + '&&v.manuscript.reference.sourceTextSha256===' + literal(textHash) + ')').join('&&');
+      const applicationFields = `,latest:${latest}` + responseFields(projection, literal(pin.project)) +
+        `,installed:${editor}===${currentEditor}&&${editor}?.view?.state===${editor}?.state&&` +
+        `((widgets)=>widgets?.length===1&&${projection}?.notes?.some(note=>note.id===${literal(pin.selectedNote.id)}&&` +
+        `/^[a-f0-9]{64}$/.test(note.contentHash)&&widgets[0].spec?.key===note.id+":"+note.contentHash+":1")===true)` +
+        `(${key}.getState(${editor}.state)?.find())`;
       await setup('Runtime.enable');
       enabled = true;
       await setup('Debugger.enable');
       assert.ok(context && script && !fault);
-      const returnSite = { scriptId: script, ...binding.sites.accept };
-      const returns = await setup('Debugger.getPossibleBreakpoints', {
-        start: returnSite, end: { scriptId: script, ...binding.returnEnd },
-      });
-      // The final return follows the guarded synchronous adoption call.
-      assert.deepEqual(returns.locations, [{ ...returnSite, type: 'return' }]);
       for (const [kind, point] of Object.entries(binding.sites)) {
         const location = { scriptId: script, ...point };
-        const fields = kind === 'ack'
-          ? `,saved:${message}?.ack?.savedGeneration,latest:${message}?.ack?.latestEditGeneration,clean:!${dirty}&&${message}?.ack?.kind==="SAVED"`
-          : requestFields + (kind === 'send' ? '' : responseFields);
+        if (Object.hasOwn(binding.returnEnds, kind)) {
+          const returns = await setup('Debugger.getPossibleBreakpoints', {
+            start: location, end: { scriptId: script, ...binding.returnEnds[kind] },
+          });
+          assert.deepEqual(returns.locations, [{ ...location, type: 'return' }]);
+        }
+        let fields = requestFields;
+        if (kind === 'ack') fields = `,saved:${message}?.ack?.savedGeneration,latest:${message}?.ack?.latestEditGeneration,clean:!${dirty}&&${message}?.ack?.kind==="SAVED"`;
+        else if (kind === 'applied') fields = applicationFields;
+        else if (kind !== 'send') fields += responseFields(result, queryProject);
         const condition = '(console.debug(' + literal(token) + ',' + literal(kind) + ',JSON.stringify({' + ownerFields + fields + '})),false)';
         const b = await setup('Debugger.setBreakpoint', { location, condition });
         assert.deepEqual(b.actualLocation, location);
@@ -5463,7 +5507,7 @@ function mac16WidgetOnScreen(state) {
 function mac16QueryReadback(marks, epoch, generation, fault) {
   const result = { state: fault ?? 'NO_ACK', epoch, generation };
   if (fault || !marks.some(m => m.kind === 'ack')) return result;
-  const [ack, send, reply, accept] = marks;
+  const [ack, send, reply, applied, accept] = marks;
   if (marks.some(m => !m.owner || m.epoch !== epoch || m.generation !== generation) ||
       marks.filter(m => m.kind === 'ack').length !== 1 ||
       ack.kind !== 'ack' || !ack.clean || ack.saved !== generation || ack.latest !== generation) return { ...result, state: 'FOREIGN' };
@@ -5476,9 +5520,16 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
   result.sceneHash = typeof reply.sceneHash === 'string' && /^[a-f0-9]{64}$/u.test(reply.sceneHash) ? reply.sceneHash : null;
   if (reply.kind !== 'reply' || !reply.requestOwner || !reply.ok || !reply.notes) return { ...result, state: 'FOREIGN' };
   if (reply.request !== send.request || reply.latest !== send.request) return { ...result, state: 'STALE' };
+  if (!applied || applied.kind === 'accept' || (applied.kind === 'applied' && !applied.installed)) {
+    return { ...result, state: 'NO_ACCEPT' };
+  }
+  if (applied.kind !== 'applied' || !applied.fromAdoption || !applied.ok || !applied.notes || applied.sceneHash !== reply.sceneHash) {
+    return { ...result, state: 'FOREIGN' };
+  }
+  if (applied.latest !== send.request) return { ...result, state: 'STALE' };
   if (!accept) return { ...result, state: 'NO_ACCEPT' };
   result.accept = Number.isSafeInteger(accept.request) ? accept.request : null;
-  if (marks.length !== 4 || accept.kind !== 'accept' || accept.latest !== send.request ||
+  if (marks.length !== 5 || accept.kind !== 'accept' || accept.latest !== send.request ||
       accept.request !== send.request) return { ...result, state: 'STALE' };
   return { ...result, state: accept.requestOwner && accept.ok && accept.notes && accept.sceneHash === reply.sceneHash ? 'ACCEPTED' : 'FOREIGN' };
 }
@@ -6384,7 +6435,7 @@ async function mainMac16History(trace) {
     if (path === 'src/renderer/editor.bundle.js') notesBinding = mac16NotesBinding(expected);
   }
   trace.at(notesBinding.failure ?? 'notes-binding');
-  assert.ok(notesBinding.hash, 'MAC-16 ' + notesBinding.failure);
+  assert.ok(notesBinding.hash, 'MAC-16 Notes observation UNAVAILABLE: ' + notesBinding.failure);
   trace.at('package-seal');
   const sealed = [markdownFile(asar).proof, markdownFile(executable).proof];
   trace.at('profile-parent-resolution');

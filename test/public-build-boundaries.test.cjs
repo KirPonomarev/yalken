@@ -411,12 +411,15 @@ test('Product retains MAC-07 qualified failure facts without a payload or invent
 });
 
 const notesRefresh = 'async function Refresh(){if(!ready||!project||!scene)return;let request=++latest,book=project,doc=scene,answer=await Bridge(Notes,{projectId:book});request!==latest||book!==project||doc!==scene||Adopt(answer!=null&&answer.ok&&answer.projectId===book?answer:null)}';
+const notesAdopter = 'function Adopt(value){Project(activeEditor,value,position)}function Audit(value){}';
+const notesApplicator = 'function Project(editor,projection,position){if(!editor||editor.isDestroyed)return;let source=projection==null?void 0:projection.manuscriptAuthoring,widgets=projection.notes.map(note=>{let widget={};return widget.className="manuscript-note-reference",widget});editor.view.dispatch(editor.state.tr.setMeta(NoteKey,Decorations.create(editor.state.doc,widgets)).setMeta("addToHistory",!1))}';
 function notesRenderer() {
   return [
     'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
     'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
     'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
-    'const unicode="🧭";' + notesRefresh,
+    'const unicode="🧭";var NoteKey=new Key("manuscriptNoteReferences"),Ext=Extension.create({name:"manuscriptNoteReferences",addProseMirrorPlugins(){return[new Plugin({key:NoteKey,state:{init:()=>Decorations.empty,apply:(tr,prev)=>{var next;return(next=tr.getMeta(NoteKey))!=null?next:prev}},props:{decorations:state=>NoteKey.getState(state)}})]}});' +
+      notesApplicator + notesAdopter + notesRefresh,
     'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
   ].join('\n');
 }
@@ -428,14 +431,15 @@ test('MAC-16 computes the Notes path from the verified emitted source', async ()
   const result = bind(fixture);
   const lines = fixture.split('\n');
   assert.equal(result.hash, require('node:crypto').createHash('sha256').update(fixture).digest('hex'));
-  for (const [site, expected] of [['ack', 'Refresh()'], ['send', 'Bridge(Notes'], ['reply', 'request!==latest'], ['accept', '}']]) {
+  for (const [site, expected] of [['ack', 'Refresh()'], ['send', 'Bridge(Notes'], ['reply', 'request!==latest'],
+    ['applied', '}function Adopt'], ['accept', '}']]) {
     const { lineNumber, columnNumber } = result.sites[site];
     assert.ok(lines[lineNumber].startsWith(expected, columnNumber), site);
   }
   assert.equal(result.sites.send.lineNumber, 3);
   assert.equal(result.sites.send.columnNumber, lines[3].indexOf('Bridge(Notes'));
   const renamed = fixture.replaceAll('Refresh', 'NotesForView').replaceAll(/\bBridge\b/gu, 'Query')
-    .replaceAll('generation', '$generation');
+    .replaceAll('generation', '$generation').replaceAll(/\bAdopt\b/gu, 'Consume').replaceAll(/\bProject\b/gu, 'ApplyProjection');
   const moved = bind('\n' + renamed);
   assert.ok(moved.hash);
   assert.notEqual(moved.hash, result.hash);
@@ -449,7 +453,31 @@ test('MAC-16 computes the Notes path from the verified emitted source', async ()
   assert.equal(bind(fixture.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
   assert.equal(bind(fixture.replace('request!==latest', 'request===latest')).failure, 'notes-binding-missing-chain');
   assert.equal(bind(fixture.replace('dirty=!1', 'dirty=!0')).failure, 'notes-binding-missing-clean-ack');
+  assert.equal(bind(fixture.replace('tr.setMeta(NoteKey', 'tr.setMeta(ForeignKey')).failure, 'notes-binding-missing-adoption-plugin');
+  assert.equal(bind(fixture.replace('tr.getMeta(NoteKey)', 'tr.getMeta(ForeignKey)')).failure, 'notes-binding-missing-adoption-plugin-state');
+  assert.equal(bind(fixture.replace('editor.view.dispatch(', 'editor.view.inspect(')).failure, 'notes-binding-missing-adoption-dispatch');
   assert.equal(bind(fixture + '\n' + notesRefresh.replace('Refresh()', 'Foreign()')).failure, 'notes-binding-ambiguous-chain');
+});
+
+test('MAC-16 refuses a same-position Notes consumer that never applies the projection', async () => {
+  const vm = require('node:vm');
+  const switched = notesRefresh.replace('||Adopt(answer', '||Audit(answer');
+  assert.equal(switched.length, notesRefresh.length);
+  assert.equal(switched.indexOf('Audit(answer'), notesRefresh.indexOf('Adopt(answer'));
+  async function measure(refresh) {
+    let queries = 0, applied = 0;
+    await vm.runInNewContext(notesAdopter + refresh + ';Refresh()', {
+      ready: true, project: 'book', scene: 'scene', latest: 0, Notes: 'query.projectNotes', activeEditor: {}, position: () => 0,
+      Bridge: (id, payload) => { assert.equal(id, 'query.projectNotes'); queries += 1; return { ok: true, projectId: payload.projectId }; },
+      Project: () => { applied += 1; },
+    });
+    return { queries, applied };
+  }
+  assert.deepEqual(await measure(notesRefresh), { queries: 1, applied: 1 });
+  assert.deepEqual(await measure(switched), { queries: 1, applied: 0 });
+  assert.equal((await observeMac16Query()).state, 'ACCEPTED');
+  const other = await observeMac16Query({ renderer: notesRenderer().replace(notesRefresh, switched) });
+  assert.equal(other.state, 'UNAVAILABLE');
 });
 
 // Feed the observer's installed conditions the distinct V8 operands.
@@ -458,7 +486,7 @@ async function observeMac16Query(change = {}) {
   const { mac16NotesObserver, mac16NotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
   const vm = require('node:vm');
   const observer = mac16NotesObserver();
-  const binding = mac16NotesBinding(Buffer.from(notesRenderer()));
+  const binding = mac16NotesBinding(Buffer.from(change.renderer ?? notesRenderer()));
   const bundle = binding.hash;
   const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
   const url = 'file:///synthetic/editor.bundle.js';
@@ -486,23 +514,34 @@ async function observeMac16Query(change = {}) {
     }
   } };
   await observer.arm(driver, frame, pin, binding);
-  if (change.wrongBundle || change.noReturn || change.movedBreakpoint) return observer.finish(5, 2);
-  assert.equal(points.length, 4);
+  if (binding.failure || change.wrongBundle || change.noReturn || change.movedBreakpoint) return observer.finish(5, 2);
+  assert.equal(points.length, 5);
   const stack = point => ({ ...point.location, url });
-  const entries = [note, peer].map(n => ({ id: n.id, body: n.body, manuscript: { kind: 'footnote',
+  const entries = [note, peer].map(n => ({ id: n.id, body: n.body, contentHash: '7'.repeat(64), manuscript: { kind: 'footnote',
     reference: { sceneId: n.leaf, offsetUtf16: n.offset, sourceTextSha256: n.textHash } } }));
   const r = { ok: true, projectId: pin.project, notes: entries, manuscriptAuthoring: { available: true, projectId: pin.project, sceneId: note.leaf,
     expectedSceneSha256: '5'.repeat(64), sourceTextSha256: note.textHash } };
   let deliverLate;
   for (const [i, point] of points.entries()) {
     if (i === change.stopAt) break;
+    if (i === 3 && change.skipApplication) continue;
+    const installed = change.wrongWidget ? peer.id : note.id;
+    const state = { widgets: [{ spec: { key: installed + ':' + entries[0].contentHash + ':1' } }] };
+    const editor = { state, view: { state } };
     const operand = { project: pin.project, scene: pin.scene, book: pin.project, doc: pin.scene,
       generation: i === 2 && change.generation ? 3 : 2, document: { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }) },
       dirty: false, message: { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
-      request: i === 2 && change.stale ? 3 : 4, latest: 4, answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r };
+      request: i === 2 && change.stale ? 3 : 4, latest: 4, answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r,
+      editor, activeEditor: change.otherEditor ? { ...editor } : editor, projection: r,
+      NoteKey: { getState: current => ({ find: () => current.widgets }) } };
     operand.console = { debug(token, kind, value) {
       const callFrames = [stack(point)];
       if (i === 1 && !change.otherCaller) callFrames.push(stack(points[0]));
+      if (i === 3) {
+        callFrames.push(stack({ location: { scriptId: '8', ...binding.applyCall } }));
+        const source = change.otherAdopter ? binding.sites.ack : binding.adoptCall;
+        callFrames.push(stack({ location: { scriptId: '8', ...source } }));
+      }
       const sample = { type: 'debug', executionContextId: i === 2 && change.context ? 9 : 7, stackTrace: { callFrames },
         args: [token, kind, value].map(v => ({ value: v })) };
       if (i === 2 && change.late) {
@@ -583,6 +622,8 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   for (const [control, state] of [[{ stopAt: 0 }, 'NO_ACK'], [{ stopAt: 1 }, 'NO_SEND'], [{ stopAt: 3 }, 'NO_ACCEPT'],
     [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE'],
     [{ duplicateAck: true }, 'FOREIGN'], [{ generation: true }, 'FOREIGN'], [{ context: true }, 'FOREIGN'], [{ late: true }, 'NO_REPLY'],
+    [{ skipApplication: true }, 'NO_ACCEPT'], [{ otherEditor: true }, 'NO_ACCEPT'], [{ wrongWidget: true }, 'NO_ACCEPT'],
+    [{ otherAdopter: true }, 'FOREIGN'], [{ stopAt: 4 }, 'NO_ACCEPT'],
     [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {
     const sample = await observeMac16Query(control);
     assert.equal(sample.state, state);
