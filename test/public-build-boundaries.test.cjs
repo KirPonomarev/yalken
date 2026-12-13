@@ -410,13 +410,56 @@ test('Product retains MAC-07 qualified failure facts without a payload or invent
   assert.equal((await run({ ...physical, write: { ...write, timing: 'after-preview' } })).receipts[0].write, undefined);
 });
 
-// Feed the stock observer's installed conditions the three distinct V8 operands.
+const notesRefresh = 'async function Refresh(){if(!ready||!project||!scene)return;let request=++latest,book=project,doc=scene,answer=await Bridge(Notes,{projectId:book});request!==latest||book!==project||doc!==scene||Adopt(answer!=null&&answer.ok&&answer.projectId===book?answer:null)}';
+function notesRenderer() {
+  return [
+    'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
+    'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
+    'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
+    'const unicode="🧭";' + notesRefresh,
+    'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
+  ].join('\n');
+}
+
+test('MAC-16 computes the Notes path from the verified emitted source', async () => {
+  const { mac16NotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
+  const fixture = notesRenderer();
+  const bind = source => mac16NotesBinding(Buffer.from(source));
+  const result = bind(fixture);
+  const lines = fixture.split('\n');
+  assert.equal(result.hash, require('node:crypto').createHash('sha256').update(fixture).digest('hex'));
+  for (const [site, expected] of [['ack', 'Refresh()'], ['send', 'Bridge(Notes'], ['reply', 'request!==latest'], ['accept', '}']]) {
+    const { lineNumber, columnNumber } = result.sites[site];
+    assert.ok(lines[lineNumber].startsWith(expected, columnNumber), site);
+  }
+  assert.equal(result.sites.send.lineNumber, 3);
+  assert.equal(result.sites.send.columnNumber, lines[3].indexOf('Bridge(Notes'));
+  const renamed = fixture.replaceAll('Refresh', 'NotesForView').replaceAll(/\bBridge\b/gu, 'Query')
+    .replaceAll('generation', '$generation');
+  const moved = bind('\n' + renamed);
+  assert.ok(moved.hash);
+  assert.notEqual(moved.hash, result.hash);
+  assert.equal(moved.generation, '$generation');
+  assert.equal(moved.sites.ack.lineNumber, result.sites.ack.lineNumber + 1);
+  assert.ok(renamed.split('\n').at(-1).startsWith('NotesForView()', moved.sites.ack.columnNumber));
+
+  const wrongAck = fixture.replace('dirty||Refresh()', 'dirty||Foreign()');
+  assert.equal(wrongAck.indexOf('Foreign()'), fixture.lastIndexOf('Refresh()'));
+  assert.equal(bind(wrongAck).failure, 'notes-binding-missing-ack-call');
+  assert.equal(bind(fixture.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
+  assert.equal(bind(fixture.replace('request!==latest', 'request===latest')).failure, 'notes-binding-missing-chain');
+  assert.equal(bind(fixture.replace('dirty=!1', 'dirty=!0')).failure, 'notes-binding-missing-clean-ack');
+  assert.equal(bind(fixture + '\n' + notesRefresh.replace('Refresh()', 'Foreign()')).failure, 'notes-binding-ambiguous-chain');
+});
+
+// Feed the observer's installed conditions the distinct V8 operands.
 // No renderer, project command or native process is started by this control.
 async function observeMac16Query(change = {}) {
-  const { mac16NotesObserver } = await import('./support/packaged-scene-review-docx.mjs');
+  const { mac16NotesObserver, mac16NotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
   const vm = require('node:vm');
   const observer = mac16NotesObserver();
-  const bundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
+  const binding = mac16NotesBinding(Buffer.from(notesRenderer()));
+  const bundle = binding.hash;
   const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
   const url = 'file:///synthetic/editor.bundle.js';
   const note = { id: 'note-selected', leaf: 'selected', offset: 82, textHash: 'A', body: 'selected body' };
@@ -426,40 +469,59 @@ async function observeMac16Query(change = {}) {
   const points = [];
   const event = (method, params) => observer.event({ sessionId: frame.sessionId, method, params });
   const commands = [];
-  const driver = { async send(method, params) {
+  const driver = { targetId: frame.targetId, sessionId: frame.sessionId, async send(method, params) {
     commands.push(method);
     if (method === 'Runtime.enable') event('Runtime.executionContextCreated', {
       context: { id: 7, auxData: { isDefault: true, frameId: frame.frameId } },
     });
-    if (method === 'Debugger.enable') event('Debugger.scriptParsed', { url, executionContextId: 7, scriptId: '8', hash: bundle });
+    if (method === 'Debugger.enable') event('Debugger.scriptParsed', {
+      url, executionContextId: 7, scriptId: '8', hash: change.wrongBundle ? '0'.repeat(64) : bundle,
+    });
+    if (method === 'Debugger.getPossibleBreakpoints') {
+      return { locations: [{ ...params.start, type: change.noReturn ? 'call' : 'return' }] };
+    }
     if (method === 'Debugger.setBreakpoint') {
       points.push(params);
-      return { actualLocation: params.location };
+      return { actualLocation: change.movedBreakpoint ? { ...params.location, columnNumber: params.location.columnNumber + 1 } : params.location };
     }
   } };
-  await observer.arm(driver, frame, pin, bundle);
+  await observer.arm(driver, frame, pin, binding);
+  if (change.wrongBundle || change.noReturn || change.movedBreakpoint) return observer.finish(5, 2);
   assert.equal(points.length, 4);
   const stack = point => ({ ...point.location, url });
   const entries = [note, peer].map(n => ({ id: n.id, body: n.body, manuscript: { kind: 'footnote',
     reference: { sceneId: n.leaf, offsetUtf16: n.offset, sourceTextSha256: n.textHash } } }));
   const r = { ok: true, projectId: pin.project, notes: entries, manuscriptAuthoring: { available: true, projectId: pin.project, sceneId: note.leaf,
     expectedSceneSha256: '5'.repeat(64), sourceTextSha256: note.textHash } };
+  let deliverLate;
   for (const [i, point] of points.entries()) {
     if (i === change.stopAt) break;
-    const operand = { y: pin.project, w: pin.scene, t: pin.project, n: pin.scene, W: 2, Y: { ordinarySaveDocumentEpoch: 5 },
-      te: false, e: i === 0 ? { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } } : 4,
-      P4: i === 2 && change.stale ? 5 : 4, r: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r };
+    const operand = { project: pin.project, scene: pin.scene, book: pin.project, doc: pin.scene,
+      generation: i === 2 && change.generation ? 3 : 2, document: { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }) },
+      dirty: false, message: { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
+      request: i === 2 && change.stale ? 3 : 4, latest: 4, answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r };
     operand.console = { debug(token, kind, value) {
       const callFrames = [stack(point)];
       if (i === 1 && !change.otherCaller) callFrames.push(stack(points[0]));
-      event('Runtime.consoleAPICalled', { type: 'debug', executionContextId: 7, stackTrace: { callFrames },
-        args: [token, kind, value].map(v => ({ value: v })) });
+      const sample = { type: 'debug', executionContextId: i === 2 && change.context ? 9 : 7, stackTrace: { callFrames },
+        args: [token, kind, value].map(v => ({ value: v })) };
+      if (i === 2 && change.late) {
+        deliverLate = () => event('Runtime.consoleAPICalled', sample);
+        return;
+      }
+      event('Runtime.consoleAPICalled', sample);
+      if (i === 0 && change.duplicateAck) event('Runtime.consoleAPICalled', sample);
     } };
     assert.equal(vm.runInNewContext(point.condition, operand), false);
+    if (deliverLate) break;
   }
   if (change.navigate) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
   const observation = await observer.finish(5, 2);
   assert.equal(commands.at(-1), 'Debugger.disable');
+  if (deliverLate) {
+    deliverLate();
+    assert.deepEqual(observer.snapshot(5, 2), observation);
+  }
   return observation;
 }
 
@@ -519,7 +581,9 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   assert.equal(complete.collector, sha(1));
   assert.equal(complete.physical.notes, sha(7));
   for (const [control, state] of [[{ stopAt: 0 }, 'NO_ACK'], [{ stopAt: 1 }, 'NO_SEND'], [{ stopAt: 3 }, 'NO_ACCEPT'],
-    [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE']]) {
+    [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE'],
+    [{ duplicateAck: true }, 'FOREIGN'], [{ generation: true }, 'FOREIGN'], [{ context: true }, 'FOREIGN'], [{ late: true }, 'NO_REPLY'],
+    [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {
     const sample = await observeMac16Query(control);
     assert.equal(sample.state, state);
     assert.equal((await observe({ ...row, query: sample })).grade, 'PARTIAL');
