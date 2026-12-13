@@ -491,6 +491,63 @@ test('MAC-16 requires a new Notes transition in the editor and view captured at 
   assert.deepEqual([preexisting.state, replaced.state], ['NO_ACCEPT', 'FOREIGN']);
 });
 
+test('MAC-16 keeps stock Save behind package integrity and independent of Notes observation availability', async () => {
+  const { mac16NotesObserver, mac16ObserveSaveWindow, mac16VerifyPackage } =
+    await import('./support/packaged-scene-review-docx.mjs');
+  const { runProductConsumer } = await productEvidence();
+  const rendererRole = 'src/renderer/editor.bundle.js';
+  const renderer = notesRenderer();
+  const spaced = renderer.replace('return;let request', 'return; let request');
+  assert.notEqual(spaced, renderer);
+  const phases = [], rows = [];
+  const emit = (phase, fields) => { phases.push(phase); rows.push({ phase, ...structuredClone(fields) }); };
+  const trace = { at: phase => phases.push(phase) };
+  const fixture = (bytes, packaged = bytes) => ({
+    head, tree, readSource: path => Buffer.from(path === rendererRole ? bytes : path),
+    readPackaged: path => Buffer.from(path === rendererRole ? packaged : path),
+    readSeals: () => [{ sha256: asar }, { sha256: '6'.repeat(64) }],
+  });
+  const foreign = fixture(spaced, renderer);
+  assert.throws(() => mac16VerifyPackage(foreign, trace, emit), /packaged source role mismatch/);
+  assert.equal(phases.at(-1), 'package-role-equivalence');
+  assert.deepEqual(rows, []);
+  const unsealed = { ...fixture(spaced), readSeals() { throw Error('unowned package'); } };
+  assert.throws(() => mac16VerifyPackage(unsealed, trace, emit), /unowned package/);
+  assert.equal(phases.at(-1), 'package-seal');
+  assert.deepEqual(rows, []);
+
+  const qualified = mac16VerifyPackage(fixture(spaced), trace, emit);
+  const [packageRow] = rows;
+  assert.deepEqual(packageRow, { ...historyReceipts[0], code: 'UNAVAILABLE', operand: 'notes-binding-missing-chain' });
+  assert.equal(qualified.notesBinding.failure, packageRow.operand);
+  assert.equal(rows.length, 1);
+  const observer = mac16NotesObserver();
+  const protocol = [];
+  await observer.arm({ send(method) { protocol.push(method); } }, { frameId: 'fixture' }, {}, qualified.notesBinding);
+  const fixtureSave = { epoch: 5, ack: 2, physical: {} };
+  await mac16ObserveSaveWindow(fixtureSave, observer, {
+    async save() { phases.push('stock-save'); return 'fixture-transaction'; },
+    async widget() { phases.push('stock-widget'); },
+    async physical(durable) { phases.push('physical-readback'); assert.equal(durable, 'fixture-transaction'); },
+    firstFailure: assert.fail,
+    emit,
+  });
+  assert.deepEqual(protocol, []);
+  assert.deepEqual(phases.slice(-6), ['mac16-history-package', 'stock-save', 'stock-widget', 'physical-readback',
+    'mac16-post-save-capture', 'mac16-post-save']);
+  assert.equal(rows[1].query.state, 'UNAVAILABLE');
+  assert.equal(rows[2].query.state, 'UNAVAILABLE');
+
+  const stock = await runProductConsumer('mac16', sealed, async () => sealed,
+    async () => processResult([...rows, ...historyReceipts.slice(1)]));
+  assert.equal(stock.status, 'PASS');
+  assert.deepEqual(stock.receipts.find(row => row.phase === packageRow.phase), packageRow);
+  assert.notEqual(stock.receipts.find(row => row.phase === 'mac16-post-save').grade, 'OBSERVED');
+  const healthy = mac16VerifyPackage(fixture(renderer), trace, emit);
+  assert.deepEqual(rows.at(-1), historyReceipts[0]);
+  assert.deepEqual(Object.keys(healthy.notesBinding.sites), ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied', 'accept']);
+});
+
 // Feed the observer's installed conditions the distinct V8 operands.
 // No renderer, project command or native process is started by this control.
 async function observeMac16Query(change = {}) {
@@ -673,6 +730,7 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
     [{ otherAdopter: true }, 'FOREIGN'], [{ stopAt: 4 }, 'NO_ACCEPT'],
     [{ skipPlugin: true }, 'NO_ACCEPT'], [{ wrongTransaction: true }, 'NO_ACCEPT'], [{ wrongPluginResult: true }, 'NO_ACCEPT'],
     [{ wrongMetadata: true }, 'NO_ACCEPT'], [{ replacedView: true }, 'FOREIGN'], [{ driftDuringProof: true }, 'FOREIGN'],
+    [{ renderer: notesRenderer().replace('return;let request', 'return; let request') }, 'UNAVAILABLE'],
     [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {
     const sample = await observeMac16Query(control);
     assert.equal(sample.state, state);

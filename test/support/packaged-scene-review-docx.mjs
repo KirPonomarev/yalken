@@ -5428,7 +5428,7 @@ function mac16NotesObserver() {
       location.lineNumber === site.lineNumber && location.columnNumber === site.columnNumber;
   }
   function event(message) {
-    if (!frame || finished) return;
+    if (!frame || !binding?.hash || finished) return;
     const p = message.params ?? {};
     if (message.method === 'Target.detachedFromTarget' &&
         (p.sessionId === frame.sessionId || p.targetId === frame.targetId)) fault ??= 'FOREIGN';
@@ -5468,10 +5468,14 @@ function mac16NotesObserver() {
   }
   async function arm(driver, ownerFrame, owner, notesBinding) {
     frame = ownerFrame; pin = owner; binding = notesBinding; send = driver.send;
+    if (!binding?.hash) {
+      fault = 'UNAVAILABLE';
+      return;
+    }
     const armDeadline = performance.now() + 1500;
     const setup = (method, params) => send(method, params, workTimeout(armDeadline, 1000));
     try {
-      assert.ok(binding?.hash && driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
+      assert.ok(driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
       const { project, scene, generation, request, latest, queryProject, queryScene, result, dirty, message,
         editor, currentEditor, projection, key, dispatchTransaction, pluginTransaction, pluginPrevious, pluginResult } = binding;
       const literal = JSON.stringify;
@@ -6477,6 +6481,27 @@ async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark },
   return qualified;
 }
 
+function mac16VerifyPackage({ readSource, readPackaged, readSeals, head, tree }, trace, emit = receipt) {
+  let renderer;
+  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
+    trace.at('package-source-role');
+    const expected = readSource(path);
+    trace.at('package-role-equivalence');
+    assert.ok(readPackaged(path).equals(expected), 'MAC-16 packaged source role mismatch');
+    if (path === 'src/renderer/editor.bundle.js') renderer = expected;
+  }
+  trace.at('package-seal');
+  const sealed = readSeals();
+  let notesBinding;
+  try { notesBinding = mac16NotesBinding(renderer); }
+  catch { notesBinding = { failure: 'notes-binding-error' }; }
+  // The collector already preserves this package receipt through its
+  // diagnostic cap, independently of the original MAC-16 outcome.
+  emit('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256,
+    ...(notesBinding.failure ? { code: 'UNAVAILABLE', operand: notesBinding.failure } : {}) });
+  return { sealed, notesBinding };
+}
+
 async function mainMac16History(trace) {
   trace.at('host-platform');
   assert.equal(process.platform, 'darwin');
@@ -6502,19 +6527,13 @@ async function mainMac16History(trace) {
   const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   trace.at('asar-reader');
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
-  let notesBinding;
-  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
-    trace.at('package-source-role');
-    const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
-      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 });
-    trace.at('package-role-equivalence');
-    assert.ok(extractFile(asar, path).equals(expected), 'MAC-16 packaged source role mismatch');
-    if (path === 'src/renderer/editor.bundle.js') notesBinding = mac16NotesBinding(expected);
-  }
-  trace.at(notesBinding.failure ?? 'notes-binding');
-  assert.ok(notesBinding.hash, 'MAC-16 Notes observation UNAVAILABLE: ' + notesBinding.failure);
-  trace.at('package-seal');
-  const sealed = [markdownFile(asar).proof, markdownFile(executable).proof];
+  const { sealed, notesBinding } = mac16VerifyPackage({
+    head, tree,
+    readSource: path => path.includes('.bundle.') ? readOwnedFile(resolve(path))
+      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 }),
+    readPackaged: path => extractFile(asar, path),
+    readSeals: () => [markdownFile(asar).proof, markdownFile(executable).proof],
+  }, trace);
   trace.at('profile-parent-resolution');
   const tmp = realpathSync(tmpdir());
   trace.at('profile-create');
@@ -6533,8 +6552,6 @@ async function mainMac16History(trace) {
   const diagnostic = { notesBinding,
     binding: { head, tree, asar: sealed[0].sha256, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, observer } };
   const session = { root, executable, asar, sealed, tmp, assertProfile, diagnostic };
-  trace.at('package-receipt');
-  receipt('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256 });
   await runMac16History(session, trace);
 }
 
@@ -7646,7 +7663,7 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesBinding, mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical };
+export { mac16NotesBinding, mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16VerifyPackage };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
