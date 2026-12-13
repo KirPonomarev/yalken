@@ -1887,15 +1887,41 @@ test('registered Entity Dossier preserves an explicit source entity after Reassi
   }
 });
 
-function mountRelationDossier(publication, read) {
+function mountRelationDossier(publication, read, authoring) {
   class Element {
     children = [];
     dataset = {};
+    parentNode = null;
+    listeners = new Map();
+    get parentElement() { return this.parentNode; }
+    get isConnected() { return this === host || this.parentNode?.isConnected === true; }
     get childElementCount() { return this.children.length; }
-    set innerHTML(html) { assert.equal(html, ''); this.children = []; }
-    appendChild(child) { this.children.push(child); return child; }
+    set innerHTML(html) { assert.equal(html, ''); this.replaceChildren(); }
+    appendChild(child) { return this.insertBefore(child, null); }
     append(...children) { for (const child of children) this.appendChild(child); }
+    insertBefore(child, before) {
+      const index = before === null ? this.children.length : this.children.indexOf(before);
+      assert.ok(index >= 0);
+      child.parentNode = this;
+      this.children.splice(index, 0, child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    replaceChildren(...children) {
+      for (const child of [...this.children]) child.remove();
+      this.append(...children);
+    }
     setAttribute() {}
+    addEventListener(event, handler) { this.listeners.set(event, handler); }
+    click() {
+      assert.equal(this.isConnected, true);
+      assert.equal(this.disabled, false);
+      return this.listeners.get('click')();
+    }
   }
   const { view } = publication;
   view.document.createElement = () => new Element();
@@ -1929,6 +1955,12 @@ function mountRelationDossier(publication, read) {
       return reply;
     },
   });
+  const authoringSource = authoring ? [
+    editorSection('function withEditorModeCommandPayload(', '\nasync function invokePreloadUiCommandBridge('),
+    editorSection('function getAtlasAssociationState(', '\nfunction guardAtlasAssociationDraftUnload('),
+    editorSection('function appendAtlasReportsRow(', '\nfunction renderAtlasReportsSavedQueriesState('),
+  ] : [];
+  if (authoring) Object.assign(view, authoring);
   const commands = vm.runInContext([
     editorSection('function reviewSurfaceIsPlainObject(', '\nfunction reviewSurfaceText('),
     editorSection('const ATLAS_SURFACE_IDS = Object.freeze([', '\n]);') + '\n]);',
@@ -1940,6 +1972,7 @@ function mountRelationDossier(publication, read) {
     editorSection('function normalizeAtlasRelationDossier(', '\nfunction normalizeAtlasMatrixAxis('),
     editorSection('function activateAtlasMatrixCell(', '\nfunction handleAtlasMatrixGridKeydown('),
     editorSection('async function readAtlasTemporalSceneTimeBasis(', '\nfunction appendAtlasTemporalSceneTime('),
+    ...authoringSource,
     `const refreshRelation = refreshAtlasRelationDossier;
      refreshAtlasRelationDossier = (...args) => completion = refreshRelation(...args);
      ({ selectAtlasRelation, activateAtlasMatrixCell, readAtlasTemporalSceneTimeBasis, openAtlasDossierEvidenceInScene });`,
@@ -1952,7 +1985,7 @@ function mountRelationDossier(publication, read) {
     return { status: host.dataset.atlasRelationDossierStatus, title: title.textContent, quotes: quotes.sort() };
   };
   return {
-    ...commands, host, requests, rendered,
+    ...commands, requests, rendered, find: predicate => descendants(host).find(predicate),
     completion: () => view.completion,
     begin(pair) {
       view.currentRightTab = 'atlas';
@@ -1961,17 +1994,11 @@ function mountRelationDossier(publication, read) {
   };
 }
 
-test('registered Relation Dossier keeps an explicit pair across ordinary scene publications', { timeout: 30000 }, async t => {
-  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
-  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
-  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
-  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
-  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
-  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+async function openSavedRelationDossierBook(t, projectName, openId, hashCanonicalValue) {
   const queryId = WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER;
   const [anna, xenia, mira, oleg] = ['relation-a-anna', 'relation-b-xenia', 'relation-c-mira', 'relation-d-oleg'];
-  const original = '🧭 Anna met Xenia.', changed = '🧭 Anna met Nadia.', other = 'Mira met Oleg.';
-  const f = await openSavedTopologyDossierBook(t, 'Relation selection across saved scenes',
+  const original = '🧭 Anna met Xenia.', other = 'Mira met Oleg.';
+  const f = await openSavedTopologyDossierBook(t, projectName,
     [{ blocks: [original] }, { name: 'Other scene B', blocks: [other] }], anna, openId);
   const [a, b] = f.ids;
   for (const [entityId, name] of [[anna, 'Anna'], [xenia, 'Xenia'], [mira, 'Mira'], [oleg, 'Oleg']]) {
@@ -1997,6 +2024,19 @@ test('registered Relation Dossier keeps an explicit pair across ordinary scene p
   const expectedB = [[b, 'Mira', 0, 4], [b, 'Oleg', 9, 13]];
   const evidence = dossier => dossier.evidencePacket.rows.filter(row => row.rowKind === 'observation')
     .map(row => [row.sceneId, row.quote, row.startOffset, row.endOffset]).sort((l, r) => l[2] - r[2]);
+  return { f, a, b, anna, xenia, mira, oleg, original, initialA, initialB, associationId, shaRevision, read, evidence, expectedA, expectedB };
+}
+
+test('registered Relation Dossier keeps an explicit pair across ordinary scene publications', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const { f, a, b, anna, xenia, mira, oleg, original, initialA, initialB, associationId, read, evidence, expectedA, expectedB }
+    = await openSavedRelationDossierBook(t, 'Relation selection across saved scenes', openId, hashCanonicalValue);
+  const changed = '🧭 Anna met Nadia.';
   const first = await read({ leftEntityId: anna, rightEntityId: xenia });
   const another = await read({ leftEntityId: mira, rightEntityId: oleg });
   assert.equal(first.state, 'ready');
@@ -2156,4 +2196,185 @@ test('registered Relation Dossier keeps an explicit pair across ordinary scene p
   assert.deepEqual(locateRequests.map(entry => entry.request), [{ projectId: f.projectId, pairId: pair.pairId, limit: 8 }]);
   assert.deepEqual([snapshot().documentId, snapshot().selectionRange, publication.effects],
     [a, { start: 3, end: 7 }, [['focus', a], ['select', a, 3, 7, 'Anna']]]);
+});
+
+test('registered Relation Dossier retracts an ordinary author association and reads its history after reopen', { timeout: 30000 }, async t => {
+  const { createCommandRegistry } = await import('../../src/renderer/commands/registry.mjs');
+  const { createCommandRunner } = await import('../../src/renderer/commands/runCommand.mjs');
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { COMMAND_BUS_ROUTE, runCommandThroughBus } = await import('../../src/renderer/commands/commandBusGuard.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { hashCanonicalValue: hash } = await import('../../src/core/browser-safe-hash.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const command = 'atlas.association.record';
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const { f, a, b, anna, xenia, mira, oleg, initialA, initialB, associationId, shaRevision, read, evidence, expectedA, expectedB }
+    = await openSavedRelationDossierBook(t, 'Ordinary association withdrawal', openId, hash);
+
+  const first = await read({ leftEntityId: anna, rightEntityId: xenia });
+  const primary = await read({ leftEntityId: mira, rightEntityId: oleg });
+  const pairId = primary.selectedPairId;
+  assert.ok(first.selectedPairId && pairId && first.selectedPairId !== pairId);
+  assert.deepEqual([evidence(first), evidence(primary)], [expectedA, expectedB]);
+  const paged = { pairId, authoredOffset: 1, selectedAssociationId: associationId };
+  const roles = [f.manifestPath, ...['product-session.v2.json', 'command-receipt-authority-store.v2.json']
+    .map(name => path.join(f.root, '.stage10-local', name))];
+  const durable = () => {
+    const bytes = roles.map(file => readFileSync(file));
+    const [manifest, session, authority] = bytes.map(value => JSON.parse(value.toString('utf8')));
+    return { bytes, manifestRevision: shaRevision(bytes[0]), associations: manifest.atlas.authoredAssociations,
+      events: session.eventLog.events, receipts: authority.receipts };
+  };
+  const before = durable();
+  const original = before.associations[associationId];
+  const beforeRead = await read(paged);
+  const beforeAuthored = beforeRead.authoredAssociations;
+  assert.deepEqual([original.revisions.length, original.revisions[0].status, original.revisions[0].source.quote,
+    beforeAuthored.manifestRevision, beforeAuthored.currentAssociationCount, beforeAuthored.rows,
+    beforeAuthored.selected.associationId, beforeAuthored.selected.recordHash],
+  [1, 'active', 'Mira', before.manifestRevision, 1, [], associationId, hash(original)]);
+
+  const registry = createCommandRegistry();
+  const dispatches = [];
+  registerProjectCommands(registry, { electronAPI: { async invokeUiCommandBridge({ commandId, payload, route }) {
+    assert.deepEqual([commandId, route], [command, COMMAND_BUS_ROUTE]);
+    const wire = structuredClone(payload);
+    const reply = await f.raw(commandId, wire);
+    dispatches.push({ wire, reply });
+    return reply;
+  } } });
+  const publication = mountPublishedDossier({
+    projectId: f.projectId, entityId: anna, sceneId: a, projection: await f.dossier(),
+    api: { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue: hash, buildAtlasDossierLayoutPresentation,
+      positionForTextOffset, textOffsetForPosition },
+    bridges: { query: f.query, open: () => assert.fail('Retract must not navigate') },
+  });
+  const ui = mountRelationDossier(publication, f.query, {
+    COMMAND_BUS_ROUTE, runCommandThroughBus,
+    runCommand: createCommandRunner(registry, { capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' } }),
+  });
+
+  async function adoptOpen(id, params, beforeId) {
+    const sends = [];
+    const send = f.contents.send, frame = f.contents.mainFrame;
+    f.contents.send = function(channel, message) {
+      if (channel === 'editor:set-text') {
+        assert.equal(this, f.contents);
+        assert.equal(this.mainFrame, frame);
+        sends.push(structuredClone(message));
+      }
+      return send.call(this, channel, message);
+    };
+    let reply;
+    try { reply = await f.ok(id, params); } finally { f.contents.send = send; }
+    assert.equal(sends.length, 1);
+    const [sent] = sends;
+    assert.deepEqual([sent.projectId, sent.documentId], [f.projectId, reply.documentId]);
+    assert.match(sent.periodicBackupPublicationId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u);
+    assert.notEqual(sent.periodicBackupPublicationId, beforeId);
+    publication.receive(sent);
+    const accepted = publication.snapshot();
+    assert.deepEqual([accepted.projectId, accepted.documentId, accepted.periodicBackupPublicationId, accepted.content],
+      [f.projectId, reply.documentId, sent.periodicBackupPublicationId, sent.content]);
+    return { reply, accepted };
+  }
+
+  await adoptOpen(openId, { projectId: f.projectId, nodeId: b }, '');
+  ui.begin({ pairId, leftEntityId: mira, rightEntityId: oleg });
+  await ui.completion();
+  const savedLink = ui.find(node => node.dataset.atlasAssociationSavedAction === 'select'
+    && node.dataset.atlasAssociationId === associationId);
+  assert.ok(savedLink);
+  await savedLink.click();
+  const withdraw = ui.find(node => node.dataset.atlasAssociationAction === 'retract');
+  assert.equal(withdraw.textContent, 'Отозвать связь');
+  assert.equal(withdraw.disabled, false);
+  assert.deepEqual(durable().bytes, before.bytes);
+
+  await withdraw.click();
+  assert.equal(dispatches.length, 1);
+  const [{ wire, reply }] = dispatches;
+  assert.deepEqual(wire, { projectId: f.projectId, editorMode: 'tiptap', operation: 'retract', associationId,
+    expectedManifestRevision: before.manifestRevision, expectedAssociationHash: hash(original) });
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  const receipt = reply.value.receipt;
+  assert.deepEqual([receipt.commandId, receipt.status, receipt.capabilityRevalidated, receipt.storageWritten], [command, 'APPLIED', true, true]);
+  assert.match(ui.find(node => node.id === 'atlas-association-author-status').textContent, /Связь отозвана/);
+  assert.equal(withdraw.disabled, true);
+  assert.ok(ui.find(node => node.textContent === 'Фрагмент · Отозвана · Версий: 2'));
+  const applied = durable();
+  const record = applied.associations[associationId];
+  const event = applied.events.at(-1), revision = record.revisions.at(-1);
+  assert.deepEqual(applied.events.slice(0, -1), before.events);
+  assert.deepEqual(applied.receipts, [...before.receipts, receipt]);
+  assert.deepEqual([event.commandId, event.opId, event.preStateHash, event.postStateHash, event.operationEnvelope.payload.associationId,
+    event.operationEnvelope.payload.operation, event.operationEnvelopeDigest],
+  [command, receipt.operationId, receipt.preStateHash, receipt.postStateHash, associationId, 'retract', hash(event.operationEnvelope)]);
+  assert.deepEqual(applied.associations, { ...before.associations, [associationId]: record });
+  assert.deepEqual(record, { ...original, revisions: [original.revisions[0],
+    { ...original.revisions[0], revision: 2, commandSeq: revision.commandSeq, status: 'retracted' }] });
+  assert.ok(revision.commandSeq > original.revisions[0].commandSeq);
+  assert.notEqual(applied.manifestRevision, before.manifestRevision);
+
+  async function verifyResult() {
+    const result = await read(paged), authored = result.authoredAssociations;
+    assert.deepEqual([result.state, result.selectedPairId, result.requestedPairId, evidence(result)],
+      ['ready', pairId, pairId, expectedB]);
+    assert.deepEqual([authored.state, authored.total, authored.offset, authored.rows, authored.currentAssociationCount,
+      authored.selected.associationId, authored.selected.revisionCount, authored.selected.recordHash, authored.selected.latest, authored.selected.sourceState],
+    ['ready', 1, 1, [], 0, associationId, 2, hash(record), revision, 'current']);
+    const neighboring = await read({ pairId: first.selectedPairId });
+    assert.deepEqual([neighboring.selectedPairId, evidence(neighboring)], [first.selectedPairId, expectedA]);
+    const currentScenes = await Promise.all(f.ids.map(f.saved));
+    for (const [current, saved] of [[currentScenes[0], initialA], [currentScenes[1], initialB]]) {
+      assert.deepEqual([current.id, current.nodePath, current.bytes, current.markerSha, current.wp201.sceneDigest],
+        [saved.id, saved.nodePath, saved.bytes, saved.markerSha, saved.wp201.sceneDigest]);
+    }
+    assert.deepEqual(durable().bytes, applied.bytes);
+    return result;
+  }
+
+  const after = await verifyResult();
+  const previousPublication = publication.snapshot().periodicBackupPublicationId;
+  const { reply: reopened, accepted } = await adoptOpen('cmd.project.lifecycle.open', { projectId: f.projectId }, previousPublication);
+  assert.deepEqual([reopened.opened, reopened.projectId, reopened.stage10Bootstrap?.productLifecycleReachable], [true, f.projectId, true]);
+  assert.ok([a, b].includes(accepted.documentId));
+  await ui.completion();
+  assert.equal(ui.requests.at(-1).publicationId, accepted.periodicBackupPublicationId);
+  assert.deepEqual(ui.requests.at(-1).request,
+    { projectId: f.projectId, limit: 8, pairId, leftEntityId: mira, rightEntityId: oleg, selectedAssociationId: associationId, authoredOffset: 0 });
+  assert.deepEqual(await verifyResult(), after);
+
+  const errors = [];
+  for (const [expected, expectedManifestRevision, expectedAssociationHash] of [
+    ['E_ATLAS_ASSOCIATION_RECORD_STALE', applied.manifestRevision, hash(original)],
+    ['E_ATLAS_ASSOCIATION_MANIFEST_STALE', before.manifestRevision, hash(record)],
+  ]) {
+    const refused = await f.raw(command, { ...wire, expectedManifestRevision, expectedAssociationHash });
+    const outer = refused.value?.error || refused.error;
+    const kernel = refused.value?.applyResult?.error;
+    const reason = { outer, kernel, reason: refused.reason };
+    assert.equal(refused.ok, false, JSON.stringify(reason));
+    if (expected === 'E_ATLAS_ASSOCIATION_RECORD_STALE') {
+      assert.deepEqual([outer?.code, outer?.details?.innerCode, kernel?.code],
+        ['E_COLLAB_EVENTLOG_APPLY_COMMAND_FAILED', expected, expected], JSON.stringify(reason));
+    } else {
+      assert.equal(outer?.code, expected, JSON.stringify(reason));
+      assert.equal(kernel, undefined);
+    }
+    assert.deepEqual(durable().bytes, applied.bytes);
+    errors.push((kernel || outer).code);
+  }
+  await verifyResult();
+  assert.equal(dispatches.length, 1);
+  t.diagnostic('RELATION_RETRACT ' + JSON.stringify({
+    projectId: f.projectId, associationId, pairId, opId: receipt.operationId, eventDigest: event.operationEnvelopeDigest,
+    manifestRevisions: [before.manifestRevision, applied.manifestRevision], recordHashes: [hash(original), hash(record)],
+    revisions: record.revisions.map(({ revision, commandSeq, status }) => ({ revision, commandSeq, status })),
+    contributors: [beforeAuthored.currentAssociationCount, after.authoredAssociations.currentAssociationCount],
+    rowsAtOffset: after.authoredAssociations.rows, evidenceA: expectedA, evidenceB: expectedB, errors,
+    reopen: { documentId: accepted.documentId, before: previousPublication, adopted: accepted.periodicBackupPublicationId },
+    sceneWP201: [initialA, initialB].map(saved => ({ id: saved.id, sceneDigest: saved.wp201.sceneDigest, marker: saved.markerSha })),
+  }));
 });
