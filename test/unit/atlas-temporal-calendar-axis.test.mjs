@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
-import { promises as fs, readFileSync } from 'node:fs';
+import { promises as fs, readFileSync, renameSync } from 'node:fs';
 import { Session } from 'node:inspector/promises';
+import Module from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileFunction, constants, createContext, runInContext } from 'node:vm';
 import envelope from '../../src/core/ipc-envelope-v1.cjs';
 import documentEnvelope from '../../src/core/document-content-envelope-v1.cjs';
+import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
 import { deriveAtlasMentionIndex } from '../../src/derived/atlas/deriveAtlasMentionIndex.mjs';
@@ -419,6 +421,233 @@ test('Overview accepts a missing optional section and binds the remaining ordere
   const reordered = await fixture.overview();
   assert.equal(reordered.analyticsScheduler.mode, 'completed');
   assert.deepEqual(reordered.atlasOverview.sceneCoverage.map(x => x.sceneId), ids.slice(0, 3));
+});
+
+async function openSavedOverviewBook(t, name, beforeSchedule) {
+  const load = Module._load;
+  const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
+  let host;
+  try {
+    if (beforeSchedule) Module._load = function (request, parent, ...args) {
+      const loaded = load.call(this, request, parent, ...args);
+      if (parent?.filename !== mainFile || loaded !== schedulerModule) return loaded;
+      return { ...loaded, createAtlasAnalyticsScheduler(options) {
+        const scheduler = loaded.createAtlasAnalyticsScheduler(options);
+        return { ...scheduler, schedule(input) {
+          beforeSchedule(input);
+          return scheduler.schedule(input);
+        } };
+      } };
+    };
+    host = await openMain(t, { completeStartup: true });
+  } finally { Module._load = load; }
+  t.after(() => fs.rm(host.root, { recursive: true, force: true }));
+  await host.startup.ready;
+  const savedGenerations = [];
+  const send = host.window.webContents.send.bind(host.window.webContents);
+  host.window.webContents.send = (channel, payload) => {
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') savedGenerations.push(payload.ack.savedGeneration);
+    return send(channel, payload);
+  };
+  const command = async (id, payload = {}) => {
+    const reply = await host.invoke('ui:command-bridge', id, payload);
+    assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+    return reply.value;
+  };
+  const { projectId, documentId: first } = await command('cmd.project.lifecycle.create', { projectName: name });
+  const root = path.join(host.documents, 'craftsman', name);
+  const manifestPath = path.join(root, 'project.craftsman.json');
+  const manifest = () => JSON.parse(readFileSync(manifestPath));
+  const scenePath = id => path.join(root, manifest().treeIdentity.nodes[id].bindingKey.slice('file:'.length));
+  const walk = node => [node, ...(node.children || []).flatMap(walk)];
+  const tree = async () => {
+    const reply = await workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(reply.projectId, projectId);
+    return reply;
+  };
+  const parent = walk((await tree()).root).find(node => node.children?.some(child => child.nodeId === first));
+  assert.ok(parent);
+  const { nodeId: second } = await command('cmd.project.tree.createNode',
+    { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Adjacent scene' });
+  assert.notEqual(first, second);
+  const open = async id => {
+    assert.equal((await command('cmd.project.document.open', { projectId, nodeId: id })).ok, true);
+    assert.equal(host.editor.documentId, id);
+  };
+  async function save(id, text) {
+    await open(id);
+    const generation = host.editor.generation + 1;
+    const content = documentEnvelope.composeObservablePayload({ doc: documentEnvelope.buildParagraphDocumentFromText(text) });
+    host.editor = { ...host.editor, generation, plainText: text, content };
+    const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(dirty.ok, true, JSON.stringify(dirty));
+    assert.equal((await command('cmd.project.save')).ok, true);
+    assert.equal(savedGenerations.at(-1), generation);
+    const actual = await projectTransaction.readVerifiedProjectTransaction({ scenePath: scenePath(id), manifestPath });
+    assert.equal(actual.sceneDigest, crypto.createHash('sha256').update(readFileSync(scenePath(id))).digest('hex'));
+  }
+  await save(first, 'Anna remains.');
+  await save(second, 'Boris arrives.');
+  assert.equal(savedGenerations.length, 2);
+  await command('atlas.entity.create', { entityId: 'coverage-anna', entityKind: 'character', name: 'Anna' });
+  await command('atlas.entity.create', { entityId: 'coverage-boris', entityKind: 'character', name: 'Boris' });
+  const overview = (limit = 5) => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId, limit });
+  return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, command, overview };
+}
+
+function assertOverviewCoverage(reply, expectedIds, expectedObservations) {
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  assert.equal(reply.atlasOverview.state, 'ready');
+  assert.deepEqual(reply.atlasOverview.sceneCoverage.map(row => row.sceneId), expectedIds);
+  assert.equal(reply.atlasOverview.summary.observationCount, expectedObservations);
+}
+
+function assertUnreadableOverview(reply) {
+  const actual = { ok: reply.ok, code: reply.error?.code, hasOverview: Object.hasOwn(reply, 'atlasOverview') };
+  assert.deepEqual(actual, { ok: false, code: 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', hasOverview: false });
+}
+
+test('registered Overview requires every saved live scene at input and final readback', async t => {
+  const book = await openSavedOverviewBook(t, 'Overview registered scene coverage');
+  const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+  const manifestBefore = readFileSync(manifestPath);
+  const requiredPath = scenePath(second);
+  const [firstMarker, secondMarker] = [first, second].map(id => projectTransaction.commitPathFor(scenePath(id)));
+  const paths = [scenePath(first), firstMarker, secondMarker];
+  const protectedBytes = paths.map(file => readFileSync(file));
+  const original = readFileSync(requiredPath);
+  const parked = path.join(host.root, 'held-overview-scene.txt');
+
+  await t.test('refuses the first and repeated query when a registered file is absent before discovery', async () => {
+    const warm = await overview();
+    assertOverviewCoverage(warm, [first, second], 2);
+    assert.equal((await overview()).analyticsScheduler.mode, 'retained');
+    let firstMissing, repeatMissing;
+    await fs.rename(requiredPath, parked);
+    try {
+      assert.equal(manifest().treeIdentity.nodes[second].present, true);
+      await assert.rejects(fs.access(requiredPath), { code: 'ENOENT' });
+      firstMissing = await overview();
+      repeatMissing = await overview();
+      assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+      assert.deepEqual(paths.map(file => readFileSync(file)), protectedBytes);
+      assert.deepEqual(readFileSync(parked), original);
+    } finally { await fs.rename(parked, requiredPath); }
+    assertOverviewCoverage(await overview(), [first, second], 2);
+    assertUnreadableOverview(firstMissing);
+    assertUnreadableOverview(repeatMissing);
+  });
+
+  await t.test('refuses loss at the final physical read and never retains that job', async st => {
+    const directory = path.dirname(requiredPath);
+    const readdir = fs.readdir;
+    let visits = 0;
+    let parkedForReadback = false;
+    let reply;
+    const directoryReader = st.mock.method(fs, 'readdir', async (file, options) => {
+      if (file === directory && ++visits === 3) {
+        await fs.rename(requiredPath, parked);
+        parkedForReadback = true;
+      }
+      return readdir(file, options);
+    });
+    try { reply = await overview(4); }
+    finally {
+      directoryReader.mock.restore();
+      if (parkedForReadback) await fs.rename(parked, requiredPath);
+    }
+    assert.equal(visits, 3);
+    assert.equal(parkedForReadback, true);
+    assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+    assert.deepEqual(paths.map(file => readFileSync(file)), protectedBytes);
+    assert.deepEqual(readFileSync(requiredPath), original);
+    const restored = await overview(4);
+    assertOverviewCoverage(restored, [first, second], 2);
+    assert.equal(restored.analyticsScheduler.mode, 'completed');
+    assert.equal((await overview(4)).analyticsScheduler.mode, 'retained');
+    assert.deepEqual({ ok: reply.ok, code: reply.error?.code, hasOverview: Object.hasOwn(reply, 'atlasOverview') },
+      { ok: false, code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', hasOverview: false });
+  });
+});
+
+test('registered Overview preserves optional and legacy reads and ordinary Merge retirement', async t => {
+  const book = await openSavedOverviewBook(t, 'Overview compatible scene coverage');
+  const { first, second, projectId, scenePath, overview } = book;
+  const tree = await book.tree();
+  const optional = book.walk(tree.root).find(node => node.kind === 'roman-section');
+  assert.ok(optional);
+  await assert.rejects(fs.access(scenePath(optional.nodeId)), { code: 'ENOENT' });
+  assertOverviewCoverage(await overview(), [first, second], 2);
+
+  const before = readFileSync(book.manifestPath);
+  const legacy = path.join(path.dirname(scenePath(second)), '99_Unregistered fixture.txt');
+  await fs.writeFile(legacy, 'Anna walks.', { flag: 'wx' });
+  try {
+    const withLegacy = await overview();
+    assert.equal(withLegacy.ok, true, JSON.stringify(withLegacy.error));
+    assert.equal(withLegacy.atlasOverview.sceneCoverage.length, 3);
+    assert.equal(withLegacy.atlasOverview.summary.observationCount, 3);
+    assert.deepEqual(readFileSync(book.manifestPath), before);
+  } finally { await fs.unlink(legacy); }
+  assertOverviewCoverage(await overview(), [first, second], 2);
+  assert.deepEqual(readFileSync(book.manifestPath), before);
+
+  await book.open(first);
+  const beforeMerge = await book.tree();
+  const changed = await book.command('cmd.project.tree.mergeNextScene', { projectId, nodeId: first, expectedDocumentId: first,
+    expectedGeneration: book.host.editor.generation, expectedTreeRevision: beforeMerge.treeRevision,
+    expectedTreeContentPublicationId: book.host.editor.treeContentPublicationId || '' });
+  assert.equal(changed.changed, true);
+  assert.equal(book.manifest().treeIdentity.nodes[second].present, false);
+  const merge = await projectTransaction.readVerifiedProjectTreeMutation({ manifestPath: book.manifestPath, projectId });
+  assert.equal(merge.lastMutation.kind, 'merge');
+  assertOverviewCoverage(await overview(), [first], 2);
+  const repeat = await overview();
+  assertOverviewCoverage(repeat, [first], 2);
+  assert.equal(repeat.analyticsScheduler.mode, 'retained');
+});
+
+test('registered Overview checks that required files still exist before delivering a retained result', async t => {
+  let beforeSchedule;
+  const book = await openSavedOverviewBook(t, 'Overview retained scene coverage', input => beforeSchedule?.(input));
+  const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+  const warm = await overview();
+  assertOverviewCoverage(warm, [first, second], 2);
+  const revision = warm.analyticsScheduler.sourceRevision;
+  const original = readFileSync(scenePath(second));
+  const manifestBefore = readFileSync(manifestPath);
+  const parked = path.join(host.root, 'held-retained-overview-scene.txt');
+  let calls = 0;
+  const admit = input => {
+    assert.equal(input.queryId, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW);
+    assert.equal(input.sourceRevision, revision);
+    calls++;
+  };
+  beforeSchedule = admit;
+  const same = await overview();
+  assert.equal(calls, 1);
+  assertOverviewCoverage(same, [first, second], 2);
+  assert.equal(same.analyticsScheduler.mode, 'retained');
+  assert.equal(same.analyticsScheduler.jobId, warm.analyticsScheduler.jobId);
+
+  beforeSchedule = input => {
+    admit(input);
+    assert.equal(manifest().treeIdentity.nodes[second].present, true);
+    renameSync(scenePath(second), parked);
+  };
+  let missing;
+  try {
+    missing = await overview();
+    assert.equal(calls, 2);
+    assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+    assert.deepEqual(readFileSync(parked), original);
+  } finally {
+    beforeSchedule = undefined;
+    if (calls === 2) await fs.rename(parked, scenePath(second));
+  }
+  assertOverviewCoverage(await overview(), [first, second], 2);
+  assertUnreadableOverview(missing);
 });
 
 test('Overview reads both source revisions and one Core snapshot with one mention index', async t => {

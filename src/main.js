@@ -20867,15 +20867,25 @@ function makeAtlasProductSceneProjectionError(code, reason, nodeId = '') {
   return error;
 }
 
-function findUnreadRegisteredAtlasSceneId(registry, scenes, identity) {
+function findUnreadRegisteredAtlasSceneId(registry, scenes, identity, onReadScene) {
   if (registry?.schemaVersion !== identity.PROJECT_TREE_IDENTITY_SCHEMA_VERSION || !isPlainObjectValue(registry.nodes)) return '';
   for (const [nodeId, record] of Object.entries(registry.nodes)) {
-    if (!/^tree-node-[a-f0-9]{32}$/u.test(nodeId) || record?.kind !== 'scene' || record.present !== true
-      || Object.hasOwn(scenes, nodeId)) continue;
+    if (!/^tree-node-[a-f0-9]{32}$/u.test(nodeId) || record?.kind !== 'scene' || record.present !== true) continue;
     const bindingKey = identity.normalizeTreeBindingKey(record.bindingKey);
-    if (bindingKey.startsWith('file:roman/') && bindingKey.toLowerCase().endsWith('.txt')) return nodeId;
+    if (bindingKey.startsWith('file:roman/') && bindingKey.toLowerCase().endsWith('.txt')) {
+      if (!Object.hasOwn(scenes, nodeId)) return nodeId;
+      onReadScene?.(nodeId);
+    }
   }
   return '';
+}
+
+function unreadRegisteredAtlasSceneError(nodeId) {
+  return makeAtlasProductSceneProjectionError(
+    'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
+    'ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
+    nodeId,
+  );
 }
 
 async function buildProductCoreStateForCurrentProject({
@@ -21020,13 +21030,7 @@ async function buildProductCoreStateForCurrentProject({
     // Only the stored registry can say which scene reads this snapshot owes.
     const identity = await loadProjectTreeIdentityModule();
     const unreadSceneId = findUnreadRegisteredAtlasSceneId(rawManifest.treeIdentity, scenes, identity);
-    if (unreadSceneId) {
-      throw makeAtlasProductSceneProjectionError(
-        'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
-        'ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
-        unreadSceneId,
-      );
-    }
+    if (unreadSceneId) throw unreadRegisteredAtlasSceneError(unreadSceneId);
   }
   const revisionBridgeModule = await loadAtlasProductRevisionBridgeModule();
   const revisionBridge = requireAtlasProductRevisionBridgeValue(
@@ -21130,6 +21134,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
   if (overview && computeHash(sourceManifest) !== manifestByteDigest) throw overviewStale();
   const manifestText = overview ? sourceManifest.toString('utf8') : sourceManifest;
   const orderedRevisions = [];
+  const overviewScenePaths = overview ? Object.create(null) : null;
   const envelope = overview ? await loadDocumentContentEnvelopeModule() : null;
   const sceneDigests = [];
   let timelineSceneDigest = null;
@@ -21152,8 +21157,10 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
       let text;
       if (overview || node.nodeId === timelineSceneId) {
         const bytes = await fs.readFile(guard.payload.path);
-        if (overview) orderedRevisions.push([node.nodeId, 'sha256:' + computeHash(bytes)]);
-        else timelineSceneDigest = computeHash(bytes);
+        if (overview) {
+          orderedRevisions.push([node.nodeId, 'sha256:' + computeHash(bytes)]);
+          overviewScenePaths[node.nodeId] = guard.payload.path;
+        } else timelineSceneDigest = computeHash(bytes);
         text = bytes.toString('utf8');
       } else {
         text = await fs.readFile(guard.payload.path, 'utf8');
@@ -21176,12 +21183,22 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     [`project:${projectId}:scenes`]: computeHash(JSON.stringify(sceneDigests)),
   };
   const sourceRevision = computeHash(JSON.stringify(dependencyRevisions));
+  // The tree is reconciled for display. Only the original manifest can tell
+  // whether a scene absent from this read was required.
+  const rawRegistry = overview ? JSON.parse(manifestText).treeIdentity : null;
+  const overviewRequiredScenes = [];
+  const unreadOverviewSceneId = rawRegistry
+    ? findUnreadRegisteredAtlasSceneId(rawRegistry, overviewScenePaths, await loadProjectTreeIdentityModule(),
+      id => overviewRequiredScenes.push([id, overviewScenePaths[id]]))
+    : '';
   return {
     projectId,
     dependencyRevisions,
     sourceRevision,
     ...(overview ? {
       overviewBasis: overviewSourceBasis(projectId, manifestByteDigest, 'sha256:' + manifestDigest, orderedRevisions),
+      overviewRequiredScenes,
+      unreadOverviewSceneId,
     } : {}),
     // Only a selected Timeline job includes raw bytes in the scheduler revision.
     ...(timelineSceneId ? { timelineSource: {
@@ -21236,6 +21253,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
     if (overviewRequest) {
       if (!overviewRequest.current()) throw overviewStale();
+      if (source.unreadOverviewSceneId) throw unreadRegisteredAtlasSceneError(source.unreadOverviewSceneId);
       const book = overviewRequest.book;
       if (book.projectId && book.projectId !== source.projectId) {
         activeOverviewBook = null;
@@ -21254,8 +21272,10 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       },
     };
   }
-  const { timelineSource, overviewBasis, ...sharedSource } = source;
-  const synchronized = atlasAnalyticsScheduler.synchronizeSource(sharedSource);
+  const { timelineSource, overviewBasis, overviewRequiredScenes } = source;
+  const synchronized = atlasAnalyticsScheduler.synchronizeSource({
+    projectId: source.projectId, sourceRevision: source.sourceRevision, dependencyRevisions: source.dependencyRevisions,
+  });
   if (!synchronized.ok) return synchronized;
   const pulseContext = queryId === ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID && payload?.explicitOpen === true
     ? [mainWindow, activeStage10ApplicationBootstrap, getProjectRootPath(), app.getPath('userData'),
@@ -21305,6 +21325,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       const latest = await readAtlasAnalyticsSourceRecord(source.projectId, timelineSceneId, queryId);
       graphRequest?.assertCurrent();
       if (overviewRequest && !overviewRequest.current()) throw overviewStale();
+      if (overviewRequest && latest.unreadOverviewSceneId) throw overviewStale();
       if (overviewBasis && latest.sourceRevision === source.sourceRevision && latest.overviewBasis !== overviewBasis) {
         throw overviewStale();
       }
@@ -21334,6 +21355,18 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       || overviewJob.jobId !== scheduled.scheduler.jobId || overviewJob.book.jobId !== overviewJob.jobId
       || scheduled.scheduler.sourceRevision !== source.sourceRevision))) {
       return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
+    }
+    // A retained answer has no scheduler readback. Verify the required names
+    // before returning it without rereading scene bytes or rebuilding the index.
+    if (!completed) {
+      const unread = overviewRequiredScenes.find(([, filePath]) => {
+        try { return !fsSync.lstatSync(filePath, { throwIfNoEntry: false })?.isFile(); }
+        catch { return true; }
+      });
+      if (unread) {
+        const error = unreadRegisteredAtlasSceneError(unread[0]);
+        return { ok: false, error: { code: error.code, reason: error.message } };
+      }
     }
     // Only the owning job may replace the prior parts, after the scheduler's
     // final revision, dependency, cancellation and lane checks.
@@ -22040,7 +22073,9 @@ async function handleWorkspaceAtlasOverviewQuery(payload = {}, job) {
   const safePayload = normalizeAtlasOverviewPayload(payload);
   const overviewModule = await loadAtlasOverviewModule();
   try {
-    const { projectId, coreState, manifestByteDigest } = await buildAtlasOverviewCoreState({ includeNavigatorCounters: false });
+    const { projectId, coreState, manifestByteDigest } = await buildAtlasOverviewCoreState({
+      includeNavigatorCounters: false, requireRegisteredSceneCoverage: true,
+    });
     const project = coreState.data.projects[projectId];
     const revisions = project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision]);
     if (!job.current() || job.signal.aborted || job.book.projectId !== projectId
