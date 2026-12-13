@@ -22935,24 +22935,55 @@ async function readAtlasSceneKnowledgeAsk(request, caller) {
     if (subject?.id !== subjectEntityId || subject.entityKind !== 'character' || subject.mergeState === 'MERGED') {
       return unavailable('UNKNOWN_SELECTION');
     }
-    const sources = [];
-    const readSource = async (target, revision) => {
-      if (!target) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+    const sources = new Map();
+    const snapshot = async target => {
+      if (!target || !isPathInside(binding.projectRoot, target)) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+      const held = sources.get(target);
+      if (held) {
+        assertRecoverySnapshot(held);
+        return held;
+      }
       const source = await readRecoverySnapshot(target, checkCurrent);
+      sources.set(target, source);
+      return source;
+    };
+    const readSource = async (target, revision) => {
+      const source = await snapshot(target);
       if (!source.raw || 'sha256:' + computeHash(source.raw) !== revision) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
-      sources.push(source);
     };
     await readSource(binding.manifestPath, project.manifestRevision);
     for (const id of project.sceneOrder) await readSource(resolveAtlasCausalScenePath(binding, id), project.scenes[id]?.sceneRevision);
+    // Let WP201 verify the exact bytes admitted above and hold its companion reads through publication.
+    const authority = await getMainProjectManifestAuthority(), continuations = [];
+    const commit = await readVerifiedProjectTransaction({
+      manifestPath: binding.manifestPath, scenePath: file,
+      fsAdapter: { ...fs, async readFile(target, options) {
+        const { raw } = await snapshot(target);
+        if (raw === null) throw recoveryFailure('ENOENT');
+        const encoding = typeof options === 'string' ? options : options?.encoding;
+        return encoding ? raw.toString(encoding) : Buffer.from(raw);
+      } },
+      verifyManifestContinuation: async request => {
+        const proof = await authority.verifyManifestContinuation({ ...request, projectId, captureCurrent: true });
+        if (proof.ok !== true || proof.projectId !== projectId || !proof.isCurrent?.()) return { ok: false };
+        continuations.push(proof);
+        return proof;
+      },
+    });
+    if ('sha256:' + commit.sceneDigest !== project.scenes[sceneId].sceneRevision) {
+      throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+    }
     const { deriveAtlasSceneKnowledgeAsk } = await loadAtlasContinuityLedgerSurfaceModule();
     const knowledgeAsk = deriveAtlasSceneKnowledgeAsk({ project, sceneId, subjectEntityId, generation, rowLimit });
     checkCurrent();
-    for (const source of sources) assertRecoverySnapshot(source);
+    for (const source of sources.values()) assertRecoverySnapshot(source);
+    if (continuations.some(proof => !proof.isCurrent())) throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
     if (knowledgeAsk.state !== 'ready') return unavailable(knowledgeAsk.reason);
     return { ok: true, atlasContinuityLedgerSurface: { state: 'ready', projectId, knowledgeAsk } };
   } catch (error) {
     logDevError('query.atlasContinuityLedgerSurface:scene-knowledge-ask', error);
     return unavailable(['E_ATLAS_BOOK_KNOWLEDGE_STALE', 'E_RECOVERY_SOURCE_CHANGED',
+      'E_PROJECT_TRANSACTION_COMMIT_READBACK', 'E_PROJECT_TRANSACTION_RECOVERY_REQUIRED',
       'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_PAYLOAD_INVALID', 'ENOENT'].includes(error?.code)
       ? 'UNKNOWN_STALE_SOURCE' : 'UNKNOWN_SOURCE_UNAVAILABLE');
   }

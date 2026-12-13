@@ -2576,9 +2576,10 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
     assert.equal(saved.revision, host.editor.generation);
     assert.equal(saved.sceneDigest, createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
     assert.equal(saved.manifestDigest, createHash('sha256').update(fs.readFileSync(book.manifest)).digest('hex'));
+    return saved;
   };
   await book.save(book.target, text + '\n');
-  await verifiedSave(book.target.file);
+  const firstSave = await verifiedSave(book.target.file);
   await record({ id: 'without-time', scene: sceneId, savedText: text, start: 0, end: 2, claim: 'Untimed claim' });
   const before = physical();
   const answer = await read();
@@ -2595,6 +2596,37 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
   assert.deepEqual(untimed.ui.authoring().selection, [0, 2]);
   assert.deepEqual(untimed.ui.authoring().navigation, ['atlas-continuity-ledger']);
   assert.deepEqual(physical(), before);
+
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+  const verifyManifestContinuation = request => authority.verifyManifestContinuation({ ...request, projectId: book.projectId });
+  const readCommit = () => readVerifiedProjectTransaction({ scenePath: book.target.file, manifestPath: book.manifest,
+    verifyManifestContinuation });
+  const currentManifest = fs.readFileSync(book.manifest);
+  const currentDigest = createHash('sha256').update(currentManifest).digest('hex');
+  assert.notEqual(currentDigest, firstSave.manifestDigest, 'the registered author write continued the save manifest');
+  assert.equal(answer.manifestRevision, 'sha256:' + currentDigest);
+  assert.equal((await readCommit()).transactionId, firstSave.transactionId);
+  const unboundManifest = Buffer.concat([currentManifest, Buffer.from(' \n')]);
+  assert.deepEqual(JSON.parse(unboundManifest), JSON.parse(currentManifest));
+  try {
+    fs.writeFileSync(book.manifest, unboundManifest);
+    await assert.rejects(readCommit, { code: 'E_PROJECT_TRANSACTION_COMMIT_READBACK' });
+    const unbound = physical();
+    assert.deepEqual(unbound[1], before[1], 'the scene bytes and saved range did not change');
+    const refusal = await read();
+    assert.deepEqual([refusal.state, refusal.totalMatched, refusal.rows],
+      ['unavailable', null, []], 'Ask requires a saved WP201/manifest pair');
+    untimed.ui.range(1, 1);
+    await untimed.ui.click(untimed.locate('without-time'));
+    assert.deepEqual(untimed.ui.authoring().selection, [1, 1]);
+    assert.deepEqual(untimed.ui.authoring().navigation, ['atlas-continuity-ledger']);
+    assert.equal(untimed.locate(), null);
+    assert.deepEqual(physical(), unbound);
+  } finally { fs.writeFileSync(book.manifest, currentManifest); }
+  assert.deepEqual(physical(), before);
+  assert.equal((await readCommit()).transactionId, firstSave.transactionId);
+  assert.deepEqual(await read(), answer, 'the original saved pair still answers');
 
   const tree = ok(await host.invoke('ui:workspace-query-bridge', WORKSPACE_QUERY_IDS.PROJECT_TREE, {
     projectId: book.projectId, tab: 'roman',
