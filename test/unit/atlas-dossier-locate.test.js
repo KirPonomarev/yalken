@@ -479,6 +479,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     statuses,
     evidenceId: row.ledgerRowId,
     wasWithdrawn: () => withdrawn,
+    view,
     awaitRefresh: () => refresh,
     snapshot() {
       readSnapshot({ requestId: 'read-accepted-publication', periodicBackupSnapshot: true });
@@ -1884,4 +1885,275 @@ test('registered Entity Dossier preserves an explicit source entity after Reassi
       }
     });
   }
+});
+
+function mountRelationDossier(publication, read) {
+  class Element {
+    children = [];
+    dataset = {};
+    get childElementCount() { return this.children.length; }
+    set innerHTML(html) { assert.equal(html, ''); this.children = []; }
+    appendChild(child) { this.children.push(child); return child; }
+    append(...children) { for (const child of children) this.appendChild(child); }
+    setAttribute() {}
+  }
+  const { view } = publication;
+  view.document.createElement = () => new Element();
+  view.console = { error(label, error) { throw new Error(label + ': ' + (error?.stack || error)); } };
+  const host = new Element();
+  const requests = [];
+  const noop = () => {};
+  Object.assign(view, {
+    HTMLElement: Element,
+    currentRightTab: 'manuscript',
+    currentAtlasSurface: 'relation',
+    ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
+    atlasRelationDossierHost: host, atlasRelationDossierState: {},
+    atlasSelectedRelation: { pairId: '', leftEntityId: '', rightEntityId: '' },
+    atlasCommandPublicationSequence: 0, atlasQueryPublicationSequences: new Map(), completion: null,
+    atlasAssociationAuthorDrafts: new Map(),
+    syncAtlasSurfaceCompositionState: noop, applyAtlasResolvedSurfaceBinding: noop, renderAtlasWorkspaceState: noop,
+    isAtlasWorkspaceAuthoredVisible: () => false,
+    renderAtlasAuthoredAssociations: noop,
+    isAtlasRelationReviewActionCommandId: () => false,
+    setCurrentAtlasSurface(surface, options) {
+      assert.equal(options.refresh, false);
+      view.currentAtlasSurface = surface;
+    },
+    async invokeWorkspaceQueryBridge(id, payload) {
+      assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER);
+      const request = structuredClone(payload);
+      const publicationId = view.currentPeriodicBackupPublicationId;
+      const reply = await read(id, request);
+      requests.push({ request, reply, publicationId });
+      return reply;
+    },
+  });
+  const commands = vm.runInContext([
+    editorSection('function reviewSurfaceIsPlainObject(', '\nfunction reviewSurfaceText('),
+    editorSection('const ATLAS_SURFACE_IDS = Object.freeze([', '\n]);') + '\n]);',
+    editorSection('function normalizeAtlasSurface(', '\nfunction '),
+    editorSection('function refreshActiveAtlasSurface(', '\nfunction '),
+    editorSection('function beginAtlasQueryPublication(', '\nfunction manualMapNumber('),
+    editorSection('function appendAtlasOverviewMetric(', '\nfunction createAtlasWorkspacePostureControls('),
+    editorSection('function normalizeAtlasAuthoredAssociations(', '\nfunction getAtlasAssociationState('),
+    editorSection('function normalizeAtlasRelationDossier(', '\nfunction normalizeAtlasMatrixAxis('),
+    editorSection('function activateAtlasMatrixCell(', '\nfunction handleAtlasMatrixGridKeydown('),
+    editorSection('async function readAtlasTemporalSceneTimeBasis(', '\nfunction appendAtlasTemporalSceneTime('),
+    `const refreshRelation = refreshAtlasRelationDossier;
+     refreshAtlasRelationDossier = (...args) => completion = refreshRelation(...args);
+     ({ selectAtlasRelation, activateAtlasMatrixCell, readAtlasTemporalSceneTimeBasis, openAtlasDossierEvidenceInScene });`,
+  ].join('\n'), view, { filename: 'editor.js (registered Relation Dossier refresh)' });
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  const rendered = () => {
+    const title = descendants(host).find(node => node.className === 'right-rail-atlas-relation-dossier-name');
+    const evidence = host.children.find(node => node.children[0]?.textContent === 'Pair evidence');
+    const quotes = evidence?.children[1].children.map(row => row.children[0].textContent) || [];
+    return { status: host.dataset.atlasRelationDossierStatus, title: title.textContent, quotes: quotes.sort() };
+  };
+  return {
+    ...commands, host, requests, rendered,
+    completion: () => view.completion,
+    begin(pair) {
+      view.currentRightTab = 'atlas';
+      commands.selectAtlasRelation(pair);
+    },
+  };
+}
+
+test('registered Relation Dossier keeps an explicit pair across ordinary scene publications', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const queryId = WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER;
+  const [anna, xenia, mira, oleg] = ['relation-a-anna', 'relation-b-xenia', 'relation-c-mira', 'relation-d-oleg'];
+  const original = '🧭 Anna met Xenia.', changed = '🧭 Anna met Nadia.', other = 'Mira met Oleg.';
+  const f = await openSavedTopologyDossierBook(t, 'Relation selection across saved scenes',
+    [{ blocks: [original] }, { name: 'Other scene B', blocks: [other] }], anna, openId);
+  const [a, b] = f.ids;
+  for (const [entityId, name] of [[anna, 'Anna'], [xenia, 'Xenia'], [mira, 'Mira'], [oleg, 'Oleg']]) {
+    await f.ok('atlas.entity.create', { projectId: f.projectId, entityId, name, entityKind: 'character' });
+  }
+  await f.openScene(b);
+  const shaRevision = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  const initialA = await f.saved(a), initialB = await f.saved(b);
+  const associationId = 'relation-fixture-authored';
+  await f.ok('atlas.association.record', {
+    projectId: f.projectId, editorMode: 'tiptap', operation: 'record', associationId, associationKind: 'ordinary',
+    direction: 'DIRECTED', sourceEntityId: mira, targetEntityId: oleg, scopeKind: 'FRAGMENT', expectedAssociationHash: '',
+    expectedManifestRevision: shaRevision(readFileSync(f.manifestPath)), expectedSceneRevision: shaRevision(initialB.bytes),
+    source: { sceneId: b, startOffset: 0, endOffset: 4, sceneTextHash: hashCanonicalValue(other) },
+  });
+  const read = async selectors => {
+    const response = await f.query(queryId, { projectId: f.projectId, limit: 8, ...selectors });
+    assert.equal(response.ok, true, JSON.stringify(response));
+    assert.equal(response.atlasRelationDossier.projectId, f.projectId);
+    return response.atlasRelationDossier;
+  };
+  const expectedA = [[a, 'Anna', 3, 7], [a, 'Xenia', 12, 17]];
+  const expectedB = [[b, 'Mira', 0, 4], [b, 'Oleg', 9, 13]];
+  const evidence = dossier => dossier.evidencePacket.rows.filter(row => row.rowKind === 'observation')
+    .map(row => [row.sceneId, row.quote, row.startOffset, row.endOffset]).sort((l, r) => l[2] - r[2]);
+  const first = await read({ leftEntityId: anna, rightEntityId: xenia });
+  const another = await read({ leftEntityId: mira, rightEntityId: oleg });
+  assert.equal(first.state, 'ready');
+  assert.equal(another.state, 'ready');
+  assert.deepEqual(evidence(first), expectedA);
+  assert.deepEqual(evidence(another), expectedB);
+  const pair = { pairId: first.selectedPairId, leftEntityId: anna, rightEntityId: xenia };
+  assert.ok(pair.pairId && another.selectedPairId && pair.pairId !== another.selectedPairId);
+
+  let publication;
+  const open = async (command, payload) => {
+    const before = publication.view.currentPeriodicBackupPublicationId;
+    const sends = [];
+    const send = f.contents.send, frame = f.contents.mainFrame;
+    f.contents.send = function(channel, message) {
+      if (channel === 'editor:set-text') {
+        assert.equal(this, f.contents);
+        assert.equal(this.mainFrame, frame);
+        sends.push(structuredClone(message));
+      }
+      return send.call(this, channel, message);
+    };
+    let reply;
+    try { reply = await f.raw(command, payload); } finally { f.contents.send = send; }
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(reply.value.documentId, payload.nodeId);
+    assert.equal(sends.length, 1);
+    const [sent] = sends;
+    assert.deepEqual([sent.projectId, sent.documentId], [f.projectId, payload.nodeId]);
+    assert.match(sent.periodicBackupPublicationId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u);
+    assert.notEqual(sent.periodicBackupPublicationId, before);
+    if (payload.atlasDossierLocate) assert.equal(reply.value.editorPublicationId, sent.periodicBackupPublicationId);
+    publication.receive(sent);
+    const accepted = publication.snapshot();
+    assert.deepEqual([accepted.projectId, accepted.documentId, accepted.periodicBackupPublicationId, accepted.content],
+      [f.projectId, payload.nodeId, sent.periodicBackupPublicationId, sent.content]);
+    return reply;
+  };
+  const ordinaryOpen = nodeId => open(openId, { projectId: f.projectId, nodeId });
+  let locateOpen, locateReceipt;
+  registerProjectCommands({ registerCommand(spec, run) {
+    if (spec.id === openId) locateOpen = run;
+  } }, { electronAPI: { invokeUiCommandBridge({ commandId, payload, route }) {
+    assert.deepEqual([commandId, route, payload.atlasDossierLocate], [openId, 'command.bus', true]);
+    return open(commandId, payload);
+  } } });
+  assert.equal(typeof locateOpen, 'function');
+  publication = mountPublishedDossier({
+    projectId: f.projectId, entityId: anna, sceneId: a, projection: await f.dossier(),
+    api: { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+      positionForTextOffset, textOffsetForPosition },
+    bridges: { query: f.query, async open(id, payload) {
+      assert.equal(id, openId);
+      locateReceipt = await locateOpen(payload);
+      return locateReceipt;
+    } },
+  });
+  const ui = mountRelationDossier(publication, f.query);
+  await ordinaryOpen(a);
+
+  const snapshot = () => publication.snapshot();
+  const observe = async () => {
+    assert.ok(ui.completion());
+    await ui.completion();
+    const { request, reply, publicationId } = ui.requests.at(-1);
+    assert.equal(publicationId, snapshot().periodicBackupPublicationId);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    const raw = reply.atlasRelationDossier, state = ui.rendered();
+    return {
+      requested: [request.pairId, request.leftEntityId, request.rightEntityId],
+      echoed: [raw.requestedPairId, raw.requestedLeftEntityId, raw.requestedRightEntityId],
+      selected: raw.selectedPairId, state: raw.state, rendered: state, evidence: evidence(raw),
+    };
+  };
+  const save = async text => {
+    const generation = f.host.editor.generation + 1;
+    const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(text) });
+    f.host.editor = { ...f.host.editor, generation, content, plainText: text };
+    assert.deepEqual([f.host.editor.projectId, f.host.editor.documentId], [f.projectId, a]);
+    assert.equal((await f.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+    await f.ok('cmd.project.save');
+    assert.equal(f.acks.at(-1), generation);
+    const saved = await f.saved(a);
+    assert.deepEqual(paragraphs(saved.bytes), [text]);
+    return saved;
+  };
+
+  ui.begin(pair);
+  const started = await observe();
+  const edited = await save(changed);
+  await ordinaryOpen(a);
+  const absent = await observe();
+  assert.deepEqual(evidence(await read({ pairId: another.selectedPairId })), expectedB);
+  const during = await f.saved(b);
+  const restored = await save(original);
+  await ordinaryOpen(a);
+  const returned = await observe();
+  const after = await f.saved(b);
+  assert.equal(ui.requests.length, 3);
+  assert.deepEqual(restored.bytes, initialA.bytes);
+  assert.notEqual(edited.wp201.sceneDigest, initialA.wp201.sceneDigest);
+  for (const saved of [during, after]) {
+    assert.deepEqual([saved.id, saved.nodePath, saved.bytes, saved.markerSha, saved.wp201.sceneDigest],
+      [initialB.id, initialB.nodePath, initialB.bytes, initialB.markerSha, initialB.wp201.sceneDigest]);
+  }
+  const triple = [pair.pairId, anna, xenia];
+  const healthy = { requested: triple, echoed: triple, selected: pair.pairId, state: 'ready',
+    rendered: { status: 'ready', title: 'Anna - Xenia', quotes: ['Anna', 'Xenia'] }, evidence: expectedA };
+  t.diagnostic('RELATION_REFRESH ' + JSON.stringify({ started, absent, returned }));
+  assert.deepEqual([started, absent, returned], [healthy, {
+    requested: triple, echoed: triple, selected: '', state: 'empty',
+    rendered: { status: 'empty', title: 'Entity pair', quotes: [] }, evidence: [],
+  }, healthy]);
+
+  for (const [left, right] of [[anna, xenia], [xenia, anna]]) {
+    const cell = new publication.view.HTMLElement();
+    Object.assign(cell.dataset, { atlasMatrixMode: 'relation', atlasRelationLeftEntityId: left, atlasRelationRightEntityId: right });
+    ui.activateAtlasMatrixCell(cell);
+    const matrix = await observe();
+    assert.deepEqual([matrix.requested, matrix.echoed, matrix.selected, matrix.evidence],
+      [['', left, right], ['', left, right], pair.pairId, expectedA]);
+  }
+  const basis = await ui.readAtlasTemporalSceneTimeBasis(f.projectId, a, () => true);
+  assert.ok(basis);
+  assert.deepEqual(ui.requests.at(-1).request, { projectId: f.projectId, limit: 1 });
+  const { authoredAssociations: authored, selectedPairId: defaultPair } = await read({ authoredOffset: 1, selectedAssociationId: associationId });
+  assert.ok([pair.pairId, another.selectedPairId].includes(defaultPair));
+  assert.deepEqual([authored.state, authored.total, authored.offset, authored.rows, authored.selected.associationId, authored.selected.sourceState],
+    ['ready', 1, 1, [], associationId, 'current']);
+  assert.deepEqual([basis.projectRevisionId, basis.selection.manifestRevision], [authored.projectRevisionId, authored.manifestRevision]);
+
+  const selectedRowId = 'relation:' + pair.pairId;
+  const present = dossier => buildAtlasDossierLayoutPresentation({
+    surfacePresentation: { selectedRowId, rows: [{ rowId: selectedRowId, kind: 'RELATION', title: 'Anna - Xenia', subtitle: 'Evidence' }] },
+    relationDossier: dossier,
+  });
+  await ordinaryOpen(b);
+  await ui.completion();
+  const current = ui.requests.at(-1).reply.atlasRelationDossier;
+  const row = current.evidencePacket.rows.find(row => row.sceneId === a && row.quote === 'Anna');
+  const presentation = present(current);
+  const link = presentation.dossier.typedLinks.find(link => link.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && link.targetId === row.evidenceRowId);
+  assert.ok(link);
+  const button = new EvidenceButton(link);
+  Object.assign(publication.view, {
+    atlasSurfaceSelectedRowId: selectedRowId, atlasDossierPresentationState: presentation,
+    atlasWorkspaceContent: { contains: element => element === button },
+    renderAtlasWorkspaceState() { publication.view.atlasDossierPresentationState = present(publication.view.atlasRelationDossierState); },
+  });
+  const locateStart = ui.requests.length;
+  await ui.openAtlasDossierEvidenceInScene(button);
+  await ui.completion();
+  assert.equal(locateReceipt?.ok, true, JSON.stringify(locateReceipt));
+  assert.deepEqual([locateReceipt.value.projectId, locateReceipt.value.documentId, locateReceipt.value.editorPublicationId],
+    [f.projectId, a, snapshot().periodicBackupPublicationId]);
+  const locateRequests = ui.requests.slice(locateStart).filter(({ request }) => !Object.hasOwn(request, 'leftEntityId'));
+  assert.deepEqual(locateRequests.map(entry => entry.request), [{ projectId: f.projectId, pairId: pair.pairId, limit: 8 }]);
+  assert.deepEqual([snapshot().documentId, snapshot().selectionRange, publication.effects],
+    [a, { start: 3, end: 7 }, [['focus', a], ['select', a, 3, 7, 'Anna']]]);
 });
