@@ -91,11 +91,12 @@ function normalizeObservation(candidate, suppressionLookup, reassignmentLookup) 
     entityId: candidate.entityId,
     sceneId: candidate.sceneId,
   })}`;
-  const reassignment = reassignmentLookup.byObservationId.get(observationId)
-    || reassignmentLookup.byMentionId.get(candidate.mentionId)
-    || reassignmentLookup.byEvidenceAnchorId.get(candidate.evidenceAnchorId)
+  const witness = observationWitnessKey(candidate.evidenceAnchor);
+  const reassignment = reassignmentLookup.byObservationId.get(`${witness}:${observationId}`)
+    || reassignmentLookup.byMentionId.get(`${witness}:${candidate.mentionId}`)
+    || reassignmentLookup.byEvidenceAnchorId.get(`${witness}:${candidate.evidenceAnchorId}`)
     || null;
-  const suppression = suppressionLookup.byWitness.get(suppressionWitnessKey(candidate.evidenceAnchor)) || null;
+  const suppression = suppressionLookup.byWitness.get(witness) || null;
   const originalEntityId = candidate.entityId;
   const entityId = reassignment ? reassignment.targetEntityId : originalEntityId;
   return {
@@ -183,7 +184,7 @@ function normalizeSuppression(value) {
   };
 }
 
-function boundSuppressionWitness(anchor, projectId, sceneId, entityId) {
+function boundObservationWitness(anchor, projectId, sceneId, entityId) {
   if (!isPlainObject(anchor) || anchor.schemaVersion !== 'atlas.evidenceAnchor.v1' || !plainString(anchor.anchorId)
     || !sceneId || !entityId || !Number.isSafeInteger(anchor.startOffset) || anchor.startOffset < 0
     || !Number.isSafeInteger(anchor.endOffset) || anchor.endOffset <= anchor.startOffset
@@ -196,26 +197,26 @@ function boundSuppressionWitness(anchor, projectId, sceneId, entityId) {
   return { ...anchor, projectId, sceneId, entityId };
 }
 
-function suppressionWitnessKey(anchor) {
+function observationWitnessKey(anchor) {
   return anchor ? hashCanonicalValue(['projectId', 'sceneId', 'entityId', 'startOffset', 'endOffset', 'quote', 'quoteHash', 'sceneTextHash']
     .map(key => anchor[key])) : '';
 }
 
 function effectiveSuppressionWitness(project, projectId, source, records) {
   if (source.projectId !== projectId || !isPlainObject(project?.atlas?.entities?.[source.entityId]) || !project?.scenes?.[source.sceneId]) return null;
-  const original = boundSuppressionWitness(source.evidenceAnchor, projectId, source.sceneId, source.entityId);
+  const original = boundObservationWitness(source.evidenceAnchor, projectId, source.sceneId, source.entityId);
   if (!original) return null;
   let witness = original;
   if (records.length) {
     if (records.some(r => !Number.isSafeInteger(r.createdByCommandSeq) || !(r.createdByCommandSeq > source.createdByCommandSeq))) return null;
     const sequence = Math.max(...records.map(r => r.createdByCommandSeq)), latest = records.filter(r => r.createdByCommandSeq === sequence);
     if (latest.length !== 1) return null;
-    const r = latest[0], stale = boundSuppressionWitness(r.staleEvidenceAnchor, projectId, source.sceneId, source.entityId);
-    witness = boundSuppressionWitness(r.newEvidenceAnchor, projectId, plainString(r.newEvidenceAnchor?.sceneId), source.entityId);
+    const r = latest[0], stale = boundObservationWitness(r.staleEvidenceAnchor, projectId, source.sceneId, source.entityId);
+    witness = boundObservationWitness(r.newEvidenceAnchor, projectId, plainString(r.newEvidenceAnchor?.sceneId), source.entityId);
     if (!stale || !witness || r.operationKind !== 'evidence.reattach' || r.projectId !== projectId
       || r.sourceRecordKind !== 'suppression' || r.sourceRecordId !== source.id || r.automaticReattachment !== false
       || r.sourceRecordHash !== hashCanonicalValue(source) || stale.anchorId !== original.anchorId
-      || suppressionWitnessKey(stale) !== suppressionWitnessKey(original)) return null;
+      || observationWitnessKey(stale) !== observationWitnessKey(original)) return null;
   }
   const scene = project?.scenes?.[witness.sceneId];
   if (!scene || typeof scene.text !== 'string' || scene.text.slice(witness.startOffset, witness.endOffset) !== witness.quote
@@ -234,7 +235,7 @@ function buildSuppressionLookup(project, projectId) {
     // Keep every relevant record in chronology; an invalid latest record cannot revive older trust.
     const records = reattachments.filter(r => normalizeString(r?.sourceRecordKind) === 'suppression' && normalizeString(r?.sourceRecordId) === id);
     const witness = effectiveSuppressionWitness(project, projectId, source, records);
-    if (witness) byWitness.set(suppressionWitnessKey(witness), suppression);
+    if (witness) byWitness.set(observationWitnessKey(witness), suppression);
   }
   return { suppressions: normalized, byWitness };
 }
@@ -258,7 +259,7 @@ function normalizeReassignment(value) {
   };
 }
 
-function buildReassignmentLookup(project) {
+function buildReassignmentLookup(project, projectId) {
   const reassignments = isPlainObject(project?.atlas?.reassignments) ? project.atlas.reassignments : {};
   const normalized = Object.keys(reassignments)
     .sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'variant' }))
@@ -268,9 +269,14 @@ function buildReassignmentLookup(project) {
   const byMentionId = new Map();
   const byEvidenceAnchorId = new Map();
   for (const reassignment of normalized) {
-    if (reassignment.observationId) byObservationId.set(reassignment.observationId, reassignment);
-    if (reassignment.mentionId) byMentionId.set(reassignment.mentionId, reassignment);
-    if (reassignment.evidenceAnchorId) byEvidenceAnchorId.set(reassignment.evidenceAnchorId, reassignment);
+    if (reassignment.projectId !== projectId) continue;
+    const anchor = boundObservationWitness(reassignment.evidenceAnchor, projectId, reassignment.sceneId, reassignment.sourceEntityId);
+    if (!anchor) continue;
+    // A stable mention ID may appear in several saved source versions.
+    const witness = observationWitnessKey(anchor);
+    if (reassignment.observationId) byObservationId.set(`${witness}:${reassignment.observationId}`, reassignment);
+    if (reassignment.mentionId) byMentionId.set(`${witness}:${reassignment.mentionId}`, reassignment);
+    if (reassignment.evidenceAnchorId) byEvidenceAnchorId.set(`${witness}:${reassignment.evidenceAnchorId}`, reassignment);
   }
   return { reassignments: normalized, byObservationId, byMentionId, byEvidenceAnchorId };
 }
@@ -287,7 +293,7 @@ function buildAggregate({ coreState, projectId, indexResult, languageCode, meta 
   }
   const languagePolicy = normalizeAtlasObservationLanguagePolicy(languageCode || project.languageCode || project.language || 'und');
   const suppressionLookup = buildSuppressionLookup(project, projectId);
-  const reassignmentLookup = buildReassignmentLookup(project);
+  const reassignmentLookup = buildReassignmentLookup(project, projectId);
   const candidates = sortAtlasObservationCandidates((Array.isArray(indexResult.value.mentions) ? indexResult.value.mentions : [])
     .map((mention) => normalizeCandidate({ mention, languagePolicy })));
   const observations = sortAtlasObservations(candidates.map((candidate) => normalizeObservation(candidate, suppressionLookup, reassignmentLookup)));
