@@ -150,6 +150,7 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
   const tempPath = joinPathSegmentsWithinRoot(directory, [`${baseName}.${randomSuffix}.tmp`], { resolveSymlinks: false });
   const oldPath = joinPathSegmentsWithinRoot(directory, [`${baseName}.${randomSuffix}.old`], { resolveSymlinks: false });
 
+  const preserveReplacementMode = process.platform !== 'win32';
   let replacementTarget = null, targetWasAbsent = false;
   try {
     const stat = await fs.lstat(filePath);
@@ -157,7 +158,7 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
       return { success: false, error: 'Target path is a directory' };
     }
     if (guardStaging && (!stat.isFile() || stat.nlink !== 1)) return { success: false, error: 'Target path is not an owned regular file' };
-    if (process.platform !== 'win32' && stat.isFile()) replacementTarget = stat;
+    if (stat.isFile() && (guardStaging || preserveReplacementMode)) replacementTarget = stat;
   } catch (error) {
     if (error && error.code !== 'ENOENT') {
       return { success: false, error: error.message };
@@ -169,12 +170,13 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
     try { fsSync.lstatSync(target); return false; }
     catch (error) { return error.code === 'ENOENT'; }
   };
-  const replacementMode = replacementTarget === null ? null : replacementTarget.mode & 0o777;
+  const replacementMode = preserveReplacementMode && replacementTarget ? replacementTarget.mode & 0o777 : null;
   async function assertCurrentReplacement() {
     if (!replacementTarget) return;
     const current = await fs.lstat(filePath);
     if (!current.isFile() || current.dev !== replacementTarget.dev || current.ino !== replacementTarget.ino
-      || (current.mode & 0o777) !== replacementMode) {
+      || (guardStaging && current.nlink !== 1)
+      || (replacementMode !== null && (current.mode & 0o777) !== replacementMode)) {
       throw new Error('Target file changed before replacement');
     }
   }

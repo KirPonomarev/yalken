@@ -518,10 +518,19 @@ async function openMainWithPeriodicBackup(t, options) {
   const mainPath = path.resolve('src/main.js');
   const source = fs.readFileSync(mainPath, 'utf8');
   assert.match(source, /setInterval\(\(\) => \{\s*createBackup\(\);\s*\}, 60000\);/u);
+  const windowsFileManager = options?.fileManagerPlatform === 'win32';
+  const managerPath = require.resolve('../../src/utils/fileManager');
+  const backupPath = require.resolve('../../src/utils/backupManager');
+  const previousBackup = require.cache[backupPath];
+  if (windowsFileManager) delete require.cache[backupPath];
   const compile = Module.prototype._compile;
   let host;
   try {
     Module.prototype._compile = function (script, filename) {
+      if (windowsFileManager && filename === managerPath) {
+        // Exercise the Win32 permission branch while all file operations remain native.
+        script = "const process = new Proxy(global.process, { get(t, k) { return k === 'platform' ? 'win32' : Reflect.get(t, k); } });\n" + script;
+      }
       if (filename === mainPath) {
         assert.ok(script.endsWith(source));
         const finalOpenRead = '    const finalNode = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, safePayload.projectId);\n    guardSource();';
@@ -533,7 +542,8 @@ async function openMainWithPeriodicBackup(t, options) {
           + 'module.exports.runOnDiskQueueForTest = work => queueDiskOperation(work);\n'
           + 'module.exports.diskQueueForTest = () => diskQueue;\n'
           + 'let beforeFinalRegisteredOpenReadForTest;\n'
-          + 'module.exports.observeFinalRegisteredOpenReadForTest = observer => { beforeFinalRegisteredOpenReadForTest = observer; };\n';
+          + 'module.exports.observeFinalRegisteredOpenReadForTest = observer => { beforeFinalRegisteredOpenReadForTest = observer; };\n'
+          + 'module.exports.readTreeCohortInventoryForTest = captureTreeCohortInventory;\n';
       }
       return compile.call(this, script, filename);
     };
@@ -543,6 +553,10 @@ async function openMainWithPeriodicBackup(t, options) {
     host.event = () => ({ sender: host.window.webContents, senderFrame: frame });
   } finally {
     Module.prototype._compile = compile;
+    if (windowsFileManager) {
+      if (previousBackup) require.cache[backupPath] = previousBackup;
+      else delete require.cache[backupPath];
+    }
   }
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   assert.equal(typeof host.main.runPeriodicBackupForTest, 'function');
@@ -743,8 +757,8 @@ test('periodic backup failure is visible after a durable Save and preserves the 
   });
 });
 
-async function openRegisteredSaveDocument(t, { relative, kind, withSibling = false, periodicBackup = false }) {
-  const options = { completeStartup: true };
+async function openRegisteredSaveDocument(t, { relative, kind, withSibling = false, periodicBackup = false, fileManagerPlatform }) {
+  const options = { completeStartup: true, fileManagerPlatform };
   const host = periodicBackup ? await openMainWithPeriodicBackup(t, options) : await openMain(t, options);
   if (!periodicBackup) t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   await host.startup.ready;
@@ -881,6 +895,111 @@ function backupBarrier() {
   const wait = new Promise(resolve => { release = resolve; });
   return { arrived, release, async pause() { mark(); await wait; } };
 }
+
+test('periodic backup protects existing metadata on a rejected Win32 replacement', { timeout: 30000 }, async t => {
+  for (const foreignTarget of [false, true]) {
+    await t.test(foreignTarget ? 'holds the original when a foreign target appears' : 'restores the original to backup history', async st => {
+      const fixture = await openRegisteredSaveDocument(st, {
+        ...registeredSceneOutsideImported, periodicBackup: true, fileManagerPlatform: 'win32',
+      });
+      const { host, events, command, manifestPath, scenePath, projectId, documentId } = fixture;
+      const run = () => host.main.runPeriodicBackupForTest();
+      const content = 'Prior useful backup 🧭 e\u0301.';
+      await fixture.edit(content);
+      await command('cmd.project.save', {});
+      assert.deepEqual(await run(), { success: true });
+
+      const root = path.dirname(manifestPath);
+      const readHistory = async () => (await host.main.readTreeCohortInventoryForTest(root)).inventory
+        .filter(row => ['backupMetadata', 'backupSnapshot'].includes(row.role));
+      const history = await readHistory();
+      assert.deepEqual(history.map(row => row.role), ['backupMetadata', 'backupSnapshot']);
+      const metadata = path.join(root, history[0].relativePath);
+      const priorCopy = path.join(root, history[1].relativePath);
+      const original = readPhysical(metadata);
+      const originalMode = fs.statSync(metadata).mode;
+      assert.deepEqual(JSON.parse(original.bytes), { originalPath: scenePath, baseName: path.basename(scenePath) });
+      assert.equal(Buffer.from(history[1].contentBase64, 'base64').toString('utf8'), content);
+      const physicalPaths = [scenePath, manifestPath, scenePath + '.wp201-commit.json', priorCopy];
+      const physical = physicalPaths.map(readPhysical);
+      const wp201 = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+
+      const barrier = backupBarrier();
+      host.main.observeFinalRegisteredOpenReadForTest(barrier.pause);
+      const opened = command('cmd.project.document.open', { projectId, nodeId: documentId });
+      try {
+        await Promise.race([barrier.arrived, opened.then(() => assert.fail('registered Open missed its final read'))]);
+      } finally {
+        host.main.observeFinalRegisteredOpenReadForTest(null);
+      }
+      const staleText = 'Draft from the publication about to close.';
+      const snapshot = { ...host.editor, content: staleText, plainText: staleText };
+      assert.ok(snapshot.periodicBackupPublicationId);
+      const fromStatus = events.length;
+      const stockRename = fs.promises.rename;
+      let stagedPath, heldOriginal, foreign, attempts = 0;
+      const fault = st.mock.method(fs.promises, 'rename', async function (from, to) {
+        if (to === metadata && from.endsWith('.tmp')) {
+          assert.equal(++attempts, 1, 'a stale draft must never reach the second publication');
+          stagedPath = from;
+          throw Object.assign(new Error('Synthetic first rename failure'), { code: 'EACCES' });
+        }
+        if (from === metadata && to.endsWith('.old')) {
+          assert.ok(stagedPath);
+          await stockRename.call(this, from, to);
+          heldOriginal = to;
+          assert.equal(fs.existsSync(metadata), false);
+          assert.equal(readPhysical(to).ino, original.ino);
+          assert.deepEqual(readPhysical(to).bytes, original.bytes);
+          if (foreignTarget) {
+            fs.writeFileSync(metadata, '{"originalPath":"foreign","baseName":"foreign.txt"}', { flag: 'wx' });
+            foreign = readPhysical(metadata);
+          }
+          barrier.release();
+          assert.equal((await opened).ok, true);
+          assert.deepEqual([host.editor.projectId, host.editor.documentId], [projectId, documentId]);
+          assert.notEqual(host.editor.periodicBackupPublicationId, snapshot.periodicBackupPublicationId);
+          return;
+        }
+        return stockRename.call(this, from, to);
+      });
+      const observer = holdNextSnapshot(host);
+      try {
+        const operation = run();
+        const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing guarded request'))]);
+        await observer.deliver(request, snapshot);
+        assert.deepEqual(await operation, { success: false, code: 'E_BACKUP_AUTHORING_TARGET_STALE' });
+      } finally {
+        observer.restore();
+        fault.mock.restore();
+        barrier.release();
+        await opened;
+      }
+
+      assert.equal(attempts, 1);
+      assert.ok(heldOriginal);
+      assert.deepEqual(physicalPaths.map(readPhysical), physical);
+      assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), wp201);
+      assert.equal(events.slice(fromStatus).some(row => row.payload?.type === statusType), false);
+      const cohort = path.dirname(metadata);
+      const expected = [metadata, priorCopy];
+      if (foreignTarget) {
+        assert.deepEqual(readPhysical(metadata), foreign);
+        assert.equal(readPhysical(heldOriginal).ino, original.ino);
+        assert.deepEqual(readPhysical(heldOriginal).bytes, original.bytes);
+        assert.deepEqual(readPhysical(stagedPath).bytes, original.bytes);
+        expected.push(heldOriginal, stagedPath);
+        await assert.rejects(readHistory, { code: 'E_TREE_BACKUP_OWNER_INVALID' });
+      } else {
+        assert.deepEqual(await readHistory(), history, 'ordinary backup history must still see the previous metadata and copy');
+        assert.equal(readPhysical(metadata).ino, original.ino);
+        assert.deepEqual(readPhysical(metadata).bytes, original.bytes);
+        assert.equal(fs.statSync(metadata).mode, originalMode);
+      }
+      assert.deepEqual(fs.readdirSync(cohort).sort(), expected.map(file => path.basename(file)).sort());
+    });
+  }
+});
 
 test('periodic backup accepts only the current publication of the same registered scene', { timeout: 30000 }, async t => {
   const fixture = await openRegisteredSaveDocument(t, { ...registeredSceneOutsideImported, periodicBackup: true });
