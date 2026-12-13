@@ -1674,3 +1674,214 @@ test('registered Reassign binds the current witness before projecting attributio
   assert.equal(outcomes.length, 2);
   assert.deepEqual([outcomes[0].fresh.id, outcomes[0].owners[1]], [outcomes[1].fresh.id, outcomes[1].owners[1]]);
 });
+
+function mountExplicitDossierSelection(snapshot, currentScene, read, hashCanonicalValue) {
+  class Element {
+    children = [];
+    parent = null;
+    dataset = {};
+    attributes = {};
+    listeners = new Map();
+    get isConnected() { return true; }
+    set innerHTML(value) {
+      assert.equal(value, '');
+      this.children = [];
+    }
+    appendChild(child) {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    append(...children) { for (const child of children) this.appendChild(child); }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(type, fn) { this.listeners.set(type, fn); }
+    closest(selector) {
+      const field = { '[data-atlas-entity-id]': 'atlasEntityId', '[data-atlas-mention-id]': 'atlasMentionId' }[selector];
+      assert.ok(field, selector);
+      return Object.hasOwn(this.dataset, field) ? this : this.parent?.closest(selector) ?? null;
+    }
+  }
+  const walk = node => [node, ...node.children.flatMap(walk)];
+  const currentHost = new Element();
+  const dossierHost = new Element();
+  const requests = [];
+  const noop = () => {};
+  const empty = () => null;
+  const state = {
+    Element, HTMLElement: Element, document: { createElement: () => new Element() }, hashCanonicalValue,
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
+    atlasCurrentSceneHost: currentHost, atlasEntityDossierHost: dossierHost, atlasCurrentSceneState: currentScene,
+    atlasEntityDossierState: {}, atlasSelectedEntityId: '', completion: null,
+    ATLAS_ENTITY_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER,
+    currentProjectId: snapshot.projectId, currentDocumentId: snapshot.documentId, currentDocumentTitle: '',
+    localEditGeneration: snapshot.generation, currentTreeContentPublicationId: snapshot.treeContentPublicationId || '',
+    currentRightTab: 'atlas', currentAtlasSurface: 'currentScene', atlasPublicationEpoch: 0,
+    atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0, atlasCommandPublicationSequence: 0,
+    atlasQueryPublicationSequences: new Map(), manualMapDraftOwnership: null,
+    applyAtlasResolvedSurfaceBinding: noop, renderAtlasWorkspaceState: noop, updateStatusText: noop,
+    syncRangeLanguageAuthorForm: noop, syncProjectLanguageAuthorForm: noop,
+    getRangeLanguageAuthorDraft: empty, getProjectLanguageAuthorDraft: empty,
+    normalizeProjectLanguageTag: empty, normalizeProjectLanguageSceneDefault: empty,
+    normalizeRangeLanguageTags: empty, normalizeSceneLanguageTag: empty,
+    renderAtlasLanguageAnalysis: () => new Element(), renderAtlasSavedMergeSelection: noop,
+    focusAtlasMention: () => assert.fail('Entity header must not take the mention route'),
+    setCurrentAtlasSurface(surface, options) {
+      assert.equal(options.refresh, false);
+      state.currentAtlasSurface = surface;
+    },
+    async invokeWorkspaceQueryBridge(id, payload) {
+      assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
+      const request = structuredClone(payload);
+      const reply = await read(id, request);
+      requests.push({ request, reply });
+      return reply;
+    },
+  };
+  const entry = vm.runInNewContext([
+    editorSection('function reviewSurfaceIsPlainObject(', '\nfunction reviewSurfaceText('),
+    editorSection('function captureAtlasPublication(', '\nfunction manualMapNumber('),
+    editorSection('function appendAtlasOverviewMetric(', '\nfunction createAtlasWorkspacePostureControls('),
+    editorSection('function getAtlasReattachmentSources(', '\nasync function runAtlasReattachmentCommand('),
+    editorSection('function normalizeAtlasEntityDossier(', '\nfunction normalizeAtlasAuthoredAssociations('),
+    editorSection('function normalizeAtlasCurrentSceneDossier(', '\nfunction renderAtlasLanguageAnalysis('),
+    editorSection('function renderAtlasCurrentSceneState(', '\nasync function refreshAtlasCurrentScene('),
+    editorSection("atlasCurrentSceneHost?.addEventListener('click', (event) => {", "\natlasCurrentSceneHost?.addEventListener('keydown',"),
+    `const refresh = refreshAtlasEntityDossier;
+     refreshAtlasEntityDossier = (...args) => completion = refresh(...args);
+     renderAtlasCurrentSceneState();
+     ({ selectAtlasEntity, refreshAtlasEntityDossier });`,
+  ].join('\n'), state);
+  const observed = async action => {
+    const next = requests.length;
+    state.completion = null;
+    action();
+    assert.ok(state.completion);
+    await state.completion;
+    assert.equal(requests.length, next + 1);
+    const { request, reply } = requests.at(-1);
+    assert.deepEqual([request.projectId, request.limit, reply.ok], [snapshot.projectId, 8, true]);
+    const raw = reply.atlasEntityDossier;
+    const rendered = dossierHost.dataset.atlasSelectedEntityId;
+    assert.equal(rendered, state.atlasSelectedEntityId);
+    assert.equal(dossierHost.dataset.atlasEntityDossierStatus, raw.state);
+    const title = walk(dossierHost).find(node => node.className === 'right-rail-atlas-entity-dossier-name').textContent;
+    const sourceButtons = walk(dossierHost).filter(node => Object.hasOwn(node.dataset, 'atlasSourceRecordSelect'))
+      .map(node => ({ id: node.dataset.atlasSourceRecordSelect, text: node.textContent, disabled: node.disabled }));
+    return { requested: request.entityId, echoed: raw.requestedEntityId, selected: raw.selectedEntityId, rendered, title, raw, sourceButtons };
+  };
+  return {
+    click(entityId) {
+      const button = walk(currentHost).find(node => node.className === 'right-rail-atlas-entity__head' && node.dataset.atlasEntityId === entityId);
+      assert.ok(button);
+      assert.equal(button.attributes.role, 'button');
+      return observed(() => currentHost.listeners.get('click')({ target: button }));
+    },
+    select: entityId => observed(() => entry.selectAtlasEntity(entityId)),
+    default: () => observed(() => entry.refreshAtlasEntityDossier()),
+  };
+}
+
+test('registered Entity Dossier preserves an explicit source entity after Reassign', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { hashCanonicalValue: hash } = await import('../../src/core/browser-safe-hash.mjs');
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const source = 'dossier-author-anna', target = 'dossier-target-mira', other = 'unknown-dossier-entity';
+  const command = 'atlas.observation.reassign';
+  const reassignmentId = 'atlas-reassign-00000000-0000-4000-8000-000000000311';
+
+  for (const remaining of [false, true]) {
+    await t.test(remaining ? 'a second current observation keeps the same explicit dossier' : 'the explicit source remains selectable with no owned observations', async st => {
+      const sceneText = '🧭 Anna crossed the bridge.' + (remaining ? ' Anna waited.' : '');
+      const f = await openSavedTopologyDossierBook(st, remaining ? 'Dossier with another observation' : 'Dossier survives reassignment',
+        [{ blocks: [sceneText] }, { name: 'Other scene B', blocks: ['Олег ждёт.'] }], source, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
+      const [a, b] = f.ids;
+      await f.ok('atlas.entity.create', { projectId: f.projectId, entityId: source, name: 'Anna', entityKind: 'character' });
+      await f.ok('atlas.entity.create', { projectId: f.projectId, entityId: target, name: 'Mira', entityKind: 'character' });
+      const snapshot = await f.openScene(a);
+      const scene = async () => {
+        const reply = await f.query(WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId: f.projectId, nodeId: a });
+        const view = reply.atlasCurrentScene;
+        assert.deepEqual([reply.ok, view?.state, view?.projectId, view?.sceneId], [true, 'ready', f.projectId, a]);
+        return view;
+      };
+      const paths = [f.manifestPath, ...['product-session.v2.json', 'command-receipt-authority-store.v2.json']
+        .map(name => path.join(f.root, '.stage10-local', name))];
+      const bytes = () => paths.map(file => readFileSync(file));
+      const saved = await Promise.all(f.ids.map(f.saved));
+      const before = bytes().map(bytes => JSON.parse(bytes.toString('utf8')));
+      const input = (await scene()).mentions.find(row => row.entityId === source && row.startOffset === 3);
+      assert.deepEqual([input.sceneId, input.matchedText, input.startOffset, input.endOffset], [a, 'Anna', 3, 7]);
+
+      let send;
+      registerProjectCommands({ registerCommand(spec, run) {
+        if (spec.id === command) send = run;
+      } }, { electronAPI: { invokeUiCommandBridge({ commandId, payload, route }) {
+        assert.deepEqual([commandId, route, Object.hasOwn(payload, 'observationId')], [command, 'command.bus', false]);
+        return f.raw(commandId, payload);
+      } } });
+      assert.equal(typeof send, 'function');
+      const result = await send({ projectId: f.projectId, sceneId: a, sourceEntityId: source, targetEntityId: target,
+        mentionId: input.mentionId, evidenceAnchor: input.evidenceAnchor, reassignmentId, reason: 'author-reviewed', editorMode: 'tiptap' });
+      assert.equal(result.ok, true, JSON.stringify(result.error));
+      const receipt = result.value.result.receipt;
+      assert.deepEqual([result.value.commandAuthority, receipt.commandId, receipt.status, receipt.storageWritten, receipt.capabilityRevalidated],
+        ['CommandKernel', command, 'APPLIED', true, true]);
+      const committed = bytes();
+      const [manifest, session, authority] = committed.map(bytes => JSON.parse(bytes.toString('utf8')));
+      const decision = manifest.atlas.reassignments[reassignmentId];
+      assert.deepEqual(manifest.atlas.reassignments, { ...(before[0].atlas.reassignments || {}), [reassignmentId]: decision });
+      assert.deepEqual([decision.id, decision.projectId, decision.sceneId, decision.sourceEntityId, decision.targetEntityId, decision.mentionId],
+        [reassignmentId, f.projectId, a, source, target, input.mentionId]);
+      assert.deepEqual(decision.evidenceAnchor, input.evidenceAnchor);
+      const currentEvent = session.eventLog.events.at(-1);
+      assert.deepEqual(session.eventLog.events.slice(0, -1), before[1].eventLog.events);
+      assert.deepEqual([currentEvent.commandId, currentEvent.opId, currentEvent.preStateHash, currentEvent.postStateHash,
+        currentEvent.operationEnvelope.payload.reassignmentId], [command, receipt.operationId, receipt.preStateHash, receipt.postStateHash, reassignmentId]);
+      assert.deepEqual(authority.receipts, [...before[2].receipts, receipt]);
+
+      const currentScene = await scene();
+      const mount = () => mountExplicitDossierSelection(snapshot, currentScene, f.query, hash);
+      const own = await mount().click(source);
+      const auto = await mount().default();
+      const missing = await mount().select(other);
+      const inherited = await mount().select('constructor');
+      const ownedTarget = await mount().select(target);
+      const ids = row => [row.requested, row.echoed, row.selected, row.rendered];
+      const sourceRecords = own.raw.evidenceLedger.sourceRecords;
+      assert.deepEqual(bytes(), committed);
+      assert.deepEqual(await Promise.all(f.ids.map(f.saved)), saved);
+
+      st.diagnostic(JSON.stringify({ kind: 'dossier-explicit-selection', remaining, projectId: f.projectId, a, b,
+        opId: receipt.operationId, decisionId: decision.id, decisionHash: hash(decision),
+        physical: saved.map(scene => [scene.id, sha(scene.bytes), scene.markerSha]),
+        source: { ids: ids(own), title: own.title, observations: own.raw.summary.observationCount,
+          authorRows: sourceRecords, renderedSources: own.sourceButtons },
+        auto: { ids: ids(auto), title: auto.title }, missing: { ids: ids(missing), title: missing.title, state: missing.raw.state },
+        inherited: { ids: ids(inherited), state: inherited.raw.state }, target: { ids: ids(ownedTarget), title: ownedTarget.title } }));
+
+      assert.deepEqual([ids(own), own.title, own.raw.summary.observationCount, own.raw.entity.entityId],
+        [[source, source, source, source], 'Anna', Number(remaining), source]);
+      assert.equal(own.raw.state, 'ready');
+      assert.equal(own.raw.evidenceLedger.sourceRecordsComplete, true);
+      assert.equal(sourceRecords.length, 1);
+      assert.deepEqual([sourceRecords[0].sourceRecordKind, sourceRecords[0].sourceRecordId, sourceRecords[0].sourceRecordHash,
+        sourceRecords[0].sceneId, sourceRecords[0].evidenceState, sourceRecords[0].startOffset, sourceRecords[0].endOffset],
+      ['reassignment', reassignmentId, hash(decision), a, 'CURRENT', 3, 7]);
+      assert.deepEqual(sourceRecords[0].evidenceAnchor, input.evidenceAnchor);
+      assert.deepEqual(sourceRecords[0].currentEvidenceAnchor, input.evidenceAnchor);
+      assert.equal(own.sourceButtons.length, 1);
+      assert.equal(own.sourceButtons[0].id, reassignmentId);
+      assert.match(own.sourceButtons[0].text, /\[Anna\].*3–7.*CURRENT/u);
+      assert.equal(own.sourceButtons[0].disabled, true);
+      assert.deepEqual([ids(ownedTarget), ownedTarget.title, ownedTarget.raw.summary.observationCount, ownedTarget.sourceButtons],
+        [[target, target, target, target], 'Mira', 1, []]);
+      assert.equal(ownedTarget.raw.evidenceLedger.rows[0].sceneId, a);
+      if (!remaining) assert.deepEqual([ids(auto), auto.title], [['', '', target, target], 'Mira']);
+      for (const [result, request] of [[missing, other], [inherited, 'constructor']]) {
+        assert.deepEqual([ids(result), result.raw.state, result.raw.entity, result.raw.evidenceLedger.rows, result.sourceButtons],
+          [[request, request, '', request], 'empty', null, [], []]);
+        assert.equal(result.raw.evidenceLedger.sourceRecordCount, 0);
+      }
+    });
+  }
+});

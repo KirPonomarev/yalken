@@ -185,11 +185,13 @@ function sourceHashes({ aggregate, temporal, inbox }) {
   };
 }
 
-function chooseEntityId({ requestedEntityId, aggregate, temporal }) {
+function chooseEntityId({ project, requestedEntityId, aggregate, temporal }) {
   if (requestedEntityId) {
-    const existsInAggregate = (Array.isArray(aggregate?.entities) ? aggregate.entities : [])
-      .some((entity) => entity.entityId === requestedEntityId);
-    if (existsInAggregate) return requestedEntityId;
+    const entities = project.atlas?.entities;
+    const entity = isPlainObject(entities) && Object.hasOwn(entities, requestedEntityId)
+      ? entities[requestedEntityId] : null;
+    return isPlainObject(entity) && entity.mergeState !== 'MERGED' && normalizeString(entity.name)
+      ? requestedEntityId : '';
   }
   const firstTemporal = (Array.isArray(temporal?.entityAppearances) ? temporal.entityAppearances : [])[0];
   if (firstTemporal && plainString(firstTemporal.entityId)) return plainString(firstTemporal.entityId);
@@ -343,7 +345,7 @@ function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temp
   if (!project) {
     throw createDerivedError('E_ATLAS_PROJECT_NOT_FOUND', ATLAS_ENTITY_DOSSIER_VIEW_ID, 'PROJECT_NOT_FOUND', { projectId });
   }
-  const entityId = chooseEntityId({ requestedEntityId, aggregate, temporal });
+  const entityId = chooseEntityId({ project, requestedEntityId, aggregate, temporal });
   const sourceHashBundle = sourceHashes({ aggregate, temporal, inbox });
   if (!entityId) {
     return {
