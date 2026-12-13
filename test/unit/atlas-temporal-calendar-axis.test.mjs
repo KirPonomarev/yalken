@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
-import { promises as fs, readFileSync } from 'node:fs';
+import { promises as fs, readFileSync, renameSync } from 'node:fs';
 import { Session } from 'node:inspector/promises';
+import Module from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileFunction, constants, createContext, runInContext } from 'node:vm';
 import envelope from '../../src/core/ipc-envelope-v1.cjs';
 import documentEnvelope from '../../src/core/document-content-envelope-v1.cjs';
+import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
 import { deriveAtlasMentionIndex } from '../../src/derived/atlas/deriveAtlasMentionIndex.mjs';
@@ -295,7 +297,8 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     'const ATLAS_ANALYTICS_QUERY_IDS = new Set([' + analyticsIds.map(id => id + '_QUERY_ID').join(',') + ']);',
     'const WORKSPACE_QUERY_BRIDGE_HANDLERS = new Map([' + registrations.join(',') + ']);',
     ...['isPlainObjectValue', 'normalizeStableProjectId', 'canonicalizeComparableValue', 'computeHash',
-      'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'overviewStale', 'overviewSourceBasis', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
+      'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'overviewStale', 'findUnreadOverviewFile',
+      'overviewSourceBasis', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
       'makeAtlasTemporalLayoutFallback', 'handleWorkspaceAtlasTemporalLayoutQuery', 'normalizeAtlasOverviewPayload',
       'handleWorkspaceAtlasOverviewQuery', 'normalizeAtlasRelationDossierPayload',
       'makeAtlasRelationDossierFallback', 'handleWorkspaceAtlasRelationDossierQuery'].map(stockFunction),
@@ -419,6 +422,456 @@ test('Overview accepts a missing optional section and binds the remaining ordere
   const reordered = await fixture.overview();
   assert.equal(reordered.analyticsScheduler.mode, 'completed');
   assert.deepEqual(reordered.atlasOverview.sceneCoverage.map(x => x.sceneId), ids.slice(0, 3));
+});
+
+async function openSavedOverviewBook(t, name, scheduleOverview) {
+  const load = Module._load;
+  const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
+  let host;
+  try {
+    if (scheduleOverview) Module._load = function (request, parent, ...args) {
+      const loaded = load.call(this, request, parent, ...args);
+      if (parent?.filename !== mainFile || loaded !== schedulerModule) return loaded;
+      return { ...loaded, createAtlasAnalyticsScheduler(options) {
+        const scheduler = loaded.createAtlasAnalyticsScheduler(options);
+        return { ...scheduler, schedule: input => scheduleOverview(input, scheduler) };
+      } };
+    };
+    host = await openMain(t, { completeStartup: true });
+  } finally { Module._load = load; }
+  t.after(() => fs.rm(host.root, { recursive: true, force: true }));
+  await host.startup.ready;
+  const savedGenerations = [];
+  const send = host.window.webContents.send.bind(host.window.webContents);
+  host.window.webContents.send = (channel, payload) => {
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') savedGenerations.push(payload.ack.savedGeneration);
+    return send(channel, payload);
+  };
+  const command = async (id, payload = {}) => {
+    const reply = await host.invoke('ui:command-bridge', id, payload);
+    assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+    return reply.value;
+  };
+  const { projectId, documentId: first } = await command('cmd.project.lifecycle.create', { projectName: name });
+  const root = path.join(host.documents, 'craftsman', name);
+  const manifestPath = path.join(root, 'project.craftsman.json');
+  const manifest = () => JSON.parse(readFileSync(manifestPath));
+  const scenePath = id => path.join(root, manifest().treeIdentity.nodes[id].bindingKey.slice('file:'.length));
+  const walk = node => [node, ...(node.children || []).flatMap(walk)];
+  const tree = async () => {
+    const reply = await workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(reply.projectId, projectId);
+    return reply;
+  };
+  const parent = walk((await tree()).root).find(node => node.children?.some(child => child.nodeId === first));
+  assert.ok(parent);
+  const { nodeId: second } = await command('cmd.project.tree.createNode',
+    { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Adjacent scene' });
+  assert.notEqual(first, second);
+  const open = async id => {
+    assert.equal((await command('cmd.project.document.open', { projectId, nodeId: id })).ok, true);
+    assert.equal(host.editor.documentId, id);
+  };
+  async function save(id, text) {
+    await open(id);
+    const generation = host.editor.generation + 1;
+    const content = documentEnvelope.composeObservablePayload({ doc: documentEnvelope.buildParagraphDocumentFromText(text) });
+    host.editor = { ...host.editor, generation, plainText: text, content };
+    const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(dirty.ok, true, JSON.stringify(dirty));
+    assert.equal((await command('cmd.project.save')).ok, true);
+    assert.equal(savedGenerations.at(-1), generation);
+    const actual = await projectTransaction.readVerifiedProjectTransaction({ scenePath: scenePath(id), manifestPath });
+    assert.equal(actual.sceneDigest, crypto.createHash('sha256').update(readFileSync(scenePath(id))).digest('hex'));
+  }
+  await save(first, 'Anna remains.');
+  await save(second, 'Boris arrives.');
+  assert.equal(savedGenerations.length, 2);
+  await command('atlas.entity.create', { entityId: 'coverage-anna', entityKind: 'character', name: 'Anna' });
+  await command('atlas.entity.create', { entityId: 'coverage-boris', entityKind: 'character', name: 'Boris' });
+  const overview = (limit = 5) => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId, limit });
+  return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, command, overview };
+}
+
+function assertOverviewCoverage(reply, expectedIds, expectedObservations) {
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  assert.equal(reply.atlasOverview.state, 'ready');
+  assert.deepEqual(reply.atlasOverview.sceneCoverage.map(row => row.sceneId), expectedIds);
+  assert.equal(reply.atlasOverview.summary.observationCount, expectedObservations);
+}
+
+function assertUnreadableOverview(reply) {
+  const actual = { ok: reply.ok, code: reply.error?.code, hasOverview: Object.hasOwn(reply, 'atlasOverview') };
+  assert.deepEqual(actual, { ok: false, code: 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', hasOverview: false });
+}
+
+test('registered Overview requires every saved live scene at input and final readback', async t => {
+  const book = await openSavedOverviewBook(t, 'Overview registered scene coverage');
+  const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+  const manifestBefore = readFileSync(manifestPath);
+  const requiredPath = scenePath(second);
+  const [firstMarker, secondMarker] = [first, second].map(id => projectTransaction.commitPathFor(scenePath(id)));
+  const paths = [scenePath(first), firstMarker, secondMarker];
+  const protectedBytes = paths.map(file => readFileSync(file));
+  const original = readFileSync(requiredPath);
+  const parked = path.join(host.root, 'held-overview-scene.txt');
+
+  await t.test('refuses the first and repeated query when a registered file is absent before discovery', async () => {
+    const warm = await overview();
+    assertOverviewCoverage(warm, [first, second], 2);
+    assert.equal((await overview()).analyticsScheduler.mode, 'retained');
+    let firstMissing, repeatMissing;
+    await fs.rename(requiredPath, parked);
+    try {
+      assert.equal(manifest().treeIdentity.nodes[second].present, true);
+      await assert.rejects(fs.access(requiredPath), { code: 'ENOENT' });
+      firstMissing = await overview();
+      repeatMissing = await overview();
+      assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+      assert.deepEqual(paths.map(file => readFileSync(file)), protectedBytes);
+      assert.deepEqual(readFileSync(parked), original);
+    } finally { await fs.rename(parked, requiredPath); }
+    assertOverviewCoverage(await overview(), [first, second], 2);
+    assertUnreadableOverview(firstMissing);
+    assertUnreadableOverview(repeatMissing);
+  });
+
+  await t.test('refuses loss at the final physical read and never retains that job', async st => {
+    const directory = path.dirname(requiredPath);
+    const readdir = fs.readdir;
+    let visits = 0;
+    let parkedForReadback = false;
+    let reply;
+    const directoryReader = st.mock.method(fs, 'readdir', async (file, options) => {
+      if (file === directory && ++visits === 3) {
+        await fs.rename(requiredPath, parked);
+        parkedForReadback = true;
+      }
+      return readdir(file, options);
+    });
+    try { reply = await overview(4); }
+    finally {
+      directoryReader.mock.restore();
+      if (parkedForReadback) await fs.rename(parked, requiredPath);
+    }
+    assert.equal(visits, 3);
+    assert.equal(parkedForReadback, true);
+    assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+    assert.deepEqual(paths.map(file => readFileSync(file)), protectedBytes);
+    assert.deepEqual(readFileSync(requiredPath), original);
+    const restored = await overview(4);
+    assertOverviewCoverage(restored, [first, second], 2);
+    assert.equal(restored.analyticsScheduler.mode, 'completed');
+    assert.equal((await overview(4)).analyticsScheduler.mode, 'retained');
+    assert.deepEqual({ ok: reply.ok, code: reply.error?.code, hasOverview: Object.hasOwn(reply, 'atlasOverview') },
+      { ok: false, code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', hasOverview: false });
+  });
+});
+
+test('registered Overview preserves optional and legacy reads and ordinary Merge retirement', async t => {
+  const book = await openSavedOverviewBook(t, 'Overview compatible scene coverage');
+  const { first, second, projectId, scenePath, overview } = book;
+  const tree = await book.tree();
+  const optional = book.walk(tree.root).find(node => node.kind === 'roman-section');
+  assert.ok(optional);
+  await assert.rejects(fs.access(scenePath(optional.nodeId)), { code: 'ENOENT' });
+  assertOverviewCoverage(await overview(), [first, second], 2);
+
+  const before = readFileSync(book.manifestPath);
+  const legacy = path.join(path.dirname(scenePath(second)), '99_Unregistered fixture.txt');
+  await fs.writeFile(legacy, 'Anna walks.', { flag: 'wx' });
+  try {
+    const withLegacy = await overview();
+    assert.equal(withLegacy.ok, true, JSON.stringify(withLegacy.error));
+    assert.equal(withLegacy.atlasOverview.sceneCoverage.length, 3);
+    assert.equal(withLegacy.atlasOverview.summary.observationCount, 3);
+    assert.deepEqual(readFileSync(book.manifestPath), before);
+  } finally { await fs.unlink(legacy); }
+  assertOverviewCoverage(await overview(), [first, second], 2);
+  assert.deepEqual(readFileSync(book.manifestPath), before);
+
+  await book.open(first);
+  const beforeMerge = await book.tree();
+  const changed = await book.command('cmd.project.tree.mergeNextScene', { projectId, nodeId: first, expectedDocumentId: first,
+    expectedGeneration: book.host.editor.generation, expectedTreeRevision: beforeMerge.treeRevision,
+    expectedTreeContentPublicationId: book.host.editor.treeContentPublicationId || '' });
+  assert.equal(changed.changed, true);
+  assert.equal(book.manifest().treeIdentity.nodes[second].present, false);
+  const merge = await projectTransaction.readVerifiedProjectTreeMutation({ manifestPath: book.manifestPath, projectId });
+  assert.equal(merge.lastMutation.kind, 'merge');
+  assertOverviewCoverage(await overview(), [first], 2);
+  const repeat = await overview();
+  assertOverviewCoverage(repeat, [first], 2);
+  assert.equal(repeat.analyticsScheduler.mode, 'retained');
+});
+
+test('registered Overview checks that required files still exist before delivering a retained result', async t => {
+  let beforeSchedule;
+  const book = await openSavedOverviewBook(t, 'Overview retained scene coverage', (input, scheduler) => {
+    beforeSchedule?.(input);
+    return scheduler.schedule(input);
+  });
+  const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+  const warm = await overview();
+  assertOverviewCoverage(warm, [first, second], 2);
+  const revision = warm.analyticsScheduler.sourceRevision;
+  const original = readFileSync(scenePath(second));
+  const manifestBefore = readFileSync(manifestPath);
+  const parked = path.join(host.root, 'held-retained-overview-scene.txt');
+  let calls = 0;
+  const admit = input => {
+    assert.equal(input.queryId, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW);
+    assert.equal(input.sourceRevision, revision);
+    calls++;
+  };
+  beforeSchedule = admit;
+  const same = await overview();
+  assert.equal(calls, 1);
+  assertOverviewCoverage(same, [first, second], 2);
+  assert.equal(same.analyticsScheduler.mode, 'retained');
+  assert.equal(same.analyticsScheduler.jobId, warm.analyticsScheduler.jobId);
+
+  beforeSchedule = input => {
+    admit(input);
+    assert.equal(manifest().treeIdentity.nodes[second].present, true);
+    renameSync(scenePath(second), parked);
+  };
+  let missing;
+  try {
+    missing = await overview();
+    assert.equal(calls, 2);
+    assert.deepEqual(readFileSync(manifestPath), manifestBefore);
+    assert.deepEqual(readFileSync(parked), original);
+  } finally {
+    beforeSchedule = undefined;
+    if (calls === 2) await fs.rename(parked, scenePath(second));
+  }
+  assertOverviewCoverage(await overview(), [first, second], 2);
+  assertUnreadableOverview(missing);
+});
+
+test('registered Overview verifies required scenes at completed publication and before its reply', async t => {
+  let intercept;
+  let scheduler;
+  const book = await openSavedOverviewBook(t, 'Overview completed scene coverage', (input, stock) => {
+    scheduler = stock;
+    return intercept ? intercept(input, stock) : stock.schedule(input);
+  });
+  const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+  const requiredPath = scenePath(second);
+  const parked = path.join(host.root, 'held-completed-overview-scene.txt');
+  const original = readFileSync(requiredPath);
+  const protectedPaths = [manifestPath, scenePath(first),
+    projectTransaction.commitPathFor(scenePath(first)), projectTransaction.commitPathFor(requiredPath)];
+  const protectedBytes = protectedPaths.map(file => readFileSync(file));
+
+  const warm = await overview(3);
+  assertOverviewCoverage(warm, [first, second], 2);
+  assert.equal(warm.analyticsScheduler.mode, 'completed');
+  const retained = await overview(3);
+  assert.equal(retained.analyticsScheduler.mode, 'retained');
+  assert.equal(retained.analyticsScheduler.jobId, warm.analyticsScheduler.jobId);
+  const sourceRevision = warm.analyticsScheduler.sourceRevision;
+
+  for (const [boundary, limit] of [['after final read', 4], ['before Main reply', 5]]) {
+    await t.test(boundary, async st => {
+      const before = scheduler.inspect();
+      const retired = () => scheduler.inspect().retainedJobs;
+      let moved = false;
+      let attemptedId;
+      let cachedBeforeReply;
+      let schedulerResult;
+      const removeRequired = () => {
+        assert.equal(manifest().treeIdentity.nodes[second].present, true);
+        assert.deepEqual(readFileSync(requiredPath), original);
+        renameSync(requiredPath, parked);
+        moved = true;
+      };
+      intercept = async (input, stock) => {
+        assert.equal(input.queryId, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW);
+        assert.equal(input.sourceRevision, sourceRevision);
+        const pending = stock.schedule({
+          ...input,
+          async getCurrentRevision() {
+            const current = await input.getCurrentRevision();
+            assert.equal(current, sourceRevision);
+            if (boundary === 'after final read') removeRequired();
+            return current;
+          },
+        });
+        const active = stock.inspect().activeJobs;
+        assert.equal(active.length, 1);
+        attemptedId = active[0].jobId;
+        schedulerResult = await pending;
+        cachedBeforeReply = retired().map(job => job.jobId).includes(attemptedId);
+        if (boundary === 'before Main reply') {
+          assert.equal(schedulerResult.scheduler.mode, 'completed');
+          removeRequired();
+        }
+        return schedulerResult;
+      };
+      let missing, after;
+      try {
+        missing = await overview(limit);
+        assert.equal(moved, true);
+        await assert.rejects(fs.access(requiredPath), { code: 'ENOENT' });
+        assert.deepEqual(protectedPaths.map(file => readFileSync(file)), protectedBytes);
+        assert.deepEqual(readFileSync(parked), original);
+        after = scheduler.inspect();
+      } finally {
+        intercept = undefined;
+        if (moved) await fs.rename(parked, requiredPath);
+      }
+
+      const fresh = await overview(limit);
+      assertOverviewCoverage(fresh, [first, second], 2);
+      st.diagnostic(JSON.stringify({ boundary, attemptedId, schedulerMode: schedulerResult.scheduler?.mode ?? null,
+        cachedBeforeReply, missingOk: missing.ok, hasOverview: Object.hasOwn(missing, 'atlasOverview'),
+        retainedAfterRefusal: after.retainedJobs.map(job => job.jobId), restoredMode: fresh.analyticsScheduler.mode }));
+      assert.equal(cachedBeforeReply, false);
+      assert.equal(missing.ok, false);
+      assert.ok(['E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED'].includes(missing.error.code));
+      assert.equal(Object.hasOwn(missing, 'atlasOverview'), false);
+      assert.deepEqual(after.activeJobs, []);
+      assert.deepEqual(after.retainedJobs, before.retainedJobs);
+      assert.equal(fresh.analyticsScheduler.mode, 'completed');
+      assert.notEqual(fresh.analyticsScheduler.jobId, attemptedId);
+      const repeat = await overview(limit);
+      assertOverviewCoverage(repeat, [first, second], 2);
+      assert.equal(repeat.analyticsScheduler.mode, 'retained');
+      assert.equal(repeat.analyticsScheduler.jobId, fresh.analyticsScheduler.jobId);
+    });
+  }
+});
+
+test('registered Overview preserves a full retained cache until Main confirms publication', async t => {
+  for (const [boundary, mode, limit] of [
+    ['required file on a retained hit', 'retained', 1],
+    ['required file on a new result', 'completed', 32],
+    ['owner on a new result', 'completed', 32],
+  ]) {
+    await t.test(boundary, async st => {
+      let intercept;
+      let scheduler;
+      const keys = new Map();
+      const book = await openSavedOverviewBook(st, 'Overview full retained cache', async (input, stock) => {
+        scheduler = stock;
+        const result = await stock.schedule(input);
+        if (result.ok) keys.set(result.scheduler.jobId, input.requestKey);
+        intercept?.(result);
+        return result;
+      });
+      const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+      const cached = () => scheduler.inspect().retainedJobs.map(job => {
+        assert.ok(keys.has(job.jobId));
+        return [job.projectId, job.queryId, keys.get(job.jobId), job.jobId];
+      });
+      const requiredPath = scenePath(second);
+      const parked = path.join(host.root, 'held-full-cache-overview-scene.txt');
+      const original = readFileSync(requiredPath);
+      const protectedPaths = [manifestPath, scenePath(first),
+        projectTransaction.commitPathFor(scenePath(first)), projectTransaction.commitPathFor(requiredPath)];
+      const protectedBytes = protectedPaths.map(file => readFileSync(file));
+
+      assertOverviewCoverage(await overview(1), [first], 2);
+      const foreignKey = 'retained-overview-neighbor';
+      const neighbor = await scheduler.schedule({
+        projectId: 'independent-cache-neighbor',
+        queryId: queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE,
+        requestKey: foreignKey,
+        sourceRevision: 'neighbor-revision',
+        dependencyKeys: ['neighbor-source'],
+        run: async () => ({ healthy: true }),
+        getCurrentRevision: async () => 'neighbor-revision',
+      });
+      assert.equal(neighbor.scheduler.mode, 'completed');
+      keys.set(neighbor.scheduler.jobId, foreignKey);
+      const hit = await overview(1);
+      assert.equal(hit.analyticsScheduler.mode, 'retained');
+      for (let fillLimit = 2; fillLimit <= 31; fillLimit++) {
+        const complete = await overview(fillLimit);
+        assertOverviewCoverage(complete, [first, second], 2);
+        assert.equal(complete.analyticsScheduler.mode, 'completed');
+      }
+
+      const before = cached();
+      const beforeCounters = scheduler.inspect().counters;
+      assert.equal(scheduler.inspect().maxRetainedResults, 32);
+      assert.equal(before.length, 32);
+      assert.equal(before[0][3], neighbor.scheduler.jobId);
+      assert.equal(before[1][3], hit.analyticsScheduler.jobId);
+      const sender = host.window.webContents;
+      const frame = sender.mainFrame;
+      const ownerChange = boundary === 'owner on a new result';
+      let beforeReply, attemptedId;
+      let moved = false;
+      let refused, after, afterCounters;
+      intercept = result => {
+        assert.equal(result.scheduler.mode, mode);
+        attemptedId = result.scheduler.jobId;
+        beforeReply = cached();
+        assert.equal(manifest().treeIdentity.nodes[second].present, true);
+        if (ownerChange) {
+          sender.mainFrame = { ...frame };
+        } else {
+          renameSync(requiredPath, parked);
+          moved = true;
+        }
+      };
+      try {
+        refused = await overview(limit);
+        after = cached();
+        afterCounters = scheduler.inspect().counters;
+        if (ownerChange) {
+          assert.notEqual(sender.mainFrame, frame);
+          assert.deepEqual(readFileSync(requiredPath), original);
+        } else {
+          assert.equal(moved, true);
+          await assert.rejects(fs.access(requiredPath), { code: 'ENOENT' });
+          assert.deepEqual(readFileSync(parked), original);
+        }
+        assert.deepEqual(protectedPaths.map(file => readFileSync(file)), protectedBytes);
+      } finally {
+        intercept = undefined;
+        sender.mainFrame = frame;
+        if (moved) await fs.rename(parked, requiredPath);
+      }
+      if (ownerChange) {
+        assert.equal(refused.ok, false);
+        assert.equal(refused.error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+        assert.equal(Object.hasOwn(refused, 'atlasOverview'), false);
+      } else {
+        assertUnreadableOverview(refused);
+      }
+      st.diagnostic(JSON.stringify({ boundary, mode, attemptedId, before: before.length, beforeReply: beforeReply.length,
+        after: after.length, sameOrder: JSON.stringify(after) === JSON.stringify(before),
+        firstBefore: before[0][3], firstAfter: after[0][3] }));
+      assert.deepEqual(beforeReply, before);
+      assert.deepEqual(after, before);
+      assert.equal(afterCounters.completed, beforeCounters.completed);
+      assert.equal(afterCounters.retainedHits, beforeCounters.retainedHits);
+      assert.deepEqual(scheduler.inspect().activeJobs, []);
+
+      const fresh = await overview(limit);
+      assertOverviewCoverage(fresh, mode === 'retained' ? [first] : [first, second], 2);
+      if (mode === 'retained') {
+        assert.equal(fresh.analyticsScheduler.mode, 'retained');
+        assert.equal(fresh.analyticsScheduler.jobId, attemptedId);
+        assert.deepEqual(cached(), [...before.filter(row => row[3] !== attemptedId), before[1]]);
+      } else {
+        assert.equal(fresh.analyticsScheduler.mode, 'completed');
+        assert.notEqual(fresh.analyticsScheduler.jobId, attemptedId);
+        const afterOverflow = cached();
+        assert.deepEqual(afterOverflow.slice(0, -1), before.slice(1));
+        assert.equal(afterOverflow.at(-1)[3], fresh.analyticsScheduler.jobId);
+        const retained = await overview(limit);
+        assertOverviewCoverage(retained, [first, second], 2);
+        assert.equal(retained.analyticsScheduler.mode, 'retained');
+        assert.equal(retained.analyticsScheduler.jobId, fresh.analyticsScheduler.jobId);
+      }
+    });
+  }
 });
 
 test('Overview reads both source revisions and one Core snapshot with one mention index', async t => {
@@ -781,6 +1234,7 @@ test('Overview coalesces with the current job after a superseded final revision 
   const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
   const first = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
   const replacement = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const publication = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
   const joined = Promise.withResolvers();
   let submissions = 0;
   const fixture = timelineWireFixture(state, wireIds, {
@@ -800,6 +1254,11 @@ test('Overview coalesces with the current job after a superseded final revision 
         },
       });
       if (ordinal === 4) joined.resolve();
+      if (ordinal === 3) return result.then(async candidate => {
+        publication.entered.resolve();
+        await publication.release.promise;
+        return candidate;
+      });
       return result;
     },
   });
@@ -826,11 +1285,18 @@ test('Overview coalesces with the current job after a superseded final revision 
     assert.equal(Object.hasOwn(cancelled, 'atlasOverview'), false);
     assert.deepEqual(retainedIds(), [otherId]);
 
-    const repeatReply = overview(5);
+    let repeatSettled = false;
+    const repeatReply = overview(5).finally(() => { repeatSettled = true; });
     await joined.promise;
     assert.equal(scheduler.inspect().counters.coalesced, 1);
     assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [replacementId]);
     replacement.release.resolve();
+    await publication.entered.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(repeatSettled, false);
+    assert.deepEqual(retainedIds(), [otherId]);
+    assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [replacementId]);
+    publication.release.resolve();
     const [current, repeat] = await Promise.all([replacementReply, repeatReply]);
     assert.equal(current.analyticsScheduler.mode, 'completed');
     assert.equal(repeat.analyticsScheduler.mode, 'coalesced');
@@ -843,6 +1309,7 @@ test('Overview coalesces with the current job after a superseded final revision 
   } finally {
     first.release.resolve();
     replacement.release.resolve();
+    publication.release.resolve();
   }
 });
 

@@ -142,6 +142,58 @@ function createAtlasAnalyticsScheduler(options = {}) {
     }
   }
 
+  function rememberResult(cacheKey, entry) {
+    retainedByKey.delete(cacheKey);
+    retainedByKey.set(cacheKey, entry);
+  }
+
+  function acceptCompleted(cacheKey, entry, retain) {
+    if (retain) {
+      rememberResult(cacheKey, entry);
+      evictRetainedOverflow();
+    }
+    counters.completed += 1;
+  }
+
+  function isCurrentSource({ projectId, sourceRevision, dependencyKeys, dependencySignature }) {
+    return sourceRecords.get(projectId)?.sourceRevision === sourceRevision
+      && generationSignature(projectId, dependencyKeys) === dependencySignature;
+  }
+
+  function deferCompletedPublication(job, entry, retain) {
+    const result = retainedResult(entry, 'completed');
+    const { promise, resolve } = Promise.withResolvers();
+    const { laneKey, cacheKey, controller, jobId } = job;
+    job.publication = promise;
+
+    function confirmPublication(accepted) {
+      if (!job.publicationPending) return false;
+      job.publicationPending = false;
+      controller.signal.removeEventListener('abort', refuse);
+      const ownsLane = activeByLane.get(laneKey) === job;
+      if (ownsLane) activeByLane.delete(laneKey);
+      if (accepted === true && ownsLane && !controller.signal.aborted && isCurrentSource(job)) {
+        acceptCompleted(cacheKey, entry, retain);
+        resolve(result);
+        return true;
+      }
+      const error = controller.signal.aborted
+        ? schedulerError('E_ATLAS_ANALYTICS_JOB_CANCELLED', job.cancelReason || 'JOB_CANCELLED', { jobId })
+        : schedulerError('E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', 'PUBLICATION_CONTEXT_CHANGED', { jobId });
+      if (!controller.signal.aborted) counters.staleDiscarded += 1;
+      resolve({ ok: false, error });
+      return false;
+    }
+
+    function refuse() {
+      confirmPublication(false);
+    }
+
+    job.publicationPending = true;
+    controller.signal.addEventListener('abort', refuse, { once: true });
+    return { ...result, confirmPublication };
+  }
+
   function schedule(input = {}) {
     const projectId = normalizeString(input.projectId);
     const queryId = normalizeString(input.queryId);
@@ -153,6 +205,7 @@ function createAtlasAnalyticsScheduler(options = {}) {
     const getCurrentRevision = typeof input.getCurrentRevision === 'function'
       ? input.getCurrentRevision
       : null;
+    const canPublish = typeof input.canPublish === 'function' ? input.canPublish : null;
     if (!projectId || !queryId || !requestKey || !sourceRevision || dependencyKeys.length === 0 || !run || !getCurrentRevision) {
       return Promise.resolve({
         ok: false,
@@ -168,10 +221,26 @@ function createAtlasAnalyticsScheduler(options = {}) {
       && retained.sourceRevision === sourceRevision
       && retained.dependencySignature === dependencySignature
     ) {
-      retainedByKey.delete(cacheKey);
-      retainedByKey.set(cacheKey, retained);
-      counters.retainedHits += 1;
-      return Promise.resolve(retainedResult(retained, 'retained'));
+      const hit = retainedResult(retained, 'retained');
+      const acceptHit = () => {
+        rememberResult(cacheKey, retained);
+        counters.retainedHits += 1;
+      };
+      if (!canPublish) {
+        acceptHit();
+        return Promise.resolve(hit);
+      }
+      let awaitingConfirmation = true;
+      return Promise.resolve({
+        ...hit,
+        confirmPublication(accepted) {
+          if (!awaitingConfirmation) return false;
+          awaitingConfirmation = false;
+          if (accepted !== true || retainedByKey.get(cacheKey) !== retained || !isCurrentSource(retained)) return false;
+          acceptHit();
+          return true;
+        },
+      });
     }
     const active = activeByLane.get(laneKey);
     if (
@@ -181,11 +250,15 @@ function createAtlasAnalyticsScheduler(options = {}) {
       && active.dependencySignature === dependencySignature
     ) {
       counters.coalesced += 1;
-      return active.promise.then((result) => (
+      const asCoalesced = (result) => (
         result.ok
           ? { ...result, scheduler: { ...result.scheduler, mode: 'coalesced', coalesced: true } }
           : result
-      ));
+      );
+      // Joiners wait for the owner to confirm, even after computation finishes.
+      return active.promise.then((result) => active.publication
+        ? active.publication.then(asCoalesced)
+        : asCoalesced(result));
     }
     if (active) {
       active.cancelReason = 'SUPERSEDED_BY_NEWER_QUERY';
@@ -253,15 +326,19 @@ function createAtlasAnalyticsScheduler(options = {}) {
         dependencySignature,
         value: cloneJson(value),
       };
-      if (retain) {
-        retainedByKey.delete(cacheKey);
-        retainedByKey.set(cacheKey, retainedValue);
-        evictRetainedOverflow();
+      // The caller can check the final publication boundary synchronously.
+      if (canPublish && canPublish({ jobId, sourceRevision }) !== true) {
+        counters.staleDiscarded += 1;
+        return {
+          ok: false,
+          error: schedulerError('E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', 'PUBLICATION_CONTEXT_CHANGED', { jobId }),
+        };
       }
-      counters.completed += 1;
+      if (canPublish) return deferCompletedPublication(job, retainedValue, retain);
+      acceptCompleted(cacheKey, retainedValue, retain);
       return retainedResult(retainedValue, 'completed');
     }).finally(() => {
-      if (activeByLane.get(laneKey) === job) activeByLane.delete(laneKey);
+      if (!job.publicationPending && activeByLane.get(laneKey) === job) activeByLane.delete(laneKey);
     });
     activeByLane.set(laneKey, job);
     return job.promise;
