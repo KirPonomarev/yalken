@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { readFileSync } = fs;
 const path = require('node:path');
@@ -10,7 +11,8 @@ const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
 const { Schema } = require('@tiptap/pm/model');
 const { buildParagraphDocumentFromText, composeObservablePayload, parseObservablePayload } =
   require('../../src/core/document-content-envelope-v1.cjs');
-const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
+const { commitPathFor, journalPathFor, readVerifiedProjectTransaction, readVerifiedProjectTreeMutation } =
+  require('../../src/core/project-transaction-v1.cjs');
 const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry.cjs');
 const openMain = require('../support/atlas-reader-main.cjs');
 
@@ -333,7 +335,8 @@ test('a newer editor interaction keeps its selection when an older Locate reply 
   assert.deepEqual(ui.selection(), [10, 12]);
 });
 
-function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw }) {
+function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw,
+  range = [3, 7], initialRefreshGate }) {
   const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
     positionForTextOffset, textOffsetForPosition } = api;
   const rowId = 'entity:' + entityId;
@@ -342,7 +345,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     entityDossier: dossier,
   });
   const row = projection.evidenceLedger.rows.find(item => item.sceneId === sceneId && item.rowKind === 'observation');
-  assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], ['Anna', 3, 7]);
+  assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], ['Anna', ...range]);
   const initial = presentation(projection);
   const link = initial.dossier.typedLinks.find(item => item.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && item.targetId === row.ledgerRowId);
   assert.ok(link);
@@ -351,6 +354,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
   const explicitQueryRead = Promise.withResolvers();
   let click, receive, manuscript, readSnapshot;
   let refresh = Promise.resolve();
+  let firstRefresh = true;
   let withdrawn = false;
   const statuses = [];
   let selection = [1, 2];
@@ -425,7 +429,10 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
         onEditorTextRequest: noop, sendEditorSnapshotResponse(id, snapshot) { view.lastSnapshot = { id, snapshot }; } } },
     refreshActiveAtlasSurface() {
       const withdrawAtDestination = withdraw && view.currentDocumentId === sceneId;
+      const gate = firstRefresh && initialRefreshGate;
+      firstRefresh = false;
       refresh = bridges.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 }).then(async current => {
+        if (gate) await gate;
         assert.equal(current.ok, true, JSON.stringify(current));
         const dossier = current.atlasEntityDossier;
         if (withdrawAtDestination) {
@@ -717,4 +724,280 @@ test('registered Dossier Locate selects only the publication from its own Open',
   assert.deepEqual(healthyB.snapshot().selectionRange, { start: 3, end: 7 });
   t.diagnostic(JSON.stringify({ kind: 'healthy-current-neighbor-after-delete', adopted: second, evidenceId: healthyB.evidenceId,
     effects: healthyB.effects, selection: healthyB.snapshot().selectionRange, paths: { renamed, moved, secondAfterMove } }));
+});
+
+test('registered Split retires the old Dossier range without selecting an identical neighbor', { timeout: 30000 }, async t => {
+  const { EditorState, TextSelection } = require('@tiptap/pm/state');
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    positionForTextOffset, textOffsetForPosition };
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const paragraphs = raw => {
+    const parsed = parseObservablePayload(raw.toString('utf8'));
+    assert.equal(parsed.issue, null);
+    return parsed.doc.content.map(block => {
+      assert.equal(block.type, 'paragraph');
+      return block.content.map(node => node.text).join('');
+    });
+  };
+  const leftText = 'The lamps go out.';
+  const quotedText = '🧭 Anna crossed the bridge.';
+  const oldRange = [leftText.length + 4, leftText.length + 8];
+  const splitId = 'cmd.project.tree.splitScene';
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const entityId = 'split-locate-anna';
+
+  async function book(st, projectName) {
+    const host = await openMain(st, { completeStartup: true });
+    st.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+    await host.startup.ready;
+    const contents = host.window.webContents;
+    const frame = contents.mainFrame = host.event().senderFrame;
+    const invoke = (channel, id, payload) => host.handlers.get(channel)({ sender: contents, senderFrame: frame },
+      createEnvelope(channel, id, payload));
+    const raw = (id, payload = {}) => invoke('ui:command-bridge', id, payload);
+    const ok = async (id, payload) => {
+      const reply = await raw(id, payload);
+      assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+      return reply.value;
+    };
+    const query = (id, payload) => invoke('ui:workspace-query-bridge', id, payload);
+    const { projectId, documentId: first } = await ok('cmd.project.lifecycle.create', { projectName });
+    const tree = async () => {
+      const value = await query(WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+      assert.equal(value.ok, true, JSON.stringify(value));
+      assert.equal(value.projectId, projectId);
+      return value;
+    };
+    const parentOf = (node, id) => node.children?.some(child => child.nodeId === id) ? node
+      : (node.children || []).map(child => parentOf(child, id)).find(Boolean);
+    const parent = parentOf((await tree()).root, first);
+    assert.ok(parent);
+    const { nodeId: neighbor } = await ok('cmd.project.tree.createNode',
+      { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Same quote B' });
+    assert.notEqual(first, neighbor);
+    const scene = id => host.main.resolveProjectTreeNodeIdentity(id, projectId);
+    const { manifestPath } = await scene(first);
+    const root = path.dirname(manifestPath);
+    const manifest = () => JSON.parse(readFileSync(manifestPath, 'utf8'));
+    const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+    const saved = async id => {
+      const { nodePath } = await scene(id);
+      const wp201 = await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath,
+        verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }) });
+      const bytes = readFileSync(nodePath);
+      assert.equal(wp201.sceneDigest, sha(bytes));
+      return { id, nodePath, wp201, bytes, markerSha: sha(readFileSync(commitPathFor(nodePath))) };
+    };
+    const openScene = async id => {
+      const reply = await ok(openId, { projectId, nodeId: id });
+      assert.equal(reply.documentId, id);
+      assert.equal(host.editor.documentId, id);
+      assert.equal(host.editor.projectId, projectId);
+      return structuredClone(host.editor);
+    };
+    const acks = [];
+    const replacement = [];
+    const send = contents.send;
+    contents.send = function(channel, message) {
+      if (channel === 'set-dirty' && message?.ack?.kind === 'SAVED') acks.push(message.ack.savedGeneration);
+      if (channel === 'editor:set-text' && message?.treeContentReplacement === true) replacement.push(structuredClone(message));
+      return send.call(this, channel, message);
+    };
+    for (const [id, blocks] of [[first, [leftText, quotedText]], [neighbor, [quotedText]]]) {
+      await openScene(id);
+      const generation = host.editor.generation + 1;
+      const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(blocks.join('\n')) });
+      host.editor = { ...host.editor, generation, content, plainText: blocks.join('\n') };
+      assert.equal((await invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+      await ok('cmd.project.save');
+      assert.equal(acks.at(-1), generation);
+      assert.deepEqual(paragraphs((await saved(id)).bytes), blocks);
+    }
+    const dossier = async () => {
+      const reply = await query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 });
+      assert.equal(reply.ok, true, JSON.stringify(reply));
+      return reply.atlasEntityDossier;
+    };
+    async function prepareSplit() {
+      const publication = await openScene(first);
+      const parsed = parseObservablePayload(publication.content);
+      assert.equal(parsed.issue, null);
+      const initial = EditorState.create({ doc: textSchema.nodeFromJSON(parsed.doc) });
+      assert.equal(initial.doc.childCount, 2);
+      const position = initial.doc.firstChild.nodeSize + 1;
+      const state = initial.apply(initial.tr.setSelection(TextSelection.create(initial.doc, position)));
+      const boundary = structuredClone(vm.runInNewContext(
+        editorSection('export function getTiptapRootSplitBoundary()', '\n}', tiptap).replace(/^export /u, '')
+          + '\n}\ngetTiptapRootSplitBoundary()', {
+          currentEditorInstance: { state }, document: {}, getFocusedManuscriptBodyEditor: () => null,
+        }));
+      const offset = textOffsetForPosition(state.doc, position);
+      assert.deepEqual(boundary, { boundaryRootIndex: 1, position: leftText.length + 3 });
+      assert.equal(offset, leftText.length + 1);
+      host.editor = { ...host.editor, selectionRange: { start: offset, end: offset }, rootSplitBoundary: boundary };
+      const treeRevision = (await tree()).treeRevision;
+      const expectedTreeContentPublicationId = publication.treeContentPublicationId || '';
+      assert.ok(publication.periodicBackupPublicationId);
+      assert.ok(Number.isSafeInteger(publication.generation) && publication.generation > 0);
+      return { projectId, nodeId: first, expectedDocumentId: first, expectedTreeRevision: treeRevision,
+        expectedGeneration: publication.generation, expectedTreeContentPublicationId, boundaryRootIndex: 1, name: 'Right section' };
+    }
+    return { host, contents, raw, ok, query, tree, parentOf, first, neighbor, projectId, root, manifest, manifestPath,
+      saved, openScene, dossier, acks, replacement, prepareSplit };
+  }
+
+  await t.test('stale-generation intent refuses before persistence in a separate book', async st => {
+    const f = await book(st, 'Split admission refusal');
+    const intent = await f.prepareSplit();
+    const roster = () => fs.readdirSync(f.root, { recursive: true }).sort().map(relative => {
+      const entry = path.join(f.root, relative);
+      const info = fs.lstatSync(entry);
+      assert.ok(info.isFile() || info.isDirectory());
+      return [relative, info.isDirectory() ? 'directory' : sha(readFileSync(entry))];
+    });
+    const before = roster();
+    const editorBefore = structuredClone(f.host.editor);
+    const acks = [...f.acks];
+    const reply = await f.raw(splitId, { ...intent, expectedGeneration: intent.expectedGeneration - 1 });
+    assert.equal(reply.ok, false, JSON.stringify(reply));
+    assert.ok([reply.reason, reply.code, reply.value?.error?.code].includes('E_TREE_TOPOLOGY_SELECTION_STALE'), JSON.stringify(reply));
+    assert.deepEqual(roster(), before);
+    assert.deepEqual(f.host.editor, editorBefore);
+    assert.deepEqual(f.acks, acks);
+    assert.deepEqual(f.replacement, []);
+    assert.equal(fs.existsSync(journalPathFor(f.manifestPath)), false);
+    st.diagnostic(JSON.stringify({ kind: 'pre-effect-refusal', reason: 'E_TREE_TOPOLOGY_SELECTION_STALE',
+      documentId: f.first, generation: intent.expectedGeneration, treeRevision: intent.expectedTreeRevision, physicalEntries: before.length }));
+  });
+
+  await t.test('durable Split keeps L/R/B and rejects the held old A evidence', async st => {
+    const f = await book(st, 'Split and stale evidence');
+    await f.ok('atlas.entity.create', { projectId: f.projectId, entityId, entityKind: 'character', name: 'Anna' });
+    const intent = await f.prepareSplit();
+    const beforeProjection = await f.dossier();
+    const old = beforeProjection.evidenceLedger.rows.find(row => row.sceneId === f.first && row.rowKind === 'observation');
+    assert.deepEqual([old.quote, old.startOffset, old.endOffset], ['Anna', ...oldRange]);
+    const beforeIds = Object.keys(f.manifest().treeIdentity.nodes);
+    const beforeA = await f.saved(f.first);
+    const beforeB = await f.saved(f.neighbor);
+    assert.deepEqual(paragraphs(beforeA.bytes), [leftText, quotedText]);
+    assert.deepEqual(paragraphs(beforeB.bytes), [quotedText]);
+    const split = await f.ok(splitId, intent);
+    assert.equal(split.changed, true);
+    assert.equal(split.treeRevision, intent.expectedTreeRevision + 1);
+    const verified = await readVerifiedProjectTreeMutation({ manifestPath: f.manifestPath, projectId: f.projectId });
+    const { plan } = verified.retainedPacket;
+    assert.equal(verified.receipt.kind, 'split');
+    assert.equal(verified.receipt.transactionId, split.lastMutation.id);
+    assert.equal(verified.treeRevision, split.treeRevision);
+    const nodes = Object.entries(f.manifest().treeIdentity.nodes);
+    const added = nodes.filter(([id, node]) => !beforeIds.includes(id) && node.present && node.kind === 'scene').map(([id]) => id);
+    assert.equal(added.length, 1);
+    const [right] = added;
+    assert.notEqual(right, f.first);
+    assert.notEqual(right, f.neighbor);
+    assert.deepEqual(plan.createdNodeIds, [right]);
+    assert.deepEqual(plan.scenePartitions.map(row => [row.sourceNodeId, row.targetNodeId, row.rootFrom, row.rootTo]),
+      [[f.first, f.first, 0, 1], [f.first, right, 1, 2]]);
+    assert.deepEqual(f.parentOf((await f.tree()).root, f.first).children.filter(row => row.kind === 'scene').map(row => row.nodeId),
+      [f.first, right, f.neighbor]);
+    assert.equal(f.replacement.length, 1);
+    assert.equal(f.replacement[0].documentId, f.first);
+    assert.ok(f.replacement[0].treeContentPublicationId);
+    assert.notEqual(f.replacement[0].treeContentPublicationId, intent.expectedTreeContentPublicationId);
+    assert.equal(fs.existsSync(journalPathFor(f.manifestPath)), false);
+    const [left, tail, neighbor] = await Promise.all([f.saved(f.first), f.saved(right), f.saved(f.neighbor)]);
+    assert.deepEqual(paragraphs(left.bytes), [leftText]);
+    assert.deepEqual(paragraphs(tail.bytes), [quotedText]);
+    assert.deepEqual(neighbor.bytes, beforeB.bytes);
+    for (const part of [left, tail, neighbor]) {
+      assert.equal(part.wp201.transactionId, verified.receipt.transactionId);
+      assert.deepEqual(Buffer.from((await f.openScene(part.id)).content), part.bytes);
+    }
+    const after = await f.dossier();
+    assert.equal(after.evidenceLedger.rows.some(row => row.ledgerRowId === old.ledgerRowId), false);
+    const freshRanges = [right, f.neighbor].map(id => {
+      const row = after.evidenceLedger.rows.find(item => item.sceneId === id && item.rowKind === 'observation');
+      assert.deepEqual([row.quote, row.startOffset, row.endOffset], ['Anna', 3, 7]);
+      return row.ledgerRowId;
+    });
+    assert.equal(new Set([old.ledgerRowId, ...freshRanges]).size, 3);
+
+    // Keep the pre-Split card displayed until the old click reaches the stock reader.
+    const initialRefresh = Promise.withResolvers();
+    const opens = [];
+    let active = false;
+    let sent;
+    let enterOpen;
+    registerProjectCommands({ registerCommand(spec, run) {
+      if (spec.id === openId) enterOpen = run;
+    } }, { electronAPI: { async invokeUiCommandBridge({ commandId, payload }) {
+      opens.push(payload.nodeId);
+      active = true;
+      try {
+        const reply = await f.raw(commandId, payload);
+        assert.equal(reply.ok, true, JSON.stringify(reply));
+        assert.equal(reply.value.documentId, f.first);
+        assert.equal(sent?.documentId, f.first);
+        assert.equal(reply.value.editorPublicationId, sent.periodicBackupPublicationId);
+        stale.receive(sent);
+        return reply;
+      } finally { active = false; }
+    } } });
+    const stale = mountPublishedDossier({ projectId: f.projectId, entityId, sceneId: f.first, projection: beforeProjection,
+      api, range: oldRange, initialRefreshGate: initialRefresh.promise, bridges: { query: f.query, open: (id, payload) => {
+        assert.equal(id, openId);
+        return enterOpen(payload);
+      } } });
+    stale.receive(await f.openScene(right));
+    const initialRead = stale.awaitRefresh();
+    const before = stale.snapshot();
+    const send = f.contents.send;
+    f.contents.send = function(channel, message) {
+      if (active && channel === 'editor:set-text') {
+        assert.equal(sent, undefined);
+        sent = structuredClone(message);
+      }
+      return send.call(this, channel, message);
+    };
+    try { await stale.locate(); } finally {
+      f.contents.send = send;
+      initialRefresh.resolve();
+      await initialRead;
+      await stale.awaitRefresh();
+    }
+    assert.deepEqual(opens, [f.first]);
+    const readback = stale.snapshot();
+    assert.equal(readback.documentId, f.first);
+    assert.equal(readback.periodicBackupPublicationId, sent.periodicBackupPublicationId);
+    assert.equal(stale.evidenceId, old.ledgerRowId);
+    assert.match(stale.statuses.at(-1), /Источник Atlas недоступен/u);
+    assert.deepEqual(stale.effects, []);
+    assert.deepEqual(readback.selectionRange, before.selectionRange);
+
+    const healthy = mountPublishedDossier({ projectId: f.projectId, entityId, sceneId: f.neighbor, projection: after,
+      api, bridges: { query: f.query, open: () => assert.fail('Current B must not dispatch another Open') } });
+    healthy.receive(await f.openScene(f.neighbor));
+    await healthy.awaitRefresh();
+    const origin = healthy.snapshot();
+    await healthy.locate();
+    const selected = healthy.snapshot();
+    assert.equal(selected.documentId, f.neighbor);
+    assert.equal(selected.periodicBackupPublicationId, origin.periodicBackupPublicationId);
+    assert.deepEqual(healthy.effects, [['focus', f.neighbor], ['select', f.neighbor, 3, 7, 'Anna']]);
+    assert.deepEqual(selected.selectionRange, { start: 3, end: 7 });
+    const proof = [left, tail, neighbor].map(part => ({ id: part.id, revision: part.wp201.revision,
+      rawSha256: sha(part.bytes), wp201Sha256: part.markerSha, bytes: part.bytes.length }));
+    st.diagnostic(JSON.stringify({ kind: 'split-locate', projectId: f.projectId, intent,
+      transactionId: verified.receipt.transactionId, beforeA: sha(beforeA.bytes), beforeB: sha(beforeB.bytes), proof,
+      stale: { evidenceId: stale.evidenceId, originalRange: oldRange, opens, acceptedId: readback.documentId, effects: stale.effects,
+        before: before.selectionRange, selection: readback.selectionRange }, healthy: { evidenceId: healthy.evidenceId,
+        acceptedId: selected.documentId, selection: selected.selectionRange, effects: healthy.effects }, freshRanges }));
+  });
 });
