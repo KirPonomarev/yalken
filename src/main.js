@@ -21113,6 +21113,37 @@ function overviewStale() {
   return Object.assign(new Error('ATLAS_OVERVIEW_SOURCE_CHANGED'), { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' });
 }
 
+function isOverviewManifestCurrent({ overviewManifestPath, overviewManifestDigest, overviewManifestStamp }) {
+  const isSameManifest = stat => stat?.isFile()
+    && ['dev', 'ino', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'].every(key => stat[key] === overviewManifestStamp[key]);
+  const statOptions = { bigint: true };
+  const namedManifest = () => fsSync.lstatSync(overviewManifestPath, statOptions);
+  try {
+    if (!isSameManifest(namedManifest())) return false;
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+    const fd = fsSync.openSync(overviewManifestPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      if (!isSameManifest(fsSync.fstatSync(fd, statOptions))) return false;
+      // Bound the read to the admitted manifest size and a one-byte EOF probe.
+      const length = Number(overviewManifestStamp.size);
+      const bytes = Buffer.alloc(Math.min(length + 1, 64 * 1024));
+      const digest = crypto.createHash('sha256');
+      let offset = 0;
+      while (offset < length) {
+        const count = fsSync.readSync(fd, bytes, 0, Math.min(bytes.length, length - offset), offset);
+        if (count === 0) return false;
+        digest.update(bytes.subarray(0, count));
+        offset += count;
+      }
+      return fsSync.readSync(fd, bytes, 0, 1, length) === 0
+        && isSameManifest(fsSync.fstatSync(fd, statOptions)) && isSameManifest(namedManifest())
+        && digest.digest('hex') === overviewManifestDigest;
+    } finally { fsSync.closeSync(fd); }
+  } catch {
+    return false;
+  }
+}
+
 function findUnreadOverviewFile(requiredScenes) {
   return requiredScenes.find(([, filePath]) => {
     try { return !fsSync.lstatSync(filePath, { throwIfNoEntry: false })?.isFile(); }
@@ -21137,8 +21168,12 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     throw error;
   }
   const projectRoot = path.dirname(manifestPath);
+  const overviewManifestStamp = overview
+    ? fsSync.lstatSync(manifestPath, { bigint: true, throwIfNoEntry: false }) : null;
+  if (overview && !overviewManifestStamp?.isFile()) throw overviewStale();
   const sourceManifest = await fs.readFile(manifestPath, overview ? undefined : 'utf8');
-  if (overview && computeHash(sourceManifest) !== manifestByteDigest) throw overviewStale();
+  if (overview && (BigInt(sourceManifest.length) !== overviewManifestStamp.size
+    || computeHash(sourceManifest) !== manifestByteDigest)) throw overviewStale();
   const manifestText = overview ? sourceManifest.toString('utf8') : sourceManifest;
   const orderedRevisions = [];
   const overviewScenePaths = overview ? Object.create(null) : null;
@@ -21204,6 +21239,9 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     sourceRevision,
     ...(overview ? {
       overviewBasis: overviewSourceBasis(projectId, manifestByteDigest, 'sha256:' + manifestDigest, orderedRevisions),
+      overviewManifestPath: manifestPath,
+      overviewManifestDigest: manifestByteDigest,
+      overviewManifestStamp,
       overviewRequiredScenes,
       unreadOverviewSceneId,
     } : {}),
@@ -21259,7 +21297,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
     if (overviewRequest) {
-      if (!overviewRequest.current()) throw overviewStale();
+      // The captured composition can change during the scene reads. Do not synchronize an obsolete source.
+      if (!overviewRequest.current() || !isOverviewManifestCurrent(source)) throw overviewStale();
       if (source.unreadOverviewSceneId) throw unreadRegisteredAtlasSceneError(source.unreadOverviewSceneId);
       const book = overviewRequest.book;
       if (book.projectId && book.projectId !== source.projectId) {
@@ -21369,7 +21408,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     let confirmed = mode === 'coalesced';
     try {
       const current = completed ? overviewJobIsCurrent(jobId, sourceRevision) : overviewRequest.current();
-      if (!current) {
+      // Retained hits skip the final asynchronous revision read. Check the manifest before confirming any result.
+      if (!current || !isOverviewManifestCurrent(source)) {
         return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
       }
       // Check presence without rereading bytes or rebuilding.

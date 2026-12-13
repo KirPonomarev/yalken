@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
-import { promises as fs, readFileSync, renameSync } from 'node:fs';
+import fsSync, { promises as fs, readFileSync, renameSync } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Session } from 'node:inspector/promises';
 import Module from 'node:module';
 import path from 'node:path';
@@ -227,6 +228,8 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   let dispatch;
   const frame = { detached: false };
   const sender = { isDestroyed: () => false, mainFrame: frame };
+  const manifestStamp = () => ({ isFile: () => true, dev: 1n, ino: 1n, mode: 0o100600n, nlink: 1n,
+    size: BigInt(Buffer.byteLength(manifestText)), mtimeNs: 0n, ctimeNs: 0n });
   const ports = {
     mainWindow: { webContents: sender, isDestroyed: () => false },
     activeStage10ApplicationBootstrap: {}, app: { getPath: () => '/test-user' }, getProjectRootPath: () => root,
@@ -251,6 +254,30 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
       assert.equal(projectRoot, root);
       assert.equal(path.dirname(payload.path), projectRoot);
       return { ok: true, payload };
+    },
+    fsSync: {
+      constants: fsSync.constants,
+      lstatSync(filePath) {
+        assert.equal(filePath, manifestPath);
+        return manifestStamp();
+      },
+      openSync(filePath, flags) {
+        assert.equal(filePath, manifestPath);
+        const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+        assert.equal(flags, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        return 1;
+      },
+      fstatSync(fd) {
+        assert.equal(fd, 1);
+        return manifestStamp();
+      },
+      readSync(fd, target, offset, length, position) {
+        assert.equal(fd, 1);
+        return Buffer.from(manifestText).copy(target, offset, position, position + length);
+      },
+      closeSync(fd) {
+        assert.equal(fd, 1);
+      },
     },
     fs: { async readFile(filePath, encoding) {
       if (filePath === manifestPath) {
@@ -298,7 +325,7 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     'const WORKSPACE_QUERY_BRIDGE_HANDLERS = new Map([' + registrations.join(',') + ']);',
     ...['isPlainObjectValue', 'normalizeStableProjectId', 'canonicalizeComparableValue', 'computeHash',
       'getResolvedTreeDocumentTarget', 'buildAtlasOverviewCoreState', 'overviewStale', 'findUnreadOverviewFile',
-      'overviewSourceBasis', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
+      'overviewSourceBasis', 'isOverviewManifestCurrent', 'readAtlasAnalyticsSourceRecord', 'runScheduledAtlasAnalyticsQuery',
       'makeAtlasTemporalLayoutFallback', 'handleWorkspaceAtlasTemporalLayoutQuery', 'normalizeAtlasOverviewPayload',
       'handleWorkspaceAtlasOverviewQuery', 'normalizeAtlasRelationDossierPayload',
       'makeAtlasRelationDossierFallback', 'handleWorkspaceAtlasRelationDossierQuery'].map(stockFunction),
@@ -424,8 +451,13 @@ test('Overview accepts a missing optional section and binds the remaining ordere
   assert.deepEqual(reordered.atlasOverview.sceneCoverage.map(x => x.sceneId), ids.slice(0, 3));
 });
 
-async function openSavedOverviewBook(t, name, scheduleOverview) {
+async function openSavedOverviewBook(t, name, scheduleOverview, {
+  sceneTexts = ['Anna remains.', 'Boris arrives.'],
+  entities = [['coverage-anna', 'Anna'], ['coverage-boris', 'Boris']],
+  observeOverview,
+} = {}) {
   const load = Module._load;
+  const compile = Module.prototype._compile;
   const mainFile = fileURLToPath(new URL('../../src/main.js', import.meta.url));
   let host;
   try {
@@ -437,8 +469,23 @@ async function openSavedOverviewBook(t, name, scheduleOverview) {
         return { ...scheduler, schedule: input => scheduleOverview(input, scheduler) };
       } };
     };
+    if (observeOverview) Module.prototype._compile = function (source, filename) {
+      if (filename === mainFile) source += `
+module.exports.observeOverviewInput = observe => {
+  const load = loadAtlasOverviewModule;
+  loadAtlasOverviewModule = async () => {
+    const module = await load();
+    return { ...module, deriveAtlasOverview: (input, readIndex) => observe(module.deriveAtlasOverview, input, readIndex) };
+  };
+};`;
+      return compile.call(this, source, filename);
+    };
     host = await openMain(t, { completeStartup: true });
-  } finally { Module._load = load; }
+  } finally {
+    Module._load = load;
+    Module.prototype._compile = compile;
+  }
+  if (observeOverview) host.main.observeOverviewInput(observeOverview);
   t.after(() => fs.rm(host.root, { recursive: true, force: true }));
   await host.startup.ready;
   const savedGenerations = [];
@@ -485,11 +532,12 @@ async function openSavedOverviewBook(t, name, scheduleOverview) {
     const actual = await projectTransaction.readVerifiedProjectTransaction({ scenePath: scenePath(id), manifestPath });
     assert.equal(actual.sceneDigest, crypto.createHash('sha256').update(readFileSync(scenePath(id))).digest('hex'));
   }
-  await save(first, 'Anna remains.');
-  await save(second, 'Boris arrives.');
+  await save(first, sceneTexts[0]);
+  await save(second, sceneTexts[1]);
   assert.equal(savedGenerations.length, 2);
-  await command('atlas.entity.create', { entityId: 'coverage-anna', entityKind: 'character', name: 'Anna' });
-  await command('atlas.entity.create', { entityId: 'coverage-boris', entityKind: 'character', name: 'Boris' });
+  for (const [entityId, name] of entities) {
+    await command('atlas.entity.create', { entityId, entityKind: 'character', name });
+  }
   const overview = (limit = 5) => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId, limit });
   return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, command, overview };
 }
@@ -1855,4 +1903,477 @@ test('Atlas Timeline renders only the current saved scene date', async t => {
   assert.equal(hasScope(recorded()), false);
   assert.deepEqual(ui.book(), bookOnly);
   assert.equal(hashCoreState(state), before, 'all query and UI observations leave authored state unchanged');
+});
+
+test('registered Overview bounds both manifest fences before publication', async t => {
+  let active, scheduler;
+  const { first, second, manifestPath, overview } = await openSavedOverviewBook(t, 'Overview manifest descriptor',
+    async (input, stock) => {
+      scheduler = stock;
+      const result = await stock.schedule(input);
+      if (active) {
+        active.proposal = result.scheduler?.mode;
+        active.phase = 'publication';
+      }
+      return result;
+    });
+  const original = readFileSync(manifestPath);
+  const warm = await overview();
+  assertOverviewCoverage(warm, [first, second], 2);
+  const initial = scheduler.inspect();
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+  const boundFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+
+  const methods = ['lstatSync', 'openSync', 'fstatSync', 'readSync', 'closeSync', 'readFileSync'];
+  const real = Object.fromEntries(methods.map(name => [name, fsSync[name]]));
+  const isFence = file => active && file === manifestPath && /isOverviewManifestCurrent/u.test(new Error().stack);
+  const fault = (row, value) => row.phase === active.faultPhase && active.fault === value;
+  const rowForName = () => active.rows[active.phase];
+  const descriptors = new Map();
+  t.mock.method(fsSync, 'readFileSync', (file, options) => {
+    if (isFence(file)) rowForName().namedReads++;
+    return real.readFileSync(file, options);
+  });
+  t.mock.method(fsSync, 'lstatSync', (file, options) => {
+    const stat = real.lstatSync(file, options);
+    if (!isFence(file)) return stat;
+    const row = rowForName();
+    row.pathStats++;
+    if (fault(row, 'unsuitable path')) return { isFile: () => false };
+    if (fault(row, 'length changed')) return { ...stat, isFile: () => true, size: stat.size + 1n };
+    if (row.pathStats === 2 && fault(row, 'path moved')) return { ...stat, isFile: () => true, ino: stat.ino + 1n };
+    return stat;
+  });
+  t.mock.method(fsSync, 'openSync', (file, flags, mode) => {
+    const fd = real.openSync(file, flags, mode);
+    if (isFence(file) && flags === boundFlags) {
+      const row = rowForName();
+      row.flags.push(flags);
+      descriptors.set(fd, row);
+    }
+    return fd;
+  });
+  t.mock.method(fsSync, 'fstatSync', (fd, options) => {
+    const stat = real.fstatSync(fd, options);
+    const row = descriptors.get(fd);
+    if (row && fault(row, 'different descriptor')) return { ...stat, isFile: () => true, ino: stat.ino + 1n };
+    return stat;
+  });
+  t.mock.method(fsSync, 'readSync', (fd, buffer, offset, length, position) => {
+    const row = descriptors.get(fd);
+    if (!row) return real.readSync(fd, buffer, offset, length, position);
+    let count;
+    if (fault(row, 'short read')) count = 0;
+    else if (position === original.length && fault(row, 'grew at EOF')) count = 1;
+    else count = real.readSync(fd, buffer, offset, length, position);
+    row.reads.push([position, length, count]);
+    return count;
+  });
+  t.mock.method(fsSync, 'closeSync', fd => {
+    real.closeSync(fd);
+    const row = descriptors.get(fd);
+    if (row) row.closes++;
+    descriptors.delete(fd);
+  });
+
+  const makeRow = phase => ({ phase, pathStats: 0, namedReads: 0, flags: [], reads: [], closes: 0 });
+  const observations = [];
+  for (const [faultPhase, failure] of [
+    ['admission', 'unsuitable path'], ['admission', 'length changed'],
+    ['publication', 'different descriptor'], ['publication', 'short read'],
+    ['publication', 'grew at EOF'], ['publication', 'path moved'],
+    ['publication', null],
+  ]) {
+    active = { phase: 'admission', fault: failure, faultPhase,
+      rows: { admission: makeRow('admission'), publication: makeRow('publication') } };
+    let reply;
+    try { reply = await overview(); } finally {
+      assert.equal(descriptors.size, 0);
+      observations.push({ ...active, reply });
+      active = undefined;
+    }
+  }
+  const complete = [[0, original.length, original.length], [original.length, 1, 0]];
+  t.diagnostic('OVERVIEW_MANIFEST_DESCRIPTOR ' + JSON.stringify({
+    size: original.length, boundFlags, observations: observations.map(({ fault, faultPhase, proposal, rows, reply }) => ({
+      fault, faultPhase, proposal, rows, ok: reply.ok, code: reply.error?.code,
+      hasOverview: Object.hasOwn(reply, 'atlasOverview'), jobId: reply.analyticsScheduler?.jobId,
+    })),
+  }));
+  for (const { fault: failure, faultPhase, proposal, rows, reply } of observations) {
+    for (const row of Object.values(rows)) {
+      assert.equal(row.namedReads, 0);
+      const refusedEarly = faultPhase === 'admission';
+      const isFault = failure && row.phase === faultPhase;
+      const noDescriptor = refusedEarly;
+      const reads = noDescriptor || (isFault && failure === 'different descriptor') ? []
+        : isFault && failure === 'short read' ? [[0, original.length, 0]]
+          : isFault && failure === 'grew at EOF' ? [...complete.slice(0, -1), [original.length, 1, 1]] : complete;
+      assert.deepEqual(row.flags, noDescriptor ? [] : [boundFlags], JSON.stringify({ failure, row }));
+      assert.deepEqual(row.reads, reads, JSON.stringify({ failure, row }));
+      assert.equal(row.closes, row.flags.length);
+    }
+    if (failure) {
+      assert.deepEqual([reply.ok, reply.error?.code, Object.hasOwn(reply, 'atlasOverview')],
+        [false, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', false], failure);
+      assert.equal(proposal, faultPhase === 'admission' ? undefined : 'retained');
+    } else {
+      assertOverviewCoverage(reply, [first, second], 2);
+      assert.deepEqual([proposal, reply.analyticsScheduler.mode, reply.analyticsScheduler.jobId],
+        ['retained', 'retained', warm.analyticsScheduler.jobId]);
+    }
+  }
+  const after = scheduler.inspect();
+  assert.deepEqual(after.retainedJobs, initial.retainedJobs);
+  assert.equal(after.counters.retainedHits, initial.counters.retainedHits + 1);
+  assert.equal(after.counters.invalidations, initial.counters.invalidations);
+  assert.deepEqual(readFileSync(manifestPath), original);
+});
+
+test('registered Overview after retained Undo rejects stale work and reads both restored mentions', async t => {
+  const entityId = 'retained-overview-lena';
+  const sceneTexts = ['🔹 Лена.', 'До 🔹 Лена.'];
+  const quote = 'Лена';
+  const warmLimit = 5, newLimit = 4;
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const capabilities = { platformId: 'node', capabilities: {
+    atlasOverview: true, atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasLocalGraph: true,
+  } };
+  const expectedStale = { ok: false, code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', hasOverview: false };
+
+  for (const [mode, hold] of [
+    ['final read of a new request', 'revision-out'],
+    ['initial read of a retained request', 'revision-in'],
+    ['retained result before confirmation', 'confirmation'],
+  ]) {
+    await t.test(mode, { timeout: 30000 }, async st => {
+      const final = hold === 'revision-out', initial = hold === 'revision-in';
+      const byRequest = new AsyncLocalStorage();
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      let scheduler;
+      let boundaryHits = 0;
+      const book = await openSavedOverviewBook(st, 'Overview restores after ' + mode, async (input, stock) => {
+        scheduler = stock;
+        const trace = byRequest.getStore()?.trace;
+        if (!trace) return stock.schedule(input);
+        trace.request = { key: input.requestKey, revision: input.sourceRevision };
+        const reply = await stock.schedule({
+          ...input,
+          run: args => byRequest.run({ trace, phase: 'core' }, () => {
+            trace.jobId = args.jobId;
+            return input.run(args);
+          }),
+          getCurrentRevision: () => byRequest.run({ trace, phase: 'revision-out' }, async () => {
+            trace.finalEntries++;
+            if (trace.hold === 'revision-out') {
+              boundaryHits++;
+              entered.resolve({ trace, reads: trace.reads.length });
+              await release.promise;
+            }
+            const result = await input.getCurrentRevision();
+            trace.finalRevision = result;
+            return result;
+          }),
+        });
+        trace.scheduled = reply.ok ? reply.scheduler : { error: reply.error };
+        if (trace.hold === 'confirmation') {
+          boundaryHits++;
+          entered.resolve({ trace, scheduled: trace.scheduled });
+          await release.promise;
+        }
+        return reply;
+      }, {
+        sceneTexts,
+        entities: [[entityId, quote]],
+        observeOverview(derive, input, readIndex) {
+          const trace = byRequest.getStore()?.trace;
+          if (!trace) return derive(input, readIndex);
+          trace.input = structuredClone(input);
+          trace.derived = derive(input, args => {
+            trace.index = readIndex(args);
+            return trace.index;
+          });
+          return trace.derived;
+        },
+      });
+      const { projectId: id, first: a, second: b, host, command, manifest, manifestPath, tree, walk, scenePath, overview } = book;
+      const nodes = [a, b];
+      const paths = nodes.map(scenePath);
+      const markers = paths.map(projectTransaction.commitPathFor);
+      const rawBodies = paths.map(file => readFileSync(file));
+      const rawMarkers = markers.map(file => readFileSync(file));
+      const originalManifest = readFileSync(manifestPath);
+      const physical = () => [...paths, ...markers].map(file => readFileSync(file));
+      const originalPhysical = physical();
+      const originalTree = await tree();
+      const order = result => walk(result.root).filter(node => node.kind === 'scene').map(node => node.nodeId);
+      assert.deepEqual(order(originalTree), nodes);
+      assert.equal(host.editor.documentId, b);
+      const deletion = await command('cmd.project.tree.deleteNode', { projectId: id, nodeId: a });
+      const deleted = await tree();
+      assert.deepEqual([deletion.removed, deleted.treeRevision, deleted.lastMutation.id, order(deleted)],
+        [true, originalTree.treeRevision + 1, deletion.transactionId, [b]]);
+      assert.equal(host.editor.documentId, b);
+      assert.deepEqual(physical(), originalPhysical);
+      const deletedManifest = readFileSync(manifestPath);
+      assert.equal(JSON.parse(deletedManifest).treeIdentity.nodes[a].present, false);
+
+      const readFile = fs.readFile;
+      const pathRoles = new Map([[manifestPath, ['manifest', null]],
+        ...paths.map((file, i) => [file, ['scene', nodes[i]]]),
+        ...markers.map((file, i) => [file, ['marker', nodes[i]]])]);
+      st.mock.method(fs, 'readFile', async (file, options) => {
+        const scope = byRequest.getStore();
+        const kind = pathRoles.get(file);
+        if (!scope || !kind) return readFile(file, options);
+        const { trace, phase } = scope;
+        const site = new Error().stack.split('\n').slice(1).find(line =>
+          /\/src\/(?:main\.js|core\/project-transaction-v1\.cjs|product\/mainProjectManifestAuthority\.mjs):/u.test(line)) || '';
+        const role = /readAtlasAnalyticsSourceRecord/u.test(site) ? 'source-revision'
+          : /buildProductCoreStateForCurrentProject/u.test(site) ? 'core-source'
+            : /project-transaction-v1\.cjs/u.test(site) ? 'retained-proof' : 'other';
+        const bytes = await readFile(file, options);
+        const read = { phase, role, kind: kind[0], sceneId: kind[1], encoding: typeof options === 'string' ? options : options?.encoding || 'buffer',
+          bytes: Buffer.byteLength(bytes), sha256: sha(bytes), site: site.trim().replace(/^.*\/src\//u, '') };
+        trace.reads.push(read);
+        if (role === 'source-revision' && phase === 'revision-in' && file === manifestPath) {
+          trace.capturedManifest = Buffer.from(bytes);
+        }
+        if (trace.hold === 'revision-in' && role === 'source-revision' && phase === 'revision-in' && file === paths[1]) {
+          assert.deepEqual(trace.capturedManifest, deletedManifest);
+          assert.deepEqual(bytes, rawBodies[1]);
+          boundaryHits++;
+          entered.resolve({ trace, manifest: sha(trace.capturedManifest), read });
+          await release.promise;
+        }
+        return bytes;
+      });
+
+      const readSync = fsSync.readFileSync;
+      st.mock.method(fsSync, 'readFileSync', (file, options) => {
+        const scope = byRequest.getStore();
+        const bytes = readSync(file, options);
+        if (scope && file === manifestPath) {
+          const site = new Error().stack.split('\n').slice(1).find(line => /\/src\/main\.js:/u.test(line)) || '';
+          scope.trace.reads.push({ phase: scope.phase, role: 'sync-other', kind: 'manifest', sceneId: null,
+            encoding: typeof options === 'string' ? options : options?.encoding || 'buffer',
+            bytes: Buffer.byteLength(bytes), sha256: sha(bytes), site: site.trim().replace(/^.*\/src\//u, '') });
+        }
+        return bytes;
+      });
+      const { openSync, readSync: readDescriptor, closeSync } = fsSync;
+      const manifestDescriptors = new Map();
+      st.mock.method(fsSync, 'openSync', (file, flags, mode) => {
+        const fd = openSync(file, flags, mode);
+        const scope = byRequest.getStore();
+        if (scope && file === manifestPath && /isOverviewManifestCurrent/u.test(new Error().stack)) {
+          const phase = scope.trace.request ? 'publication' : scope.phase;
+          manifestDescriptors.set(fd, {
+            trace: scope.trace, hash: crypto.createHash('sha256'),
+            row: { phase, role: 'manifest-fence', kind: 'manifest', sceneId: null, encoding: 'buffer', bytes: 0, calls: [] },
+          });
+        }
+        return fd;
+      });
+      st.mock.method(fsSync, 'readSync', (fd, buffer, offset, length, position) => {
+        const count = readDescriptor(fd, buffer, offset, length, position);
+        const descriptor = manifestDescriptors.get(fd);
+        if (descriptor) {
+          descriptor.hash.update(buffer.subarray(offset, offset + count));
+          descriptor.row.bytes += count;
+          descriptor.row.calls.push([position, length, count]);
+        }
+        return count;
+      });
+      st.mock.method(fsSync, 'closeSync', fd => {
+        closeSync(fd);
+        const descriptor = manifestDescriptors.get(fd);
+        if (descriptor) {
+          descriptor.trace.reads.push({ ...descriptor.row, sha256: descriptor.hash.digest('hex') });
+          manifestDescriptors.delete(fd);
+        }
+      });
+
+      const traceFor = hold => ({ hold, reads: [], finalEntries: 0 });
+      const request = (trace, limit) => byRequest.run({ trace, phase: 'revision-in' }, () => overview(limit));
+      const warm = traceFor();
+      const ready = await request(warm, warmLimit);
+      assertOverviewCoverage(ready, [b], 1);
+      assert.equal(ready.analyticsScheduler.mode, 'completed');
+      assert.deepEqual(warm.index.value.mentions.map(row => [row.sceneId, row.entityId, row.matchedText, row.startOffset, row.endOffset]),
+        [[b, entityId, quote, 6, 10]]);
+      const stable = traceFor();
+      const hit = await request(stable, warmLimit);
+      assertOverviewCoverage(hit, [b], 1);
+      assert.deepEqual([hit.analyticsScheduler.mode, hit.analyticsScheduler.jobId], ['retained', ready.analyticsScheduler.jobId]);
+      assert.equal(stable.finalEntries, 0);
+      assert.equal(stable.input, undefined);
+      assert.deepEqual(stable.reads.filter(row => row.kind === 'scene' && row.role === 'source-revision').map(row => row.sceneId), [b]);
+
+      const retainedBefore = scheduler.inspect().retainedJobs;
+      assert.ok(retainedBefore.some(job => job.jobId === ready.analyticsScheduler.jobId));
+      assert.equal(host.editor.documentId, b);
+      const old = traceFor(hold), fresh = traceFor();
+      const oldLimit = final ? newLimit : warmLimit;
+      const pending = request(old, oldLimit);
+      let inverse, oldReply, reply, atRelease;
+      try {
+        const gate = await Promise.race([
+          entered.promise,
+          pending.then(result => assert.fail('Overview returned before entering its read boundary: ' + JSON.stringify({
+            error: result.error, scheduler: result.analyticsScheduler, reads: old.reads, finalEntries: old.finalEntries,
+          }))),
+        ]);
+        assert.equal(gate.trace, old);
+        assert.equal(boundaryHits, 1);
+        assert.equal(old.finalEntries, final ? 1 : 0);
+        if (final) {
+          assert.equal(old.request.revision, ready.analyticsScheduler.sourceRevision);
+          assert.notEqual(old.request.key, warm.request.key);
+          assert.ok(old.derived.ok);
+          assert.equal(old.derived.value.summary.observationCount, 1);
+          assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [old.jobId]);
+        } else if (initial) {
+          assert.equal(gate.manifest, sha(deletedManifest));
+          assert.deepEqual([gate.read.kind, gate.read.sceneId], ['scene', b]);
+          assert.equal(old.request, undefined);
+        } else {
+          assert.deepEqual([gate.scheduled.mode, gate.scheduled.jobId], ['retained', ready.analyticsScheduler.jobId]);
+          assert.deepEqual(old.capturedManifest, deletedManifest);
+        }
+        inverse = await command('cmd.project.tree.undoLastMutation', { projectId: id,
+          expectedTreeRevision: deleted.treeRevision, mutationId: deleted.lastMutation.id });
+        assert.equal(inverse.treeRevision, deleted.treeRevision + 1);
+        assert.equal(host.editor.documentId, b);
+        assert.notDeepEqual(readFileSync(manifestPath), deletedManifest);
+        if (initial) {
+          // A current result can be accepted while the old request still holds B's original read.
+          reply = await request(fresh, oldLimit);
+          assertOverviewCoverage(reply, nodes, 2);
+          assert.equal(reply.analyticsScheduler.mode, 'completed');
+          assert.ok(scheduler.inspect().retainedJobs.some(job => job.jobId === reply.analyticsScheduler.jobId));
+        }
+        atRelease = scheduler.inspect();
+      } finally {
+        release.resolve();
+        oldReply = await pending;
+      }
+
+      assert.equal(boundaryHits, 1);
+      assert.equal(host.editor.documentId, b);
+      const after = scheduler.inspect();
+      const cacheAfter = after.retainedJobs;
+      assert.deepEqual(scheduler.inspect().activeJobs, []);
+      const restoredTree = await tree();
+      assert.deepEqual([restoredTree.treeRevision, restoredTree.lastMutation.id, order(restoredTree)],
+        [inverse.treeRevision, inverse.transactionId, nodes]);
+      const restoredManifest = manifest();
+      const head = restoredManifest.retainedSceneHeadV1;
+      delete restoredManifest.retainedSceneHeadV1;
+      assert.deepEqual(restoredManifest, JSON.parse(originalManifest));
+      assert.deepEqual(head, { operationId: inverse.transactionId, phase: 'retained-scene-undo', treeRevision: inverse.treeRevision });
+      assert.deepEqual(nodes.map(scenePath), paths);
+      assert.deepEqual(physical(), originalPhysical);
+      const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+      const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+      const wp201 = await Promise.all(paths.map((file, i) => projectTransaction.readVerifiedProjectTransaction({
+        manifestPath, scenePath: file, verifyManifestContinuation: proof => authority.verifyManifestContinuation({ ...proof, projectId: id }),
+      }).then(value => {
+        assert.equal(value.sceneDigest, sha(rawBodies[i]));
+        return { sceneId: nodes[i], sha256: value.sceneDigest, marker: sha(rawMarkers[i]), transactionId: value.transactionId };
+      })));
+      const activeManifest = readFileSync(manifestPath);
+
+      let shardBuilds;
+      if (final) {
+        const measured = await countShardBuilds(() => request(fresh, oldLimit));
+        reply = measured.output;
+        shardBuilds = measured.count;
+      } else if (!initial) {
+        reply = await request(fresh, oldLimit);
+      }
+      assertOverviewCoverage(reply, nodes, 2);
+      assert.equal(reply.analyticsScheduler.mode, 'completed');
+      assert.notEqual(reply.analyticsScheduler.sourceRevision, ready.analyticsScheduler.sourceRevision);
+      assert.notEqual(reply.analyticsScheduler.jobId, ready.analyticsScheduler.jobId);
+      assert.notEqual(reply.analyticsScheduler.jobId, old.jobId);
+      assert.deepEqual(fresh.capturedManifest, activeManifest);
+      assert.deepEqual(physical(), originalPhysical);
+      assert.equal(host.editor.documentId, b);
+      assert.deepEqual(fresh.input.capabilitySnapshot, capabilities);
+      const oldOutcome = { ok: oldReply.ok, code: oldReply.error?.code || null, hasOverview: Object.hasOwn(oldReply, 'atlasOverview'),
+        mode: oldReply.analyticsScheduler?.mode || null, jobId: oldReply.analyticsScheduler?.jobId || null,
+        source: oldReply.analyticsScheduler?.sourceRevision || null,
+        scenes: oldReply.atlasOverview?.sceneCoverage.map(row => row.sceneId) || [] };
+      const direct = fresh.reads.filter(row => row.kind === 'scene' && ['source-revision', 'core-source'].includes(row.role));
+      const auxiliary = fresh.reads.filter(row => row.kind === 'scene' && !direct.includes(row));
+      const fences = fresh.reads.filter(row => row.role === 'manifest-fence');
+      assert.deepEqual(fences.map(({ phase, bytes, sha256 }) => [phase, bytes, sha256]),
+        ['revision-in', 'publication'].map(phase => [phase, activeManifest.length, sha(activeManifest)]));
+      for (const fence of fences) assert.deepEqual(fence.calls.at(-1), [activeManifest.length, 1, 0]);
+      assert.equal(manifestDescriptors.size, 0);
+      st.diagnostic('OVERVIEW_RETAINED_UNDO ' + JSON.stringify({
+        mode, projectId: id, a, b, deleteId: deletion.transactionId, undoId: inverse.transactionId,
+        wp201, boundaryHits, oldFinalEntries: old.finalEntries, oldJobId: old.jobId || null, oldRequest: old.request,
+        oldManifest: sha(deletedManifest), currentManifest: sha(activeManifest), oldOutcome,
+        warm: { ...ready.analyticsScheduler, coverage: [b] }, fresh: { ...reply.analyticsScheduler, coverage: nodes },
+        before: retainedBefore, atRelease: atRelease.retainedJobs, after: cacheAfter,
+        invalidations: [atRelease.counters.invalidations, after.counters.invalidations],
+        retainedHits: [atRelease.counters.retainedHits, after.counters.retainedHits],
+        validRetained: { jobId: hit.analyticsScheduler.jobId, mode: hit.analyticsScheduler.mode, finalEntries: stable.finalEntries },
+        counts: { directScene: direct.length, retainedScene: auxiliary.filter(row => row.role === 'retained-proof').length,
+          otherScene: auxiliary.filter(row => row.role !== 'retained-proof').length,
+          manifest: fresh.reads.filter(row => row.kind === 'manifest').length,
+          manifestFences: fences.length,
+          manifestFenceReads: fences.reduce((count, row) => count + row.calls.length, 0),
+          markers: fresh.reads.filter(row => row.kind === 'marker').length,
+          shards: shardBuilds ?? null },
+        reads: final ? fresh.reads : undefined, heldReads: old.reads,
+      }));
+      assert.deepEqual(cacheAfter, atRelease.retainedJobs);
+      assert.equal(after.counters.invalidations, atRelease.counters.invalidations);
+      assert.equal(after.counters.retainedHits, atRelease.counters.retainedHits);
+      const retainedFresh = await request(traceFor(), oldLimit);
+      assert.deepEqual([retainedFresh.analyticsScheduler.mode, retainedFresh.analyticsScheduler.jobId, retainedFresh.atlasOverview],
+        ['retained', reply.analyticsScheduler.jobId, reply.atlasOverview]);
+      if (final) {
+        assert.equal(cacheAfter.some(job => job.jobId === old.jobId), false);
+        assert.equal(old.finalEntries, 1);
+        assert.notEqual(old.finalRevision, old.request.revision);
+        const counts = direct.map(row => [row.phase, row.sceneId, row.sha256]);
+        assert.deepEqual(counts, ['revision-in', 'core', 'revision-out']
+          .flatMap(phase => nodes.map((sceneId, i) => [phase, sceneId, sha(rawBodies[i])])));
+        assert.equal(shardBuilds, 1);
+        let fullIndex;
+        const full = deriveAtlasOverview(fresh.input, input => {
+          assert.equal(fullIndex, undefined);
+          fullIndex = deriveAtlasMentionIndex(input);
+          return fullIndex;
+        });
+        assert.equal(full.ok, true, JSON.stringify(full.error));
+        assert.deepEqual(fresh.derived, full);
+        assert.deepEqual(reply.atlasOverview, full.value);
+        assert.deepEqual(fresh.index, fullIndex);
+        const offsets = [3, 6].map((startOffset, i) => {
+          const sceneId = nodes[i], endOffset = startOffset + 4;
+          const text = documentEnvelope.parseObservablePayload(rawBodies[i].toString('utf8')).text;
+          assert.equal(text.slice(startOffset, endOffset), quote);
+          const source = { projectId: id, sceneId, entityId, termId: 'entity-name:' + entityId,
+            startOffset, endOffset, quoteHash: hashCanonicalValue(quote) };
+          return [sceneId, entityId, quote, startOffset, endOffset, 'atlas-mention:' + hashCanonicalValue(source),
+            'atlas-anchor:' + hashCanonicalValue({ ...source, sceneTextHash: hashCanonicalValue(text) })];
+        }).sort((l, r) => l[0].localeCompare(r[0]));
+        const mentions = fullIndex.value.mentions.map(row => [row.sceneId, row.entityId, row.matchedText, row.startOffset, row.endOffset,
+          row.mentionId, row.evidenceAnchor.anchorId]).sort((l, r) => l[0].localeCompare(r[0]));
+        assert.deepEqual(mentions, offsets);
+        st.diagnostic('OVERVIEW_FULL_ORACLE ' + JSON.stringify({ projectId: id, mentions, indexHash: fullIndex.value.meta.indexHash,
+          incrementalMatchesFull: true, inMemoryFileReads: 0 }));
+      } else {
+        assert.equal(old.finalEntries, 0);
+        if (initial) assert.equal(old.request, undefined);
+        else assert.equal(old.scheduled.mode, 'retained');
+      }
+      assert.deepEqual({ ok: oldOutcome.ok, code: oldOutcome.code, hasOverview: oldOutcome.hasOverview }, expectedStale);
+    });
+  }
 });
