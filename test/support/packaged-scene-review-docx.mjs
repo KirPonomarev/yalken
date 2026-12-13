@@ -5339,17 +5339,23 @@ function mac16NotesBinding(bytes) {
     one(applyBody, pattern('^if\\(!' + literal(editor) + '\\|\\|' + literal(editor) + '\\.isDestroyed\\)return;let ' +
       identifier + '=' + literal(projection) + '==null\\?void 0:' + literal(projection) + '\\.manuscriptAuthoring,'), 'adoption-input');
     one(applyBody, /\.className="manuscript-note-reference"/gu, 'adoption-widget');
-    const [, key, decorationSet] = one(applyBody, pattern('(?:^|;)' + literal(editor) + '\\.view\\.dispatch\\(' +
+    const application = one(applyBody, pattern('(?:^|;)' + literal(editor) + '\\.view\\.dispatch\\(' +
       literal(editor) + '\\.state\\.tr\\.setMeta\\(' + id + ',' + id + '\\.create\\(' + literal(editor) +
       '\\.state\\.doc,' + identifier + '\\)\\)\\.setMeta\\("addToHistory",!1\\)\\)$'), 'adoption-dispatch');
+    const [, key, decorationSet] = application;
+    const dispatcher = one(source, pattern(identifier + '\\.prototype\\.dispatch=function\\(' + id + '\\)\\{let ' + id +
+      '=this\\._props\\.dispatchTransaction;\\2\\?\\2\\.call\\(this,\\1\\):this\\.updateState\\(this\\.state\\.apply\\(\\1\\)\\)\\}'),
+    'view-dispatch');
     const plugin = one(source, pattern('(?:^|[;,])(?:var )?' + literal(key) + '=new ' + identifier +
       '\\("manuscriptNoteReferences"\\),' + identifier + '=' + identifier +
       '\\.create\\(\\{name:"manuscriptNoteReferences",'), 'adoption-plugin');
-    const pluginBody = body(plugin.index + plugin[0].length, 'adoption-plugin');
-    one(pluginBody, pattern('\\{key:' + literal(key) + ',state:\\{init:\\(\\)=>' + literal(decorationSet) +
+    const pluginStart = plugin.index + plugin[0].length;
+    const pluginBody = body(pluginStart, 'adoption-plugin');
+    const pluginApply = one(pluginBody, pattern('\\{key:' + literal(key) + ',state:\\{init:\\(\\)=>' + literal(decorationSet) +
       '\\.empty,apply:\\(' + id + ',' + id + '\\)=>\\{var ' + id + ';return\\(\\3=\\1\\.getMeta\\(' +
       literal(key) + '\\)\\)!=null\\?\\3:[^{}]*\\}\\},props:\\{decorations:' + id + '=>' +
       literal(key) + '\\.getState\\(\\4\\)\\}\\}'), 'adoption-plugin-state');
+    const [, pluginTransaction, pluginPrevious, pluginResult] = pluginApply;
 
     const callback = one(source, pattern('window\\.electronAPI\\.onSetDirty\\(' + id + '=>\\{'), 'ack-handler');
     const callbackStart = callback.index + callback[0].length;
@@ -5365,17 +5371,22 @@ function mac16NotesBinding(bytes) {
     const at = part => chain.index + one(chain[0], pattern(literal(part)), 'position').index;
     const refreshEnd = chain.index + chain[0].length - 1;
     const applyEnd = applyStart + applyBody.length;
+    const pluginEnd = pluginStart + pluginApply.index + pluginApply[0].indexOf('}},props:');
     return {
       hash: sha256(bytes), project, scene, request, latest, queryProject, queryScene, result,
       dirty, message, generation: guard[2], editor, currentEditor, projection, key,
+      dispatchTransaction: dispatcher[1], pluginTransaction, pluginPrevious, pluginResult,
       sites: {
         ack: point(callbackStart + call.index + dirty.length + 2),
         send: point(at(bridge + '(' + query + ',{projectId:' + queryProject + '})')),
         reply: point(at(request + '!==' + latest)),
+        dispatch: point(dispatcher.index + dispatcher[0].indexOf('_props.dispatchTransaction')),
+        plugin: point(pluginEnd),
         applied: point(applyEnd),
         accept: point(refreshEnd),
       },
-      returnEnds: { applied: point(applyEnd + 1), accept: point(refreshEnd + 1) },
+      returnEnds: { plugin: point(pluginEnd + 1), applied: point(applyEnd + 1), accept: point(refreshEnd + 1) },
+      dispatchCall: point(applyStart + application.index + application[0].indexOf('dispatch(')),
       applyCall: point(wrapper.index + wrapper[0].indexOf('{') + 1),
       adoptCall: point(at(adopt + '(' + result + '!=null')),
     };
@@ -5384,6 +5395,29 @@ function mac16NotesBinding(bytes) {
     return { failure: error.message };
   }
 }
+
+// Run in the captured renderer context with the original objects as CDP
+// arguments. Remote object IDs are handles, so equality belongs in the
+// renderer. The comparison only reads the editor, view and plugin state.
+function mac16NotesTransition(ackView, sendEditor, sendView, replyEditor, replyView,
+  dispatchEditor, dispatchView, transaction, beforeState, beforeNotes, metadata,
+  pluginEditor, pluginView, pluginTransaction, pluginPrevious, pluginResult,
+  appliedEditor, appliedView, afterState, afterNotes, key, acceptEditor, acceptView, epoch, scene) {
+  const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  if ([sendEditor, replyEditor, dispatchEditor, pluginEditor, appliedEditor, acceptEditor].some(editor => editor !== this) ||
+      [sendView, replyView, dispatchView, pluginView, appliedView, acceptView].some(view => view !== ackView) ||
+      views.length !== 1 || !views[0]?.isConnected || views[0].editor !== this || ackView.dom !== views[0] ||
+      this.view !== ackView || this.state !== ackView.state ||
+      document.querySelector('#status')?.ordinarySaveDocumentEpoch !== epoch ||
+      rows.length !== 1 || rows[0].dataset.documentId !== scene) return 'FOREIGN';
+  return transaction === pluginTransaction && beforeState !== afterState && beforeNotes === pluginPrevious &&
+    beforeNotes !== metadata && metadata === pluginResult && afterNotes === metadata &&
+    key.getState(ackView.state) === afterNotes ? 'ACCEPTED' : 'NO_ACCEPT';
+}
+
+const mac16NotesRefCount = Object.freeze({ ack: 2, send: 2, reply: 2, dispatch: 6, plugin: 5, applied: 5, accept: 2 });
 
 function mac16NotesObserver() {
   let frame, context, script, send, pin, binding, enabled = false, fault, active = false, finished = false;
@@ -5420,11 +5454,16 @@ function mac16NotesObserver() {
       const stack = p.stackTrace?.callFrames ?? [];
       const index = stack.findIndex(f => f.scriptId === script && f.url === pin.url);
       const raw = p.args[2]?.value;
+      const refs = p.args.slice(3).map(arg => arg?.type === 'object' && typeof arg.objectId === 'string' &&
+        arg.objectId.length > 0 && arg.objectId.length <= 256 ? arg.objectId : null);
       assert.ok(site && marks.length < 16 && p.type === 'debug' && p.executionContextId === context &&
-        atSite(stack[index], site) && typeof raw === 'string' && raw.length < 1024);
+        atSite(stack[index], site) && typeof raw === 'string' && raw.length < 1024 &&
+        refs.length === mac16NotesRefCount[kind]);
       const data = JSON.parse(raw);
-      marks.push({ ...data, kind, fromAck: atSite(stack[index + 1], binding.sites.ack),
-        fromAdoption: atSite(stack[index + 1], binding.applyCall) && atSite(stack[index + 2], binding.adoptCall) });
+      marks.push({ ...data, kind, refs, fromAck: atSite(stack[index + 1], binding.sites.ack),
+        fromAdoption: atSite(stack[index + 1], binding.applyCall) && atSite(stack[index + 2], binding.adoptCall),
+        fromDispatch: atSite(stack[index + 1], binding.dispatchCall) &&
+          atSite(stack[index + 2], binding.applyCall) && atSite(stack[index + 3], binding.adoptCall) });
     } catch { fault ??= 'FOREIGN'; }
   }
   async function arm(driver, ownerFrame, owner, notesBinding) {
@@ -5434,7 +5473,7 @@ function mac16NotesObserver() {
     try {
       assert.ok(binding?.hash && driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
       const { project, scene, generation, request, latest, queryProject, queryScene, result, dirty, message,
-        editor, currentEditor, projection, key } = binding;
+        editor, currentEditor, projection, key, dispatchTransaction, pluginTransaction, pluginPrevious, pluginResult } = binding;
       const literal = JSON.stringify;
       const ownerFields = `owner:${project}===${literal(pin.project)}&&${scene}===${literal(pin.scene)},` +
         `epoch:document.querySelector("#status")?.ordinarySaveDocumentEpoch,generation:${generation}`;
@@ -5454,6 +5493,11 @@ function mac16NotesObserver() {
         `((widgets)=>widgets?.length===1&&${projection}?.notes?.some(note=>note.id===${literal(pin.selectedNote.id)}&&` +
         `/^[a-f0-9]{64}$/.test(note.contentHash)&&widgets[0].spec?.key===note.id+":"+note.contentHash+":1")===true)` +
         `(${key}.getState(${editor}.state)?.find())`;
+      const editorRefs = `${currentEditor},${currentEditor}?.view`;
+      const metadata = `${dispatchTransaction}.getMeta(${key})`;
+      const dispatchRefs = `${currentEditor},this,${dispatchTransaction},this.state,${key}.getState(this.state),${metadata}`;
+      const pluginRefs = `${editorRefs},${pluginTransaction},${pluginPrevious},${pluginResult}`;
+      const appliedRefs = `${editor},${editor}.view,${editor}.state,${key}.getState(${editor}.state),${key}`;
       await setup('Runtime.enable');
       enabled = true;
       await setup('Debugger.enable');
@@ -5466,26 +5510,56 @@ function mac16NotesObserver() {
           });
           assert.deepEqual(returns.locations, [{ ...location, type: 'return' }]);
         }
-        let fields = requestFields;
+        let fields = requestFields, refs = editorRefs, guard = '';
         if (kind === 'ack') fields = `,saved:${message}?.ack?.savedGeneration,latest:${message}?.ack?.latestEditGeneration,clean:!${dirty}&&${message}?.ack?.kind==="SAVED"`;
-        else if (kind === 'applied') fields = applicationFields;
-        else if (kind !== 'send') fields += responseFields(result, queryProject);
-        const condition = '(console.debug(' + literal(token) + ',' + literal(kind) + ',JSON.stringify({' + ownerFields + fields + '})),false)';
+        else if (kind === 'dispatch') {
+          fields = `,latest:${latest}`;
+          refs = dispatchRefs;
+          guard = `${metadata}!=null&&`;
+        } else if (kind === 'plugin') {
+          fields = `,latest:${latest}`;
+          refs = pluginRefs;
+          guard = `${pluginResult}!=null&&`;
+        } else if (kind === 'applied') {
+          fields = applicationFields;
+          refs = appliedRefs;
+        } else if (kind !== 'send') fields += responseFields(result, queryProject);
+        const condition = '(' + guard + 'console.debug(' + literal(token) + ',' + literal(kind) +
+          ',JSON.stringify({' + ownerFields + fields + '}),' + refs + '),false)';
         const b = await setup('Debugger.setBreakpoint', { location, condition });
         assert.deepEqual(b.actualLocation, location);
       }
       active = !fault;
     } catch { fault ??= 'UNAVAILABLE'; }
   }
-  function snapshot(epoch, generation) {
-    return { ...mac16QueryReadback(marks, epoch, generation, fault), bundle: script ? binding.hash : null,
+  function snapshot(epoch, generation, transition) {
+    const result = mac16QueryReadback(marks, epoch, generation, fault);
+    if (result.state === 'ACCEPTED') result.state = transition ?? 'NO_ACCEPT';
+    return { ...result, bundle: script ? binding.hash : null,
       frame: frame ? sha256(JSON.stringify(frame)) : null };
+  }
+  async function qualifyTransition(epoch) {
+    const [objectId, ...refs] = marks.flatMap(({ refs }) => refs);
+    if (!objectId || refs.some(ref => !ref)) return 'UNAVAILABLE';
+    try {
+      const reply = await send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: mac16NotesTransition.toString(), returnByValue: true, silent: true,
+        arguments: [...refs.map(id => ({ objectId: id })), { value: epoch }, { value: pin.scene }],
+      }, 1000);
+      const value = reply.result?.value;
+      if (!reply.exceptionDetails && ['ACCEPTED', 'NO_ACCEPT', 'FOREIGN'].includes(value)) return value;
+    } catch { /* A missing or expired handle is unavailable. */ }
+    return 'UNAVAILABLE';
   }
   return { arm, event, snapshot, async finish(epoch, generation) {
     active = false;
+    const provisional = mac16QueryReadback(marks, epoch, generation, fault);
+    const transition = provisional.state === 'ACCEPTED' ? await qualifyTransition(epoch) : undefined;
+    const observed = snapshot(epoch, generation, transition);
     finished = true;
-    const observed = snapshot(epoch, generation);
     if (enabled) {
+      const refs = new Set(marks.flatMap(mark => mark.refs).filter(Boolean));
+      await Promise.allSettled([...refs].map(async objectId => send('Runtime.releaseObject', { objectId }, 1000)));
       try { await send('Debugger.disable', {}, 1000); } catch { observed.detachUnconfirmed = true; }
     }
     return observed;
@@ -5507,7 +5581,7 @@ function mac16WidgetOnScreen(state) {
 function mac16QueryReadback(marks, epoch, generation, fault) {
   const result = { state: fault ?? 'NO_ACK', epoch, generation };
   if (fault || !marks.some(m => m.kind === 'ack')) return result;
-  const [ack, send, reply, applied, accept] = marks;
+  const [ack, send, reply, dispatch, plugin, applied, accept] = marks;
   if (marks.some(m => !m.owner || m.epoch !== epoch || m.generation !== generation) ||
       marks.filter(m => m.kind === 'ack').length !== 1 ||
       ack.kind !== 'ack' || !ack.clean || ack.saved !== generation || ack.latest !== generation) return { ...result, state: 'FOREIGN' };
@@ -5520,6 +5594,9 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
   result.sceneHash = typeof reply.sceneHash === 'string' && /^[a-f0-9]{64}$/u.test(reply.sceneHash) ? reply.sceneHash : null;
   if (reply.kind !== 'reply' || !reply.requestOwner || !reply.ok || !reply.notes) return { ...result, state: 'FOREIGN' };
   if (reply.request !== send.request || reply.latest !== send.request) return { ...result, state: 'STALE' };
+  if (dispatch?.kind !== 'dispatch' || plugin?.kind !== 'plugin') return { ...result, state: 'NO_ACCEPT' };
+  if (!dispatch.fromDispatch) return { ...result, state: 'FOREIGN' };
+  if (dispatch.latest !== send.request || plugin.latest !== send.request) return { ...result, state: 'STALE' };
   if (!applied || applied.kind === 'accept' || (applied.kind === 'applied' && !applied.installed)) {
     return { ...result, state: 'NO_ACCEPT' };
   }
@@ -5529,7 +5606,7 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
   if (applied.latest !== send.request) return { ...result, state: 'STALE' };
   if (!accept) return { ...result, state: 'NO_ACCEPT' };
   result.accept = Number.isSafeInteger(accept.request) ? accept.request : null;
-  if (marks.length !== 5 || accept.kind !== 'accept' || accept.latest !== send.request ||
+  if (marks.length !== 7 || accept.kind !== 'accept' || accept.latest !== send.request ||
       accept.request !== send.request) return { ...result, state: 'STALE' };
   return { ...result, state: accept.requestOwner && accept.ok && accept.notes && accept.sceneHash === reply.sceneHash ? 'ACCEPTED' : 'FOREIGN' };
 }

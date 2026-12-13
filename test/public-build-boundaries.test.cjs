@@ -418,7 +418,8 @@ function notesRenderer() {
     'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
     'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
     'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
-    'const unicode="🧭";var NoteKey=new Key("manuscriptNoteReferences"),Ext=Extension.create({name:"manuscriptNoteReferences",addProseMirrorPlugins(){return[new Plugin({key:NoteKey,state:{init:()=>Decorations.empty,apply:(tr,prev)=>{var next;return(next=tr.getMeta(NoteKey))!=null?next:prev}},props:{decorations:state=>NoteKey.getState(state)}})]}});' +
+    'const unicode="🧭";View.prototype.dispatch=function(tx){let run=this._props.dispatchTransaction;run?run.call(this,tx):this.updateState(this.state.apply(tx))};' +
+      'var NoteKey=new Key("manuscriptNoteReferences"),Ext=Extension.create({name:"manuscriptNoteReferences",addProseMirrorPlugins(){return[new Plugin({key:NoteKey,state:{init:()=>Decorations.empty,apply:(tr,prev)=>{var next;return(next=tr.getMeta(NoteKey))!=null?next:prev}},props:{decorations:state=>NoteKey.getState(state)}})]}});' +
       notesApplicator + notesAdopter + notesRefresh,
     'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
   ].join('\n');
@@ -432,6 +433,7 @@ test('MAC-16 computes the Notes path from the verified emitted source', async ()
   const lines = fixture.split('\n');
   assert.equal(result.hash, require('node:crypto').createHash('sha256').update(fixture).digest('hex'));
   for (const [site, expected] of [['ack', 'Refresh()'], ['send', 'Bridge(Notes'], ['reply', 'request!==latest'],
+    ['dispatch', '_props.dispatchTransaction'], ['plugin', '}},props:'],
     ['applied', '}function Adopt'], ['accept', '}']]) {
     const { lineNumber, columnNumber } = result.sites[site];
     assert.ok(lines[lineNumber].startsWith(expected, columnNumber), site);
@@ -456,6 +458,7 @@ test('MAC-16 computes the Notes path from the verified emitted source', async ()
   assert.equal(bind(fixture.replace('tr.setMeta(NoteKey', 'tr.setMeta(ForeignKey')).failure, 'notes-binding-missing-adoption-plugin');
   assert.equal(bind(fixture.replace('tr.getMeta(NoteKey)', 'tr.getMeta(ForeignKey)')).failure, 'notes-binding-missing-adoption-plugin-state');
   assert.equal(bind(fixture.replace('editor.view.dispatch(', 'editor.view.inspect(')).failure, 'notes-binding-missing-adoption-dispatch');
+  assert.equal(bind(fixture.replace('View.prototype.dispatch=', 'View.prototype.inspect=')).failure, 'notes-binding-missing-view-dispatch');
   assert.equal(bind(fixture + '\n' + notesRefresh.replace('Refresh()', 'Foreign()')).failure, 'notes-binding-ambiguous-chain');
 });
 
@@ -480,6 +483,14 @@ test('MAC-16 refuses a same-position Notes consumer that never applies the proje
   assert.equal(other.state, 'UNAVAILABLE');
 });
 
+test('MAC-16 requires a new Notes transition in the editor and view captured at Save ACK', async () => {
+  const observed = await observeMac16Query();
+  assert.deepEqual([observed.state, observed.request, observed.reply, observed.accept], ['ACCEPTED', 4, 4, 4]);
+  const preexisting = await observeMac16Query({ preexisting: true });
+  const replaced = await observeMac16Query({ replaced: true });
+  assert.deepEqual([preexisting.state, replaced.state], ['NO_ACCEPT', 'FOREIGN']);
+});
+
 // Feed the observer's installed conditions the distinct V8 operands.
 // No renderer, project command or native process is started by this control.
 async function observeMac16Query(change = {}) {
@@ -497,6 +508,11 @@ async function observeMac16Query(change = {}) {
   const points = [];
   const event = (method, params) => observer.event({ sessionId: frame.sessionId, method, params });
   const commands = [];
+  const handles = new Map();
+  let mounted;
+  const row = { isConnected: true, getClientRects: () => [{}], dataset: { documentId: pin.scene } };
+  const document = { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }),
+    querySelectorAll: selector => selector.startsWith('#editor') ? [mounted.view.dom] : [row] };
   const driver = { targetId: frame.targetId, sessionId: frame.sessionId, async send(method, params) {
     commands.push(method);
     if (method === 'Runtime.enable') event('Runtime.executionContextCreated', {
@@ -512,38 +528,69 @@ async function observeMac16Query(change = {}) {
       points.push(params);
       return { actualLocation: change.movedBreakpoint ? { ...params.location, columnNumber: params.location.columnNumber + 1 } : params.location };
     }
+    if (method === 'Runtime.callFunctionOn') {
+      if (change.driftDuringProof) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
+      const compare = vm.runInNewContext('(' + params.functionDeclaration + ')', { document });
+      const refs = params.arguments.map(arg => Object.hasOwn(arg, 'objectId') ? handles.get(arg.objectId) : arg.value);
+      return { result: { value: Reflect.apply(compare, handles.get(params.objectId), refs) } };
+    }
   } };
   await observer.arm(driver, frame, pin, binding);
   if (binding.failure || change.wrongBundle || change.noReturn || change.movedBreakpoint) return observer.finish(5, 2);
-  assert.equal(points.length, 5);
+  assert.equal(points.length, 7);
   const stack = point => ({ ...point.location, url });
   const entries = [note, peer].map(n => ({ id: n.id, body: n.body, contentHash: '7'.repeat(64), manuscript: { kind: 'footnote',
     reference: { sceneId: n.leaf, offsetUtf16: n.offset, sourceTextSha256: n.textHash } } }));
   const r = { ok: true, projectId: pin.project, notes: entries, manuscriptAuthoring: { available: true, projectId: pin.project, sceneId: note.leaf,
     expectedSceneSha256: '5'.repeat(64), sourceTextSha256: note.textHash } };
+  const installed = change.wrongWidget ? peer.id : note.id;
+  const matchingWidgets = [{ spec: { key: installed + ':' + entries[0].contentHash + ':1' } }];
+  const metadata = { find: () => matchingWidgets };
+  const beforeNotes = { find: () => change.preexisting ? matchingWidgets : [] };
+  const before = { notes: beforeNotes };
+  const after = change.preexisting ? before : { notes: change.wrongMetadata ? { ...metadata } : metadata };
+  const makeEditor = () => {
+    const editor = { state: before, view: { state: before } };
+    editor.view.dom = { editor, isConnected: true };
+    return editor;
+  };
+  const active = makeEditor(), replacement = makeEditor(), anotherView = makeEditor().view;
+  anotherView.dom.editor = active;
+  const tx = { getMeta: () => metadata }, unrelatedTx = { getMeta: () => metadata };
+  const NoteKey = { getState: current => current.notes };
+  const stages = Object.keys(binding.sites);
   let deliverLate;
   for (const [i, point] of points.entries()) {
     if (i === change.stopAt) break;
-    if (i === 3 && change.skipApplication) continue;
-    const installed = change.wrongWidget ? peer.id : note.id;
-    const state = { widgets: [{ spec: { key: installed + ':' + entries[0].contentHash + ':1' } }] };
-    const editor = { state, view: { state } };
+    const stage = stages[i];
+    if ((stage === 'applied' && change.skipApplication) || (stage === 'plugin' && change.skipPlugin)) continue;
+    const editor = change.replaced && i >= 2 ? replacement : active;
+    if (change.replacedView && i >= 2) editor.view = anotherView;
+    if (stage === 'applied' || stage === 'accept') editor.state = editor.view.state = after;
+    mounted = editor;
     const operand = { project: pin.project, scene: pin.scene, book: pin.project, doc: pin.scene,
-      generation: i === 2 && change.generation ? 3 : 2, document: { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }) },
+      generation: i === 2 && change.generation ? 3 : 2, document,
       dirty: false, message: { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
       request: i === 2 && change.stale ? 3 : 4, latest: 4, answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r,
       editor, activeEditor: change.otherEditor ? { ...editor } : editor, projection: r,
-      NoteKey: { getState: current => ({ find: () => current.widgets }) } };
-    operand.console = { debug(token, kind, value) {
+      NoteKey, dispatchView: editor.view, tx, tr: change.wrongTransaction ? unrelatedTx : tx, prev: beforeNotes,
+      next: change.wrongPluginResult ? { ...metadata } : metadata };
+    operand.console = { debug(token, kind, value, ...refs) {
       const callFrames = [stack(point)];
-      if (i === 1 && !change.otherCaller) callFrames.push(stack(points[0]));
-      if (i === 3) {
+      if (stage === 'send' && !change.otherCaller) callFrames.push(stack(points[0]));
+      if (stage === 'dispatch') callFrames.push(stack({ location: { scriptId: '8', ...binding.dispatchCall } }));
+      if (stage === 'dispatch' || stage === 'applied') {
         callFrames.push(stack({ location: { scriptId: '8', ...binding.applyCall } }));
-        const source = change.otherAdopter ? binding.sites.ack : binding.adoptCall;
+        const source = change.otherAdopter && stage === 'applied' ? binding.sites.ack : binding.adoptCall;
         callFrames.push(stack({ location: { scriptId: '8', ...source } }));
       }
+      const objects = refs.map(ref => {
+        const objectId = 'object:' + handles.size;
+        handles.set(objectId, ref);
+        return { type: 'object', objectId };
+      });
       const sample = { type: 'debug', executionContextId: i === 2 && change.context ? 9 : 7, stackTrace: { callFrames },
-        args: [token, kind, value].map(v => ({ value: v })) };
+        args: [...[token, kind, value].map(v => ({ value: v })), ...objects] };
       if (i === 2 && change.late) {
         deliverLate = () => event('Runtime.consoleAPICalled', sample);
         return;
@@ -551,7 +598,7 @@ async function observeMac16Query(change = {}) {
       event('Runtime.consoleAPICalled', sample);
       if (i === 0 && change.duplicateAck) event('Runtime.consoleAPICalled', sample);
     } };
-    assert.equal(vm.runInNewContext(point.condition, operand), false);
+    assert.equal(vm.runInNewContext('(function () { return ' + point.condition + '; }).call(dispatchView)', operand), false);
     if (deliverLate) break;
   }
   if (change.navigate) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
@@ -624,6 +671,8 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
     [{ duplicateAck: true }, 'FOREIGN'], [{ generation: true }, 'FOREIGN'], [{ context: true }, 'FOREIGN'], [{ late: true }, 'NO_REPLY'],
     [{ skipApplication: true }, 'NO_ACCEPT'], [{ otherEditor: true }, 'NO_ACCEPT'], [{ wrongWidget: true }, 'NO_ACCEPT'],
     [{ otherAdopter: true }, 'FOREIGN'], [{ stopAt: 4 }, 'NO_ACCEPT'],
+    [{ skipPlugin: true }, 'NO_ACCEPT'], [{ wrongTransaction: true }, 'NO_ACCEPT'], [{ wrongPluginResult: true }, 'NO_ACCEPT'],
+    [{ wrongMetadata: true }, 'NO_ACCEPT'], [{ replacedView: true }, 'FOREIGN'], [{ driftDuringProof: true }, 'FOREIGN'],
     [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {
     const sample = await observeMac16Query(control);
     assert.equal(sample.state, state);
