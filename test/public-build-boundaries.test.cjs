@@ -491,6 +491,61 @@ test('MAC-16 requires a new Notes transition in the editor and view captured at 
   assert.deepEqual([preexisting.state, replaced.state], ['NO_ACCEPT', 'FOREIGN']);
 });
 
+test('MAC-16 identifies the first missing observation after the owned Notes reply', async t => {
+  const stages = ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied', 'accept'];
+  const cases = [
+    [{ skipStage: 'dispatch' }, 'dispatch', 4],
+    [{ skipStage: 'plugin' }, 'plugin', 5],
+    [{ skipStage: 'applied' }, 'applied', 6],
+    [{ wrongWidget: true }, 'installed', 6],
+    [{ skipStage: 'accept' }, 'accept', 7],
+  ];
+  const observations = [];
+  for (const [control] of cases) {
+    const query = await observeMac16Query(control);
+    assert.deepEqual([query.state, query.generation, query.request, query.reply], ['NO_ACCEPT', 2, 4, 4]);
+    observations.push(query);
+  }
+  assert.deepEqual(observations.map(query => query.progress), cases.map(([{ skipStage }, firstMissing, ordinal]) => ({
+    stages: stages.filter(stage => stage !== skipStage), firstMissing, ordinal, issue: null,
+  })));
+  const healthy = await observeMac16Query();
+  assert.equal(healthy.state, 'ACCEPTED');
+  assert.deepEqual(healthy.progress, { stages, firstMissing: null, ordinal: null, issue: null });
+  const noTransition = await observeMac16Query({ preexisting: true });
+  assert.equal(noTransition.state, 'NO_ACCEPT');
+  assert.deepEqual(noTransition.progress, { stages, firstMissing: null, ordinal: null, issue: 'transition-unqualified' });
+  for (const control of [{ duplicateDispatch: true }, { skipStage: 'plugin', staleAfterGap: true }]) {
+    const uncertain = await observeMac16Query(control);
+    assert.equal(uncertain.state, 'NO_ACCEPT');
+    assert.equal(uncertain.progress.issue, 'ambiguous');
+    assert.equal(uncertain.progress.firstMissing, null);
+    assert.equal(uncertain.progress.ordinal, null);
+  }
+
+  const { mac16NotesEofFields } = await import('./support/packaged-scene-review-docx.mjs');
+  const { runProductConsumer } = await productEvidence();
+  for (const query of [...observations, healthy]) {
+    const fields = mac16NotesEofFields(query);
+    const stockRows = historyReceipts.map(row => row.phaseName === 'warm' ? { ...row, ...fields } : row);
+    const stock = await runProductConsumer('mac16', sealed, async () => sealed,
+      async () => processResult([...Array(45).fill({ phase: 'mac16-history-caret' }), ...stockRows]));
+    assert.equal(stock.status, 'PASS');
+    const warmEof = stock.receipts.find(row => row.phase === 'mac16-history-eof' && row.phaseName === 'warm');
+    assert.deepEqual(warmEof, stockRows.find(row => row.phaseName === 'warm'));
+    assert.deepEqual([warmEof.revision, warmEof.name, warmEof.check], [2, 'notes-request-4', query.progress.stages.join('-')]);
+    assert.equal(warmEof.operand, query.progress.firstMissing ?? undefined);
+    assert.equal(warmEof.step, query.progress.ordinal ?? undefined);
+    t.diagnostic(JSON.stringify(fields));
+  }
+  const firstFailure = { phase: 'mac16-history-first-failure', operand: 'widget-missing' };
+  const failureRows = [...historyReceipts.slice(0, 1), firstFailure,
+    { ...historyReceipts.find(row => row.phaseName === 'warm'), ...mac16NotesEofFields(observations[0]), outcome: null }];
+  const failure = await runProductConsumer('mac16', sealed, async () => sealed, async () => processResult(failureRows, 1));
+  assert.equal(failure.status, 'FAIL');
+  assert.deepEqual(failure.receipts.find(row => row.phase === firstFailure.phase), firstFailure);
+});
+
 test('MAC-16 keeps stock Save behind package integrity and independent of Notes observation availability', async () => {
   const { mac16NotesObserver, mac16ObserveSaveWindow, mac16VerifyPackage } =
     await import('./support/packaged-scene-review-docx.mjs');
@@ -620,7 +675,7 @@ async function observeMac16Query(change = {}) {
   for (const [i, point] of points.entries()) {
     if (i === change.stopAt) break;
     const stage = stages[i];
-    if ((stage === 'applied' && change.skipApplication) || (stage === 'plugin' && change.skipPlugin)) continue;
+    if (stage === change.skipStage || (stage === 'applied' && change.skipApplication) || (stage === 'plugin' && change.skipPlugin)) continue;
     const editor = change.replaced && i >= 2 ? replacement : active;
     if (change.replacedView && i >= 2) editor.view = anotherView;
     if (stage === 'applied' || stage === 'accept') editor.state = editor.view.state = after;
@@ -628,7 +683,8 @@ async function observeMac16Query(change = {}) {
     const operand = { project: pin.project, scene: pin.scene, book: pin.project, doc: pin.scene,
       generation: i === 2 && change.generation ? 3 : 2, document,
       dirty: false, message: { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
-      request: i === 2 && change.stale ? 3 : 4, latest: 4, answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r,
+      request: i === 2 && change.stale ? 3 : 4, latest: stage === 'applied' && change.staleAfterGap ? 5 : 4,
+      answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r,
       editor, activeEditor: change.otherEditor ? { ...editor } : editor, projection: r,
       NoteKey, dispatchView: editor.view, tx, tr: change.wrongTransaction ? unrelatedTx : tx, prev: beforeNotes,
       next: change.wrongPluginResult ? { ...metadata } : metadata };
@@ -654,6 +710,7 @@ async function observeMac16Query(change = {}) {
       }
       event('Runtime.consoleAPICalled', sample);
       if (i === 0 && change.duplicateAck) event('Runtime.consoleAPICalled', sample);
+      if (stage === 'dispatch' && change.duplicateDispatch) event('Runtime.consoleAPICalled', sample);
     } };
     assert.equal(vm.runInNewContext('(function () { return ' + point.condition + '; }).call(dispatchView)', operand), false);
     if (deliverLate) break;
@@ -728,7 +785,8 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
     [{ duplicateAck: true }, 'FOREIGN'], [{ generation: true }, 'FOREIGN'], [{ context: true }, 'FOREIGN'], [{ late: true }, 'NO_REPLY'],
     [{ skipApplication: true }, 'NO_ACCEPT'], [{ otherEditor: true }, 'NO_ACCEPT'], [{ wrongWidget: true }, 'NO_ACCEPT'],
     [{ otherAdopter: true }, 'FOREIGN'], [{ stopAt: 4 }, 'NO_ACCEPT'],
-    [{ skipPlugin: true }, 'NO_ACCEPT'], [{ wrongTransaction: true }, 'NO_ACCEPT'], [{ wrongPluginResult: true }, 'NO_ACCEPT'],
+    [{ skipStage: 'dispatch' }, 'NO_ACCEPT'], [{ skipStage: 'accept' }, 'NO_ACCEPT'], [{ skipPlugin: true }, 'NO_ACCEPT'],
+    [{ wrongTransaction: true }, 'NO_ACCEPT'], [{ wrongPluginResult: true }, 'NO_ACCEPT'],
     [{ wrongMetadata: true }, 'NO_ACCEPT'], [{ replacedView: true }, 'FOREIGN'], [{ driftDuringProof: true }, 'FOREIGN'],
     [{ renderer: notesRenderer().replace('return;let request', 'return; let request') }, 'UNAVAILABLE'],
     [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {

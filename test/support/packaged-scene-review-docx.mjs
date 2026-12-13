@@ -5419,8 +5419,58 @@ function mac16NotesTransition(ackView, sendEditor, sendView, replyEditor, replyV
 
 const mac16NotesRefCount = Object.freeze({ ack: 2, send: 2, reply: 2, dispatch: 6, plugin: 5, applied: 5, accept: 2 });
 
+function mac16NotesProgress(marks, query) {
+  const expected = Object.keys(mac16NotesRefCount);
+  const stages = [...new Set(marks.map(mark => mark.kind))];
+  const progress = { stages, firstMissing: null, ordinal: null, issue: null };
+  const ambiguous = () => ({ ...progress, issue: 'ambiguous' });
+  if (!['NO_ACK', 'NO_SEND', 'NO_REPLY', 'NO_ACCEPT', 'ACCEPTED'].includes(query.state)) return ambiguous();
+
+  let prior = -1;
+  for (const mark of marks) {
+    const position = expected.indexOf(mark.kind);
+    if (position <= prior) return ambiguous();
+    prior = position;
+  }
+  const early = { NO_ACK: 0, NO_SEND: 1, NO_REPLY: 2 }[query.state];
+  if (early !== undefined && marks.length !== early) return ambiguous();
+  if (early === undefined) {
+    // The existing verdict qualifies ACK, send and reply. Downstream marks
+    // can still trail a gap, where the original verdict stops reading them.
+    if (!query.sceneHash || query.request !== query.reply) return ambiguous();
+    for (const mark of marks.slice(3)) {
+      if (mark.latest !== query.request ||
+          (mark.kind === 'dispatch' && !mark.fromDispatch) ||
+          (mark.kind === 'applied' && (!mark.fromAdoption || typeof mark.installed !== 'boolean')) ||
+          (mark.kind === 'accept' && (!mark.requestOwner || mark.request !== query.request)) ||
+          (['applied', 'accept'].includes(mark.kind) && (!mark.ok || !mark.notes || mark.sceneHash !== query.sceneHash))) {
+        return ambiguous();
+      }
+    }
+  }
+  const absent = expected.findIndex(stage => !stages.includes(stage) ||
+    (stage === 'applied' && marks.some(mark => mark.kind === stage && mark.installed === false)));
+  if (absent >= 0) {
+    const stage = expected[absent];
+    return { ...progress, firstMissing: stages.includes(stage) ? 'installed' : stage, ordinal: absent + 1 };
+  }
+  return { ...progress, issue: query.state === 'ACCEPTED' ? null : 'transition-unqualified' };
+}
+
+function mac16NotesEofFields(query) {
+  if (!query?.progress) return {};
+  const { stages, firstMissing, ordinal, issue } = query.progress;
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  return { checkpoint: 'notes-observation', code: query.state, check: stages.join('-') || 'none',
+    ...(positive(query.generation) ? { revision: query.generation } : {}),
+    ...(positive(query.request) ? { name: 'notes-request-' + query.request } : {}),
+    ...(firstMissing || issue ? { operand: firstMissing ?? issue } : {}),
+    ...(ordinal !== null ? { step: ordinal } : {}),
+  };
+}
+
 function mac16NotesObserver() {
-  let frame, context, script, send, pin, binding, enabled = false, fault, active = false, finished = false;
+  let frame, context, script, send, pin, binding, enabled = false, fault, active = false, finished = false, warmEvidence;
   const token = 'mac16-' + randomUUID();
   const marks = [];
   function atSite(location, site) {
@@ -5540,7 +5590,7 @@ function mac16NotesObserver() {
     const result = mac16QueryReadback(marks, epoch, generation, fault);
     if (result.state === 'ACCEPTED') result.state = transition ?? 'NO_ACCEPT';
     return { ...result, bundle: script ? binding.hash : null,
-      frame: frame ? sha256(JSON.stringify(frame)) : null };
+      frame: frame ? sha256(JSON.stringify(frame)) : null, progress: mac16NotesProgress(marks, result) };
   }
   async function qualifyTransition(epoch) {
     const [objectId, ...refs] = marks.flatMap(({ refs }) => refs);
@@ -5555,11 +5605,12 @@ function mac16NotesObserver() {
     } catch { /* A missing or expired handle is unavailable. */ }
     return 'UNAVAILABLE';
   }
-  return { arm, event, snapshot, async finish(epoch, generation) {
+  return { arm, event, snapshot, eofFields: () => warmEvidence, async finish(epoch, generation) {
     active = false;
     const provisional = mac16QueryReadback(marks, epoch, generation, fault);
     const transition = provisional.state === 'ACCEPTED' ? await qualifyTransition(epoch) : undefined;
     const observed = snapshot(epoch, generation, transition);
+    warmEvidence = mac16NotesEofFields(observed);
     finished = true;
     if (enabled) {
       const refs = new Set(marks.flatMap(mark => mark.refs).filter(Boolean));
@@ -5753,7 +5804,7 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
       child.unref();
     }
     trace.at('eof-receipt');
-    receipt('mac16-history-eof', { phaseName: phase, pid: child.pid, outcome, alreadyExited });
+    receipt('mac16-history-eof', { phaseName: phase, pid: child.pid, outcome, alreadyExited, ...notesObserver?.eofFields() });
     if (completed) {
       trace.at('eof-confirm-sequence');
       confirm?.complete();
@@ -7663,7 +7714,7 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesBinding, mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16VerifyPackage };
+export { mac16NotesBinding, mac16NotesEofFields, mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16VerifyPackage };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
