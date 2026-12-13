@@ -5417,6 +5417,15 @@ function mac16NotesTransition(ackView, sendEditor, sendView, replyEditor, replyV
     key.getState(ackView.state) === afterNotes ? 'ACCEPTED' : 'NO_ACCEPT';
 }
 
+// Compare the already captured editor and view in the same context. Opaque
+// CDP handles for the same object need not have equal string values.
+function mac16NotesOwner(ackView, ...pairs) {
+  for (let i = 0; i < pairs.length; i += 2) {
+    if (pairs[i] !== this || pairs[i + 1] !== ackView) return 'FOREIGN';
+  }
+  return 'OWNED';
+}
+
 const mac16NotesRefCount = Object.freeze({ ack: 2, send: 2, reply: 2, dispatch: 6, plugin: 5, applied: 5, accept: 2 });
 
 function mac16NotesProgress(marks, query) {
@@ -5461,16 +5470,17 @@ function mac16NotesEofFields(query) {
   if (!query?.progress) return {};
   const { stages, firstMissing, ordinal, issue } = query.progress;
   const positive = n => Number.isSafeInteger(n) && n > 0;
+  const attributed = firstMissing || issue === null || issue === 'transition-unqualified';
   return { checkpoint: 'notes-observation', code: query.state, check: stages.join('-') || 'none',
     ...(positive(query.generation) ? { revision: query.generation } : {}),
-    ...(positive(query.request) ? { name: 'notes-request-' + query.request } : {}),
+    ...(attributed && positive(query.request) ? { name: 'notes-request-' + query.request } : {}),
     ...(firstMissing || issue ? { operand: firstMissing ?? issue } : {}),
     ...(ordinal !== null ? { step: ordinal } : {}),
   };
 }
 
 function mac16NotesObserver() {
-  let frame, context, script, send, pin, binding, enabled = false, fault, active = false, finished = false, warmEvidence;
+  let frame, context, script, send, pin, binding, enabled = false, fault, active = false, final;
   const token = 'mac16-' + randomUUID();
   const marks = [];
   function atSite(location, site) {
@@ -5478,7 +5488,7 @@ function mac16NotesObserver() {
       location.lineNumber === site.lineNumber && location.columnNumber === site.columnNumber;
   }
   function event(message) {
-    if (!frame || !binding?.hash || finished) return;
+    if (!frame || !binding?.hash || final) return;
     const p = message.params ?? {};
     if (message.method === 'Target.detachedFromTarget' &&
         (p.sessionId === frame.sessionId || p.targetId === frame.targetId)) fault ??= 'FOREIGN';
@@ -5586,38 +5596,52 @@ function mac16NotesObserver() {
       active = !fault;
     } catch { fault ??= 'UNAVAILABLE'; }
   }
-  function snapshot(epoch, generation, transition) {
+  function readSnapshot(epoch, generation, transition, owner) {
     const result = mac16QueryReadback(marks, epoch, generation, fault);
     if (result.state === 'ACCEPTED') result.state = transition ?? 'NO_ACCEPT';
+    const progress = mac16NotesProgress(marks, result);
+    if ((progress.firstMissing && owner !== 'OWNED') ||
+        (progress.issue === 'transition-unqualified' && transition !== 'NO_ACCEPT')) {
+      progress.firstMissing = null;
+      progress.ordinal = null;
+      progress.issue = owner === 'FOREIGN' ? 'owner-mismatch' : 'owner-unverified';
+    }
     return { ...result, bundle: script ? binding.hash : null,
-      frame: frame ? sha256(JSON.stringify(frame)) : null, progress: mac16NotesProgress(marks, result) };
+      frame: frame ? sha256(JSON.stringify(frame)) : null, progress };
   }
-  async function qualifyTransition(epoch) {
-    const [objectId, ...refs] = marks.flatMap(({ refs }) => refs);
+  async function qualify(comparison, held, allowed, values = []) {
+    const [objectId, ...refs] = held;
     if (!objectId || refs.some(ref => !ref)) return 'UNAVAILABLE';
     try {
       const reply = await send('Runtime.callFunctionOn', {
-        objectId, functionDeclaration: mac16NotesTransition.toString(), returnByValue: true, silent: true,
-        arguments: [...refs.map(id => ({ objectId: id })), { value: epoch }, { value: pin.scene }],
+        objectId, functionDeclaration: comparison.toString(), returnByValue: true, silent: true,
+        arguments: [...refs.map(id => ({ objectId: id })), ...values.map(value => ({ value }))],
       }, 1000);
       const value = reply.result?.value;
-      if (!reply.exceptionDetails && ['ACCEPTED', 'NO_ACCEPT', 'FOREIGN'].includes(value)) return value;
+      if (!reply.exceptionDetails && allowed.includes(value)) return value;
     } catch { /* A missing or expired handle is unavailable. */ }
     return 'UNAVAILABLE';
   }
-  return { arm, event, snapshot, eofFields: () => warmEvidence, async finish(epoch, generation) {
+  function snapshot(epoch, generation) {
+    return final && final.epoch === epoch && final.generation === generation ? final : readSnapshot(epoch, generation);
+  }
+  return { arm, event, snapshot, eofFields: () => mac16NotesEofFields(final), async finish(epoch, generation) {
     active = false;
     const provisional = mac16QueryReadback(marks, epoch, generation, fault);
-    const transition = provisional.state === 'ACCEPTED' ? await qualifyTransition(epoch) : undefined;
-    const observed = snapshot(epoch, generation, transition);
-    warmEvidence = mac16NotesEofFields(observed);
-    finished = true;
+    let transition, owner;
+    if (provisional.state === 'ACCEPTED') {
+      transition = await qualify(mac16NotesTransition, marks.flatMap(mark => mark.refs),
+        ['ACCEPTED', 'NO_ACCEPT', 'FOREIGN'], [epoch, pin.scene]);
+    } else if (marks.length > 1 && mac16NotesProgress(marks, provisional).firstMissing) {
+      owner = await qualify(mac16NotesOwner, marks.flatMap(mark => mark.refs.slice(0, 2)), ['OWNED', 'FOREIGN']);
+    }
+    final = readSnapshot(epoch, generation, transition, owner);
     if (enabled) {
       const refs = new Set(marks.flatMap(mark => mark.refs).filter(Boolean));
       await Promise.allSettled([...refs].map(async objectId => send('Runtime.releaseObject', { objectId }, 1000)));
-      try { await send('Debugger.disable', {}, 1000); } catch { observed.detachUnconfirmed = true; }
+      try { await send('Debugger.disable', {}, 1000); } catch { final.detachUnconfirmed = true; }
     }
-    return observed;
+    return final;
   } };
 }
 

@@ -546,6 +546,35 @@ test('MAC-16 identifies the first missing observation after the owned Notes repl
   assert.deepEqual(failure.receipts.find(row => row.phase === firstFailure.phase), firstFailure);
 });
 
+test('MAC-16 attributes an incomplete Notes sequence only to the editor and view at ACK', async t => {
+  const { mac16NotesEofFields } = await import('./support/packaged-scene-review-docx.mjs');
+  const incomplete = { wrongWidget: true, skipStage: 'accept' };
+  const owned = await observeMac16Query(incomplete);
+  const replaced = await observeMac16Query({ ...incomplete, replaced: true });
+  const replacedView = await observeMac16Query({ ...incomplete, replacedView: true });
+  const missingHandle = await observeMac16Query({ ...incomplete, missingReplyView: true });
+  const fullForeign = await observeMac16Query({ replaced: true });
+  assert.equal(fullForeign.state, 'FOREIGN');
+  for (const query of [owned, replaced, replacedView, missingHandle]) {
+    assert.deepEqual([query.state, query.frame, query.epoch, query.generation, query.request, query.reply],
+      ['NO_ACCEPT', owned.frame, 5, 2, 4, 4]);
+    assert.deepEqual(query.progress.stages, ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied']);
+    t.diagnostic(JSON.stringify(mac16NotesEofFields(query)));
+  }
+  assert.deepEqual([owned.progress.firstMissing, owned.progress.ordinal, owned.progress.issue], ['installed', 6, null]);
+  assert.deepEqual([replaced, replacedView, missingHandle].map(({ progress }) => [progress.firstMissing, progress.ordinal, progress.issue]),
+    [[null, null, 'owner-mismatch'], [null, null, 'owner-mismatch'], [null, null, 'owner-unverified']]);
+  const { runProductConsumer } = await productEvidence();
+  for (const query of [replaced, replacedView, missingHandle]) {
+    const warmReport = mac16NotesEofFields(query);
+    const rows = historyReceipts.map(row => row.phaseName === 'warm' ? { ...row, ...warmReport } : row);
+    const stock = await runProductConsumer('mac16', sealed, async () => sealed, async () => processResult(rows));
+    const receipt = stock.receipts.find(row => row.phase === 'mac16-history-eof' && row.phaseName === 'warm');
+    assert.equal(stock.status, 'PASS');
+    assert.deepEqual([receipt.code, receipt.operand, receipt.step, receipt.name], ['NO_ACCEPT', query.progress.issue, undefined, undefined]);
+  }
+});
+
 test('MAC-16 keeps stock Save behind package integrity and independent of Notes observation availability', async () => {
   const { mac16NotesObserver, mac16ObserveSaveWindow, mac16VerifyPackage } =
     await import('./support/packaged-scene-review-docx.mjs');
@@ -697,7 +726,8 @@ async function observeMac16Query(change = {}) {
         const source = change.otherAdopter && stage === 'applied' ? binding.sites.ack : binding.adoptCall;
         callFrames.push(stack({ location: { scriptId: '8', ...source } }));
       }
-      const objects = refs.map(ref => {
+      const objects = refs.map((ref, index) => {
+        if (change.missingReplyView && stage === 'reply' && index === 1) return { type: 'object' };
         const objectId = 'object:' + handles.size;
         handles.set(objectId, ref);
         return { type: 'object', objectId };
