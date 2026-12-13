@@ -21113,6 +21113,15 @@ function overviewStale() {
   return Object.assign(new Error('ATLAS_OVERVIEW_SOURCE_CHANGED'), { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' });
 }
 
+function isOverviewManifestCurrent({ overviewManifestPath, overviewManifestDigest }) {
+  try {
+    const bytes = fsSync.readFileSync(overviewManifestPath, { flag: fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW });
+    return computeHash(bytes) === overviewManifestDigest;
+  } catch {
+    return false;
+  }
+}
+
 function findUnreadOverviewFile(requiredScenes) {
   return requiredScenes.find(([, filePath]) => {
     try { return !fsSync.lstatSync(filePath, { throwIfNoEntry: false })?.isFile(); }
@@ -21204,6 +21213,8 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
     sourceRevision,
     ...(overview ? {
       overviewBasis: overviewSourceBasis(projectId, manifestByteDigest, 'sha256:' + manifestDigest, orderedRevisions),
+      overviewManifestPath: manifestPath,
+      overviewManifestDigest: manifestByteDigest,
       overviewRequiredScenes,
       unreadOverviewSceneId,
     } : {}),
@@ -21259,7 +21270,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
     if (overviewRequest) {
-      if (!overviewRequest.current()) throw overviewStale();
+      // The captured composition can change during the scene reads. Do not synchronize an obsolete source.
+      if (!overviewRequest.current() || !isOverviewManifestCurrent(source)) throw overviewStale();
       if (source.unreadOverviewSceneId) throw unreadRegisteredAtlasSceneError(source.unreadOverviewSceneId);
       const book = overviewRequest.book;
       if (book.projectId && book.projectId !== source.projectId) {
@@ -21369,7 +21381,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     let confirmed = mode === 'coalesced';
     try {
       const current = completed ? overviewJobIsCurrent(jobId, sourceRevision) : overviewRequest.current();
-      if (!current) {
+      // Retained hits skip the final asynchronous revision read. Check the manifest before confirming any result.
+      if (!current || !isOverviewManifestCurrent(source)) {
         return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
       }
       // Check presence without rereading bytes or rebuilding.
