@@ -1264,6 +1264,7 @@ const activeTab = 'roman';
 let currentDocumentId = null;
 let treeDetachedOrigin = null;
 let currentTreeContentPublicationId = '';
+let currentPeriodicBackupPublicationId = '';
 let editorTextPublicationSequence = 0;
 let currentDocumentKind = null;
 let currentDocumentTitle = '';
@@ -9101,6 +9102,7 @@ function composeEditorSnapshot(environmentRequest = null) {
     projectId: typeof currentProjectId === 'string' ? currentProjectId : '',
     documentId: typeof currentDocumentId === 'string' ? currentDocumentId : '',
     treeContentPublicationId: currentTreeContentPublicationId,
+    ...(environmentRequest?.periodicBackupSnapshot === true ? { periodicBackupPublicationId: currentPeriodicBackupPublicationId } : {}),
     flowModeActive: typeof flowModeState !== 'undefined' && flowModeState.active === true,
     content: composeDocumentContent(),
     plainText: getPlainText(),
@@ -12651,7 +12653,8 @@ function updateStatusIndicators(status) {
 function presentPeriodicBackupStatus(status) {
   if (!statusElement || !currentProjectId || !currentDocumentId
     || status.projectId !== currentProjectId || status.documentId !== currentDocumentId
-    || status.generation !== localEditGeneration) return;
+    || status.generation !== localEditGeneration || !currentPeriodicBackupPublicationId
+    || status.periodicBackupPublicationId !== currentPeriodicBackupPublicationId) return;
   if (status.outcome === 'written') {
     clearPeriodicBackupStatus();
   } else if (status.outcome === 'failed' && !heldCommandStatusMessage) {
@@ -33431,6 +33434,7 @@ function applyTreeContextPublication(payload) {
     || typeof payload.title !== 'string' || !payload.title.trim()
     || typeof payload.expectedContent !== 'string' || payload.content !== payload.expectedContent
     || composeDocumentContent() !== payload.expectedContent) return false;
+  if (typeof payload.periodicBackupPublicationId === 'string') acceptPeriodicBackupPublication(payload.periodicBackupPublicationId);
   invalidateAtlasPublications();
   currentDocumentTitle = payload.title.trim();
   try {
@@ -33443,6 +33447,13 @@ function applyTreeContextPublication(payload) {
   void refreshVisibleCommentProjection();
   if (currentRightTab === 'history') refreshSceneHistory('');
   return true;
+}
+
+function acceptPeriodicBackupPublication(publicationId) {
+  const next = typeof publicationId === 'string' ? publicationId : '';
+  if (next === currentPeriodicBackupPublicationId) return;
+  currentPeriodicBackupPublicationId = next;
+  clearPeriodicBackupStatus();
 }
 
 if (window.electronAPI) {
@@ -33676,6 +33687,7 @@ if (window.electronAPI) {
     localDirty = false;
     lastAckedGeneration = localEditGeneration;
     currentTreeContentPublicationId = treeContentParsed ? payload.treeContentPublicationId : '';
+    acceptPeriodicBackupPublication(parsed.issue ? '' : payload?.periodicBackupPublicationId);
     updateWordCount();
     if (!useLargePayloadFastPath) {
       scheduleCentralSheetStripProofRefresh();

@@ -30675,6 +30675,21 @@ function cloneJsonSafe(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+let periodicBackupPublication = null;
+
+function publishEditorDocument(window, payload) {
+  const contents = window.webContents, frame = contents.mainFrame;
+  const file = currentFilePath, root = file ? getProjectRootPath() : null;
+  periodicBackupPublication = file && frame && !frame.detached && isPathInside(root, file)
+    && typeof payload.documentId === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(payload.documentId)
+    && typeof payload.projectId === 'string' && payload.projectId && ROMAN_META_KINDS.has(payload.kind)
+    ? { id: crypto.randomUUID(), file, root, window, contents, frame, projectId: payload.projectId,
+      documentId: payload.documentId, kind: payload.kind }
+    : null;
+  contents.send('editor:set-text', periodicBackupPublication
+    ? { ...payload, periodicBackupPublicationId: periodicBackupPublication.id } : payload);
+}
+
 function sendEditorText(payload) {
   if (!mainWindow) return;
   const retireObsoleteTreeFence = () => {
@@ -30688,7 +30703,7 @@ function sendEditorText(payload) {
     currentReviewSurfacePayload = {};
     currentReviewSurfacePayloadSource = 'none';
     currentReviewSurfacePayloadContentHash = '';
-    mainWindow.webContents.send('editor:set-text', { content: payload, documentId: '' });
+    publishEditorDocument(mainWindow, { content: payload, documentId: '' });
     retireObsoleteTreeFence();
     return;
   }
@@ -30716,14 +30731,14 @@ function sendEditorText(payload) {
       currentReviewSurfacePayloadSource = 'none';
       currentReviewSurfacePayloadContentHash = '';
     }
-    mainWindow.webContents.send('editor:set-text', safePayload);
+    publishEditorDocument(mainWindow, safePayload);
     retireObsoleteTreeFence();
     return;
   }
   currentReviewSurfacePayload = {};
   currentReviewSurfacePayloadSource = 'none';
   currentReviewSurfacePayloadContentHash = '';
-  mainWindow.webContents.send('editor:set-text', { content: '', documentId: '' });
+  publishEditorDocument(mainWindow, { content: '', documentId: '' });
   retireObsoleteTreeFence();
 }
 
@@ -30907,7 +30922,7 @@ function assertTreeRecoverySnapshot(snapshot, admission) {
 function requestEditorSnapshot(
   timeoutMs = 2500, recoveryAdmission = null, environmentRequest = null,
   allowFlowAuthoring = false, readOnly = false, ordinarySaveAttempt = 0, ordinarySavePresentationId,
-  mac05Observation = null,
+  mac05Observation = null, periodicBackupReply = null,
 ) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return Promise.reject(new Error('No active window'));
@@ -30928,7 +30943,7 @@ function requestEditorSnapshot(
       }
     };
     const capturedTreeFence = typeof treeEditorReplacementFence !== 'undefined' ? treeEditorReplacementFence : null;
-    pendingSnapshotRequests.set(requestId, { resolve: async snapshot => {
+    pendingSnapshotRequests.set(requestId, { periodicBackupReply, resolve: async snapshot => {
       try {
         checkSession();
         const fence = capturedTreeFence || (typeof treeEditorReplacementFence !== 'undefined' ? treeEditorReplacementFence : null);
@@ -30956,7 +30971,7 @@ function requestEditorSnapshot(
     mainWindow.webContents.send('editor:snapshot-request', { requestId,
       ...(ordinarySaveAttempt ? { ordinarySaveAttempt,
         ...(ordinarySavePresentationId !== undefined ? { ordinarySavePresentationId } : {}),
-      } : {}), ...(environmentRequest ? {
+    } : {}), ...(periodicBackupReply ? { periodicBackupSnapshot: true } : {}), ...(environmentRequest ? {
       environmentConfigurationWindow: environmentRequest.window,
       ...(environmentRequest.projectionOperationId ? { environmentProjectionOperationId: environmentRequest.projectionOperationId,
         environmentProjectionTargetWindow: environmentRequest.targetWindow } : {}),
@@ -42980,9 +42995,12 @@ guardedOn('editor:snapshot-response', (_, payload) => {
 
   clearTimeout(pending.timeoutId);
   pendingSnapshotRequests.delete(requestId);
-  try { pending.resolve(normalizeEditorSnapshotPayload(payload ? payload.snapshot : null)); }
+  try {
+    pending.periodicBackupReply?.(_, payload.snapshot);
+    pending.resolve(normalizeEditorSnapshotPayload(payload ? payload.snapshot : null));
+  }
   catch (error) {
-    if (typeof treeEditorReplacementFence !== 'undefined' && treeEditorReplacementFence) isDirty = true;
+    if (!pending.periodicBackupReply && typeof treeEditorReplacementFence !== 'undefined' && treeEditorReplacementFence) isDirty = true;
     pending.reject(error);
   }
 });
@@ -45328,7 +45346,7 @@ async function publishTreeCohortActiveContext(bound) {
     projectId: bound.projectId, documentId: doc.documentId, owner: bound.owner,
     session: commentAuthoringSessionId, subjectId: currentLifecycleSubjectId(),
     removedNodeId: removedCopy.nodeId, treeRevision: bound.treeRevision };
-  mainWindow.webContents.send('editor:set-text', payload);
+  publishEditorDocument(mainWindow, payload);
   if (removedCopy) {
     setDirtyState(false);
     // Main's own replacement resets its authoring session; the observed editor
@@ -45366,7 +45384,7 @@ async function publishTreeTopologyContext(bound) {
     treeContentPublicationId: fence.treeContentPublicationId });
   if (await fs.readFile(fence.filePath, 'utf8') !== raw) throw treeCohortError('E_TREE_COHORT_PUBLICATION_STALE');
   guard();
-  mainWindow.webContents.send('editor:set-text', payload);
+  publishEditorDocument(mainWindow, payload);
   // Never clear Main's dirty/generation state merely because a projection was
   // sent. The real viewer must confirm target bytes and the private epoch.
   await requestEditorSnapshot();
@@ -47009,18 +47027,18 @@ function lifecycleSaveFailure(subjectId, reason, ack = null) {
   };
 }
 
-async function prepareUserBookmarkBackup(filePath, snapshot) {
+async function prepareUserBookmarkBackup(filePath, snapshot, registeredProjectId = null) {
   const envelope = await loadDocumentContentEnvelopeModule();
   const working = envelope.parseObservablePayload(snapshot.content);
   if (working.issue) throw Error('USER_BOOKMARK_BACKUP_DOCUMENT_INVALID');
   if (working.doc?.attrs?.wordUserBookmarks == null) return { content: snapshot.content, guard: async () => {} };
   const subjectId = currentLifecycleSubjectId(), sessionId = commentAuthoringSessionId;
-  const prepared = await prepareBookProfileManifestForFile(filePath, snapshot.bookProfile);
-  if (!prepared?.projectId) throw Error('USER_BOOKMARK_BACKUP_PROJECT_INVALID');
+  const projectId = registeredProjectId ?? (await prepareBookProfileManifestForFile(filePath, snapshot.bookProfile))?.projectId;
+  if (!projectId) throw Error('USER_BOOKMARK_BACKUP_PROJECT_INVALID');
   const raw = await fs.readFile(filePath, 'utf8'), before = envelope.parseObservablePayload(raw);
   if (before.issue || !before.doc) throw Error('USER_BOOKMARK_BACKUP_DOCUMENT_INVALID');
   const plan = userBookmarkModel.planSave({ beforeDoc: before.doc, workingDoc: working.doc,
-    renameLineage: boundUserBookmarkRenameLineage(filePath, prepared.projectId, raw) });
+    renameLineage: boundUserBookmarkRenameLineage(filePath, projectId, raw) });
   const content = envelope.composeObservablePayload({ ...working, metaEnabled: working.hasMetaBlock, doc: plan.doc });
   const guard = async () => {
     const currentRaw = await fs.readFile(filePath, 'utf8');
@@ -47057,6 +47075,7 @@ async function runCreateBackup(treeProjectId = null) {
   const capturedFile = currentFilePath, capturedRoot = getProjectRootPath(), capturedSession = commentAuthoringSessionId;
   const capturedOwner = activeStage10ApplicationBootstrap;
   const capturedWindow = mainWindow;
+  const publication = periodicBackupPublication;
   const manifestPath = path.join(capturedRoot, 'project.craftsman.json');
   const receiptPath = manifestPath + '.wp201-tree-commit.json';
   const readTreeFence = async () => {
@@ -47072,15 +47091,57 @@ async function runCreateBackup(treeProjectId = null) {
     };
     if (capturedFile) {
       const filePath = capturedFile;
-      const snapshot = await requestEditorSnapshot();
+      const reservation = treeProjectId === null && isPathInside(capturedRoot, filePath)
+        ? await bindProjectScenePathReservation(filePath) : null;
+      const registered = reservation?.readRegisteredDocument();
+      const registeredScene = registered && ROMAN_META_KINDS.has(registered.kind);
+      const needsPublication = registeredScene || reservation?.scoped && publication?.file === filePath;
+      let snapshotGeneration;
+      const assertPublication = () => {
+        if (!registeredScene || !publication || periodicBackupPublication !== publication
+          || publication.window !== capturedWindow || capturedWindow !== mainWindow || capturedWindow.isDestroyed()
+          || publication.contents !== capturedWindow.webContents || publication.contents.isDestroyed()
+          || publication.frame !== publication.contents.mainFrame || publication.frame.detached
+          || publication.file !== filePath || publication.root !== capturedRoot
+          || publication.projectId !== capturedOwner?.getProjectId() || publication.projectId !== registered.projectId
+          || publication.documentId !== registered.documentId || publication.kind !== registered.kind || registered.filePath !== filePath
+          || getProjectRootPath() !== capturedRoot || currentFilePath !== filePath || capturedSession !== commentAuthoringSessionId
+          || capturedOwner !== activeStage10ApplicationBootstrap || projectArchiveOpenCapture || treeEditorReplacementFence
+          || activePendingRecording || (snapshotGeneration !== undefined && lastSignaledEditGeneration > snapshotGeneration)
+          || !isDeepStrictEqual(registered, reservation.readRegisteredDocument())) {
+          throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
+        }
+      };
+      let snapshot;
+      if (needsPublication) {
+        await guard();
+        assertPublication();
+        snapshot = await requestEditorSnapshot(2500, null, null, false, true, 0, undefined, null, (event, reply) => {
+          assertPublication();
+          if (event.sender !== publication.contents || event.senderFrame !== publication.frame
+            || reply?.periodicBackupPublicationId !== publication.id || reply.projectId !== publication.projectId
+            || reply.documentId !== publication.documentId) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
+        });
+        snapshotGeneration = snapshot.generation;
+      } else {
+        snapshot = await requestEditorSnapshot();
+      }
       await guard();
       if (!Number.isSafeInteger(snapshot.generation) || lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
-      const backup = await prepareUserBookmarkBackup(filePath, snapshot);
+      if (needsPublication) assertPublication();
+      const backup = await prepareUserBookmarkBackup(filePath, snapshot, needsPublication ? registered.projectId : null);
+      const beforePublish = needsPublication ? async () => {
+        await backup.guard();
+        await guard();
+        assertPublication();
+        return assertPublication;
+      } : null;
       const content = backup.content;
       const hash = computeHash(content);
       if (backupHashes.get(filePath) === hash) {
         await backup.guard(); await guard();
         if (lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
+        if (needsPublication) assertPublication();
         return { success: true, unchanged: true };
       }
       let seeded = treeBackupSeeds.get(filePath);
@@ -47095,9 +47156,11 @@ async function runCreateBackup(treeProjectId = null) {
       }
       if (seeded !== undefined) {
         const raw = await fs.readFile(filePath, 'utf8');
+        if (needsPublication) assertPublication();
         if (raw === seeded) {
           if (await treeSceneSnapshotsEqual(raw, content)) {
             await backup.guard(); await guard();
+            if (needsPublication) assertPublication();
             backupHashes.set(filePath, hash); treeBackupSeeds.delete(filePath);
             return { success: true, unchanged: true };
           }
@@ -47108,13 +47171,17 @@ async function runCreateBackup(treeProjectId = null) {
       const result = await queueDiskOperation(
         async () => { await backup.guard(); await guard();
           if (lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
-          const write = () => backupManager.createBackup(filePath, content, { basePath: getBackupBasePathForFile(filePath) });
+          if (needsPublication) assertPublication();
+          const write = () => backupManager.createBackup(filePath, content, {
+            basePath: getBackupBasePathForFile(filePath), ...(beforePublish ? { beforePublish } : {}),
+          });
           return treeProjectId ? withNotesWriter(capturedRoot, treeProjectId, () => {
             if (capturedRoot !== getProjectRootPath() || capturedOwner !== activeStage10ApplicationBootstrap
               || lastSignaledEditGeneration > snapshot.generation) throw treeCohortError('E_BACKUP_AUTHORING_TARGET_STALE');
           }, write) : write(); },
         'backup current file'
       );
+      if (needsPublication) { await guard(); assertPublication(); }
       if (result.success) backupHashes.set(filePath, hash);
 
       // A late backup outcome must not replace the status of newer authoring.
@@ -47137,6 +47204,7 @@ async function runCreateBackup(treeProjectId = null) {
             }
           }
           await guard();
+          if (needsPublication) assertPublication();
           if (hasCurrentPresentation()) {
             if (boundScene && projectId === capturedOwner.getProjectId()) {
               updateStatus({
@@ -47145,6 +47213,7 @@ async function runCreateBackup(treeProjectId = null) {
                 projectId,
                 documentId,
                 generation,
+                ...(needsPublication ? { periodicBackupPublicationId: publication.id } : {}),
               });
             } else if (!result.success) {
               updateStatus('Ошибка');
@@ -47185,7 +47254,7 @@ async function runCreateBackup(treeProjectId = null) {
 
     backupHashes.set(autosavePath, autosaveHash);
   } catch (error) {
-    updateStatus('Ошибка');
+    if (error.code !== 'E_BACKUP_AUTHORING_TARGET_STALE') updateStatus('Ошибка');
     logDevError('createBackup', error);
     return { success: false, code: error.code || error.message || 'E_BACKUP_REQUIRED' };
   }
@@ -47713,7 +47782,7 @@ async function handleTreeRecoveredCopySaveAs() {
       expectedContent: snapshot.content, expectedGeneration: snapshot.generation });
     if (await fs.readFile(filePath, 'utf8') !== raw) throw treeCohortError('E_TREE_RECOVERY_PUBLICATION_STALE');
     publishGuard();
-    mainWindow.webContents.send('editor:set-text', payload);
+    publishEditorDocument(mainWindow, payload);
     if (!fence.sourceNodeId) setDirtyState(false);
     treeEditorReplacementFence.session = commentAuthoringSessionId;
     treeEditorReplacementFence.subjectId = currentLifecycleSubjectId();
