@@ -21096,13 +21096,16 @@ function captureOverviewRequest(event) {
   const book = activeOverviewBook;
   const session = commentAuthoringSessionId;
   const generation = lastSignaledEditGeneration;
+  // The Renderer can signal this edit generation before Main acknowledges its Save.
+  const savedGeneration = lastAcknowledgedEditGeneration;
   return {
     book,
-    key: [book.epoch, session, generation],
+    key: [book.epoch, session, generation, savedGeneration],
     current() {
       return book === activeOverviewBook && mainWindow === window && !window.isDestroyed()
         && !window.webContents.isDestroyed() && !frame.detached && frame === window.webContents.mainFrame
         && session === commentAuthoringSessionId && generation === lastSignaledEditGeneration
+        && savedGeneration === lastAcknowledgedEditGeneration
         && capture().every((value, i) => value === owner[i])
         && evaluateWriterLocalQueryAccess({ profile: getWriterLocalRuntimeProfile(), queryId: ATLAS_OVERVIEW_QUERY_ID }).allowed;
     },
