@@ -410,7 +410,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     parseDocumentContent: parseObservablePayload,
     setTiptapDocumentSnapshot(snapshot) {
       manuscript = snapshot;
-      tiptapView.state = { doc: oneParagraph(snapshot.text) };
+      tiptapView.state = { doc: snapshot.doc ? textSchema.nodeFromJSON(snapshot.doc) : oneParagraph(snapshot.text) };
       return true;
     },
     composeDocumentContent: () => composeObservablePayload({ doc: manuscript.doc, text: manuscript.text }),
@@ -726,6 +726,117 @@ test('registered Dossier Locate selects only the publication from its own Open',
     effects: healthyB.effects, selection: healthyB.snapshot().selectionRange, paths: { renamed, moved, secondAfterMove } }));
 });
 
+function paragraphs(raw) {
+  const parsed = parseObservablePayload(raw.toString('utf8'));
+  assert.equal(parsed.issue, null);
+  return parsed.doc.content.map(block => {
+    assert.equal(block.type, 'paragraph');
+    return block.content.map(node => node.text).join('');
+  });
+}
+
+async function openSavedTopologyDossierBook(st, projectName, specs, entityId, openId) {
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const host = await openMain(st, { completeStartup: true });
+  st.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  await host.startup.ready;
+  const contents = host.window.webContents;
+  const frame = contents.mainFrame = host.event().senderFrame;
+  const invoke = (channel, id, payload) => host.handlers.get(channel)({ sender: contents, senderFrame: frame },
+    createEnvelope(channel, id, payload));
+  const raw = (id, payload = {}) => invoke('ui:command-bridge', id, payload);
+  const ok = async (id, payload) => {
+    const reply = await raw(id, payload);
+    assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+    return reply.value;
+  };
+  const query = (id, payload) => invoke('ui:workspace-query-bridge', id, payload);
+  const { projectId, documentId: first } = await ok('cmd.project.lifecycle.create', { projectName });
+  const tree = async () => {
+    const value = await query(WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+    assert.equal(value.ok, true, JSON.stringify(value));
+    assert.equal(value.projectId, projectId);
+    return value;
+  };
+  const parentOf = (node, id) => node.children?.some(child => child.nodeId === id) ? node
+    : (node.children || []).map(child => parentOf(child, id)).find(Boolean);
+  const initialTree = await tree();
+  const parent = parentOf(initialTree.root, first);
+  assert.ok(parent);
+  if (specs.some(spec => spec.chapter)) {
+    // Number both default Imported entries before the fixture creates numbered siblings.
+    const rename = async (nodeId, name) => {
+      const { treeRevision } = await tree();
+      const changed = await ok('cmd.project.tree.renameNode', { projectId, nodeId, name, expectedTreeRevision: treeRevision });
+      assert.equal(changed.changed, true);
+    };
+    await rename(parent.nodeId, '01_Imported');
+    await rename(first, '01_Left section');
+    assert.equal(parentOf((await tree()).root, first).nodeId, parent.nodeId);
+  }
+  const ids = [first];
+  for (const spec of specs.slice(1)) {
+    let parentNodeId = parent.nodeId;
+    if (spec.chapter) {
+      const roman = (await tree()).root.children.find(node => node.kind === 'roman-root');
+      assert.ok(roman);
+      const chapter = await ok('cmd.project.tree.createNode',
+        { projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: spec.chapter });
+      parentNodeId = chapter.nodeId;
+    }
+    const { nodeId } = await ok('cmd.project.tree.createNode',
+      { projectId, parentNodeId, kind: 'scene', name: spec.name });
+    ids.push(nodeId);
+  }
+  assert.equal(new Set(ids).size, specs.length);
+  const scene = id => host.main.resolveProjectTreeNodeIdentity(id, projectId);
+  const { manifestPath } = await scene(first);
+  const root = path.dirname(manifestPath);
+  const manifest = () => JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+  const saved = async id => {
+    const { nodePath } = await scene(id);
+    const wp201 = await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath,
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }) });
+    const bytes = readFileSync(nodePath);
+    assert.equal(wp201.sceneDigest, sha(bytes));
+    return { id, nodePath, wp201, bytes, markerSha: sha(readFileSync(commitPathFor(nodePath))) };
+  };
+  const openScene = async id => {
+    const reply = await ok(openId, { projectId, nodeId: id });
+    assert.equal(reply.documentId, id);
+    assert.equal(host.editor.documentId, id);
+    assert.equal(host.editor.projectId, projectId);
+    return structuredClone(host.editor);
+  };
+  const acks = [];
+  const replacement = [];
+  const send = contents.send;
+  contents.send = function(channel, message) {
+    if (channel === 'set-dirty' && message?.ack?.kind === 'SAVED') acks.push(message.ack.savedGeneration);
+    if (channel === 'editor:set-text' && message?.treeContentReplacement === true) replacement.push(structuredClone(message));
+    return send.call(this, channel, message);
+  };
+  for (const [index, id] of ids.entries()) {
+    const { blocks } = specs[index];
+    await openScene(id);
+    const generation = host.editor.generation + 1;
+    const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(blocks.join('\n')) });
+    host.editor = { ...host.editor, generation, content, plainText: blocks.join('\n') };
+    assert.equal((await invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+    await ok('cmd.project.save');
+    assert.equal(acks.at(-1), generation);
+    assert.deepEqual(paragraphs((await saved(id)).bytes), blocks);
+  }
+  const dossier = async () => {
+    const reply = await query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.atlasEntityDossier;
+  };
+  return { host, contents, raw, ok, query, tree, parentOf, ids, projectId, root, manifest, manifestPath, saved, openScene, dossier, acks, replacement };
+}
+
 test('registered Split retires the old Dossier range without selecting an identical neighbor', { timeout: 30000 }, async t => {
   const { EditorState, TextSelection } = require('@tiptap/pm/state');
   const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
@@ -733,18 +844,9 @@ test('registered Split retires the old Dossier range without selecting an identi
   const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
   const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
   const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
-  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
   const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
     positionForTextOffset, textOffsetForPosition };
   const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-  const paragraphs = raw => {
-    const parsed = parseObservablePayload(raw.toString('utf8'));
-    assert.equal(parsed.issue, null);
-    return parsed.doc.content.map(block => {
-      assert.equal(block.type, 'paragraph');
-      return block.content.map(node => node.text).join('');
-    });
-  };
   const leftText = 'The lamps go out.';
   const quotedText = '🧭 Anna crossed the bridge.';
   const oldRange = [leftText.length + 4, leftText.length + 8];
@@ -753,77 +855,10 @@ test('registered Split retires the old Dossier range without selecting an identi
   const entityId = 'split-locate-anna';
 
   async function book(st, projectName) {
-    const host = await openMain(st, { completeStartup: true });
-    st.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
-    await host.startup.ready;
-    const contents = host.window.webContents;
-    const frame = contents.mainFrame = host.event().senderFrame;
-    const invoke = (channel, id, payload) => host.handlers.get(channel)({ sender: contents, senderFrame: frame },
-      createEnvelope(channel, id, payload));
-    const raw = (id, payload = {}) => invoke('ui:command-bridge', id, payload);
-    const ok = async (id, payload) => {
-      const reply = await raw(id, payload);
-      assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
-      return reply.value;
-    };
-    const query = (id, payload) => invoke('ui:workspace-query-bridge', id, payload);
-    const { projectId, documentId: first } = await ok('cmd.project.lifecycle.create', { projectName });
-    const tree = async () => {
-      const value = await query(WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
-      assert.equal(value.ok, true, JSON.stringify(value));
-      assert.equal(value.projectId, projectId);
-      return value;
-    };
-    const parentOf = (node, id) => node.children?.some(child => child.nodeId === id) ? node
-      : (node.children || []).map(child => parentOf(child, id)).find(Boolean);
-    const parent = parentOf((await tree()).root, first);
-    assert.ok(parent);
-    const { nodeId: neighbor } = await ok('cmd.project.tree.createNode',
-      { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Same quote B' });
-    assert.notEqual(first, neighbor);
-    const scene = id => host.main.resolveProjectTreeNodeIdentity(id, projectId);
-    const { manifestPath } = await scene(first);
-    const root = path.dirname(manifestPath);
-    const manifest = () => JSON.parse(readFileSync(manifestPath, 'utf8'));
-    const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
-    const saved = async id => {
-      const { nodePath } = await scene(id);
-      const wp201 = await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath,
-        verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }) });
-      const bytes = readFileSync(nodePath);
-      assert.equal(wp201.sceneDigest, sha(bytes));
-      return { id, nodePath, wp201, bytes, markerSha: sha(readFileSync(commitPathFor(nodePath))) };
-    };
-    const openScene = async id => {
-      const reply = await ok(openId, { projectId, nodeId: id });
-      assert.equal(reply.documentId, id);
-      assert.equal(host.editor.documentId, id);
-      assert.equal(host.editor.projectId, projectId);
-      return structuredClone(host.editor);
-    };
-    const acks = [];
-    const replacement = [];
-    const send = contents.send;
-    contents.send = function(channel, message) {
-      if (channel === 'set-dirty' && message?.ack?.kind === 'SAVED') acks.push(message.ack.savedGeneration);
-      if (channel === 'editor:set-text' && message?.treeContentReplacement === true) replacement.push(structuredClone(message));
-      return send.call(this, channel, message);
-    };
-    for (const [id, blocks] of [[first, [leftText, quotedText]], [neighbor, [quotedText]]]) {
-      await openScene(id);
-      const generation = host.editor.generation + 1;
-      const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(blocks.join('\n')) });
-      host.editor = { ...host.editor, generation, content, plainText: blocks.join('\n') };
-      assert.equal((await invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
-      await ok('cmd.project.save');
-      assert.equal(acks.at(-1), generation);
-      assert.deepEqual(paragraphs((await saved(id)).bytes), blocks);
-    }
-    const dossier = async () => {
-      const reply = await query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 });
-      assert.equal(reply.ok, true, JSON.stringify(reply));
-      return reply.atlasEntityDossier;
-    };
+    const f = await openSavedTopologyDossierBook(st, projectName, [
+      { blocks: [leftText, quotedText] }, { name: 'Same quote B', blocks: [quotedText] },
+    ], entityId, openId);
+    const { host, openScene, tree, projectId, ids: [first, neighbor] } = f;
     async function prepareSplit() {
       const publication = await openScene(first);
       const parsed = parseObservablePayload(publication.content);
@@ -848,8 +883,7 @@ test('registered Split retires the old Dossier range without selecting an identi
       return { projectId, nodeId: first, expectedDocumentId: first, expectedTreeRevision: treeRevision,
         expectedGeneration: publication.generation, expectedTreeContentPublicationId, boundaryRootIndex: 1, name: 'Right section' };
     }
-    return { host, contents, raw, ok, query, tree, parentOf, first, neighbor, projectId, root, manifest, manifestPath,
-      saved, openScene, dossier, acks, replacement, prepareSplit };
+    return { ...f, first, neighbor, prepareSplit };
   }
 
   await t.test('stale-generation intent refuses before persistence in a separate book', async st => {
@@ -1000,4 +1034,205 @@ test('registered Split retires the old Dossier range without selecting an identi
         before: before.selectionRange, selection: readback.selectionRange }, healthy: { evidenceId: healthy.evidenceId,
         acceptedId: selected.documentId, selection: selected.selectionRange, effects: healthy.effects }, freshRanges }));
   });
+});
+
+test('registered Merge locates the accepted L and refuses the retired R evidence', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    positionForTextOffset, textOffsetForPosition };
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const leftText = 'The lamps go out.';
+  const quotedText = '🧭 Anna crossed the bridge.';
+  const mergedRange = [21, 25];
+  assert.equal(leftText.length + '\n🧭 '.length, mergedRange[0]);
+  const entityId = 'merge-locate-anna';
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const f = await openSavedTopologyDossierBook(t, 'Merge and retired evidence', [
+    { blocks: [leftText] }, { name: 'Right section', blocks: [quotedText] },
+    { chapter: 'Independent neighbor chapter', name: 'Same quote B', blocks: [quotedText] },
+  ], entityId, openId);
+  const [leftId, rightId, neighborId] = f.ids;
+  await f.ok('atlas.entity.create', { projectId: f.projectId, entityId, entityKind: 'character', name: 'Anna' });
+  const activeScenes = node => node.kind === 'scene' ? [node.nodeId] : (node.children || []).flatMap(activeScenes);
+  const beforeTree = await f.tree();
+  assert.deepEqual(activeScenes(beforeTree.root), f.ids);
+  const before = await f.dossier();
+  const observation = (dossier, id) => dossier.evidenceLedger.rows.find(row => row.sceneId === id && row.rowKind === 'observation');
+  const assertRange = (row, id, range, text) => {
+    assert.deepEqual([row?.sceneId, row?.evidenceAnchor?.sceneId, row?.startOffset, row?.endOffset, row?.quote],
+      [id, id, ...range, 'Anna']);
+    assert.equal(row.evidenceAnchor.sceneTextHash, hashCanonicalValue(text));
+  };
+  assert.equal(observation(before, leftId), undefined);
+  assertRange(observation(before, rightId), rightId, [3, 7], quotedText);
+  assertRange(observation(before, neighborId), neighborId, [3, 7], quotedText);
+  const [leftBefore, right, neighborBefore] = await Promise.all(f.ids.map(f.saved));
+  const publication = await f.openScene(leftId);
+  const mergeId = 'cmd.project.tree.mergeNextScene';
+  const intent = { projectId: f.projectId, nodeId: leftId, expectedDocumentId: leftId,
+    expectedGeneration: publication.generation, expectedTreeRevision: beforeTree.treeRevision,
+    expectedTreeContentPublicationId: publication.treeContentPublicationId || '' };
+  const merge = await f.ok(mergeId, intent);
+  assert.equal(merge.changed, true);
+  assert.equal(merge.treeRevision, beforeTree.treeRevision + 1);
+  const { receipt, retainedPacket: { plan, entries } } = await readVerifiedProjectTreeMutation({
+    manifestPath: f.manifestPath, projectId: f.projectId,
+  });
+  assert.equal(receipt.kind, 'merge');
+  assert.equal(receipt.transactionId, merge.lastMutation.id);
+  assert.equal(receipt.treeRevision, merge.treeRevision);
+  assert.deepEqual(plan.createdNodeIds, []);
+  assert.deepEqual(plan.removedNodeIds, [rightId]);
+  assert.deepEqual(plan.scenePartitions.map(row => [row.sourceNodeId, row.targetNodeId, row.rootFrom, row.rootTo, row.targetRootFrom]),
+    [[leftId, leftId, 0, 1, 0], [rightId, leftId, 0, 1, 1]]);
+  const active = await f.tree();
+  assert.deepEqual(activeScenes(active.root), [leftId, neighborId]);
+  assert.equal(f.manifest().treeIdentity.nodes[rightId].present, false);
+  assert.equal(f.manifest().treeIdentity.nodes[rightId].bindingKey, 'virtual:retired:' + rightId);
+  assert.equal(f.replacement.length, 1);
+  const [replacement] = f.replacement;
+  assert.equal(replacement.documentId, leftId);
+  assert.ok(replacement.treeContentPublicationId);
+  assert.notEqual(replacement.treeContentPublicationId, intent.expectedTreeContentPublicationId);
+  assert.deepEqual(paragraphs(replacement.content), [leftText, quotedText]);
+  assert.equal(fs.existsSync(journalPathFor(f.manifestPath)), false);
+  const entryFor = file => entries.find(entry => entry.relativePath === path.relative(f.root, file));
+  const rightImage = entryFor(right.nodePath);
+  assert.equal(rightImage.afterBase64, null);
+  assert.deepEqual(Buffer.from(rightImage.beforeBase64, 'base64'), right.bytes);
+  assert.equal(fs.existsSync(right.nodePath), false);
+  const rightMarker = entryFor(commitPathFor(right.nodePath));
+  assert.equal(rightMarker.afterBase64, null);
+  assert.equal(sha(Buffer.from(rightMarker.beforeBase64, 'base64')), right.markerSha);
+  assert.equal(fs.existsSync(commitPathFor(right.nodePath)), false);
+  const [left, neighbor] = await Promise.all([f.saved(leftId), f.saved(neighborId)]);
+  assert.deepEqual(paragraphs(left.bytes), [leftText, quotedText]);
+  const manifestSha = sha(readFileSync(f.manifestPath));
+  assert.equal(manifestSha, sha(plan.manifestText));
+  assert.equal(neighbor.nodePath, neighborBefore.nodePath);
+  assert.deepEqual(neighbor.bytes, neighborBefore.bytes);
+  const neighborPath = path.relative(f.root, neighbor.nodePath);
+  assert.equal(plan.affectedScenes.some(({ from, to }) => from === neighborPath || to === neighborPath), false);
+  // The Merge receipt binds both surviving scenes to the new manifest, including unchanged B.
+  for (const [prior, scene] of [[leftBefore, left], [neighborBefore, neighbor]]) {
+    const body = entryFor(scene.nodePath);
+    const marker = entryFor(commitPathFor(scene.nodePath));
+    assert.deepEqual(Buffer.from(body.beforeBase64, 'base64'), prior.bytes);
+    assert.deepEqual(Buffer.from(body.afterBase64, 'base64'), scene.bytes);
+    assert.equal(sha(Buffer.from(marker.beforeBase64, 'base64')), prior.markerSha);
+    assert.equal(sha(Buffer.from(marker.afterBase64, 'base64')), scene.markerSha);
+    assert.equal(scene.wp201.transactionId, receipt.transactionId);
+    assert.equal(scene.wp201.manifestDigest, manifestSha);
+    assert.deepEqual(Buffer.from((await f.openScene(scene.id)).content), scene.bytes);
+  }
+
+  const after = await f.dossier();
+  const mergedEvidence = observation(after, leftId);
+  const retiredEvidence = observation(before, rightId);
+  assertRange(mergedEvidence, leftId, mergedRange, leftText + '\n' + quotedText);
+  assert.equal(observation(after, rightId), undefined);
+  assert.deepEqual(observation(after, neighborId), observation(before, neighborId));
+
+  async function fromNeighbor(sceneId, projection, range, expectRetired = false) {
+    const opens = [], sends = [];
+    const gate = expectRetired ? Promise.withResolvers() : null;
+    let activeOpen = false;
+    let rawReply, open, bridgeError;
+    registerProjectCommands({ registerCommand(spec, run) {
+      if (spec.id === openId) open = run;
+    } }, { electronAPI: { async invokeUiCommandBridge({ commandId, payload, route }) {
+      assert.equal(commandId, openId);
+      assert.equal(route, 'command.bus');
+      assert.equal(payload.atlasDossierLocate, true);
+      opens.push(payload.nodeId);
+      activeOpen = true;
+      try {
+        rawReply = await f.raw(commandId, payload);
+        if (rawReply.ok) {
+          assert.equal(sends.length, 1);
+          ui.receive(sends[0]);
+        }
+        return rawReply;
+      } catch (error) {
+        bridgeError = error;
+        throw error;
+      } finally { activeOpen = false; }
+    } } });
+    const ui = mountPublishedDossier({ projectId: f.projectId, entityId, sceneId, projection, api, range,
+      initialRefreshGate: gate?.promise, bridges: { query: f.query, open: (id, payload) => {
+        assert.equal(id, openId);
+        return open(payload);
+      } } });
+    ui.receive(await f.openScene(neighborId));
+    const initialRefresh = ui.awaitRefresh();
+    if (!gate) await initialRefresh;
+    const origin = ui.snapshot();
+    const send = f.contents.send;
+    f.contents.send = function(channel, message) {
+      if (activeOpen && channel === 'editor:set-text') sends.push(structuredClone(message));
+      return send.call(this, channel, message);
+    };
+    try { await ui.locate(); } finally {
+      f.contents.send = send;
+      gate?.resolve();
+      await initialRefresh;
+      await ui.awaitRefresh();
+    }
+    assert.ifError(bridgeError);
+    assert.deepEqual(opens, [sceneId]);
+    assert.ok(rawReply);
+    const adopted = ui.snapshot();
+    if (expectRetired) {
+      assert.equal(rawReply.ok, false, JSON.stringify(rawReply));
+      assert.ok([rawReply.reason, rawReply.code, rawReply.value?.error].includes('E_TREE_NODE_NOT_FOUND'), JSON.stringify(rawReply));
+      assert.deepEqual(sends, []);
+      assert.equal(adopted.documentId, neighborId);
+      assert.equal(adopted.periodicBackupPublicationId, origin.periodicBackupPublicationId);
+      assert.deepEqual(adopted.selectionRange, origin.selectionRange);
+      assert.deepEqual(ui.effects, []);
+      assert.match(ui.statuses.at(-1), /Источник Atlas недоступен/u);
+    } else {
+      assert.equal(rawReply.ok, true, JSON.stringify(rawReply));
+      assert.equal(rawReply.value.documentId, leftId);
+      assert.equal(sends.length, 1);
+      assert.equal(sends[0].documentId, leftId);
+      assert.ok(sends[0].periodicBackupPublicationId);
+      assert.equal(rawReply.value.editorPublicationId, sends[0].periodicBackupPublicationId);
+      assert.equal(adopted.documentId, leftId);
+      assert.equal(adopted.periodicBackupPublicationId, rawReply.value.editorPublicationId);
+      assert.notEqual(adopted.periodicBackupPublicationId, origin.periodicBackupPublicationId);
+      assert.deepEqual(adopted.selectionRange, { start: 21, end: 25 });
+      assert.deepEqual(ui.effects, [['focus', leftId], ['select', leftId, 21, 25, 'Anna']]);
+    }
+    return { requested: opens[0], reason: rawReply.reason ?? null, evidenceId: ui.evidenceId,
+      acceptedId: adopted.documentId, acceptedUuid: adopted.periodicBackupPublicationId,
+      sentUuid: sends[0]?.periodicBackupPublicationId ?? null, selection: adopted.selectionRange, effects: ui.effects };
+  }
+
+  const located = await fromNeighbor(leftId, after, mergedRange);
+  assert.equal(located.evidenceId, mergedEvidence.ledgerRowId);
+  const refused = await fromNeighbor(rightId, before, [3, 7], true);
+  assert.equal(refused.evidenceId, retiredEvidence.ledgerRowId);
+  const healthy = mountPublishedDossier({ projectId: f.projectId, entityId, sceneId: neighborId, projection: after,
+    api, bridges: { query: f.query, open: () => assert.fail('Current B must not dispatch another Open') } });
+  healthy.receive(await f.openScene(neighborId));
+  await healthy.awaitRefresh();
+  const origin = healthy.snapshot();
+  await healthy.locate();
+  const selected = healthy.snapshot();
+  assert.equal(selected.documentId, neighborId);
+  assert.equal(selected.periodicBackupPublicationId, origin.periodicBackupPublicationId);
+  assert.deepEqual(selected.selectionRange, { start: 3, end: 7 });
+  assert.deepEqual(healthy.effects, [['focus', neighborId], ['select', neighborId, 3, 7, 'Anna']]);
+  const physical = [leftBefore, right, neighborBefore, left, neighbor].map(scene => ({
+    id: scene.id, revision: scene.wp201.revision, raw: sha(scene.bytes), wp201: scene.markerSha,
+  }));
+  t.diagnostic(JSON.stringify({ kind: 'merge-locate', projectId: f.projectId, leftId, rightId, neighborId, intent,
+    transactionId: receipt.transactionId, manifestSha, physical, located, refused, neighbor: {
+      evidenceId: healthy.evidenceId, acceptedId: selected.documentId, selection: selected.selectionRange, effects: healthy.effects,
+    } }));
 });
