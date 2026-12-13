@@ -834,7 +834,7 @@ async function openSavedTopologyDossierBook(st, projectName, specs, entityId, op
     assert.equal(reply.ok, true, JSON.stringify(reply));
     return reply.atlasEntityDossier;
   };
-  return { host, contents, raw, ok, query, tree, parentOf, ids, projectId, root, manifest, manifestPath, saved, openScene, dossier, acks, replacement };
+  return { host, contents, invoke, raw, ok, query, tree, parentOf, ids, projectId, root, manifest, manifestPath, saved, openScene, dossier, acks, replacement };
 }
 
 test('registered Split retires the old Dossier range without selecting an identical neighbor', { timeout: 30000 }, async t => {
@@ -1235,4 +1235,239 @@ test('registered Merge locates the accepted L and refuses the retired R evidence
     transactionId: receipt.transactionId, manifestSha, physical, located, refused, neighbor: {
       evidenceId: healthy.evidenceId, acceptedId: selected.documentId, selection: selected.selectionRange, effects: healthy.effects,
     } }));
+});
+
+const suppressCommand = 'atlas.observation.suppress';
+
+function mountSuppression({ projectId, entityId, snapshot, currentScene, mentionId, hash, send, reread }) {
+  class Button extends EventTarget {
+    dataset = {};
+    isConnected = true;
+    setAttribute() {}
+  }
+  const state = {
+    completion: null, suppressButton: null,
+    currentProjectId: projectId, currentDocumentId: snapshot.documentId, atlasSelectedEntityId: entityId,
+    atlasCurrentSceneState: currentScene, currentRightTab: 'atlas', currentAtlasSurface: 'journey',
+    atlasPublicationEpoch: 1, atlasCommandPublicationSequence: 0, atlasJourneyState: {},
+    currentTreeContentPublicationId: snapshot.treeContentPublicationId || '',
+    localEditGeneration: snapshot.generation, lastAckedGeneration: snapshot.generation, localDirty: false,
+    manualMapDraftOwnership: null, atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
+    atlasJourneyDraft: { sourceEntityId: entityId, mentionId, suppressionTarget: mentionId },
+    document: { createElement: () => new Button() },
+    crypto: globalThis.crypto, hashCanonicalValue: hash, console,
+    getPlainText: () => parseObservablePayload(snapshot.content).text,
+    composeDocumentContent: () => snapshot.content, parseDocumentContent: parseObservablePayload,
+    dispatchUiCommand: send,
+    updateStatusText: text => assert.fail(text),
+    renderAtlasJourneyState() {},
+    async refreshAtlasCurrentScene({ isCurrent }) {
+      const current = await reread();
+      if (isCurrent()) state.atlasCurrentSceneState = current;
+    },
+    async refreshAtlasProductSurfaces() {},
+  };
+  const button = vm.runInNewContext([
+    editorSection('function captureAtlasPublication(', '\nfunction beginAtlasQueryPublication('),
+    editorSection('function makeAtlasCommandButton(', '\nlet atlasDossierEvidenceRequest = null;'),
+    editorSection('function getAtlasJourneyMentions(', '\nfunction makeStableUiId('),
+    editorSection('async function runProductJourneyCommand(', '\nfunction renderAtlasJourneyState('),
+    editorSection('function getAtlasSuppressionContext(', '\nfunction getAtlasSavedMergeContext('),
+    `const journey = runProductJourneyCommand;
+     runProductJourneyCommand = (...args) => completion = journey(...args);
+     atlasJourneyDraft.suppressionContext = getAtlasSuppressionContext();
+     const actionBar = { appendChild(button) { suppressButton = button; } };
+     const suppressionSelected = Boolean(getAtlasSuppressionIntent());
+     ${editorSection("  actionBar.appendChild(makeAtlasCommandButton('Suppress'", "\n  actionBar.appendChild(makeAtlasCommandButton('Reassign'")}
+     suppressButton;`,
+  ].join('\n'), state);
+  return () => {
+    assert.equal(button.dataset.productCommandId, suppressCommand);
+    assert.equal(button.dataset.atlasJourneyAction, 'suppress-observation');
+    assert.equal(button.disabled, false);
+    state.completion = null;
+    button.dispatchEvent(new Event('click'));
+    assert.ok(state.completion);
+    return state.completion;
+  };
+}
+
+test('registered Suppress keeps the original witness, the identical neighbor, and one durable decision', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { hashCanonicalValue: hash } = await import('../../src/core/browser-safe-hash.mjs');
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const text = '🧭 Anna crossed the bridge.';
+  const entityId = 'suppression-proof-anna';
+  const refusalCode = (reply, expected) => {
+    assert.deepEqual([reply.ok, reply.error?.code, reply.error?.details?.innerCode],
+      [false, 'E_COLLAB_EVENTLOG_APPLY_COMMAND_FAILED', expected]);
+    return reply.error.details.innerCode;
+  };
+
+  async function book(st, name) {
+    const f = await openSavedTopologyDossierBook(st, name, [
+      { blocks: [text] }, { name: 'Same quote B', blocks: [text] },
+    ], entityId, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
+    await f.ok('atlas.entity.create', { projectId: f.projectId, entityId, entityKind: 'character', name: 'Anna' });
+    const [a, b] = f.ids;
+    const scene = async id => {
+      const result = await f.query(WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId: f.projectId, nodeId: id });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.atlasCurrentScene.state, 'ready', JSON.stringify(result));
+      return result.atlasCurrentScene;
+    };
+    const physical = () => Promise.all(f.ids.map(f.saved));
+    const roleBytes = () => [f.manifestPath, ...['product-session.v2.json', 'command-receipt-authority-store.v2.json']
+      .map(file => path.join(f.root, '.stage10-local', file))].map(file => readFileSync(file));
+    const authorState = () => {
+      const [manifest, session, authority] = roleBytes().map(bytes => JSON.parse(bytes.toString('utf8')));
+      return { suppressions: manifest.atlas.suppressions || {}, events: session.eventLog.events, receipts: authority.receipts };
+    };
+    const inputs = [], replies = [];
+    let run;
+    let dropReply = false;
+    registerProjectCommands({ registerCommand(spec, handler) {
+      if (spec.id === suppressCommand) run = handler;
+    } }, { electronAPI: { async invokeUiCommandBridge({ commandId, payload, route }) {
+      assert.equal(route, 'command.bus');
+      assert.equal(commandId, suppressCommand);
+      inputs.push(structuredClone(payload));
+      const reply = await f.raw(commandId, payload);
+      replies.push(reply);
+      if (dropReply) {
+        dropReply = false;
+        throw new Error('Owned fixture lost the return delivery');
+      }
+      return reply;
+    } } });
+    assert.equal(typeof run, 'function');
+    async function mount(id) {
+      const snapshot = await f.openScene(id);
+      const currentScene = await scene(id);
+      assert.equal(currentScene.projectId, f.projectId);
+      assert.equal(currentScene.sceneId, id);
+      assert.equal(currentScene.mentions.length, 1);
+      const [mention] = currentScene.mentions;
+      assert.deepEqual([mention.entityId, mention.startOffset, mention.endOffset, mention.matchedText], [entityId, 3, 7, 'Anna']);
+      return { mention, click: mountSuppression({ projectId: f.projectId, entityId, snapshot, currentScene,
+        mentionId: mention.mentionId, hash, send: (id, payload) => {
+          assert.equal(id, suppressCommand);
+          return run({ ...structuredClone(payload), editorMode: 'tiptap' });
+        }, reread: () => scene(id) }) };
+    }
+    function committed(before, receipt, mention) {
+      assert.deepEqual([receipt.commandId, receipt.status, receipt.storageWritten, receipt.capabilityRevalidated],
+        [suppressCommand, 'APPLIED', true, true]);
+      const state = authorState();
+      const suppressionId = inputs.at(-1).suppressionId;
+      const decision = state.suppressions[suppressionId];
+      assert.deepEqual(state.suppressions, { ...before.suppressions, [suppressionId]: decision });
+      assert.deepEqual([decision.id, decision.projectId, decision.sceneId, decision.entityId, decision.mentionId, decision.reason],
+        [suppressionId, f.projectId, a, entityId, mention.mentionId, 'author-reviewed']);
+      assert.deepEqual(decision.evidenceAnchor, mention.evidenceAnchor);
+      const event = state.events.at(-1);
+      assert.deepEqual(state.events.slice(0, -1), before.events);
+      assert.deepEqual([event.commandId, event.opId, event.preStateHash, event.postStateHash],
+        [suppressCommand, receipt.operationId, receipt.preStateHash, receipt.postStateHash]);
+      assert.equal(event.operationEnvelope.payload.suppressionId, suppressionId);
+      assert.equal(event.operationEnvelopeDigest, hash(event.operationEnvelope));
+      assert.deepEqual(state.receipts, [...before.receipts, receipt]);
+      return decision;
+    }
+    async function assertPhysical(expected) {
+      const after = await physical();
+      for (const [i, scene] of after.entries()) {
+        assert.deepEqual([scene.id, scene.nodePath, scene.wp201, scene.markerSha, scene.bytes],
+          [expected[i].id, expected[i].nodePath, expected[i].wp201, expected[i].markerSha, expected[i].bytes]);
+      }
+    }
+    return { ...f, a, b, mount, roleBytes, authorState, physical, assertPhysical, committed, inputs, replies,
+      loseNextReply: () => { dropReply = true; } };
+  }
+
+  await t.test('one author decision affects A only and survives ordinary readback', async st => {
+    const f = await book(st, 'Suppression A and identical B');
+    const before = f.authorState();
+    const saved = await f.physical();
+    const prior = await f.dossier();
+    const observations = d => d.evidenceLedger.rows.filter(row => row.rowKind === 'observation')
+      .sort((a, b) => a.sceneId.localeCompare(b.sceneId));
+    const originals = observations(prior);
+    assert.deepEqual(originals.map(x => x.sceneId).sort(), [f.a, f.b].sort());
+    assert.ok(originals.every(x => x.evidenceState === 'CURRENT' && x.quote === 'Anna' && x.startOffset === 3 && x.endOffset === 7));
+    const { click, mention } = await f.mount(f.a);
+    const result = await click();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual([result.value.commandAuthority, result.value.commandId], ['CommandKernel', suppressCommand]);
+    assert.equal(f.inputs.length, 1);
+    const receipt = result.value.result.receipt;
+    const decision = f.committed(before, receipt, mention);
+    await f.assertPhysical(saved);
+    const after = await f.dossier();
+    assert.deepEqual(await f.dossier(), after);
+    assert.deepEqual(observations(after), originals.map(row => row.sceneId === f.a ? { ...row, evidenceState: 'SUPPRESSED' } : row));
+    const authored = after.evidenceLedger.rows.filter(row => row.rowKind === 'sourceRecord' && row.sourceRecordKind === 'suppression');
+    assert.equal(authored.length, 1);
+    assert.deepEqual([authored[0].sourceRecordId, authored[0].sourceRecordHash, authored[0].currentEvidenceAnchor],
+      [decision.id, hash(decision), mention.evidenceAnchor]);
+    st.diagnostic(JSON.stringify({ kind: 'suppression-applied', projectId: f.projectId, a: f.a, b: f.b, decision,
+      opId: receipt.operationId, range: [3, 7], physical: saved.map(scene => [scene.id, sha(scene.bytes), scene.markerSha]) }));
+  });
+
+  await t.test('stale saved anchor is refused and a lost reply preserves one durable decision', async st => {
+    const f = await book(st, 'Suppression stale and lost reply');
+    const stale = await f.mount(f.a);
+    const { host } = f;
+    async function save(plainText) {
+      const generation = host.editor.generation + 1;
+      const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(plainText) });
+      host.editor = { ...host.editor, generation, content, plainText };
+      assert.equal((await f.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+      await f.ok('cmd.project.save');
+      assert.equal(f.acks.at(-1), generation);
+    }
+    await save(text + ' Later.');
+    const saved = await f.physical();
+    const clean = f.roleBytes();
+    const refused = await stale.click();
+    const staleCode = refusalCode(refused, 'E_ATLAS_EVIDENCE_STALE');
+    assert.deepEqual(f.roleBytes(), clean);
+    await f.assertPhysical(saved);
+
+    const before = f.authorState();
+    const current = await f.mount(f.a);
+    assert.notEqual(current.mention.evidenceAnchor.sceneTextHash, stale.mention.evidenceAnchor.sceneTextHash);
+    f.loseNextReply();
+    const lost = await current.click();
+    assert.deepEqual([lost.ok, lost.error.code], [false, 'E_PRODUCT_COMMAND_BRIDGE_FAILED']);
+    const first = f.replies.at(-1);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const decision = f.committed(before, first.value.receipt, current.mention);
+    const committed = f.roleBytes();
+    const duplicate = await current.click();
+    const duplicateCode = refusalCode(duplicate, 'E_ATLAS_SUPPRESSION_ALREADY_EXISTS');
+    assert.equal(f.inputs.length, 3);
+    assert.deepEqual(f.inputs[1], f.inputs[2]);
+    assert.deepEqual(f.roleBytes(), committed);
+    const observations = (await f.dossier()).evidenceLedger.rows.filter(row => row.rowKind === 'observation');
+    assert.deepEqual(observations.map(row => [row.sceneId, row.evidenceState]).sort(), [[f.a, 'SUPPRESSED'], [f.b, 'CURRENT']].sort());
+    await f.assertPhysical(saved);
+
+    // A same-length edit outside Anna revokes the old observation's suppression, not the author's record.
+    await save(text + ' Latxr.');
+    const refreshed = (await f.dossier()).evidenceLedger.rows;
+    const revived = refreshed.find(row => row.rowKind === 'observation' && row.sceneId === f.a);
+    assert.deepEqual([revived.evidenceState, revived.quote, revived.startOffset, revived.endOffset], ['CURRENT', 'Anna', 3, 7]);
+    assert.equal(revived.evidenceAnchor.quoteHash, decision.evidenceAnchor.quoteHash);
+    assert.notEqual(revived.evidenceAnchor.sceneTextHash, decision.evidenceAnchor.sceneTextHash);
+    assert.deepEqual(refreshed.find(row => row.rowKind === 'observation' && row.sceneId === f.b),
+      observations.find(row => row.sceneId === f.b));
+    assert.deepEqual(f.authorState().suppressions, { [decision.id]: decision });
+    const [changedA, unchangedB] = await f.physical();
+    assert.notDeepEqual(changedA.bytes, saved[0].bytes);
+    assert.deepEqual(unchangedB, saved[1]);
+    st.diagnostic(JSON.stringify({ kind: 'suppression-refused-and-replayed', projectId: f.projectId, decisionId: decision.id,
+      opId: first.value.receipt.operationId, stale: staleCode, lost: lost.error.code, duplicate: duplicateCode,
+      sourceAfterEdit: revived.evidenceAnchor.sceneTextHash }));
+  });
 });
