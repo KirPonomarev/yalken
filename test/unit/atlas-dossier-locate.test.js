@@ -1471,3 +1471,206 @@ test('registered Suppress keeps the original witness, the identical neighbor, an
       sourceAfterEdit: revived.evidenceAnchor.sceneTextHash }));
   });
 });
+
+test('registered Reassign binds the current witness before projecting attribution', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { hashCanonicalValue: hash } = await import('../../src/core/browser-safe-hash.mjs');
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const command = 'atlas.observation.reassign';
+  const initialText = '🧭 Anna crossed the bridge. Later.';
+  const editedText = '🧭 Anna crossed the bridge. Latxr.';
+  const source = 'reassign-source-anna';
+  const firstTarget = 'reassign-target-c';
+  const nextTarget = 'reassign-target-d';
+  const firstId = 'atlas-reassign-ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const nextId = 'atlas-reassign-00000000-0000-4000-8000-000000000001';
+  const entityIds = [source, firstTarget, nextTarget];
+  const outcomes = [];
+
+  for (const withHistory of [true, false]) {
+    await t.test(withHistory ? 'stale C yields to the original and to a fresh lower-ID D' : 'fresh D works without historical C', async st => {
+      const f = await openSavedTopologyDossierBook(st, withHistory ? 'Reassign with historical C' : 'Reassign with fresh D', [
+        { blocks: [initialText] }, { name: 'Same quote B', blocks: [initialText] },
+      ], source, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
+      const [a, b] = f.ids;
+      await f.openScene(a);
+      for (const [entityId, name] of [[source, 'Anna'], [firstTarget, 'Mira'], [nextTarget, 'Lena']]) {
+        await f.ok('atlas.entity.create', { projectId: f.projectId, entityId, entityKind: 'character', name });
+      }
+      const paths = ['product-session.v2.json', 'command-receipt-authority-store.v2.json']
+        .map(name => path.join(f.root, '.stage10-local', name));
+      const readRoles = () => [f.manifestPath, ...paths].map(file => readFileSync(file));
+      const state = () => {
+        const [manifest, session, authority] = readRoles().map(bytes => JSON.parse(bytes.toString('utf8')));
+        return { records: manifest.atlas.reassignments || {}, events: session.eventLog.events, receipts: authority.receipts };
+      };
+      const mention = async id => {
+        const result = await f.query(WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId: f.projectId, nodeId: id });
+        const current = result.atlasCurrentScene;
+        assert.deepEqual([result.ok, current?.state, current?.projectId, current?.sceneId], [true, 'ready', f.projectId, id]);
+        const [item] = current.mentions;
+        assert.equal(current.mentions.length, 1);
+        assert.deepEqual([item.sceneId, item.entityId, item.startOffset, item.endOffset, item.matchedText], [id, source, 3, 7, 'Anna']);
+        return item;
+      };
+      const dossier = async entityId => {
+        const result = await f.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId: f.projectId, entityId, limit: 8 });
+        assert.equal(result.ok, true, JSON.stringify({ entityId, error: result.error, reason: result.reason }));
+        const view = result.atlasEntityDossier;
+        assert.deepEqual([view?.projectId, view?.requestedEntityId], [f.projectId, entityId]);
+        assert.ok(entityIds.includes(view.selectedEntityId));
+        assert.ok(['ready', 'empty'].includes(view.state), view.unavailableReason);
+        assert.equal(view.evidenceLedger.sourceRecordsComplete, true);
+        return view;
+      };
+      const projectObservation = async () => {
+        const ledgers = new Map();
+        for (const entityId of entityIds) {
+          const view = await dossier(entityId);
+          // A request for an entity without observations can offer a current fallback dossier.
+          const prior = ledgers.get(view.selectedEntityId);
+          if (prior) assert.deepEqual(view.evidenceLedger, prior);
+          ledgers.set(view.selectedEntityId, view.evidenceLedger);
+        }
+        const observations = [...ledgers.values()].flatMap(ledger => ledger.rows.filter(row => row.rowKind === 'observation'));
+        assert.equal(observations.length, 2);
+        const rowFor = sceneId => observations.find(row => row.sceneId === sceneId);
+        const A = rowFor(a), B = rowFor(b);
+        assert.deepEqual([A.evidenceState, A.quote, A.startOffset, A.endOffset], ['CURRENT', 'Anna', 3, 7]);
+        const wire = await f.query(WORKSPACE_QUERY_IDS.ATLAS_MATRICES, { projectId: f.projectId });
+        const matrix = wire.atlasMatrices;
+        assert.deepEqual([wire.ok, matrix?.state, matrix?.projectId], [true, 'ready', f.projectId]);
+        assert.equal(matrix.summary.omittedEntitySceneCellCount, 0);
+        const cells = matrix.entitySceneMatrix.rows.flatMap(row => row.cells);
+        const presence = id => Object.fromEntries(entityIds.map(entity => [entity,
+          cells.find(cell => cell.entityId === entity && cell.sceneId === id)?.appearanceCount ?? 0]));
+        const Bcell = cells.find(cell => cell.entityId === source && cell.sceneId === b);
+        assert.deepEqual([Bcell.appearanceCount, Bcell.observationIds, Bcell.evidenceAnchorIds],
+          [1, [B.observationId], [B.evidenceAnchor.anchorId]]);
+        const acell = cells.find(cell => cell.entityId === A.entityId && cell.sceneId === a);
+        assert.deepEqual([acell.appearanceCount, acell.observationIds, acell.evidenceAnchorIds],
+          [1, [A.observationId], [A.evidenceAnchor.anchorId]]);
+        return { A, B, active: presence(a), neighbor: presence(b), records: ledgers.get(source).sourceRecords };
+      };
+      const presenceOf = entity => Object.fromEntries(entityIds.map(id => [id, Number(id === entity)]));
+      let send;
+      registerProjectCommands({ registerCommand(spec, run) {
+        if (spec.id === command) send = run;
+      } }, { electronAPI: { invokeUiCommandBridge({ commandId, payload, route }) {
+        assert.deepEqual([commandId, route, Object.hasOwn(payload, 'observationId')], [command, 'command.bus', false]);
+        return f.raw(commandId, payload);
+      } } });
+      assert.equal(typeof send, 'function');
+      const reassign = async (item, targetEntityId, reassignmentId) => {
+        const before = state();
+        const reply = await send({ projectId: f.projectId, sceneId: a, sourceEntityId: source, targetEntityId,
+          mentionId: item.mentionId, evidenceAnchor: item.evidenceAnchor, reassignmentId, reason: 'author-reviewed', editorMode: 'tiptap' });
+        assert.equal(reply.ok, true, JSON.stringify(reply.error));
+        const { receipt } = reply.value.result;
+        assert.deepEqual([reply.value.commandAuthority, receipt.commandId, receipt.status, receipt.storageWritten, receipt.capabilityRevalidated],
+          ['CommandKernel', command, 'APPLIED', true, true]);
+        const after = state();
+        const record = after.records[reassignmentId];
+        assert.deepEqual(after.records, { ...before.records, [reassignmentId]: record });
+        assert.deepEqual([record.id, record.projectId, record.sceneId, record.sourceEntityId, record.targetEntityId, record.mentionId, record.observationId],
+          [reassignmentId, f.projectId, a, source, targetEntityId, item.mentionId, '']);
+        assert.deepEqual(record.evidenceAnchor, item.evidenceAnchor);
+        assert.deepEqual(after.events.slice(0, -1), before.events);
+        const event = after.events.at(-1);
+        assert.deepEqual([event.commandId, event.opId, event.preStateHash, event.postStateHash, event.operationEnvelope.payload.reassignmentId],
+          [command, receipt.operationId, receipt.preStateHash, receipt.postStateHash, reassignmentId]);
+        assert.equal(event.operationEnvelopeDigest, hash(event.operationEnvelope));
+        assert.deepEqual(after.receipts, [...before.receipts, receipt]);
+        return { id: reassignmentId, record, opId: receipt.operationId };
+      };
+      const assertSceneReadsOnly = async saved => {
+        assert.deepEqual(await Promise.all(f.ids.map(f.saved)), saved);
+      };
+      const [first, neighbor] = await Promise.all(f.ids.map(f.saved));
+      const firstMention = await mention(a);
+      const baseline = await projectObservation();
+      assert.equal(baseline.A.entityId, source);
+      assert.equal(baseline.B.entityId, source);
+      assert.deepEqual(baseline.active, presenceOf(source));
+      assert.deepEqual(baseline.neighbor, presenceOf(source));
+      let historical = null;
+      const assertHistorical = (view, evidenceState) => {
+        const record = view.records.find(row => row.sourceRecordId === historical?.id);
+        assert.deepEqual([record?.sourceRecordKind, record?.sourceRecordHash, record?.evidenceState],
+          ['reassignment', hash(historical.record), evidenceState]);
+        assert.deepEqual(record.evidenceAnchor, historical.record.evidenceAnchor);
+        assert.deepEqual(record.currentEvidenceAnchor, evidenceState === 'CURRENT' ? historical.record.evidenceAnchor : null);
+      };
+      if (withHistory) {
+        historical = await reassign(firstMention, firstTarget, firstId);
+        const warm = await projectObservation();
+        assert.equal(warm.A.entityId, firstTarget);
+        assert.equal(warm.A.observationId, baseline.A.observationId);
+        assert.deepEqual(warm.A.evidenceAnchor, baseline.A.evidenceAnchor);
+        assert.deepEqual(warm.B, baseline.B);
+        assert.deepEqual(warm.active, presenceOf(firstTarget));
+        assert.deepEqual(warm.neighbor, baseline.neighbor);
+        assertHistorical(warm, 'CURRENT');
+        await assertSceneReadsOnly([first, neighbor]);
+      }
+
+      const generation = f.host.editor.generation + 1;
+      const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(editedText) });
+      f.host.editor = { ...f.host.editor, generation, content, plainText: editedText };
+      assert.equal((await f.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+      await f.ok('cmd.project.save');
+      assert.equal(f.acks.at(-1), generation);
+      const aAfter = await f.saved(a);
+      assert.deepEqual([aAfter.id, aAfter.nodePath, aAfter.wp201.revision, paragraphs(aAfter.bytes)], [a, first.nodePath, generation, [editedText]]);
+      assert.notEqual(sha(aAfter.bytes), sha(first.bytes));
+      assert.notEqual(aAfter.markerSha, first.markerSha);
+      assert.deepEqual(await f.saved(b), neighbor);
+      const fresh = await mention(a);
+      assert.equal(fresh.mentionId, firstMention.mentionId);
+      assert.equal(fresh.evidenceAnchor.quoteHash, firstMention.evidenceAnchor.quoteHash);
+      assert.notEqual(fresh.evidenceAnchor.sceneTextHash, firstMention.evidenceAnchor.sceneTextHash);
+      const afterSaveRoles = readRoles();
+      const afterSave = await projectObservation();
+      assert.deepEqual(readRoles(), afterSaveRoles);
+      assert.notEqual(afterSave.A.observationId, baseline.A.observationId);
+      assert.equal(afterSave.A.evidenceAnchor.anchorId, fresh.evidenceAnchor.anchorId);
+      if (withHistory) assertHistorical(afterSave, 'REVIEW_REQUIRED');
+
+      const current = await reassign(fresh, nextTarget, nextId);
+      const committedRoles = readRoles();
+      const afterD = await projectObservation();
+      assert.deepEqual(readRoles(), committedRoles);
+      assert.equal(afterD.A.observationId, afterSave.A.observationId);
+      assert.deepEqual(afterSave.B, baseline.B);
+      assert.deepEqual(afterD.B, baseline.B);
+      assert.deepEqual(afterSave.neighbor, baseline.neighbor);
+      assert.deepEqual(afterD.neighbor, baseline.neighbor);
+      await assertSceneReadsOnly([aAfter, neighbor]);
+      const currentRow = afterD.records.find(row => row.sourceRecordId === nextId);
+      assert.deepEqual([currentRow?.evidenceState, currentRow?.sourceRecordHash, currentRow?.currentEvidenceAnchor],
+        ['CURRENT', hash(current.record), fresh.evidenceAnchor]);
+      if (withHistory) {
+        assertHistorical(afterD, 'REVIEW_REQUIRED');
+        assert.deepEqual(state().records[firstId], historical.record);
+        assert.notEqual(historical.opId, current.opId);
+        assert.ok(current.record.createdByCommandSeq > historical.record.createdByCommandSeq);
+        assert.ok(firstId.localeCompare(nextId, 'en', { sensitivity: 'variant' }) > 0);
+      }
+
+      const observed = { withHistory, projectId: f.projectId, a, b,
+        history: historical && { id: historical.id, opId: historical.opId, hash: hash(historical.record) },
+        fresh: { id: current.id, opId: current.opId, hash: hash(current.record) },
+        mentionId: fresh.mentionId, quoteHash: fresh.evidenceAnchor.quoteHash,
+        sceneHashes: [firstMention.evidenceAnchor.sceneTextHash, fresh.evidenceAnchor.sceneTextHash],
+        observationIds: [baseline.A.observationId, afterSave.A.observationId],
+        sceneFiles: [first, aAfter, neighbor].map(scene => [scene.id, sha(scene.bytes), scene.markerSha]),
+        owners: [afterSave.A.entityId, afterD.A.entityId], matrix: [afterSave.active, afterD.active, afterD.neighbor] };
+      outcomes.push(observed);
+      st.diagnostic(JSON.stringify({ kind: 'reassign-source-freshness', ...observed }));
+      assert.deepEqual({ owners: observed.owners, matrix: observed.matrix },
+        { owners: [source, nextTarget], matrix: [presenceOf(source), presenceOf(nextTarget), presenceOf(source)] });
+    });
+  }
+  assert.equal(outcomes.length, 2);
+  assert.deepEqual([outcomes[0].fresh.id, outcomes[0].owners[1]], [outcomes[1].fresh.id, outcomes[1].owners[1]]);
+});
