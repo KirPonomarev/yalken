@@ -18823,6 +18823,8 @@ async function openAtlasDossierEvidenceInScene(button) {
   const sceneId = original.sceneId;
   const anchor = { ...(original.rowKind === 'sourceRecord' ? original.currentEvidenceAnchor : original.evidenceAnchor) };
   let interactions;
+  let destinationPublicationId = '';
+  const destinationIsAccepted = () => !destinationPublicationId || currentPeriodicBackupPublicationId === destinationPublicationId;
   try {
     const sourceDigest = hashCanonicalValue(original);
     if (sceneId !== currentDocumentId) {
@@ -18844,11 +18846,14 @@ async function openAtlasDossierEvidenceInScene(button) {
         });
       };
       // Only editor content adoption may change the active document here. An open receipt alone is insufficient.
-      const opened = await dispatchUiCommand(command, { projectId, nodeId: sceneId }, { isCurrentPresentation: owns });
+      const opened = await dispatchUiCommand(command, { projectId, nodeId: sceneId, atlasDossierLocate: true }, { isCurrentPresentation: owns });
+      const publicationId = opened?.value?.editorPublicationId;
       if (opened?.ok !== true || opened.value?.opened !== true || opened.value.cancelled
         || opened.value.projectId !== projectId || opened.value.documentId !== sceneId
+        || typeof publicationId !== 'string' || !publicationId || currentPeriodicBackupPublicationId !== publicationId
         || !owns() || !clean() || currentDocumentId !== sceneId || atlasPublicationEpoch !== epoch + 1) return unavailable();
-      const atDestination = captureAtlasPublication();
+      destinationPublicationId = publicationId;
+      const atDestination = captureAtlasPublication(destinationIsAccepted);
       const response = entity
         ? await invokeWorkspaceQueryBridge(ATLAS_ENTITY_DOSSIER_QUERY_ID, { projectId, entityId: ownerId, limit: 8 })
         : await invokeWorkspaceQueryBridge(ATLAS_RELATION_DOSSIER_QUERY_ID, { projectId, pairId: ownerId, limit: 8 });
@@ -18867,7 +18872,7 @@ async function openAtlasDossierEvidenceInScene(button) {
       || manuscript.text.slice(anchor.startOffset, anchor.endOffset) !== anchor.quote
       || !text.startsWith(manuscript.text) || !/^\n*$/u.test(text.slice(manuscript.text.length))
       || hashCanonicalValue(anchor.quote) !== anchor.quoteHash) return unavailable();
-    const atSource = captureAtlasPublication();
+    const atSource = captureAtlasPublication(destinationIsAccepted);
     // A newer dossier can withdraw this row while its earlier query reply is in flight.
     const canSelect = () => {
       if (!atSource() || !owns() || !clean() || currentDocumentId !== sceneId || !offersEvidence()) return false;

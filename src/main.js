@@ -30731,14 +30731,15 @@ let periodicBackupPublication = null;
 function publishEditorDocument(window, payload) {
   const contents = window.webContents, frame = contents.mainFrame;
   const file = currentFilePath, root = file ? getProjectRootPath() : null;
-  periodicBackupPublication = file && frame && !frame.detached && isPathInside(root, file)
+  const publication = file && frame && !frame.detached && isPathInside(root, file)
     && typeof payload.documentId === 'string' && /^tree-node-[a-f0-9]{32}$/u.test(payload.documentId)
     && typeof payload.projectId === 'string' && payload.projectId && ROMAN_META_KINDS.has(payload.kind)
     ? { id: crypto.randomUUID(), file, root, window, contents, frame, projectId: payload.projectId,
       documentId: payload.documentId, kind: payload.kind }
     : null;
-  contents.send('editor:set-text', periodicBackupPublication
-    ? { ...payload, periodicBackupPublicationId: periodicBackupPublication.id } : payload);
+  periodicBackupPublication = publication;
+  contents.send('editor:set-text', publication ? { ...payload, periodicBackupPublicationId: publication.id } : payload);
+  return publication?.id;
 }
 
 function sendEditorText(payload) {
@@ -30782,9 +30783,9 @@ function sendEditorText(payload) {
       currentReviewSurfacePayloadSource = 'none';
       currentReviewSurfacePayloadContentHash = '';
     }
-    publishEditorDocument(mainWindow, safePayload);
+    const publicationId = publishEditorDocument(mainWindow, safePayload);
     retireObsoleteTreeFence();
-    return;
+    return publicationId;
   }
   currentReviewSurfacePayload = {};
   currentReviewSurfacePayloadSource = 'none';
@@ -43219,12 +43220,14 @@ guardedProtocolHandle('ui:command-bridge', async (_, request) => {
   }
   try {
     const bookKnowledgeCaller = commandId === 'cmd.project.document.open' && Object.hasOwn(payload, 'bookKnowledgeLocate') ? _ : null;
+    const atlasDossierLocateCaller = commandId === 'cmd.project.document.open' && payload.atlasDossierLocate === true ? _ : null;
     const storyEventCaller = commandId === 'atlas.storyEvent.record' ? _ : null;
     const result = PRODUCT_COMMAND_ID_SET.has(commandId)
       ? await dispatchProductCommandBridge(commandId, payload,
         { ...(nativeDialogWaitPort ? { nativeDialogWaitPort } : {}), ...(storyEventCaller ? { storyEventCaller } : {}) })
       : await dispatchMenuCommand(commandId, payload, { route: COMMAND_BUS_ROUTE, invocationSource: 'ui-command-bridge',
-        ...(nativeDialogWaitPort ? { nativeDialogWaitPort } : {}), ...(bookKnowledgeCaller ? { bookKnowledgeCaller } : {}) });
+        ...(nativeDialogWaitPort ? { nativeDialogWaitPort } : {}), ...(bookKnowledgeCaller ? { bookKnowledgeCaller } : {}),
+        ...(atlasDossierLocateCaller ? { atlasDossierLocateCaller } : {}) });
     const response = result && result.ok === true
       ? makeCommandBridgeSuccess(result)
       : makeCommandBridgeFailure(findCommandBridgeFailureReason(result) || 'COMMAND_EXECUTION_FAILED', result);
@@ -44586,6 +44589,9 @@ async function handleUiOpenDocumentCommand(payload, invocationContext) {
 
   const safePayload = normalizeLegacyUiBridgePayload(payload);
   const window = mainWindow, contents = window.webContents, projectRoot = getProjectRootPath();
+  const requiresPublication = safePayload.atlasDossierLocate === true;
+  const locateCaller = invocationContext?.atlasDossierLocateCaller;
+  const locateFrame = locateCaller?.senderFrame;
   const owner = activeStage10ApplicationBootstrap, session = commentAuthoringSessionId;
   const subject = currentLifecycleSubjectId(), generation = lastSignaledEditGeneration;
   const context = captureDocxImportPreviewContext();
@@ -44595,6 +44601,8 @@ async function handleUiOpenDocumentCommand(payload, invocationContext) {
   const guard = () => {
     userBookmarkCapability('cmd.project.document.open');
     if (mainWindow !== window || window.isDestroyed() || window.webContents !== contents || contents.isDestroyed()
+      || (requiresPublication && (locateCaller?.sender !== contents || !locateFrame
+        || locateFrame.detached || contents.mainFrame !== locateFrame))
       || projectRoot !== getProjectRootPath() || context !== captureDocxImportPreviewContext()
       || owner !== activeStage10ApplicationBootstrap || session !== commentAuthoringSessionId
       || subject !== currentLifecycleSubjectId() || generation !== lastSignaledEditGeneration) {
@@ -44751,13 +44759,14 @@ async function handleUiOpenDocumentCommand(payload, invocationContext) {
 
     // No await between the final guard and the document/dirty publication.
     currentFilePath = filePath;
-    sendEditorText(editorPayload);
+    const editorPublicationId = sendEditorText(editorPayload);
     setDirtyState(false);
     const contentHash = computeHash(content);
     lastAutosaveHash = contentHash;
     backupHashes.set(filePath, contentHash);
     updateStatus('Готово');
-    return { ok: true, documentId: resolvedNode.nodeId };
+    return { ok: true, documentId: resolvedNode.nodeId,
+      ...(requiresPublication && editorPublicationId ? { editorPublicationId } : {}) };
   } catch (error) {
     logDevError('open document', error);
     return { ok: false, error: typeof error?.code === 'string' ? error.code : 'E_TREE_NODE_RESOLUTION_FAILED' };
@@ -49231,6 +49240,7 @@ function dispatchMenuCommand(commandId, payload = {}, options = {}) {
     invocationSource: options.invocationSource === 'ui-command-bridge' ? 'ui-command-bridge' : 'native-menu',
     ...(options.nativeDialogWaitPort ? { nativeDialogWaitPort: options.nativeDialogWaitPort } : {}),
     ...(options.bookKnowledgeCaller ? { bookKnowledgeCaller: options.bookKnowledgeCaller } : {}),
+    ...(options.atlasDossierLocateCaller ? { atlasDossierLocateCaller: options.atlasDossierLocateCaller } : {}),
   });
   const invoke = () => handler(payload, invocationContext);
   return invocationContext.bookKnowledgeCaller || typeof trackCommandDuringAtlasBookLocate !== 'function'

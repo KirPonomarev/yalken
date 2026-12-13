@@ -1,11 +1,17 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const fs = require('node:fs');
+const { readFileSync } = fs;
 const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+const { buildParagraphDocumentFromText, composeObservablePayload, parseObservablePayload } =
+  require('../../src/core/document-content-envelope-v1.cjs');
+const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
 const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry.cjs');
+const openMain = require('../support/atlas-reader-main.cjs');
 
 const editor = readFileSync(path.join(__dirname, '../../src/renderer/editor.js'), 'utf8');
 
@@ -88,7 +94,8 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     atlasSelectedRelation: { pairId: entity ? '' : owner },
     atlasSurfaceSelectedRowId: rowId, atlasSurfacePosture: 'workspace',
     currentProjectId: projectId, currentDocumentId: 'scene-b', currentRightTab: 'atlas',
-    currentAtlasSurface: kind.toLowerCase(), currentTreeContentPublicationId: 'publication-b', atlasPublicationEpoch: 1,
+    currentAtlasSurface: kind.toLowerCase(), currentTreeContentPublicationId: 'publication-b',
+    currentPeriodicBackupPublicationId: 'publication-b', atlasPublicationEpoch: 1,
     localEditGeneration: 0, lastAckedGeneration: 0, localDirty: false, flowModeState: { active: false, dirty: false },
     metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
     atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
@@ -97,16 +104,18 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     async dispatchUiCommand(command, payload, options) {
       assert.equal(command, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
       assert.equal(payload.projectId, projectId);
+      assert.equal(payload.atlasDossierLocate, true);
       assert.ok(options.isCurrentPresentation());
       events.push(['open', payload.nodeId]);
       if (adoptDestination) {
         editorText = manuscript[payload.nodeId];
         sandbox.currentDocumentId = payload.nodeId;
         sandbox.currentTreeContentPublicationId = 'publication-a';
+        sandbox.currentPeriodicBackupPublicationId = 'publication-a';
         sandbox.atlasPublicationEpoch += 1;
         vm.runInContext('atlasDossierEvidenceRequest.onDestinationRefresh(Promise.resolve())', sandbox);
       }
-      return { ok: true, value: { opened: true, projectId, documentId: payload.nodeId } };
+      return { ok: true, value: { opened: true, projectId, documentId: payload.nodeId, editorPublicationId: 'publication-a' } };
     },
     async invokeWorkspaceQueryBridge(command, payload) {
       assert.equal(command, entity ? WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER : WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER);
@@ -188,4 +197,362 @@ test('a newer editor interaction keeps its selection when an older Locate reply 
   await locating;
   assert.deepEqual(ui.editorEffects(), [['open', 'scene-a'], ['query', 'scene-a']]);
   assert.deepEqual(ui.selection(), [10, 12]);
+});
+
+function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw }) {
+  const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation } = api;
+  const rowId = 'entity:' + entityId;
+  const presentation = dossier => buildAtlasDossierLayoutPresentation({
+    surfacePresentation: { selectedRowId: rowId, rows: [{ rowId, kind: 'ENTITY', title: 'Anna', subtitle: 'Evidence' }] },
+    entityDossier: dossier,
+  });
+  const row = projection.evidenceLedger.rows.find(item => item.sceneId === sceneId && item.rowKind === 'observation');
+  assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], ['Anna', 3, 7]);
+  const initial = presentation(projection);
+  const link = initial.dossier.typedLinks.find(item => item.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && item.targetId === row.ledgerRowId);
+  assert.ok(link);
+  const button = new EvidenceButton(link);
+  const effects = [];
+  const explicitQueryRead = Promise.withResolvers();
+  let click, receive, manuscript, readSnapshot;
+  let refresh = Promise.resolve();
+  let withdrawn = false;
+  const statuses = [];
+  let selection = [1, 2];
+  const getText = () => manuscript.text;
+  const noop = () => {};
+  const view = {
+    Element: EvidenceButton, HTMLElement: EvidenceButton, AbortController, document: new EventTarget(),
+    hashCanonicalValue, ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS,
+    ATLAS_ENTITY_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER,
+    atlasWorkspace: { addEventListener(type, fn) { assert.equal(type, 'click'); click = fn; } },
+    atlasWorkspaceContent: { contains: element => element === button },
+    atlasDossierPresentationState: initial, atlasEntityDossierState: projection,
+    atlasSelectedEntityId: entityId, atlasSurfaceSelectedRowId: rowId, atlasSurfacePosture: 'workspace',
+    currentProjectId: projectId, currentDocumentId: null, currentDocumentKind: null,
+    currentRightTab: 'atlas', currentAtlasSurface: 'entity', atlasPublicationEpoch: 0,
+    currentTreeContentPublicationId: '', currentPeriodicBackupPublicationId: '', editorTextPublicationSequence: 0,
+    localEditGeneration: 0, lastAckedGeneration: 0, localDirty: false, flowModeState: { active: false, dirty: false },
+    metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
+    atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
+    initialDocumentAdopted: true, isTiptapMode: true, primaryTiptapEditor: { isDestroyed: false },
+    editor: { isConnected: true }, toolbarConfiguratorProjectId: projectId,
+    activeDocumentRevealRequested: false, projectSearchReplacePending: null, projectSearchState: { sequence: 0 }, leftSearchInput: null,
+    projectSearchRefreshTimer: null, projectSearchWorkspace: null, treeDetachedOrigin: null,
+    currentMetadataBaselineHash: '', metaEnabled: false, currentMeta: null, currentCards: null, plainTextBuffer: '',
+    wordCommentDraft: false, wordCommentBusy: false, manuscriptDrafts: new Map(), notesMutationPending: false,
+    storyDrafts: new Map(), storyMutationPending: false,
+    isNavigatorContextCommandAvailable: id => id === EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN,
+    dispatchUiCommand: bridges.open,
+    async invokeWorkspaceQueryBridge(...args) {
+      try { return await bridges.query(...args); } finally { explicitQueryRead.resolve(); }
+    },
+    parseDocumentContent: parseObservablePayload,
+    setTiptapDocumentSnapshot(snapshot) { manuscript = snapshot; return true; },
+    composeDocumentContent: () => composeObservablePayload({ doc: manuscript.doc, text: manuscript.text }),
+    getPlainText: getText, getActiveBookProfile: () => null,
+    getSelectionOffsets: () => ({ start: selection[0], end: selection[1] }),
+    getTiptapImageInsertionPosition: () => null, getTiptapRootSplitBoundary: () => null,
+    getTiptapCommentEditIntentsJson: () => null,
+    statusElement: null,
+    focusEditorSurface: () => effects.push(['focus', view.currentDocumentId]),
+    setSelectionRange(start, end) {
+      selection = [start, end];
+      effects.push(['select', view.currentDocumentId, start, end, getText().slice(start, end)]);
+    },
+    window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21',
+      electronAPI: { onEditorSetText(fn) { receive = fn; }, onEditorSnapshotRequest(fn) { readSnapshot = fn; },
+        onEditorTextRequest: noop, sendEditorSnapshotResponse(id, snapshot) { view.lastSnapshot = { id, snapshot }; } } },
+    refreshActiveAtlasSurface() {
+      const withdrawAtDestination = withdraw && view.currentDocumentId === sceneId;
+      refresh = bridges.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 }).then(async current => {
+        assert.equal(current.ok, true, JSON.stringify(current));
+        const dossier = current.atlasEntityDossier;
+        if (withdrawAtDestination) {
+          await explicitQueryRead.promise;
+          dossier.evidenceLedger.rows = dossier.evidenceLedger.rows.filter(item => item.ledgerRowId !== row.ledgerRowId);
+          withdrawn = true;
+        }
+        view.atlasEntityDossierState = dossier;
+        view.atlasDossierPresentationState = presentation(dossier);
+      });
+      return refresh;
+    },
+    revealActiveDocumentAncestors: () => ({ found: false }),
+    reviewSurfaceResolveIncomingPayload: () => null, recordDocxOpeningPublication: () => null,
+    shouldUseCentralSheetLargePayloadFastPath: () => false,
+    updateStatusText: text => statuses.push(text),
+    console: { error(message, error) { throw new Error(message, { cause: error }); } },
+  };
+  for (const name of [
+    'cancelLinkDialog', 'invalidateProjectArchiveImport', 'clearProjectSearchSaveFailureStatus',
+    'resetOrdinarySavePresentation', 'renderProjectSearchResults', 'clearFlowModeState',
+    'clearPendingMetadataUpdate', 'clearPeriodicBackupStatus', 'applyIncomingBookProfile',
+    'setReviewSurfaceState', 'clearCentralSheetLargePayloadFastPath', 'resetCentralSheetStripForIncomingPayload',
+    'updateMetaInputs', 'updateMetaVisibility', 'updateCardsList', 'updateWordCount', 'scheduleCentralSheetStripProofRefresh',
+    'showEditorPanelFor', 'renderTree', 'updateSaveStateText', 'refreshManuscriptNoteReferences', 'refreshVisibleCommentProjection',
+    'updatePerfHintText', 'updateInspectorSnapshot', 'refreshMetadataInspector', 'applyPendingProjectSearchJump',
+    'hydrateFullEnvironmentForProject',
+  ]) view[name] = noop;
+  vm.createContext(view);
+  vm.runInContext([
+    clickHandler,
+    editorSection('function normalizeProjectId(', '\nfunction getActiveDocumentTitleStorageKey('),
+    editorSection('function isProjectTreeDocumentId(', '\nfunction findTreeNodeById('),
+    editorSection('function invalidateAtlasPublications(', '\nfunction captureAtlasPublication('),
+    editorSection('function composeEditorSnapshot(', '\n}').concat('\n}'),
+    editorSection('function rememberOrdinarySaveAttempt(', '\n}').concat('\n}'),
+    editorSection('function acceptPeriodicBackupPublication(', '\nif (window.electronAPI) {'),
+    editorSection('  window.electronAPI.onEditorSetText((payload) => {', '\n  window.electronAPI.onEditorSetFontSize('),
+  ].join('\n'), view, { filename: 'editor.js (registered Dossier publication)' });
+  return {
+    receive,
+    locate: () => click({ target: button }),
+    effects,
+    statuses,
+    evidenceId: row.ledgerRowId,
+    wasWithdrawn: () => withdrawn,
+    awaitRefresh: () => refresh,
+    snapshot() {
+      readSnapshot({ requestId: 'read-accepted-publication', periodicBackupSnapshot: true });
+      return view.lastSnapshot.snapshot;
+    },
+  };
+}
+
+test('registered Dossier Locate selects only the publication from its own Open', { timeout: 30000 }, async t => {
+  const host = await openMain(t, { completeStartup: true });
+  t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
+  await host.startup.ready;
+  const contents = host.window.webContents;
+  const frame = contents.mainFrame = host.event().senderFrame;
+  const invoke = (channel, id, payload) => host.handlers.get(channel)({ sender: contents, senderFrame: frame },
+    createEnvelope(channel, id, payload));
+  const rawCommand = (id, payload = {}) => invoke('ui:command-bridge', id, payload);
+  const command = async (id, payload) => {
+    const reply = await rawCommand(id, payload);
+    assert.equal(reply.ok, true, JSON.stringify({ id, reply }));
+    return reply.value;
+  };
+  const query = (id, payload) => invoke('ui:workspace-query-bridge', id, payload);
+  const { projectId, documentId: first } = await command('cmd.project.lifecycle.create', { projectName: 'Locate publication proof' });
+  const tree = await query(WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+  assert.equal(tree.ok, true, JSON.stringify(tree.error));
+  const parentOfFirst = node => node.children?.some(child => child.nodeId === first) ? node
+    : (node.children || []).map(parentOfFirst).find(Boolean);
+  const parent = parentOfFirst(tree.root);
+  assert.ok(parent);
+  const { nodeId: second } = await command('cmd.project.tree.createNode',
+    { projectId, parentNodeId: parent.nodeId, kind: 'scene', name: 'Same quote neighbor' });
+  assert.notEqual(first, second);
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation };
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const openScene = async nodeId => {
+    const ordinary = await command(openId, { projectId, nodeId });
+    assert.equal(ordinary.documentId, nodeId);
+    assert.equal(Object.hasOwn(ordinary, 'editorPublicationId'), false);
+    return structuredClone(host.editor);
+  };
+  const dossier = async () => {
+    const result = await query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.atlasEntityDossier;
+  };
+  const source = '🧭 Anna crossed the bridge.';
+  const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(source) });
+  const scene = id => host.main.resolveProjectTreeNodeIdentity(id, projectId);
+  const savedBodies = [];
+  for (const documentId of [first, second]) {
+    await openScene(documentId);
+    const generation = host.editor.generation + 1;
+    host.editor = { ...host.editor, generation, plainText: source, content };
+    const dirty = await invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+    assert.equal(dirty.ok, true, JSON.stringify(dirty));
+    await command('cmd.project.save');
+    const { nodePath, manifestPath } = await scene(documentId);
+    await readVerifiedProjectTransaction({ scenePath: nodePath, manifestPath });
+    savedBodies.push(readFileSync(nodePath));
+  }
+  assert.deepEqual(savedBodies[0], savedBodies[1]);
+  const entityId = 'locate-anna';
+  await command('atlas.entity.create', { projectId, entityId, entityKind: 'character', name: 'Anna' });
+  const prior = await openScene(first);
+  assert.ok(prior.periodicBackupPublicationId);
+  assert.equal(prior.documentId, first);
+  const firstOriginalPath = (await scene(first)).nodePath;
+  const secondPath = (await scene(second)).nodePath;
+
+  async function locate(kind, options = {}) {
+    const { from = second, to = first, deliver, omit, withdraw, beforeLocate } = options;
+    const origin = await openScene(from);
+    assert.equal(origin.documentId, from);
+    assert.equal(origin.content, prior.content);
+    const projection = await dossier();
+    const sends = [];
+    let rawReply, requested, actualOpen, openResult, bridgeError, active = false;
+    const electronAPI = {
+      async invokeUiCommandBridge({ commandId, payload, route }) {
+        assert.equal(commandId, openId);
+        assert.equal(route, 'command.bus');
+        assert.equal(active, false);
+        assert.equal(payload.atlasDossierLocate, true);
+        requested = payload.nodeId;
+        active = true;
+        try {
+          rawReply = await rawCommand(commandId, payload);
+          if (!rawReply.ok) return rawReply;
+          assert.equal(sends.length, 1);
+          ui.receive(deliver === 'old' ? prior : deliver === 'origin' ? origin : sends[0]);
+          if (omit) {
+            const value = { ...rawReply.value };
+            assert.ok(Object.hasOwn(value, omit));
+            delete value[omit];
+            return { ...rawReply, value };
+          }
+          return rawReply;
+        } catch (error) {
+          bridgeError = error.message;
+          throw error;
+        } finally { active = false; }
+      },
+    };
+    registerProjectCommands({ registerCommand(spec, run) {
+      if (spec.id === openId) actualOpen = run;
+    } }, { electronAPI });
+    assert.equal(typeof actualOpen, 'function');
+    const ui = mountPublishedDossier({ projectId, entityId, sceneId: to, projection, api, withdraw,
+      bridges: { query, async open(id, payload, options) {
+        assert.equal(id, openId);
+        assert.equal(options.isCurrentPresentation(), true);
+        openResult = await actualOpen(payload);
+        return openResult;
+      } } });
+    ui.receive(origin);
+    await ui.awaitRefresh();
+    const before = ui.snapshot();
+    assert.equal(before.documentId, from);
+    const send = contents.send;
+    contents.send = function (channel, message) {
+      if (active && channel === 'editor:set-text') {
+        assert.equal(this, contents);
+        assert.equal(contents.mainFrame, frame);
+        sends.push(structuredClone(message));
+      }
+      return send.call(this, channel, message);
+    };
+    let mutation;
+    try {
+      mutation = await beforeLocate?.();
+      await ui.locate();
+      if (openResult?.ok !== true && withdraw) throw Error(JSON.stringify({ kind, openResult, bridgeError }));
+      await ui.awaitRefresh();
+    } finally { contents.send = send; }
+    const accepted = ui.snapshot();
+    assert.equal(bridgeError, undefined);
+    assert.equal(requested, to);
+    assert.ok(rawReply, JSON.stringify({ kind, openResult, statuses: ui.statuses }));
+    const raw = rawReply.value ?? rawReply;
+    assert.equal(accepted.projectId, projectId);
+    if (beforeLocate) {
+      assert.equal(rawReply.ok, false, JSON.stringify(rawReply));
+      assert.ok([rawReply.reason, raw.error].includes('E_TREE_NODE_NOT_FOUND'), JSON.stringify(rawReply));
+      assert.equal(sends.length, 0);
+      assert.equal(accepted.documentId, from);
+      assert.equal(accepted.periodicBackupPublicationId, before.periodicBackupPublicationId);
+    } else {
+      assert.equal(rawReply.ok, true, JSON.stringify(rawReply));
+      assert.equal(sends.length, 1, JSON.stringify({ kind, openResult, statuses: ui.statuses }));
+      const fresh = sends[0];
+      assert.deepEqual([raw.documentId, fresh.documentId, fresh.projectId], [to, to, projectId]);
+      assert.equal(fresh.content, prior.content);
+      assert.ok(fresh.periodicBackupPublicationId);
+      assert.notEqual(fresh.periodicBackupPublicationId, prior.periodicBackupPublicationId);
+      assert.equal(raw.editorPublicationId, fresh.periodicBackupPublicationId);
+      const delivered = deliver === 'old' ? prior : deliver === 'origin' ? origin : fresh;
+      assert.equal(accepted.periodicBackupPublicationId, delivered.periodicBackupPublicationId);
+      assert.equal(accepted.documentId, delivered.documentId);
+    }
+    const outcome = { kind, requested, rawId: raw.documentId ?? null, adopted: accepted.documentId,
+      old: prior.periodicBackupPublicationId, sent: sends[0]?.periodicBackupPublicationId ?? null,
+      receipt: raw.editorPublicationId ?? null, accepted: accepted.periodicBackupPublicationId,
+      bridgeReason: openResult?.error?.reason ?? null, evidenceId: ui.evidenceId, withdrawn: ui.wasWithdrawn(),
+      effects: ui.effects, before: before.selectionRange, selection: accepted.selectionRange };
+    t.diagnostic(JSON.stringify(outcome));
+    if (deliver || omit || withdraw || beforeLocate) {
+      assert.deepEqual(ui.effects, []);
+      assert.deepEqual(accepted.selectionRange, before.selectionRange);
+      if (omit) assert.equal(outcome.bridgeReason, 'DOCUMENT_PUBLICATION_REQUIRED');
+      if (withdraw) assert.equal(outcome.withdrawn, true);
+    } else {
+      assert.deepEqual(ui.effects, [['focus', to], ['select', to, 3, 7, 'Anna']]);
+      assert.deepEqual(accepted.selectionRange, { start: 3, end: 7 });
+    }
+    return { ...outcome, mutation };
+  }
+
+  const fresh = await locate('fresh');
+  await locate('old-only', { deliver: 'old' });
+  await locate('wrong-scene-same-quote', { deliver: 'origin' });
+  await locate('missing-raw-document-id', { omit: 'documentId' });
+  await locate('missing-raw-publication-id', { omit: 'editorPublicationId' });
+  await locate('withdrawn-after-destination-refresh', { withdraw: true });
+  const neighbor = await locate('healthy-neighbor-after-refusals', { from: first, to: second });
+  assert.notEqual(neighbor.evidenceId, fresh.evidenceId);
+
+  const readTree = async () => {
+    const result = await query(WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result;
+  };
+  const { treeRevision } = await readTree();
+  const rename = await command('cmd.project.tree.renameNode', { projectId, nodeId: first, name: 'Renamed destination',
+    expectedTreeRevision: treeRevision });
+  assert.equal(rename.nodeId, first);
+  assert.equal(rename.changed, true);
+  const renamed = (await scene(first)).nodePath;
+  assert.notEqual(renamed, firstOriginalPath);
+  assert.equal(fs.existsSync(firstOriginalPath), false);
+  assert.equal((await locate('after-rename')).evidenceId, fresh.evidenceId);
+
+  const roman = (await readTree()).root.children.find(node => node.kind === 'roman-root');
+  assert.ok(roman);
+  const chapter = await command('cmd.project.tree.createNode',
+    { projectId, parentNodeId: roman.nodeId, kind: 'chapter-folder', name: 'Moved destination chapter' });
+  const move = await command('cmd.project.tree.moveNode', { projectId, nodeId: first, targetParentNodeId: chapter.nodeId,
+    targetIndex: 0, expectedTreeRevision: (await readTree()).treeRevision });
+  assert.equal(move.nodeId, first);
+  assert.equal(move.moved, true);
+  const moved = (await scene(first)).nodePath;
+  assert.notEqual(moved, renamed);
+  assert.equal(fs.existsSync(renamed), false);
+  assert.deepEqual(readFileSync(moved), savedBodies[0]);
+  assert.equal((await locate('after-move')).evidenceId, fresh.evidenceId);
+  const secondAfterMove = (await scene(second)).nodePath;
+  assert.equal(secondAfterMove, path.join(path.dirname(secondPath), '01_Same quote neighbor.txt'));
+  assert.equal(fs.existsSync(secondPath), false);
+  assert.deepEqual(readFileSync(secondAfterMove), savedBodies[1]);
+
+  const afterDelete = await locate('retired-stale-link', { beforeLocate: () => command('cmd.project.tree.deleteNode', { projectId, nodeId: first }) });
+  assert.equal(afterDelete.mutation.nodeId, first);
+  assert.equal(afterDelete.mutation.removed, true);
+  assert.equal(afterDelete.evidenceId, fresh.evidenceId);
+  assert.equal(afterDelete.adopted, second);
+  assert.equal((await dossier()).evidenceLedger.rows.some(row => row.ledgerRowId === fresh.evidenceId), false);
+  assert.equal((await scene(second)).nodePath, secondAfterMove);
+  assert.deepEqual(readFileSync(secondAfterMove), savedBodies[1]);
+  const surviving = await dossier();
+  assert.ok(surviving.evidenceLedger.rows.some(row => row.ledgerRowId === neighbor.evidenceId && row.sceneId === second));
+  const healthyB = mountPublishedDossier({ projectId, entityId, sceneId: second, projection: surviving, api,
+    bridges: { query, open: () => assert.fail('Current B must not dispatch another Open') } });
+  healthyB.receive(await openScene(second));
+  await healthyB.awaitRefresh();
+  await healthyB.locate();
+  assert.deepEqual(healthyB.effects, [['focus', second], ['select', second, 3, 7, 'Anna']]);
+  assert.deepEqual(healthyB.snapshot().selectionRange, { start: 3, end: 7 });
+  t.diagnostic(JSON.stringify({ kind: 'healthy-current-neighbor-after-delete', adopted: second, evidenceId: healthyB.evidenceId,
+    effects: healthyB.effects, selection: healthyB.snapshot().selectionRange, paths: { renamed, moved, secondAfterMove } }));
 });
