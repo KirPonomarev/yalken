@@ -23972,9 +23972,9 @@ async function locateAtlasSceneKnowledgeAsk(button) {
   if (!view?.current() || !button.isConnected) return;
   const row = view.projection?.rows.find(item => item.id === button.dataset.atlasSceneKnowledgeAskFact);
   if (!row) return;
-  const epoch = ++view.locateEpoch;
+  const epoch = ++view.locateEpoch, active = document.activeElement;
   const fresh = await readAtlasSceneKnowledgeAsk(view.scope);
-  if (epoch !== view.locateEpoch || !view.current() || !button.isConnected) return;
+  if (epoch !== view.locateEpoch || !view.current() || !button.isConnected || document.activeElement !== active) return;
   const currentRow = fresh.rows.find(item => item.id === row.id);
   if (fresh.state !== 'ready' || fresh.resultDigest !== view.projection.resultDigest
     || fresh.sceneRevision !== view.projection.sceneRevision || fresh.manifestRevision !== view.projection.manifestRevision
@@ -26126,6 +26126,7 @@ function renderAtlasContinuityLedgerState() {
   const focusedField = document.activeElement?.dataset?.atlasContinuityField
     && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement.dataset.atlasContinuityField : '';
   const activeKnowledgeScope = document.activeElement?.dataset;
+  const returnToAsk = activeKnowledgeScope?.atlasSceneKnowledgeAsk && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToKnowledgeScope = (activeKnowledgeScope?.atlasKnowledgeFragmentRead || activeKnowledgeScope?.atlasKnowledgeFragmentScene)
     && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToClockScope = (activeKnowledgeScope?.atlasStoryClockFragmentRead || activeKnowledgeScope?.atlasStoryClockProject)
@@ -26196,6 +26197,9 @@ function renderAtlasContinuityLedgerState() {
     appendWriterRevisionPass(atlasContinuityLedgerHost, state);
   }
   appendAtlasWseView(atlasContinuityLedgerHost, state.wseStateEvidence, state.selectedKnowledge);
+  if (returnToAsk && currentRightTab === 'atlas' && isAtlasSurfaceActive('continuity')) {
+    atlasContinuityLedgerHost.querySelector('[data-atlas-scene-knowledge-ask]')?.focus({ preventScroll: true });
+  }
   if (returnToKnowledgeScope) {
     atlasContinuityLedgerHost.querySelector('[data-atlas-knowledge-fragment-read]')?.focus({ preventScroll: true });
   }

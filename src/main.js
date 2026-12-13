@@ -22897,6 +22897,16 @@ async function readAtlasBookKnowledgeSubset(safe, current, originFile) {
 
 const ATLAS_SCENE_KNOWLEDGE_ASK_KEYS = ['explicitOpen', 'knowledgeAsk', 'projectId', 'rowLimit', 'selectedSceneId', 'subjectEntityId'];
 
+function atlasSceneKnowledgeAuthorSource(atlas) {
+  return {
+    schemaVersion: atlas.schemaVersion,
+    entities: atlas.entities,
+    knowledge: atlas.continuityFactLedgers?.knowledge ?? {},
+    authoredTimeKnowledge: atlas.authoredTimeKnowledge,
+    authoredAssociations: atlas.authoredAssociations,
+  };
+}
+
 async function readAtlasSceneKnowledgeAsk(request, caller) {
   const unavailable = reason => ({ ok: true, atlasContinuityLedgerSurface: { state: 'unavailable',
     knowledgeAsk: { state: 'unavailable', reason, rows: [], totalMatched: null, returned: 0, truncated: null } } });
@@ -22972,6 +22982,16 @@ async function readAtlasSceneKnowledgeAsk(request, caller) {
     });
     if ('sha256:' + commit.sceneDigest !== project.scenes[sceneId].sceneRevision) {
       throw recoveryFailure('E_RECOVERY_SOURCE_CHANGED');
+    }
+    // A valid historical Save can still carry an earlier Atlas author universe.
+    // Bind every author input used by WP500–503 to the active committed head.
+    checkCurrent();
+    const session = runtime.getSession(), authorProject = session.coreState?.data?.projects?.[projectId];
+    const headRef = session.commandReceiptAuthorityHeadRef;
+    if (session.projectId !== projectId || headRef?.projectId !== projectId || headRef.authorityHeadDigest !== head
+      || authorProject?.id !== projectId || !authorProject.atlas
+      || !isDeepStrictEqual(atlasSceneKnowledgeAuthorSource(project.atlas), atlasSceneKnowledgeAuthorSource(authorProject.atlas))) {
+      return unavailable('UNKNOWN_STALE_SOURCE');
     }
     const { deriveAtlasSceneKnowledgeAsk } = await loadAtlasContinuityLedgerSurfaceModule();
     const knowledgeAsk = deriveAtlasSceneKnowledgeAsk({ project, sceneId, subjectEntityId, generation, rowLimit });

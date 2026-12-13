@@ -117,18 +117,31 @@ function ledgerRenderer(initial, source, model) {
   const navigation = [];
   const selection = [2, 2];
   const editorSurface = { isConnected: true };
+  const tracksFocus = model.sceneKnowledgeAsk || model.trackFocus;
+  let activeElement = shell;
+  const document = { createElement(tag) {
+    const element = new Element(tag);
+    if (tracksFocus) element.focus = () => {
+      if (element.isConnected && !element.disabled) activeElement = element;
+    };
+    return element;
+  } };
+  if (tracksFocus) Object.defineProperty(document, 'activeElement', {
+    get: () => activeElement.isConnected ? activeElement : shell,
+  });
   let text = source.text || '';
   const env = vm.createContext({
     ...model,
     Element,
     HTMLElement: Element,
-    document: { createElement: tag => new Element(tag) },
+    document,
     editor: editorSurface,
     getPlainText: () => text,
     getSelectionOffsets: () => ({ start: selection[0], end: selection[1] }),
     focusEditorSurface(route, options) {
       assert.equal(options?.immediate, true);
       navigation.push(route);
+      if (tracksFocus) activeElement = editorSurface;
       return { performed: true };
     },
     setSelectionRange(start, end) { selection.splice(0, 2, start, end); },
@@ -368,6 +381,20 @@ function ledgerRenderer(initial, source, model) {
     },
     click(target) { env.target = target; return run('handleAtlasContinuityLedgerClick({ target })'); },
     find(selector) { return host.querySelector(selector); },
+    focused() { return document.activeElement; },
+    leaveLedger() {
+      const outside = document.createElement('button');
+      shell.appendChild(outside);
+      outside.focus();
+      return outside;
+    },
+    activateFocusedButton() {
+      // The DOM stand-in models the browser's keyboard activation as a button click.
+      const target = document.activeElement;
+      assert.equal(target?.tagName, 'button');
+      assert.ok(target.isConnected && !target.disabled);
+      return target.dataset.atlasContinuityEvidenceJump ? this.click(target) : target.send('click');
+    },
     why() { return walk(host).find(node => node.id === 'atlas-wse-thread-panel-whyWhyNot'); },
     authoring() { return { text, selection: [...selection], navigation: [...navigation], dirty: env.localDirty }; },
     section(heading) {
@@ -2580,6 +2607,9 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
   };
   await book.save(book.target, text + '\n');
   const firstSave = await verifiedSave(book.target.file);
+  const firstManifest = fs.readFileSync(book.manifest);
+  const firstAnswer = await read();
+  assert.deepEqual([firstAnswer.state, firstAnswer.totalMatched, firstAnswer.rows], ['ready', 0, []]);
   await record({ id: 'without-time', scene: sceneId, savedText: text, start: 0, end: 2, claim: 'Untimed claim' });
   const before = physical();
   const answer = await read();
@@ -2628,6 +2658,22 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
   assert.equal((await readCommit()).transactionId, firstSave.transactionId);
   assert.deepEqual(await read(), answer, 'the original saved pair still answers');
 
+  await t.test('refuses a valid older Save pair when active Stage10 has newer author facts', async () => {
+    assert.equal(createHash('sha256').update(firstManifest).digest('hex'), firstSave.manifestDigest);
+    try {
+      fs.writeFileSync(book.manifest, firstManifest);
+      const old = physical();
+      assert.deepEqual(old[1], before[1]);
+      assert.equal((await readCommit()).transactionId, firstSave.transactionId);
+      const refusal = await read();
+      assert.deepEqual([refusal.state, refusal.totalMatched, refusal.rows],
+        ['unavailable', null, []], 'a valid older Save cannot suppress current Stage10 author facts');
+      assert.deepEqual(physical(), old);
+    } finally { fs.writeFileSync(book.manifest, currentManifest); }
+    assert.deepEqual(await read(), answer);
+    assert.deepEqual(physical(), before);
+  });
+
   const tree = ok(await host.invoke('ui:workspace-query-bridge', WORKSPACE_QUERY_IDS.PROJECT_TREE, {
     projectId: book.projectId, tab: 'roman',
   }));
@@ -2668,7 +2714,35 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
     requests++;
     return transform(reply);
   });
-  await ask();
+  async function holdAsk(action) {
+    let arrived, release;
+    const received = new Promise(resolve => { arrived = resolve; });
+    const held = new Promise(resolve => { release = resolve; });
+    transform = async reply => {
+      assert.equal(reply.atlasContinuityLedgerSurface.knowledgeAsk.state, 'ready');
+      arrived();
+      await held;
+      return reply;
+    };
+    const pending = ui.activateFocusedButton();
+    try {
+      await Promise.race([received, pending.then(() => assert.fail('Ask finished before receiving its registered reply'))]);
+      action();
+    } finally {
+      release();
+      await pending;
+      transform = reply => reply;
+    }
+  }
+  await t.test('retains the focused Ask action while pending and upon publication', async () => {
+    const original = ui.find('[data-atlas-scene-knowledge-ask]');
+    original.focus();
+    await holdAsk(() => {
+      assert.equal(original.isConnected, false);
+      assert.ok(ui.focused() === ui.find('[data-atlas-scene-knowledge-ask]'), 'pending Ask keeps its focused action');
+    });
+    assert.ok(ui.focused() === ui.find('[data-atlas-scene-knowledge-ask]'), 'published Ask keeps its focused action');
+  });
   assert.equal(locate()?.dataset.atlasSceneKnowledgeAskFact, 'a');
   for (const changedText of ['\n' + timedText, timedText.replace('Мира', 'Кира') + '\n']) {
     ui.previewText(changedText);
@@ -2677,10 +2751,18 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
     assert.deepEqual(ui.authoring().navigation, []);
   }
   ui.previewText(timedText + '\n');
-  await ui.click(locate('b'));
+  locate('b').focus();
+  await ui.activateFocusedButton();
   assert.deepEqual(ui.authoring().selection, [16, 27]);
   assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
   assert.equal(requests, 2);
+  ui.range(1, 1);
+  locate('b').focus();
+  let outsideLocate;
+  await holdAsk(() => { outsideLocate = ui.leaveLedger(); });
+  assert.equal(ui.focused(), outsideLocate);
+  assert.deepEqual(ui.authoring().selection, [1, 1]);
+  assert.deepEqual(ui.authoring().navigation, ['atlas-continuity-ledger']);
   transform = reply => {
     const forged = structuredClone(reply);
     forged.atlasContinuityLedgerSurface.knowledgeAsk.rows[0].evidence.factId = 'b';
@@ -2706,6 +2788,12 @@ test('Atlas Ask counts complete saved scene knowledge and locates only a current
   assert.deepEqual(physical(), stable);
   assert.deepEqual(fs.readFileSync(timedFile), timedBytes);
 
+  await ask();
+  ui.find('[data-atlas-scene-knowledge-ask]').focus();
+  let outside;
+  await holdAsk(() => { outside = ui.leaveLedger(); });
+  assert.equal(ui.focused(), outside, 'a late answer leaves focus outside the Ledger');
+  assert.equal(locate('b')?.dataset.atlasSceneKnowledgeAskFact, 'b');
   await ask();
   let markReceived, release;
   const received = new Promise(resolve => { markReceived = resolve; });
@@ -2810,6 +2898,7 @@ test('Atlas Knowledge Matrix scopes authored knowledge to the exact saved fragme
     ATLAS_RELATION_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_RELATION_DOSSIER,
     composeDocumentContent: () => host.editor.content,
     parseDocumentContent: require('../../src/core/document-content-envelope-v1.cjs').parseObservablePayload,
+    trackFocus: true,
   });
   let hold = null, scopedRequests = 0;
   ui.useQuery(async (id, payload) => {
@@ -2840,7 +2929,9 @@ test('Atlas Knowledge Matrix scopes authored knowledge to the exact saved fragme
   }
   await ui.refreshLive();
   ui.range(16, 27);
-  await clickFragment();
+  ui.find('[data-atlas-knowledge-fragment-read]').focus();
+  await ui.activateFocusedButton();
+  assert.equal(ui.focused(), ui.find('[data-atlas-knowledge-fragment-read]'));
   assert.equal(locate().dataset.atlasFragmentKnowledgeFact, 'knowledge-b');
   const queriesBeforeLocate = scopedRequests;
   await ui.click(locate());
