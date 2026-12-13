@@ -1687,12 +1687,14 @@ export function registerProjectCommands(registry, options = {}) {
         return fail('E_COMMAND_FAILED', EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN, 'DOCUMENT_IDENTITY_REQUIRED');
       }
 
+      const requiresPublication = input.atlasDossierLocate === true;
       let response;
       try {
         response = await invokeBridgeOnlyCommand(
           electronAPI,
           EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN,
           { projectId, nodeId,
+            ...(requiresPublication ? { atlasDossierLocate: true } : {}),
             ...(Object.hasOwn(input, 'expectedPlotSource')
               ? { expectedPlotSource: input.expectedPlotSource } : {}),
             ...(Object.hasOwn(input, 'expectedIdeaSource')
@@ -1720,12 +1722,17 @@ export function registerProjectCommands(registry, options = {}) {
         return ok({ opened: false, cancelled: true, projectId, documentId: nodeId });
       }
       if (bridged && (bridged.ok === 1 || bridged.ok === true)) {
+        if (requiresPublication && (bridged.documentId !== nodeId
+          || typeof bridged.editorPublicationId !== 'string' || !bridged.editorPublicationId)) {
+          return fail('E_COMMAND_FAILED', EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN, 'DOCUMENT_PUBLICATION_REQUIRED');
+        }
         return ok({
           opened: true,
           projectId,
           documentId: typeof bridged.documentId === 'string' && bridged.documentId.trim()
             ? bridged.documentId.trim()
             : nodeId,
+          ...(requiresPublication ? { editorPublicationId: bridged.editorPublicationId } : {}),
         });
       }
       return fail(
