@@ -554,3 +554,178 @@ test('stock placement appends after the default spaced scene without changing pr
   assert.equal(context.getManualMapSceneAppendLeaf(mixed, 'Promoted'), '03_Promoted.txt');
   assert.deepEqual(mixed.map(row => row.name), ['01 Начало.txt', 'Flow Scene 0000000000.txt']);
 });
+
+test('registered Library Open without a last-active scene follows the saved Imported chapter order', async t => {
+  const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+  const { readSessionContinuityV1, SESSION_CONTINUITY_SETTINGS_KEY } = require('../../src/core/session-continuity-v1.cjs');
+  const { readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, commitPathFor } =
+    require('../../src/core/project-transaction-v1.cjs');
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const f = await setup(t);
+  const a = f.documentId, original = 'Сохранённое начало 🧭';
+  const channel = 'ui:command-bridge', openId = 'cmd.project.lifecycle.open';
+  const contents = f.host.window.webContents;
+  const settingsPath = path.join(f.host.root, 'userData', 'settings.json');
+  const continuity = () => {
+    const current = readSessionContinuityV1(JSON.parse(fs.readFileSync(settingsPath, 'utf8')));
+    assert.equal(current.ok, true, JSON.stringify(current));
+    return current.record;
+  };
+  const getChapter = tree => tree.root.children.find(child => child.kind === 'roman-root')
+    .children.find(child => child.nodeId === f.chapter.nodeId);
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(f.host.root, 'userData', 'stage10-integrity-anchors') });
+  const scene = async id => {
+    const node = f.manifest().treeIdentity.nodes[id];
+    assert.deepEqual([node.kind, node.present], ['scene', true]);
+    const file = path.join(f.book, node.bindingKey.slice('file:'.length));
+    assert.ok(fs.lstatSync(file).isFile());
+    const body = fs.readFileSync(file);
+    const marker = fs.readFileSync(commitPathFor(file));
+    const transaction = await readVerifiedProjectTransaction({
+      scenePath: file, manifestPath: f.manifestPath,
+      verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId: f.projectId }),
+    });
+    assert.equal(transaction.sceneDigest, sha(body));
+    return { id, node, body, marker, transactionId: transaction.transactionId };
+  };
+  const generation = f.host.editor.generation + 1;
+  f.host.editor = { ...f.host.editor, generation, content: original, plainText: original };
+  const dirty = await f.host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+  assert.equal(dirty.ok, true, JSON.stringify(dirty));
+  await f.ok('cmd.project.save', {});
+  const originalA = await scene(a);
+  assert.equal(originalA.node.bindingKey, 'file:roman/Imported/01 Начало.txt');
+
+  const source = path.join(f.host.root, 'Flow Scene.txt'), freeText = 'Свободный импорт 🪶';
+  fs.writeFileSync(source, freeText, { flag: 'wx' });
+  f.host.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] });
+  const txt = await f.ok('cmd.project.txt.previewLocalFile', { requestId: 'first-open-free-txt', target: 'existing-project' });
+  await f.ok('cmd.project.txt.importSafeCreate', { requestId: txt.requestId, txtImportPreviewRef: txt.txtImportPreviewRef });
+  const free = getChapter(await f.tree()).children.find(row => row.nodeId !== a);
+  assert.ok(free);
+  assert.match(free.label, /^Flow Scene [a-f0-9]{10}$/u);
+  const freeBinding = f.manifest().treeIdentity.nodes[free.nodeId].bindingKey;
+  const freeFile = path.join(f.book, freeBinding.slice('file:'.length));
+  const freeBytes = fs.readFileSync(freeFile);
+
+  const previewReply = await f.prepare();
+  assert.equal(previewReply.ok, true, JSON.stringify(previewReply));
+  const preview = previewReply.promotionPreview;
+  assert.deepEqual(preview.placement, { index: 0, sceneLabel: 'Promoted', previous: null, next: { nodeId: a, label: '01 Начало' } });
+  const promoted = await f.confirm(preview.previewRef);
+  assert.equal(promoted.ok, true, JSON.stringify(promoted));
+  const b = promoted.value.sceneId;
+  assert.ok(b && b !== a && b !== free.nodeId);
+  const structural = await readVerifiedProjectTreeMutation({ manifestPath: f.manifestPath, projectId: f.projectId });
+  assert.deepEqual([structural.receipt.kind, structural.receipt.transactionId], ['manual-map-promote-scene', promoted.value.transactionId]);
+  const input = await Promise.all([scene(a), scene(b)]);
+  assert.deepEqual([input[0].node, input[0].body], [originalA.node, originalA.body]);
+  assert.equal(input[1].transactionId, promoted.value.transactionId);
+  assert.equal(parseObservablePayload(input[1].body.toString('utf8')).text, label);
+  const expectedTree = [b, a, free.nodeId];
+  const order = async () => {
+    const tree = await f.tree();
+    assert.deepEqual([tree.ok, tree.projectId], [true, f.projectId]);
+    return getChapter(tree).children.map(row => row.nodeId);
+  };
+  assert.deepEqual(await order(), expectedTree);
+
+  const c = f.neighbor;
+  const neighborBook = path.join(f.host.documents, 'craftsman', 'Synthetic other book');
+  const neighborBytes = physical(neighborBook);
+  async function libraryOpen(projectId, commandId = openId) {
+    const previousPublication = f.host.editor.periodicBackupPublicationId;
+    const sends = [];
+    const send = contents.send, call = f.host.event(), frame = contents.mainFrame;
+    contents.mainFrame = call.senderFrame;
+    contents.send = function(channel, message) {
+      if (channel === 'editor:set-text') {
+        assert.equal(this, contents);
+        assert.equal(this.mainFrame, call.senderFrame);
+        sends.push(structuredClone(message));
+      }
+      return send.call(this, channel, message);
+    };
+    let reply;
+    try {
+      const payload = commandId === openId ? { projectId } : {};
+      reply = await f.host.handlers.get(channel)(call, createEnvelope(channel, commandId, payload));
+    } finally {
+      contents.send = send;
+      contents.mainFrame = frame;
+    }
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.deepEqual([reply.value.opened, reply.value.projectId], [true, projectId]);
+    assert.equal(sends.length, 1);
+    const [published] = sends;
+    assert.deepEqual([published.projectId, published.documentId], [projectId, reply.value.documentId]);
+    assert.match(published.periodicBackupPublicationId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u);
+    assert.notEqual(published.periodicBackupPublicationId, previousPublication);
+    assert.deepEqual([f.host.editor.projectId, f.host.editor.documentId, f.host.editor.periodicBackupPublicationId],
+      [projectId, reply.value.documentId, published.periodicBackupPublicationId]);
+    return { documentId: reply.value.documentId, source: reply.value.continuationSource,
+      publicationId: published.periodicBackupPublicationId, content: published.content };
+  }
+  const neighbor = await libraryOpen(c.projectId);
+  assert.equal(neighbor.documentId, c.documentId);
+  const previous = continuity();
+  assert.deepEqual([previous.projectId, previous.documentRelativePath], [c.projectId, 'roman/Imported/01 Начало.txt']);
+  assert.notEqual(previous.projectId, f.projectId);
+  const manifestBefore = fs.readFileSync(f.manifestPath);
+  const first = await libraryOpen(f.projectId);
+  assert.equal(first.source, 'first-scene');
+  const children = await order();
+  const physicalAfter = await Promise.all([scene(a), scene(b)]);
+  assert.deepEqual(physicalAfter, input);
+  assert.deepEqual(fs.readFileSync(f.manifestPath), manifestBefore);
+  assert.deepEqual(physical(neighborBook), neighborBytes);
+  assert.deepEqual(fs.readFileSync(freeFile), freeBytes);
+  assert.equal(fs.readFileSync(source, 'utf8'), freeText);
+  assert.deepEqual(children, expectedTree);
+  t.diagnostic('FIRST_SAVED_OPEN ' + JSON.stringify({
+    projectId: f.projectId, a, b, free: { id: free.nodeId, binding: freeBinding, digest: sha(freeBytes) },
+    receipt: structural.receipt.transactionId, c: { projectId: c.projectId, documentId: c.documentId, continuity: previous },
+    open: { documentId: first.documentId, source: first.source, publicationId: first.publicationId },
+    tree: children, wp201: input.map(item => ({ id: item.id, binding: item.node.bindingKey, body: sha(item.body),
+      marker: sha(item.marker), transaction: item.transactionId })),
+  }));
+  const explicit = await f.ok('cmd.project.document.open', { projectId: f.projectId, nodeId: a });
+  assert.equal(explicit.documentId, a);
+  const pointer = continuity();
+  assert.deepEqual([pointer.projectId, pointer.documentRelativePath], [f.projectId, 'roman/Imported/01 Начало.txt']);
+  const resumed = await libraryOpen(f.projectId);
+  assert.deepEqual([resumed.documentId, resumed.source, resumed.content], [a, 'last-active', input[0].body.toString('utf8')]);
+  assert.deepEqual(await order(), expectedTree);
+  assert.deepEqual(await Promise.all([scene(a), scene(b)]), input);
+  assert.deepEqual(fs.readFileSync(f.manifestPath), manifestBefore);
+  assert.deepEqual(physical(neighborBook), neighborBytes);
+
+  // The owned profile models the older on-disk project pointer without a scene.
+  const legacy = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  delete legacy[SESSION_CONTINUITY_SETTINGS_KEY];
+  delete legacy.lastProjectRelativePath;
+  legacy.lastProjectId = f.projectId;
+  fs.writeFileSync(settingsPath, JSON.stringify(legacy));
+  const reader = readSessionContinuityV1(JSON.parse(fs.readFileSync(settingsPath, 'utf8')));
+  assert.deepEqual([reader.ok, reader.source, reader.projectId, reader.record], [true, 'legacy-project', f.projectId, null]);
+  const continued = await libraryOpen(f.projectId, 'cmd.project.lifecycle.continue');
+  const afterContinue = continuity();
+  assert.deepEqual(await order(), expectedTree);
+  assert.deepEqual(await Promise.all([scene(a), scene(b)]), input);
+  assert.deepEqual(fs.readFileSync(f.manifestPath), manifestBefore);
+  assert.deepEqual(physical(neighborBook), neighborBytes);
+  assert.deepEqual(fs.readFileSync(freeFile), freeBytes);
+  assert.equal(fs.readFileSync(source, 'utf8'), freeText);
+  t.diagnostic('LIBRARY_CONTINUE_PAIR ' + JSON.stringify({
+    projectId: f.projectId, a, b, tree: children, legacy: reader,
+    library: { documentId: first.documentId, source: first.source, publicationId: first.publicationId },
+    lastActive: { documentId: resumed.documentId, source: resumed.source, publicationId: resumed.publicationId },
+    continued: { documentId: continued.documentId, source: continued.source, publicationId: continued.publicationId },
+    persisted: afterContinue,
+  }));
+  assert.deepEqual([first.documentId, continued.documentId, continued.source], [children[0], a, 'first-scene']);
+  assert.deepEqual([first.content, continued.content], [input[1].body.toString('utf8'), input[0].body.toString('utf8')]);
+  assert.deepEqual([afterContinue.projectId, afterContinue.documentRelativePath], [f.projectId, input[0].node.bindingKey.slice('file:'.length)]);
+
+});
