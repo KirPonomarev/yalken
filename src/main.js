@@ -21366,22 +21366,27 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   if (overviewRequest) {
     const { mode, jobId, sourceRevision } = scheduled.scheduler;
     const completed = mode === 'completed';
-    const current = completed ? overviewJobIsCurrent(jobId, sourceRevision) : overviewRequest.current();
-    if (!current) {
-      if (completed) atlasAnalyticsScheduler.discardRetainedJob(jobId);
-      return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
+    let confirmed = mode === 'coalesced';
+    try {
+      const current = completed ? overviewJobIsCurrent(jobId, sourceRevision) : overviewRequest.current();
+      if (!current) {
+        return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
+      }
+      // Check presence without rereading bytes or rebuilding.
+      const unread = findUnreadOverviewFile(overviewRequiredScenes);
+      if (unread) {
+        const error = unreadRegisteredAtlasSceneError(unread[0]);
+        return { ok: false, error: { code: error.code, reason: error.message } };
+      }
+      if (!confirmed) {
+        confirmed = scheduled.confirmPublication?.(true) === true;
+        if (!confirmed) return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
+      }
+      // Only the owning and now confirmed job can replace the prior parts.
+      if (completed) overviewJob.index.commit();
+    } finally {
+      if (!confirmed) scheduled.confirmPublication?.(false);
     }
-    // Both retained hits and completed replies must still have their required
-    // names here. This checks presence without rereading bytes or rebuilding.
-    const unread = findUnreadOverviewFile(overviewRequiredScenes);
-    if (unread) {
-      if (completed) atlasAnalyticsScheduler.discardRetainedJob(jobId);
-      const error = unreadRegisteredAtlasSceneError(unread[0]);
-      return { ok: false, error: { code: error.code, reason: error.message } };
-    }
-    // Only the owning job may replace the prior parts, after the scheduler's
-    // final revision, dependency, cancellation and lane checks.
-    if (completed) overviewJob.index.commit();
   }
   if (diagnosticsPolicy && diagnosticsPolicyHash !== computeHash(JSON.stringify(readAtlasDiagnosticsPolicySnapshot()))) {
     return { ok: false,

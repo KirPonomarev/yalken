@@ -729,7 +729,7 @@ test('registered Overview verifies required scenes at completed publication and 
       st.diagnostic(JSON.stringify({ boundary, attemptedId, schedulerMode: schedulerResult.scheduler?.mode ?? null,
         cachedBeforeReply, missingOk: missing.ok, hasOverview: Object.hasOwn(missing, 'atlasOverview'),
         retainedAfterRefusal: after.retainedJobs.map(job => job.jobId), restoredMode: fresh.analyticsScheduler.mode }));
-      assert.equal(cachedBeforeReply, boundary === 'before Main reply');
+      assert.equal(cachedBeforeReply, false);
       assert.equal(missing.ok, false);
       assert.ok(['E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED'].includes(missing.error.code));
       assert.equal(Object.hasOwn(missing, 'atlasOverview'), false);
@@ -741,6 +741,135 @@ test('registered Overview verifies required scenes at completed publication and 
       assertOverviewCoverage(repeat, [first, second], 2);
       assert.equal(repeat.analyticsScheduler.mode, 'retained');
       assert.equal(repeat.analyticsScheduler.jobId, fresh.analyticsScheduler.jobId);
+    });
+  }
+});
+
+test('registered Overview preserves a full retained cache until Main confirms publication', async t => {
+  for (const [boundary, mode, limit] of [
+    ['required file on a retained hit', 'retained', 1],
+    ['required file on a new result', 'completed', 32],
+    ['owner on a new result', 'completed', 32],
+  ]) {
+    await t.test(boundary, async st => {
+      let intercept;
+      let scheduler;
+      const keys = new Map();
+      const book = await openSavedOverviewBook(st, 'Overview full retained cache', async (input, stock) => {
+        scheduler = stock;
+        const result = await stock.schedule(input);
+        if (result.ok) keys.set(result.scheduler.jobId, input.requestKey);
+        intercept?.(result);
+        return result;
+      });
+      const { first, second, scenePath, manifest, manifestPath, host, overview } = book;
+      const cached = () => scheduler.inspect().retainedJobs.map(job => {
+        assert.ok(keys.has(job.jobId));
+        return [job.projectId, job.queryId, keys.get(job.jobId), job.jobId];
+      });
+      const requiredPath = scenePath(second);
+      const parked = path.join(host.root, 'held-full-cache-overview-scene.txt');
+      const original = readFileSync(requiredPath);
+      const protectedPaths = [manifestPath, scenePath(first),
+        projectTransaction.commitPathFor(scenePath(first)), projectTransaction.commitPathFor(requiredPath)];
+      const protectedBytes = protectedPaths.map(file => readFileSync(file));
+
+      assertOverviewCoverage(await overview(1), [first], 2);
+      const foreignKey = 'retained-overview-neighbor';
+      const neighbor = await scheduler.schedule({
+        projectId: 'independent-cache-neighbor',
+        queryId: queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE,
+        requestKey: foreignKey,
+        sourceRevision: 'neighbor-revision',
+        dependencyKeys: ['neighbor-source'],
+        run: async () => ({ healthy: true }),
+        getCurrentRevision: async () => 'neighbor-revision',
+      });
+      assert.equal(neighbor.scheduler.mode, 'completed');
+      keys.set(neighbor.scheduler.jobId, foreignKey);
+      const hit = await overview(1);
+      assert.equal(hit.analyticsScheduler.mode, 'retained');
+      for (let fillLimit = 2; fillLimit <= 31; fillLimit++) {
+        const complete = await overview(fillLimit);
+        assertOverviewCoverage(complete, [first, second], 2);
+        assert.equal(complete.analyticsScheduler.mode, 'completed');
+      }
+
+      const before = cached();
+      const beforeCounters = scheduler.inspect().counters;
+      assert.equal(scheduler.inspect().maxRetainedResults, 32);
+      assert.equal(before.length, 32);
+      assert.equal(before[0][3], neighbor.scheduler.jobId);
+      assert.equal(before[1][3], hit.analyticsScheduler.jobId);
+      const sender = host.window.webContents;
+      const frame = sender.mainFrame;
+      const ownerChange = boundary === 'owner on a new result';
+      let beforeReply, attemptedId;
+      let moved = false;
+      let refused, after, afterCounters;
+      intercept = result => {
+        assert.equal(result.scheduler.mode, mode);
+        attemptedId = result.scheduler.jobId;
+        beforeReply = cached();
+        assert.equal(manifest().treeIdentity.nodes[second].present, true);
+        if (ownerChange) {
+          sender.mainFrame = { ...frame };
+        } else {
+          renameSync(requiredPath, parked);
+          moved = true;
+        }
+      };
+      try {
+        refused = await overview(limit);
+        after = cached();
+        afterCounters = scheduler.inspect().counters;
+        if (ownerChange) {
+          assert.notEqual(sender.mainFrame, frame);
+          assert.deepEqual(readFileSync(requiredPath), original);
+        } else {
+          assert.equal(moved, true);
+          await assert.rejects(fs.access(requiredPath), { code: 'ENOENT' });
+          assert.deepEqual(readFileSync(parked), original);
+        }
+        assert.deepEqual(protectedPaths.map(file => readFileSync(file)), protectedBytes);
+      } finally {
+        intercept = undefined;
+        sender.mainFrame = frame;
+        if (moved) await fs.rename(parked, requiredPath);
+      }
+      if (ownerChange) {
+        assert.equal(refused.ok, false);
+        assert.equal(refused.error.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+        assert.equal(Object.hasOwn(refused, 'atlasOverview'), false);
+      } else {
+        assertUnreadableOverview(refused);
+      }
+      st.diagnostic(JSON.stringify({ boundary, mode, attemptedId, before: before.length, beforeReply: beforeReply.length,
+        after: after.length, sameOrder: JSON.stringify(after) === JSON.stringify(before),
+        firstBefore: before[0][3], firstAfter: after[0][3] }));
+      assert.deepEqual(beforeReply, before);
+      assert.deepEqual(after, before);
+      assert.equal(afterCounters.completed, beforeCounters.completed);
+      assert.equal(afterCounters.retainedHits, beforeCounters.retainedHits);
+      assert.deepEqual(scheduler.inspect().activeJobs, []);
+
+      const fresh = await overview(limit);
+      assertOverviewCoverage(fresh, mode === 'retained' ? [first] : [first, second], 2);
+      if (mode === 'retained') {
+        assert.equal(fresh.analyticsScheduler.mode, 'retained');
+        assert.equal(fresh.analyticsScheduler.jobId, attemptedId);
+        assert.deepEqual(cached(), [...before.filter(row => row[3] !== attemptedId), before[1]]);
+      } else {
+        assert.equal(fresh.analyticsScheduler.mode, 'completed');
+        assert.notEqual(fresh.analyticsScheduler.jobId, attemptedId);
+        const afterOverflow = cached();
+        assert.deepEqual(afterOverflow.slice(0, -1), before.slice(1));
+        assert.equal(afterOverflow.at(-1)[3], fresh.analyticsScheduler.jobId);
+        const retained = await overview(limit);
+        assertOverviewCoverage(retained, [first, second], 2);
+        assert.equal(retained.analyticsScheduler.mode, 'retained');
+        assert.equal(retained.analyticsScheduler.jobId, fresh.analyticsScheduler.jobId);
+      }
     });
   }
 });
@@ -1105,6 +1234,7 @@ test('Overview coalesces with the current job after a superseded final revision 
   const scheduler = schedulerModule.createAtlasAnalyticsScheduler();
   const first = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
   const replacement = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
+  const publication = { entered: Promise.withResolvers(), release: Promise.withResolvers() };
   const joined = Promise.withResolvers();
   let submissions = 0;
   const fixture = timelineWireFixture(state, wireIds, {
@@ -1124,6 +1254,11 @@ test('Overview coalesces with the current job after a superseded final revision 
         },
       });
       if (ordinal === 4) joined.resolve();
+      if (ordinal === 3) return result.then(async candidate => {
+        publication.entered.resolve();
+        await publication.release.promise;
+        return candidate;
+      });
       return result;
     },
   });
@@ -1150,11 +1285,18 @@ test('Overview coalesces with the current job after a superseded final revision 
     assert.equal(Object.hasOwn(cancelled, 'atlasOverview'), false);
     assert.deepEqual(retainedIds(), [otherId]);
 
-    const repeatReply = overview(5);
+    let repeatSettled = false;
+    const repeatReply = overview(5).finally(() => { repeatSettled = true; });
     await joined.promise;
     assert.equal(scheduler.inspect().counters.coalesced, 1);
     assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [replacementId]);
     replacement.release.resolve();
+    await publication.entered.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(repeatSettled, false);
+    assert.deepEqual(retainedIds(), [otherId]);
+    assert.deepEqual(scheduler.inspect().activeJobs.map(job => job.jobId), [replacementId]);
+    publication.release.resolve();
     const [current, repeat] = await Promise.all([replacementReply, repeatReply]);
     assert.equal(current.analyticsScheduler.mode, 'completed');
     assert.equal(repeat.analyticsScheduler.mode, 'coalesced');
@@ -1167,6 +1309,7 @@ test('Overview coalesces with the current job after a superseded final revision 
   } finally {
     first.release.resolve();
     replacement.release.resolve();
+    publication.release.resolve();
   }
 });
 
