@@ -7,6 +7,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
+const { Schema } = require('@tiptap/pm/model');
 const { buildParagraphDocumentFromText, composeObservablePayload, parseObservablePayload } =
   require('../../src/core/document-content-envelope-v1.cjs');
 const { readVerifiedProjectTransaction } = require('../../src/core/project-transaction-v1.cjs');
@@ -14,13 +15,18 @@ const { WORKSPACE_QUERY_IDS } = require('../../src/shared/workspaceQueryRegistry
 const openMain = require('../support/atlas-reader-main.cjs');
 
 const editor = readFileSync(path.join(__dirname, '../../src/renderer/editor.js'), 'utf8');
+const tiptap = readFileSync(path.join(__dirname, '../../src/renderer/tiptap/index.js'), 'utf8');
+const textSchema = new Schema({ nodes: {
+  doc: { content: 'paragraph+' }, paragraph: { content: 'text*' }, text: {},
+} });
+const oneParagraph = text => textSchema.node('doc', null, [textSchema.node('paragraph', null, textSchema.text(text))]);
 
-function editorSection(start, end) {
-  const first = editor.indexOf(start);
-  const last = editor.indexOf(end, first + start.length);
+function editorSection(start, end, source = editor) {
+  const first = source.indexOf(start);
+  const last = source.indexOf(end, first + start.length);
   assert.ok(first >= 0 && last > first, 'Missing editor section: ' + start);
-  assert.equal(editor.indexOf(start, first + start.length), -1, 'Ambiguous editor section: ' + start);
-  return editor.slice(first, last);
+  assert.equal(source.indexOf(start, first + start.length), -1, 'Ambiguous editor section: ' + start);
+  return source.slice(first, last);
 }
 
 const clickHandler = [
@@ -39,7 +45,7 @@ class EvidenceButton {
   }
 }
 
-async function dossier(kind, { changedText = false, holdQuery = false, adoptDestination = true } = {}) {
+async function dossier(kind, { changedText = false, holdQuery = false, adoptDestination = true, editorPort } = {}) {
   const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
   const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
   const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
@@ -97,6 +103,7 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     currentAtlasSurface: kind.toLowerCase(), currentTreeContentPublicationId: 'publication-b',
     currentPeriodicBackupPublicationId: 'publication-b', atlasPublicationEpoch: 1,
     localEditGeneration: 0, lastAckedGeneration: 0, localDirty: false, flowModeState: { active: false, dirty: false },
+    isTiptapMode: false, editor: { isConnected: true },
     metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
     atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
     isNavigatorContextCommandAvailable: command => command === EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN,
@@ -129,7 +136,10 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     composeDocumentContent: sceneText,
     parseDocumentContent: text => ({ text }),
     getPlainText: sceneText,
-    focusEditorSurface: () => events.push(['focus', sandbox.currentDocumentId]),
+    focusEditorSurface: () => {
+      events.push(['focus', sandbox.currentDocumentId]);
+      return { performed: true };
+    },
     setSelectionRange(start, end) {
       selection = [start, end];
       events.push(['select', sandbox.currentDocumentId, start, end, sceneText().slice(start, end)]);
@@ -137,6 +147,7 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     updateStatusText: text => events.push(['status', text]),
     console: { error(message, error) { throw new Error(message, { cause: error }); } },
   };
+  editorPort?.(sandbox, events);
   vm.createContext(sandbox);
   vm.runInContext(clickHandler, sandbox, { filename: 'editor.js (Atlas dossier)' });
   return {
@@ -148,6 +159,7 @@ async function dossier(kind, { changedText = false, holdQuery = false, adoptDest
     editorEffects: () => events.filter(([event]) => event !== 'status'),
     queryEntered: queryEntered.promise,
     settleQuery: query.resolve,
+    view: sandbox,
     chooseSelection() {
       selection = [10, 12];
       document.dispatchEvent(new Event('keydown'));
@@ -178,6 +190,128 @@ test('Locate leaves the selection unchanged when the destination text has change
   assert.deepEqual(ui.selection(), previous);
 });
 
+test('Dossier Locate fences the frame that actually applies focus and exact selection', async t => {
+  const { commands } = require('@tiptap/core');
+  const { EditorState, TextSelection } = require('@tiptap/pm/state');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const doc = oneParagraph('🧭 Anna crossed the bridge.');
+  const originalFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+  t.after(() => {
+    if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame);
+    else delete globalThis.requestAnimationFrame;
+  });
+
+  async function observe(kind, beforeFrame, duringFocus) {
+    const queued = Promise.withResolvers();
+    const frames = [];
+    const queue = callback => { frames.push(callback); queued.resolve(); return frames.length; };
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { value: queue, configurable: true });
+    const effects = [];
+    let active = {};
+    let callbacks = 0;
+    let view;
+    let state = EditorState.create({ doc, selection: TextSelection.create(doc, 2, 3) });
+    const targetView = {
+      dom: { isConnected: true }, get state() { return state; },
+      hasFocus: () => active === targetView.dom,
+      focus() {
+        effects.push(['focus', callbacks, view.currentPeriodicBackupPublicationId]);
+        active = targetView.dom;
+        duringFocus?.(view);
+      },
+    };
+    const target = {
+      view: targetView, isDestroyed: false, isEditable: true, get state() { return state; },
+      commands: { scrollIntoView: () => true,
+        focus: () => commands.focus()({ editor: target, view: targetView, tr: state.tr, dispatch: () => {} }) },
+      chain() {
+        const tr = state.tr;
+        const command = name => (...args) => {
+          commands[name](...args)({ editor: target, view: targetView, tr, dispatch: () => {} });
+          return chain;
+        };
+        const chain = { focus: command('focus'), setTextSelection: command('setTextSelection'),
+          scrollIntoView: command('scrollIntoView'),
+          run() {
+            if (tr.selectionSet) effects.push(['select', callbacks, view.currentPeriodicBackupPublicationId,
+              textOffsetForPosition(doc, tr.selection.from), textOffsetForPosition(doc, tr.selection.to)]);
+            state = state.apply(tr);
+            return true;
+          } };
+        return chain;
+      },
+    };
+    const ui = await dossier('ENTITY', { editorPort(sandbox) {
+      view = sandbox;
+      Object.assign(view, { isTiptapMode: true, primaryTiptapEditor: target, currentEditorInstance: target,
+        requestAnimationFrame: queue, positionForTextOffset, notifyFormattingStateChange() {} });
+      Object.defineProperty(view.document, 'activeElement', { get: () => active });
+    } });
+    vm.runInContext([
+      editorSection('function focusEditorSurface(', '\nfunction normalizeProjectId('),
+      editorSection('function setSelectionRange(', '\nfunction selectAllEditor('),
+      editorSection('export function focusTiptapSurface(', '\nexport function getTiptapSelectionOffsets(', tiptap).replace(/^export /u, ''),
+      editorSection('function getDocumentPositionForTextOffset(', '\nfunction createIpcSession(', tiptap),
+      editorSection('export function setTiptapSelectionOffsets(', '\nexport function getTiptapPlainText(', tiptap).replace(/^export /u, ''),
+    ].join('\n'), view);
+    const locating = ui.locate();
+    await Promise.race([queued.promise, locating]);
+    assert.ok(frames.length, 'Locate reached a queued editor effect');
+    const initiallyQueued = frames.length;
+    const before = effects.slice();
+    beforeFrame?.(view, target);
+    while (frames.length) {
+      callbacks++;
+      frames.shift()();
+      await Promise.resolve();
+    }
+    await locating;
+    assert.equal(frames.length, 0);
+    const result = { kind, initiallyQueued, callbacks, before, effects,
+      selection: [textOffsetForPosition(doc, state.selection.from), textOffsetForPosition(doc, state.selection.to)] };
+    t.diagnostic(JSON.stringify(result));
+    return result;
+  }
+
+  const replacePublication = view => {
+    assert.equal(view.currentDocumentId, 'scene-a');
+    view.currentPeriodicBackupPublicationId = 'same-scene-new-publication';
+    view.atlasPublicationEpoch += 1;
+  };
+  const stale = await observe('same-scene-republished-before-frame', replacePublication);
+  const fresh = await observe('fresh');
+  assert.deepEqual(stale.effects, [], 'A replaced publication cannot focus or select from a queued Locate');
+  assert.deepEqual(stale.selection, [1, 2]);
+  assert.equal(stale.callbacks, 1);
+  assert.deepEqual(fresh.effects, [['focus', 1, 'publication-a'], ['select', 1, 'publication-a', 3, 7]]);
+  assert.deepEqual(fresh.selection, [3, 7]);
+  assert.equal(fresh.callbacks, 1);
+
+  for (const [kind, invalidate] of [
+    ['row-withdrawn', view => { view.atlasDossierPresentationState = null; }],
+    ['pointer-down', view => view.document.dispatchEvent(new Event('pointerdown'))],
+    ['key-down', view => view.document.dispatchEvent(new Event('keydown'))],
+    ['dirty', view => { view.localDirty = true; }],
+    ['detached', (_, target) => { target.view.dom.isConnected = false; }],
+    ['editor-view-replaced', (_, target) => { target.view = { ...target.view }; }],
+  ]) {
+    const declined = await observe(kind, invalidate);
+    assert.equal(declined.callbacks, 1);
+    assert.deepEqual(declined.effects, []);
+    assert.deepEqual(declined.selection, [1, 2]);
+  }
+  for (const [kind, invalidate] of [
+    ['publication-changed-during-focus', replacePublication],
+    ['row-withdrawn-during-focus', view => { view.atlasDossierPresentationState = null; }],
+    ['dirty-during-focus', view => { view.localDirty = true; }],
+  ]) {
+    const focusInvalidated = await observe(kind, undefined, invalidate);
+    assert.equal(focusInvalidated.callbacks, 1);
+    assert.deepEqual(focusInvalidated.effects, [['focus', 1, 'publication-a']]);
+    assert.deepEqual(focusInvalidated.selection, [1, 2]);
+  }
+});
+
 test('an open receipt alone cannot select a quote before editor content is adopted', async () => {
   const ui = await dossier('ENTITY', { adoptDestination: false });
   const previous = ui.selection();
@@ -200,7 +334,8 @@ test('a newer editor interaction keeps its selection when an older Locate reply 
 });
 
 function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw }) {
-  const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation } = api;
+  const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    positionForTextOffset, textOffsetForPosition } = api;
   const rowId = 'entity:' + entityId;
   const presentation = dossier => buildAtlasDossierLayoutPresentation({
     surfacePresentation: { selectedRowId: rowId, rows: [{ rowId, kind: 'ENTITY', title: 'Anna', subtitle: 'Evidence' }] },
@@ -221,6 +356,26 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
   let selection = [1, 2];
   const getText = () => manuscript.text;
   const noop = () => {};
+  const tiptapView = { dom: { isConnected: true }, state: {}, hasFocus: () => true };
+  const select = (start, end) => {
+    selection = [start, end];
+    effects.push(['select', view.currentDocumentId, start, end, getText().slice(start, end)]);
+  };
+  const tiptapEditor = {
+    isDestroyed: false, isEditable: true, view: tiptapView,
+    chain() {
+      let range;
+      const chain = {
+        setTextSelection(selection) { range = selection; return chain; },
+        scrollIntoView: () => chain,
+        run() {
+          select(textOffsetForPosition(tiptapView.state.doc, range.from), textOffsetForPosition(tiptapView.state.doc, range.to));
+          return true;
+        },
+      };
+      return chain;
+    },
+  };
   const view = {
     Element: EvidenceButton, HTMLElement: EvidenceButton, AbortController, document: new EventTarget(),
     hashCanonicalValue, ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS,
@@ -235,7 +390,8 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     localEditGeneration: 0, lastAckedGeneration: 0, localDirty: false, flowModeState: { active: false, dirty: false },
     metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
     atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
-    initialDocumentAdopted: true, isTiptapMode: true, primaryTiptapEditor: { isDestroyed: false },
+    initialDocumentAdopted: true, isTiptapMode: true, primaryTiptapEditor: tiptapEditor,
+    positionForTextOffset, requestAnimationFrame: queueMicrotask,
     editor: { isConnected: true }, toolbarConfiguratorProjectId: projectId,
     activeDocumentRevealRequested: false, projectSearchReplacePending: null, projectSearchState: { sequence: 0 }, leftSearchInput: null,
     projectSearchRefreshTimer: null, projectSearchWorkspace: null, treeDetachedOrigin: null,
@@ -248,18 +404,22 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
       try { return await bridges.query(...args); } finally { explicitQueryRead.resolve(); }
     },
     parseDocumentContent: parseObservablePayload,
-    setTiptapDocumentSnapshot(snapshot) { manuscript = snapshot; return true; },
+    setTiptapDocumentSnapshot(snapshot) {
+      manuscript = snapshot;
+      tiptapView.state = { doc: oneParagraph(snapshot.text) };
+      return true;
+    },
     composeDocumentContent: () => composeObservablePayload({ doc: manuscript.doc, text: manuscript.text }),
     getPlainText: getText, getActiveBookProfile: () => null,
     getSelectionOffsets: () => ({ start: selection[0], end: selection[1] }),
     getTiptapImageInsertionPosition: () => null, getTiptapRootSplitBoundary: () => null,
     getTiptapCommentEditIntentsJson: () => null,
     statusElement: null,
-    focusEditorSurface: () => effects.push(['focus', view.currentDocumentId]),
-    setSelectionRange(start, end) {
-      selection = [start, end];
-      effects.push(['select', view.currentDocumentId, start, end, getText().slice(start, end)]);
+    focusEditorSurface: () => {
+      effects.push(['focus', view.currentDocumentId]);
+      return { performed: true };
     },
+    setSelectionRange: select,
     window: { __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21',
       electronAPI: { onEditorSetText(fn) { receive = fn; }, onEditorSnapshotRequest(fn) { readSnapshot = fn; },
         onEditorTextRequest: noop, sendEditorSnapshotResponse(id, snapshot) { view.lastSnapshot = { id, snapshot }; } } },
@@ -349,7 +509,9 @@ test('registered Dossier Locate selects only the publication from its own Open',
   const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
   const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
   const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
-  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation };
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    positionForTextOffset, textOffsetForPosition };
   const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
   const openScene = async nodeId => {
     const ordinary = await command(openId, { projectId, nodeId });

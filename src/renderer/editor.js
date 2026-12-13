@@ -36,6 +36,7 @@ import {
   setTiptapRuntimeHandlers,
   undoTiptap,
 } from './tiptap/index.js';
+import { positionForTextOffset } from './tiptap/textCoordinates.mjs';
 import { storyInventory } from './tiptap/documentStories.mjs';
 import { createManuscriptBodyEditor, commentBodyDocumentForEditor, renderCommentBodyHtml } from './tiptap/manuscriptNotes.mjs';
 import { tableParagraphs } from '../io/documentTables.js';
@@ -18822,20 +18823,19 @@ async function openAtlasDossierEvidenceInScene(button) {
   if (!original || !owns() || !clean()) return unavailable();
   const sceneId = original.sceneId;
   const anchor = { ...(original.rowKind === 'sourceRecord' ? original.currentEvidenceAnchor : original.evidenceAnchor) };
-  let interactions;
-  let destinationPublicationId = '';
-  const destinationIsAccepted = () => !destinationPublicationId || currentPeriodicBackupPublicationId === destinationPublicationId;
+  const interactions = new AbortController();
+  let destinationPublicationId = currentPeriodicBackupPublicationId;
+  const destinationIsAccepted = () => currentPeriodicBackupPublicationId === destinationPublicationId;
   try {
+    // A later user interaction owns focus, even if it leaves the same dossier visible.
+    for (const type of ['pointerdown', 'click', 'keydown']) {
+      document.addEventListener(type, () => { interrupted = true; }, { capture: true, signal: interactions.signal });
+    }
     const sourceDigest = hashCanonicalValue(original);
     if (sceneId !== currentDocumentId) {
       const epoch = atlasPublicationEpoch;
       const command = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
       if (!isNavigatorContextCommandAvailable(command) || !isProjectTreeDocumentId(sceneId)) return unavailable();
-      // A later user interaction owns focus, even when it returns to the same row.
-      interactions = new AbortController();
-      for (const type of ['click', 'keydown']) {
-        document.addEventListener(type, () => { interrupted = true; }, { capture: true, signal: interactions.signal });
-      }
       let destinationRefresh;
       request.onDestinationRefresh = refresh => {
         if (!owns() || currentDocumentId !== sceneId || atlasPublicationEpoch !== epoch + 1
@@ -18873,23 +18873,38 @@ async function openAtlasDossierEvidenceInScene(button) {
       || !text.startsWith(manuscript.text) || !/^\n*$/u.test(text.slice(manuscript.text.length))
       || hashCanonicalValue(anchor.quote) !== anchor.quoteHash) return unavailable();
     const atSource = captureAtlasPublication(destinationIsAccepted);
+    const tiptap = isTiptapMode ? primaryTiptapEditor : null;
+    const view = tiptap && !tiptap.isDestroyed ? tiptap.view : null;
+    const sourceDoc = view?.state?.doc;
     // A newer dossier can withdraw this row while its earlier query reply is in flight.
     const canSelect = () => {
-      if (!atSource() || !owns() || !clean() || currentDocumentId !== sceneId || !offersEvidence()) return false;
+      if (!atSource() || !owns() || !clean() || flowModeState.active || currentDocumentId !== sceneId
+        || !editor?.isConnected || !offersEvidence()
+        || (isTiptapMode && (!sourceDoc || tiptap !== primaryTiptapEditor || tiptap.isDestroyed || tiptap.isEditable === false
+          || tiptap.view !== view || !view.dom?.isConnected || view.state.doc !== sourceDoc))) return false;
       const live = publishedSource();
       return live !== null && hashCanonicalValue(live) === sourceDigest;
     };
     if (!canSelect()) return unavailable();
-    focusEditorSurface('atlas-dossier');
-    if (canSelect()) {
+    const focusOrigin = document.activeElement;
+    if (tiptap) await new Promise(resolve => requestAnimationFrame(resolve));
+    if (document.activeElement !== focusOrigin || !canSelect()) return unavailable();
+    const focus = focusEditorSurface('atlas-dossier', { immediate: true });
+    // DOM focus can synchronously publish a new editor state or revoke this row.
+    if (!focus.performed || !canSelect() || (view && !view.hasFocus())) return unavailable();
+    if (tiptap) {
+      const from = positionForTextOffset(sourceDoc, anchor.startOffset);
+      const to = positionForTextOffset(sourceDoc, anchor.endOffset);
+      if (!tiptap.chain().setTextSelection({ from, to }).scrollIntoView().run()) return unavailable();
+    } else {
       setSelectionRange(anchor.startOffset, anchor.endOffset);
-      updateStatusText('Atlas exact evidence opened in the manuscript');
     }
+    if (canSelect()) updateStatusText('Atlas exact evidence opened in the manuscript');
   } catch (error) {
     console.error('ATLAS_DOSSIER_EVIDENCE_NAVIGATION_FAILED', error);
     unavailable();
   } finally {
-    interactions?.abort();
+    interactions.abort();
     if (atlasDossierEvidenceRequest === request) atlasDossierEvidenceRequest = null;
   }
 }
