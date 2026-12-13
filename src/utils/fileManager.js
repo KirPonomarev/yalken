@@ -150,12 +150,19 @@ function assertOwnedBackupName(filePath, expected, links = 1n) {
   }
 }
 
-async function moveOwnedBackupExclusively(source, target, expected, assertPublication) {
+async function moveOwnedBackupExclusively(source, target, expected, assertPublication, onLinkRefused) {
   assertOwnedBackupName(source, expected);
   assertPublication?.();
   // Both names are siblings. The link fails atomically if the target already
   // exists. Retain the source until both names are proven to be our inode.
-  await fs.link(source, target);
+  try {
+    await fs.link(source, target);
+  } catch (error) {
+    if (onLinkRefused && ['EEXIST', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error?.code)) {
+      await onLinkRefused();
+    }
+    throw error;
+  }
   assertOwnedBackupName(source, expected, 2n);
   assertOwnedBackupName(target, expected, 2n);
   await fs.unlink(source);
@@ -248,7 +255,9 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
         oldMoved = true;
         assertPublication = await beforePublish();
       }
-      await moveOwnedBackupExclusively(tempPath, filePath, stagingIdentity, assertPublication);
+      // Only a fresh target has no prior file whose rollback may require recovery.
+      await moveOwnedBackupExclusively(tempPath, filePath, stagingIdentity, assertPublication,
+        targetWasAbsent ? removeOwnedStage : undefined);
     } catch (error) {
       if (oldMoved) {
         try {

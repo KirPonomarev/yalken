@@ -1336,36 +1336,6 @@ test('periodic backup accepts only the current publication of the same registere
     assert.deepEqual(readPhysical(retainedForeignStage.path), retainedForeignStage.physical);
   });
 
-  await t.test('fresh backup body refuses a native collision without rotating history', async st => {
-    const before = copies(), physical = before.map(readPhysical);
-    const beforeStatus = events.length;
-    const stockLink = fs.promises.link;
-    const snapshot = guardInput();
-    let foreign;
-    const fault = st.mock.method(fs.promises, 'link', async function (source, target) {
-      if (path.dirname(target) === path.dirname(before[0]) && path.basename(target).slice(14) === sceneName && source.endsWith('.tmp')) {
-        assert.equal(foreign, undefined);
-        fs.writeFileSync(target, 'Foreign body at the native destination.', { flag: 'wx' });
-        foreign = { source, target, physical: readPhysical(target) };
-      }
-      return stockLink.call(this, source, target);
-    });
-    const observer = holdNextSnapshot(host);
-    try {
-      const operation = run();
-      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing fresh collision request'))]);
-      await observer.deliver(request, { ...snapshot, content: 'Different bytes for the exclusive backup body.' });
-      assert.equal(await operation, undefined);
-    } finally { observer.restore(); fault.mock.restore(); }
-    assert.ok(foreign);
-    assert.deepEqual(readPhysical(foreign.target), foreign.physical);
-    assert.equal(readPhysical(foreign.source).bytes.toString('utf8'), 'Different bytes for the exclusive backup body.');
-    assert.deepEqual(copies(), [...before, foreign.target].sort());
-    assert.deepEqual(before.map(readPhysical), physical);
-    assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
-    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
-  });
-
   await t.test('a body already occupying the next backup name remains untouched', async st => {
     const before = copies(), physical = before.map(readPhysical);
     const beforeStatus = events.length;
@@ -1391,6 +1361,105 @@ test('periodic backup accepts only the current publication of the same registere
     assert.deepEqual(before.map(readPhysical), physical);
     assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
     assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
+  });
+});
+
+test('a refused fresh periodic backup preserves its prior history', { timeout: 30000 }, async t => {
+  const cases = [
+    { name: 'fresh backup body refuses a native collision without rotating history', collision: true },
+    { name: 'an unavailable native link leaves readable history', unavailable: true },
+    { name: 'a substituted stage is retained after a definite collision', collision: true, substituted: true },
+    { name: 'an ambiguous native response preserves both names of the published inode', ambiguous: true },
+  ];
+  for (const control of cases) await t.test(control.name, async st => {
+    const fixture = await openRegisteredSaveDocument(st, { ...registeredSceneOutsideImported, periodicBackup: true });
+    const { host, events, command, manifestPath, scenePath } = fixture;
+    const run = () => host.main.runPeriodicBackupForTest();
+    const previousText = 'Saved source for a useful earlier backup.';
+    await fixture.edit(previousText);
+    await command('cmd.project.save', {});
+    assert.deepEqual(await run(), { success: true });
+
+    const root = path.dirname(manifestPath);
+    const readHistory = async () => (await host.main.readTreeCohortInventoryForTest(root)).inventory
+      .filter(row => ['backupMetadata', 'backupSnapshot'].includes(row.role));
+    const baseline = await readHistory();
+    assert.deepEqual(baseline.map(row => row.role), ['backupMetadata', 'backupSnapshot']);
+    const oldSnapshot = baseline[1];
+    const cohort = path.dirname(path.join(root, oldSnapshot.relativePath));
+    const sceneName = path.basename(scenePath);
+    for (let i = 0; i < 49; i++) {
+      fs.writeFileSync(path.join(cohort, `${1700000000000 + i}_${sceneName}`), 'Retained synthetic checkpoint.', { flag: 'wx' });
+    }
+    const before = await readHistory();
+    assert.equal(before.length, 51);
+    assert.ok(before.some(row => row.relativePath === oldSnapshot.relativePath && row.contentBase64 === oldSnapshot.contentBase64));
+    assert.equal(Buffer.from(oldSnapshot.contentBase64, 'base64').toString('utf8'), previousText);
+    const protectedPaths = [scenePath, manifestPath, scenePath + '.wp201-commit.json',
+      ...before.filter(row => row.role === 'backupSnapshot').map(row => path.join(root, row.relativePath))];
+    const physical = protectedPaths.map(readPhysical);
+    const saved = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    const beforeStatus = events.length;
+
+    const stockLink = fs.promises.link;
+    const nextText = 'Different bytes for the exclusive backup body.';
+    let attempt, displaced, substituted;
+    const fault = st.mock.method(fs.promises, 'link', async function (source, target) {
+      if (path.dirname(target) !== cohort || path.basename(target).slice(14) !== sceneName || !source.endsWith('.tmp')) {
+        return stockLink.call(this, source, target);
+      }
+      assert.equal(attempt, undefined, 'only one fresh native submission is permitted');
+      assert.equal(fs.existsSync(target), false);
+      attempt = { source, target, stage: readPhysical(source) };
+      assert.equal(attempt.stage.bytes.toString('utf8'), nextText);
+      if (control.unavailable) throw Object.assign(new Error('Synthetic unsupported native link'), { code: 'ENOTSUP' });
+      if (control.substituted) {
+        displaced = path.join(host.root, 'held-original-backup-stage');
+        fs.renameSync(source, displaced);
+        fs.writeFileSync(source, 'Foreign staging inode.', { flag: 'wx' });
+        substituted = readPhysical(source);
+      }
+      if (control.collision) {
+        fs.writeFileSync(target, 'Foreign body at the native destination.', { flag: 'wx' });
+        attempt.foreign = readPhysical(target);
+      }
+      await stockLink.call(this, source, target);
+      assert.ok(control.ambiguous, 'only the ambiguous control may reach native success');
+      throw Object.assign(new Error('Synthetic unknown outcome after native link'), { code: 'EIO' });
+    });
+    const observer = holdNextSnapshot(host);
+    try {
+      const operation = run();
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing fresh snapshot request'))]);
+      await observer.deliver(request, { ...host.editor, content: nextText, plainText: nextText });
+      assert.equal(await operation, undefined);
+    } finally { observer.restore(); fault.mock.restore(); }
+    assert.ok(attempt);
+    assert.deepEqual(protectedPaths.map(readPhysical), physical);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
+    assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
+    if (control.collision) assert.deepEqual(readPhysical(attempt.target), attempt.foreign);
+
+    if (control.substituted) {
+      assert.deepEqual(readPhysical(attempt.source), substituted);
+      assert.equal(readPhysical(displaced).ino, attempt.stage.ino);
+      assert.deepEqual(readPhysical(displaced).bytes, attempt.stage.bytes);
+      await assert.rejects(readHistory, { code: 'E_TREE_BACKUP_OWNER_INVALID' });
+    } else if (control.ambiguous) {
+      for (const file of [attempt.source, attempt.target]) {
+        const stat = fs.lstatSync(file, { bigint: true });
+        assert.deepEqual([stat.ino, stat.nlink], [attempt.stage.ino, 2n]);
+        assert.deepEqual(fs.readFileSync(file), attempt.stage.bytes);
+      }
+      await assert.rejects(readHistory, { code: 'E_TREE_COHORT_PATH_UNSAFE' });
+    } else {
+      const after = await readHistory();
+      const foreignPath = path.relative(root, attempt.target).split(path.sep).join('/');
+      assert.deepEqual(after.filter(row => row.relativePath !== foreignPath), before);
+      assert.equal(fs.existsSync(attempt.source), false);
+      assert.equal(fs.existsSync(attempt.target), Boolean(control.collision));
+      assert.equal(after.some(row => row.relativePath === foreignPath), Boolean(control.collision));
+    }
   });
 });
 
