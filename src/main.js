@@ -21113,6 +21113,13 @@ function overviewStale() {
   return Object.assign(new Error('ATLAS_OVERVIEW_SOURCE_CHANGED'), { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' });
 }
 
+function findUnreadOverviewFile(requiredScenes) {
+  return requiredScenes.find(([, filePath]) => {
+    try { return !fsSync.lstatSync(filePath, { throwIfNoEntry: false })?.isFile(); }
+    catch { return true; }
+  });
+}
+
 // The shared scheduler revision is decoded and sorted. Overview also needs the
 // ordered bytes actually used by Core, even if the outer reads agree (A/B/A).
 function overviewSourceBasis(projectId, manifestByteDigest, manifestRevision, orderedRevisions) {
@@ -21297,6 +21304,9 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   })));
   const dependencyKeys = Object.keys(source.dependencyRevisions).sort();
   let overviewJob;
+  const overviewJobIsCurrent = (jobId, sourceRevision) => overviewRequest.current()
+    && overviewJob && !overviewJob.signal.aborted && overviewJob.jobId === jobId
+    && overviewJob.book.jobId === jobId && sourceRevision === source.sourceRevision;
   const scheduled = await atlasAnalyticsScheduler.schedule({
     projectId: source.projectId,
     queryId,
@@ -21304,6 +21314,10 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     sourceRevision: timelineSource?.revision ?? source.sourceRevision,
     dependencyKeys,
     ...(graphRequest ? { retain: false } : {}),
+    ...(overviewRequest ? {
+      canPublish: ({ jobId, sourceRevision }) => overviewJobIsCurrent(jobId, sourceRevision)
+        && !findUnreadOverviewFile(overviewRequiredScenes),
+    } : {}),
     run: async ({ signal, jobId, sourceRevision }) => {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
@@ -21350,23 +21364,20 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     };
   }
   if (overviewRequest) {
-    const completed = scheduled.scheduler.mode === 'completed';
-    if (!overviewRequest.current() || (completed && (!overviewJob || overviewJob.signal.aborted
-      || overviewJob.jobId !== scheduled.scheduler.jobId || overviewJob.book.jobId !== overviewJob.jobId
-      || scheduled.scheduler.sourceRevision !== source.sourceRevision))) {
+    const { mode, jobId, sourceRevision } = scheduled.scheduler;
+    const completed = mode === 'completed';
+    const current = completed ? overviewJobIsCurrent(jobId, sourceRevision) : overviewRequest.current();
+    if (!current) {
+      if (completed) atlasAnalyticsScheduler.discardRetainedJob(jobId);
       return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
     }
-    // A retained answer has no scheduler readback. Verify the required names
-    // before returning it without rereading scene bytes or rebuilding the index.
-    if (!completed) {
-      const unread = overviewRequiredScenes.find(([, filePath]) => {
-        try { return !fsSync.lstatSync(filePath, { throwIfNoEntry: false })?.isFile(); }
-        catch { return true; }
-      });
-      if (unread) {
-        const error = unreadRegisteredAtlasSceneError(unread[0]);
-        return { ok: false, error: { code: error.code, reason: error.message } };
-      }
+    // Both retained hits and completed replies must still have their required
+    // names here. This checks presence without rereading bytes or rebuilding.
+    const unread = findUnreadOverviewFile(overviewRequiredScenes);
+    if (unread) {
+      if (completed) atlasAnalyticsScheduler.discardRetainedJob(jobId);
+      const error = unreadRegisteredAtlasSceneError(unread[0]);
+      return { ok: false, error: { code: error.code, reason: error.message } };
     }
     // Only the owning job may replace the prior parts, after the scheduler's
     // final revision, dependency, cancellation and lane checks.

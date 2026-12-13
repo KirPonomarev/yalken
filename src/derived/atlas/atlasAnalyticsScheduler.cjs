@@ -142,6 +142,13 @@ function createAtlasAnalyticsScheduler(options = {}) {
     }
   }
 
+  function discardRetainedJob(jobId) {
+    for (const [cacheKey, retained] of retainedByKey) {
+      if (retained.jobId === jobId) return retainedByKey.delete(cacheKey);
+    }
+    return false;
+  }
+
   function schedule(input = {}) {
     const projectId = normalizeString(input.projectId);
     const queryId = normalizeString(input.queryId);
@@ -153,6 +160,7 @@ function createAtlasAnalyticsScheduler(options = {}) {
     const getCurrentRevision = typeof input.getCurrentRevision === 'function'
       ? input.getCurrentRevision
       : null;
+    const canPublish = typeof input.canPublish === 'function' ? input.canPublish : null;
     if (!projectId || !queryId || !requestKey || !sourceRevision || dependencyKeys.length === 0 || !run || !getCurrentRevision) {
       return Promise.resolve({
         ok: false,
@@ -253,6 +261,14 @@ function createAtlasAnalyticsScheduler(options = {}) {
         dependencySignature,
         value: cloneJson(value),
       };
+      // The caller can check the final publication boundary synchronously.
+      if (canPublish && canPublish({ jobId, sourceRevision }) !== true) {
+        counters.staleDiscarded += 1;
+        return {
+          ok: false,
+          error: schedulerError('E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', 'PUBLICATION_CONTEXT_CHANGED', { jobId }),
+        };
+      }
       if (retain) {
         retainedByKey.delete(cacheKey);
         retainedByKey.set(cacheKey, retainedValue);
@@ -292,6 +308,7 @@ function createAtlasAnalyticsScheduler(options = {}) {
   return Object.freeze({
     schemaVersion: ATLAS_ANALYTICS_SCHEDULER_SCHEMA_VERSION,
     schedule,
+    discardRetainedJob,
     invalidate,
     synchronizeSource,
     inspect,
