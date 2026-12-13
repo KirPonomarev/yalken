@@ -9,7 +9,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const test = require('node:test');
 const openMain = require('../support/atlas-reader-main.cjs');
-const { commitPathFor } = require('../../src/core/project-transaction-v1.cjs');
+const { commitPathFor, journalPathFor } = require('../../src/core/project-transaction-v1.cjs');
 
 const reopenProbeKey = Symbol.for('yalken.test.stage10-clean-reopen');
 const archived = 'Archive-only line works here.';
@@ -312,6 +312,72 @@ async function fixture(t) {
 }
 
 function registerTests() {
+  test('clean Library Open refuses a foreign canonical anchor before writing the fence', async t => {
+    const f = await fixture(t);
+    const projectId = f.host.editor.projectId;
+    const members = f.protectedReopenFiles();
+    const pathFor = basename => members.find(member => path.basename(member.file) === basename).file;
+    const manifest = pathFor('project.craftsman.json');
+    const anchor = pathFor('integrity-anchor.v1.json');
+    const anchorRoot = path.join(f.host.root, 'userData', 'stage10-integrity-anchors');
+    const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+    assert.equal(path.dirname(anchor), path.join(anchorRoot, stage10ProjectPathIdentity(projectId).canonicalKey));
+    const fence = path.join(path.dirname(anchor), 'fencing-generation.v1.json');
+    const markerBefore = f.sceneAndMarker();
+    assert.equal(fs.existsSync(journalPathFor(manifest)), false);
+    assert.equal(JSON.parse(fs.readFileSync(anchor)).projectId, projectId);
+
+    const other = await f.host.invoke('ui:command-bridge', 'cmd.project.lifecycle.create', {
+      projectName: 'Synthetic Foreign Anchor',
+    });
+    assert.equal(other.ok, true, JSON.stringify(other));
+    const otherId = other.value.projectId;
+    assert.notEqual(otherId, projectId);
+    assert.equal(f.host.editor.projectId, otherId);
+    const foreign = fs.readFileSync(path.join(anchorRoot, stage10ProjectPathIdentity(otherId).canonicalKey, path.basename(anchor)));
+    assert.equal(JSON.parse(foreign).projectId, otherId);
+    fs.writeFileSync(anchor, foreign);
+    const protectedBefore = members.map(({ file }) => fs.readFileSync(file));
+
+    const readFence = () => ({
+      raw: fs.readFileSync(fence, 'utf8'),
+      identity: fs.lstatSync(fence).ino,
+    });
+    const before = readFence();
+    assert.equal(JSON.parse(before.raw).projectId, projectId);
+    const { createStage10MainPersistenceAdapter } = await import('../../src/product/stage10MainPersistenceAdapter.mjs');
+    const stock = createStage10MainPersistenceAdapter({ projectRoot: path.dirname(manifest), anchorRoot });
+    await assert.rejects(stock.readStage10State(projectId), { code: 'E_STAGE10_PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT' });
+    assert.deepEqual(readFence(), before);
+
+    const editor = f.host.editor;
+    const sends = [];
+    const contents = f.host.window.webContents;
+    const send = contents.send;
+    contents.send = function(channel, ...args) {
+      if (channel === 'editor:set-text') sends.push(args[0]);
+      return send.call(this, channel, ...args);
+    };
+    let reply;
+    try { reply = await f.requestLibraryOpen(); }
+    finally { contents.send = send; }
+    const after = readFence();
+    t.diagnostic(JSON.stringify({ projectId, foreignAnchorProjectId: otherId, before, after, reply, publications: sends.length }));
+    assert.deepEqual(after, before);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, 'PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT');
+    assert.equal(reply.value.code, 'E_STAGE10_APPLICATION_BOOTSTRAP_FAILED_CLOSED');
+    assert.equal(reply.value.reason, 'PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT');
+    assert.deepEqual(sends, []);
+    assert.equal(f.host.editor, editor);
+    assert.deepEqual(f.sceneAndMarker(), markerBefore);
+    assert.deepEqual(members.map(({ file }) => fs.readFileSync(file)), protectedBefore);
+    assert.equal(fs.existsSync(journalPathFor(manifest)), false);
+    for (const pending of ['pending-transaction.v1.json', 'import-copy-intent.v1.json']) {
+      assert.equal(fs.existsSync(path.join(path.dirname(anchor), pending)), false);
+    }
+  });
+
   test('clean startup validates replay within its successful project lease', async t => {
     const f = await fixture(t);
     const before = f.sceneAndMarker();

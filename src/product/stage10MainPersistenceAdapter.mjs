@@ -619,7 +619,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       : boundedExpiryMs);
   }
 
-  async function ensureProjectAnchorRootBinding(projectId) {
+  async function ensureProjectAnchorRootBinding(projectId, { allowLegacyMigration = true } = {}) {
     const identity = projectIdentity(projectId);
     const canonicalRoot = path.join(anchorRoot, identity.canonicalKey);
     const legacyRoot = path.join(anchorRoot, identity.legacyKey);
@@ -649,6 +649,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         }
         return { identity, migrated: false };
       }
+      if (!allowLegacyMigration) return null;
       if (!legacy.exists) return { identity, migrated: false };
       if (!legacy.projectId) {
         if (legacy.entries.length === 0) return { identity, migrated: false };
@@ -1869,6 +1870,9 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     if (!eligible()) return null;
 
     return serializeProjectOperation(projectId, async () => {
+      if (!eligible()) return null;
+      const canonical = await ensureProjectAnchorRootBinding(projectId, { allowLegacyMigration: false });
+      if (!canonical || !eligible()) return null;
       const prepared = await leaseManager.withConfirmedRelease(projectId, async lease => {
         await lease.assertOwned();
         if (!eligible()) return null;
