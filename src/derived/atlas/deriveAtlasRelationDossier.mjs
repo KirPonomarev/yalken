@@ -181,8 +181,9 @@ function matchesPair(relation, requested) {
 
 function chooseRelation({ requested, temporal }) {
   const relations = Array.isArray(temporal?.cooccurrences) ? temporal.cooccurrences : [];
-  const requestedRelation = relations.find((relation) => matchesPair(relation, requested));
-  if (requestedRelation) return requestedRelation;
+  if (requested.pairId || requested.leftEntityId || requested.rightEntityId) {
+    return relations.find((relation) => matchesPair(relation, requested)) || null;
+  }
   return relations[0] || null;
 }
 
