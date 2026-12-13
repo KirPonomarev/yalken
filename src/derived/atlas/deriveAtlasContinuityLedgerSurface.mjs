@@ -16,6 +16,12 @@ import { buildWseClaims } from '../../core/wse-claims-v1.mjs';
 import { assertAuthoredAlternativeCoreState, projectAuthoredAlternatives, AUTHORED_ALTERNATIVE_ERROR } from '../../core/atlas-authored-alternative-v1.mjs';
 import { assertRevisionPassCoreState, projectRevisionPass, REVISION_PASS_ERROR } from '../../core/writer-revision-pass-v1.mjs';
 import { isGraphemeBoundaryAligned } from '../../core/runtime.mjs';
+import { compileAtlasTimeKnowledge } from '../../core/atlas-time-knowledge-v1.mjs';
+import { compileAtlasThreadsCausality } from '../../core/atlas-threads-causality-v1.mjs';
+import { compileAtlasSurfaceV2, verifyAtlasSurfaceV2 } from '../../core/atlas-surface-v2.mjs';
+import { compileAtlasDossierLayoutLinks, createAtlasEvidenceSetIdentity } from '../../core/atlas-dossier-layout-links-v1.mjs';
+import { askAtlas, compileAtlasRegister, createAtlasAuthoredRegisterIdentity } from '../../core/atlas-register-ask-v1.mjs';
+import { readAuthoredAssociationSnapshot } from './deriveAtlasAuthoredAssociations.mjs';
 import {
   ATLAS_CONTINUITY_LEDGER_CORRECTION_ROUTE_SCHEMA_VERSION,
   ATLAS_CONTINUITY_LEDGER_EVIDENCE_ROW_SCHEMA_VERSION,
@@ -34,6 +40,99 @@ const PROVIDER_ID = 'query.atlasContinuityLedgerSurface';
 const SURFACE_ID = 'surface.atlas.continuityLedger';
 const RIGHT_RAIL_SLOT_ID = 'rightRail.context.atlas.continuityLedger';
 const CORRECTION_COMMAND_ID = 'atlas.continuityFact.record';
+
+function compileAskEvidence(project, surface, associationRows, authoredTime) {
+  const requiredIds = new Set(surface.rows.flatMap(row => row.evidenceIds));
+  const evidence = new Map();
+  const addRange = (evidenceId, anchor) => {
+    if (!requiredIds.has(evidenceId)) return;
+    const record = { evidenceId, kind: 'SCENE_RANGE', sourceId: anchor.sceneId,
+      sourceRevisionDigest: project.scenes[anchor.sceneId].sceneRevision,
+      sceneId: anchor.sceneId, startOffset: anchor.startOffset, endOffset: anchor.endOffset,
+      quoteDigest: 'sha256:' + anchor.quoteHash, label: evidenceId };
+    const prior = evidence.get(evidenceId);
+    if (prior && hashCanonicalValue(prior) !== hashCanonicalValue(record)) {
+      throw new Error('E_ATLAS_ASK_EVIDENCE_ID_CONFLICT');
+    }
+    evidence.set(evidenceId, record);
+  };
+  for (const source of surface.knowledgeSources) addRange(source.anchor.anchorId, source.anchor);
+  for (const row of associationRows) {
+    if (row.sourceState === 'current' && row.entityState === 'current' && row.latest.status === 'active') {
+      addRange(row.latest.source.anchorId, row.latest.source);
+    }
+  }
+  // WP502 refers to cells. Their evidence IDs retain that identity in WP504.
+  const causalIds = new Set(surface.rows.filter(row => row.sheetId === 'THREADS' || row.sheetId === 'CAUSALITY')
+    .flatMap(row => row.evidenceIds));
+  for (const cellId of causalIds) {
+    const fact = authoredTime.factsById.get(cellId);
+    if (!fact) throw new Error('E_ATLAS_ASK_CAUSAL_EVIDENCE_MISSING');
+    addRange(cellId, fact.evidenceAnchor);
+  }
+  return [...evidence.values()];
+}
+
+export function deriveAtlasSceneKnowledgeAsk({ project, sceneId, subjectEntityId, generation, rowLimit }) {
+  const { snapshot, currentSnapshotIdentity, compiled, rows: associationRows } = readAuthoredAssociationSnapshot(project, project.id);
+  const authoredTime = buildAuthoredTimeKnowledgeInput(project, project.id, isGraphemeBoundaryAligned);
+  const timeKnowledgeProjection = authoredTime.input?.timeKnowledgeProjection
+    ?? compileAtlasTimeKnowledge({ snapshot, currentSnapshotIdentity, evidenceAnchors: [], cells: [] });
+  const causal = buildAtlasAuthoredCausalContext(project, authoredTime);
+  const threadsCausalityProjection = causal?.threadsCausalityProjection
+    ?? compileAtlasThreadsCausality({ snapshot, currentSnapshotIdentity, timeKnowledgeProjection, threads: [], causalEdges: [] });
+  const input = {
+    surfaceInput: { snapshot, currentSnapshotIdentity, generation, associationsProjection: compiled,
+      timeKnowledgeProjection, threadsCausalityProjection },
+    project, graphemeBoundary: isGraphemeBoundaryAligned,
+  };
+  const surfaceProjection = verifyAtlasSurfaceV2(compileAtlasSurfaceV2(input), input);
+  const concernsSelection = source => source.sceneId === sceneId && source.subjectEntityId === subjectEntityId;
+  if (surfaceProjection.unknownKnowledge.some(concernsSelection)) {
+    return { state: 'unavailable', reason: 'UNKNOWN_STALE_SOURCE' };
+  }
+  const { snapshotId, projectRevisionId, sharedRowSetDigest } = surfaceProjection;
+  const currentIdentity = { snapshotId, projectRevisionId, sharedRowSetDigest, generation };
+  const evidenceRecords = compileAskEvidence(project, surfaceProjection, associationRows, authoredTime);
+  const dossierProjection = compileAtlasDossierLayoutLinks({ surfaceProjection, currentIdentity, evidenceRecords,
+    evidenceIdentity: createAtlasEvidenceSetIdentity(evidenceRecords, currentIdentity) });
+  const authoredEntries = [];
+  const registerProjection = compileAtlasRegister({ dossierProjection, currentIdentity, authoredEntries,
+    authoredIdentity: createAtlasAuthoredRegisterIdentity(authoredEntries, currentIdentity) });
+  const answer = askAtlas({ registerProjection, currentIdentity, query: {
+    clauses: [
+      { field: 'ENTITY_ID', operator: 'CONTAINS', value: subjectEntityId },
+      { field: 'ORIGIN', operator: 'EQ', value: 'COMPUTED' },
+      { field: 'SCENE_ID', operator: 'CONTAINS', value: sceneId },
+      { field: 'TAG', operator: 'CONTAINS', value: 'TIME_KNOWLEDGE' },
+    ],
+    orderBy: { field: 'ENTRY_ID', direction: 'ASC' }, limit: rowLimit,
+  } });
+  const sources = new Map(surfaceProjection.knowledgeSources.filter(concernsSelection).map(source => [source.id, source]));
+  const dossiers = new Map(dossierProjection.dossiers.map(dossier => [dossier.dossierId, dossier]));
+  if (sources.size !== answer.totalMatched) throw new Error('E_ATLAS_ASK_KNOWLEDGE_DENOMINATOR_MISMATCH');
+  const rows = answer.entries.map(entry => {
+    const source = sources.get(entry.sourceId);
+    const dossier = dossiers.get(entry.computedFromDossierId), evidence = dossier?.evidence[0];
+    if (!source || entry.sourceRevisionDigest !== source.sourceDigest
+      || entry.evidenceIds.length !== 1 || entry.evidenceIds[0] !== source.anchor.anchorId
+      || dossier?.evidence.length !== 1 || evidence.evidenceId !== source.anchor.anchorId
+      || evidence.sceneId !== source.sceneId || evidence.sourceRevisionDigest !== source.sceneRevision
+      || evidence.startOffset !== source.anchor.startOffset || evidence.endOffset !== source.anchor.endOffset
+      || evidence.quoteDigest !== 'sha256:' + source.anchor.quoteHash) {
+      throw new Error('E_ATLAS_ASK_KNOWLEDGE_EVIDENCE_MISMATCH');
+    }
+    return { id: source.id, entryId: entry.entryId, label: source.label, claim: source.claim,
+      sceneId, subjectEntityId, factSourceHash: source.factSourceHash, evidenceState: 'current',
+      evidence: { ...source.anchor, factId: source.id, evidenceState: 'current' },
+      ...(source.time ? { ...source.time, epistemicState: source.epistemicState, modality: source.modality } : {}) };
+  });
+  return { state: 'ready', projectId: project.id, sceneId, subjectEntityId, generation, rowLimit,
+    snapshotId, projectRevisionId, manifestRevision: project.manifestRevision,
+    sceneRevision: project.scenes[sceneId].sceneRevision, sceneTextHash: hashCanonicalValue(project.scenes[sceneId].text),
+    queryDigest: answer.queryDigest, resultDigest: answer.resultDigest,
+    totalMatched: answer.totalMatched, returned: answer.returned, truncated: answer.truncated, rows };
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

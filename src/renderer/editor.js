@@ -19431,6 +19431,7 @@ function invalidateAtlasSelectedKnowledge() {
   atlasContinuityLedgerState.selectedKnowledge = null;
   atlasContinuityLedgerState.bookKnowledge = null;
   atlasContinuityLedgerState.fragmentKnowledge = null;
+  atlasContinuityLedgerState.sceneKnowledgeAsk = null;
   atlasContinuityLedgerState.authoredTimeKnowledge = null;
   atlasContinuityLedgerState.revisionPass = null;
   atlasContinuityLedgerState.readerState = null;
@@ -23671,6 +23672,7 @@ function allowAtlasBookOrdinaryPublication(payload) {
 function setAtlasContinuityWseView(next) {
   if (next !== atlasContinuityWseView) {
     atlasKnowledgeFragmentScope = null;
+    atlasContinuityLedgerState.sceneKnowledgeAsk = null;
     if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   }
   atlasContinuityWseView = next;
@@ -23731,6 +23733,7 @@ function handleAtlasContinuityLedgerClick(event) {
     if (jump.dataset.atlasSelectedPromiseFragmentEvidence) return atlasPromiseFragmentPanel?.locate(jump);
     if (jump.dataset.atlasBookKnowledgeFact) return locateAtlasBookKnowledge(jump);
     if (jump.dataset.atlasFragmentKnowledgeFact) return locateAtlasFragmentKnowledge(jump);
+    if (jump.dataset.atlasSceneKnowledgeAskFact) return locateAtlasSceneKnowledgeAsk(jump);
     if (jump.dataset.atlasFragmentStoryClockFact) return locateAtlasFragmentStoryClock(jump);
     if (jump.dataset.atlasFragmentCausalEdge) return locateAtlasFragmentCausality(jump);
     focusAtlasContinuityLedgerEvidence(jump);
@@ -23896,11 +23899,100 @@ async function locateAtlasFragmentKnowledge(button) {
   focusAtlasContinuityLedgerEvidence(button, view.text, confirmed.evidence);
 }
 
+function normalizeAtlasSceneKnowledgeAsk(reply, scope) {
+  const surface = reply?.ok === true && reply.atlasContinuityLedgerSurface;
+  const answer = surface?.knowledgeAsk;
+  const unavailable = { state: 'unavailable', totalMatched: null, rows: [] };
+  if (surface?.projectId !== scope.projectId || answer?.state !== 'ready'
+    || answer.projectId !== scope.projectId || answer.sceneId !== scope.sceneId || answer.subjectEntityId !== scope.subjectEntityId
+    || answer.generation !== scope.generation || answer.rowLimit !== scope.rowLimit || answer.sceneTextHash !== hashCanonicalValue(scope.text)
+    || ![answer.snapshotId, answer.projectRevisionId, answer.manifestRevision, answer.sceneRevision,
+      answer.queryDigest, answer.resultDigest].every(value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/u.test(value))
+    || !Number.isSafeInteger(answer.totalMatched) || answer.totalMatched < 0 || !Array.isArray(answer.rows)
+    || answer.returned !== answer.rows.length || answer.returned !== Math.min(answer.totalMatched, scope.rowLimit)
+    || answer.truncated !== (answer.returned < answer.totalMatched)) return unavailable;
+  const ids = new Set();
+  for (const row of answer.rows) {
+    const source = row?.evidence;
+    if (typeof row?.id !== 'string' || !row.id || ids.has(row.id)
+      || row.sceneId !== scope.sceneId || row.subjectEntityId !== scope.subjectEntityId || typeof row.claim !== 'string'
+      || source?.factId !== row.id || source.projectId !== scope.projectId || source.sceneId !== scope.sceneId
+      || source.entityId !== scope.subjectEntityId || source.sceneTextHash !== answer.sceneTextHash
+      || !Number.isSafeInteger(source.startOffset) || !Number.isSafeInteger(source.endOffset)
+      || source.startOffset < 0 || source.endOffset <= source.startOffset || source.endOffset > scope.text.length
+      || source.quote !== scope.text.slice(source.startOffset, source.endOffset)
+      || source.quoteHash !== hashCanonicalValue(source.quote)) return unavailable;
+    ids.add(row.id);
+  }
+  return answer;
+}
+
+async function readAtlasSceneKnowledgeAsk(scope) {
+  const reply = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, {
+    projectId: scope.projectId, selectedSceneId: scope.sceneId, subjectEntityId: scope.subjectEntityId,
+    explicitOpen: true, knowledgeAsk: 'SCENE_AUTHOR_KNOWLEDGE', rowLimit: scope.rowLimit,
+  }).catch(() => null);
+  return normalizeAtlasSceneKnowledgeAsk(reply, scope);
+}
+
+async function askAtlasSceneKnowledge() {
+  const saved = parseDocumentContent(composeDocumentContent());
+  if (saved.issue || typeof saved.text !== 'string') return;
+  const ledger = atlasContinuityLedgerState, epoch = atlasContinuityRequestEpoch;
+  const scope = { projectId: currentProjectId, sceneId: currentDocumentId, documentKind: currentDocumentKind,
+    subjectEntityId: atlasContinuityAuthorDraft.entityId, generation: localEditGeneration, rowLimit: 16, text: saved.text };
+  const current = beginAtlasQueryPublication('atlasSceneKnowledgeAsk');
+  // Match Current Scene's coordinate rule for empty final paragraphs.
+  const visibleSourceCurrent = () => {
+    const visible = getPlainText();
+    return visible.startsWith(scope.text) && /^\n*$/u.test(visible.slice(scope.text.length));
+  };
+  const view = { scope, projection: null, locateEpoch: 0, current: () => current?.()
+    && atlasContinuityLedgerState === ledger && atlasContinuityRequestEpoch === epoch && ledger.sceneKnowledgeAsk === view
+    && atlasContinuityLedgerExplicitOpen && isAtlasSurfaceActive('continuity') && currentRightTab === 'atlas'
+    && atlasContinuityWseView === 'knowledgeMatrix' && !atlasBookLocateIntent && editor?.isConnected && !localDirty
+    && !flowModeState.active && currentDocumentKind === scope.documentKind && scope.generation === localEditGeneration
+    && scope.generation === lastAckedGeneration && scope.subjectEntityId === atlasContinuityAuthorDraft.entityId
+    && visibleSourceCurrent() };
+  if (!scope.projectId || !scope.sceneId || !scope.subjectEntityId || !['scene', 'chapter-file'].includes(scope.documentKind)) return;
+  ledger.sceneKnowledgeAsk = view;
+  if (!view.current()) {
+    ledger.sceneKnowledgeAsk = null;
+    return;
+  }
+  renderAtlasContinuityLedgerState();
+  const answer = await readAtlasSceneKnowledgeAsk(scope);
+  if (!view.current()) return;
+  view.projection = answer;
+  renderAtlasContinuityLedgerState();
+}
+
+async function locateAtlasSceneKnowledgeAsk(button) {
+  const view = atlasContinuityLedgerState.sceneKnowledgeAsk;
+  if (!view?.current() || !button.isConnected) return;
+  const row = view.projection?.rows.find(item => item.id === button.dataset.atlasSceneKnowledgeAskFact);
+  if (!row) return;
+  const epoch = ++view.locateEpoch, active = document.activeElement;
+  const fresh = await readAtlasSceneKnowledgeAsk(view.scope);
+  if (epoch !== view.locateEpoch || !view.current() || !button.isConnected || document.activeElement !== active) return;
+  const currentRow = fresh.rows.find(item => item.id === row.id);
+  if (fresh.state !== 'ready' || fresh.resultDigest !== view.projection.resultDigest
+    || fresh.sceneRevision !== view.projection.sceneRevision || fresh.manifestRevision !== view.projection.manifestRevision
+    || !currentRow || hashCanonicalValue(currentRow) !== hashCanonicalValue(row)) {
+    view.projection = { state: 'unavailable', totalMatched: null, rows: [] };
+    renderAtlasContinuityLedgerState();
+    return;
+  }
+  focusAtlasContinuityLedgerEvidence(button, view.scope.text, currentRow.evidence);
+}
+
 function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   let presentation = normalizeWseStateEvidencePresentation(source, atlasContinuityWseView);
   const book = typeof atlasBookKnowledgeProject !== 'undefined' && typeof window !== 'undefined' && Boolean(currentProjectId)
     && atlasBookKnowledgeProject === currentProjectId && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
   const fragment = presentation.viewId === 'knowledgeMatrix' && currentAtlasKnowledgeFragmentScope();
+  const askView = presentation.viewId === 'knowledgeMatrix' && !book && !fragment && atlasContinuityLedgerState.sceneKnowledgeAsk;
+  const ask = askView?.current?.() ? askView : null;
   const scoped = fragment ? atlasContinuityLedgerState.fragmentKnowledge : book ? atlasContinuityLedgerState.bookKnowledge : null;
   const sceneSelection = isAtlasSelectedKnowledgeCurrent(selectedKnowledge, atlasContinuityLedgerState.summary?.invalidationKey)
     ? selectedKnowledge : null;
@@ -23908,6 +24000,11 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
   if (presentation.viewId === 'knowledgeMatrix') presentation = { ...presentation, view: { ...presentation.view,
     rows: selected?.rows || [], totalCount: selected?.totalCount, visibleCount: selected?.rows?.length || 0,
     omittedCount: selected?.omittedCount || 0 } };
+  if (ask) {
+    const answer = ask.projection;
+    presentation.view = { ...presentation.view, rows: answer?.rows || [], totalCount: answer?.totalMatched,
+      visibleCount: answer?.returned || 0, omittedCount: answer?.truncated ? answer.totalMatched - answer.returned : 0 };
+  }
   const tabList = document.createElement('div');
   tabList.className = 'right-rail-atlas-wse-tabs';
   tabList.setAttribute('role', 'tablist');
@@ -23970,6 +24067,26 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
       return refreshAtlasContinuityLedgerSurface();
     });
     section.appendChild(fragmentButton);
+    if (!book && !fragment) {
+      const question = document.createElement('button');
+      question.type = 'button';
+      question.className = 'right-rail-atlas-action';
+      question.dataset.atlasSceneKnowledgeAsk = 'true';
+      question.textContent = ask ? 'Scene knowledge' : 'What does this character know in this scene?';
+      question.disabled = !ask && (!currentDocumentId || localDirty || lastAckedGeneration !== localEditGeneration
+        || !getAtlasJourneyEntities().some(entity => entity.entityId === atlasContinuityAuthorDraft.entityId
+          && entity.entityKind === 'character' && entity.mergeState !== 'MERGED'));
+      question.addEventListener('click', () => {
+        if (!question.isConnected || question.disabled) return;
+        if (ask) {
+          atlasContinuityLedgerState.sceneKnowledgeAsk = null;
+          renderAtlasContinuityLedgerState();
+          return;
+        }
+        return askAtlasSceneKnowledge();
+      });
+      section.appendChild(question);
+    }
     if (fragment) {
       const scene = document.createElement('button');
       scene.type = 'button';
@@ -24018,6 +24135,13 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     if (reason) status.textContent += ' · ' + reason;
     if (book && selected?.state === 'partial') status.textContent += ' · PARTIAL';
     if (book && atlasBookLocateIntent?.status) status.textContent += ' · Locate: ' + atlasBookLocateIntent.status;
+    if (ask) {
+      const answer = ask.projection;
+      status.textContent = !answer ? 'Reading saved scene knowledge…' : answer.state !== 'ready'
+        ? 'Saved scene knowledge unavailable. The total is unknown.'
+        : answer.totalMatched === 0 ? 'No author statements recorded for this character in the saved scene.'
+        : `${answer.returned} of ${answer.totalMatched} author statements`;
+    }
   }
   if (presentation.viewId === 'knowledgeMatrix') status.setAttribute('role', 'status');
   section.appendChild(status);
@@ -24026,7 +24150,7 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
     section.appendChild(rowsHost);
     atlasSelectedKnowledgeRows = rowsHost; atlasSelectedKnowledgeStatus = status;
   }
-  if (presentation.view.rows.length === 0) {
+  if (!ask && presentation.view.rows.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
     empty.textContent = presentation.viewId === 'knowledgeMatrix'
@@ -24055,7 +24179,10 @@ function appendAtlasWseView(parent, source, selectedKnowledge = null) {
         + (row.epistemicState ? ' · ' + row.epistemicState + ' · ' + row.modality : book || fragment ? ' · Knowledge state UNKNOWN' : '');
     }
     item.append(title, detail);
-    if (presentation.viewId === 'knowledgeMatrix' && (book || fragment)) {
+    if (ask) {
+      const locate = appendAtlasWseEvidenceButton(item, row.evidence);
+      if (locate) locate.dataset.atlasSceneKnowledgeAskFact = row.id;
+    } else if (presentation.viewId === 'knowledgeMatrix' && (book || fragment)) {
       if (book) {
         const scene = document.createElement('p');
         scene.textContent = row.sceneTitle || 'Scene name unavailable';
@@ -25999,6 +26126,7 @@ function renderAtlasContinuityLedgerState() {
   const focusedField = document.activeElement?.dataset?.atlasContinuityField
     && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement.dataset.atlasContinuityField : '';
   const activeKnowledgeScope = document.activeElement?.dataset;
+  const returnToAsk = activeKnowledgeScope?.atlasSceneKnowledgeAsk && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToKnowledgeScope = (activeKnowledgeScope?.atlasKnowledgeFragmentRead || activeKnowledgeScope?.atlasKnowledgeFragmentScene)
     && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToClockScope = (activeKnowledgeScope?.atlasStoryClockFragmentRead || activeKnowledgeScope?.atlasStoryClockProject)
@@ -26069,6 +26197,9 @@ function renderAtlasContinuityLedgerState() {
     appendWriterRevisionPass(atlasContinuityLedgerHost, state);
   }
   appendAtlasWseView(atlasContinuityLedgerHost, state.wseStateEvidence, state.selectedKnowledge);
+  if (returnToAsk && currentRightTab === 'atlas' && isAtlasSurfaceActive('continuity')) {
+    atlasContinuityLedgerHost.querySelector('[data-atlas-scene-knowledge-ask]')?.focus({ preventScroll: true });
+  }
   if (returnToKnowledgeScope) {
     atlasContinuityLedgerHost.querySelector('[data-atlas-knowledge-fragment-read]')?.focus({ preventScroll: true });
   }
@@ -26135,6 +26266,7 @@ function closeAtlasContinuityLedgerSurface() {
   atlasContinuityLedgerExplicitOpen = false;
   if (typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   atlasKnowledgeFragmentScope = null;
+  atlasContinuityLedgerState.sceneKnowledgeAsk = null;
   atlasStoryClockFragmentScope = null;
   atlasCausalFragmentScope = null;
   atlasPromiseFragmentPanel = null;
@@ -30331,7 +30463,7 @@ function markAsModified() {
   resetOrdinarySavePresentation();
   if (typeof atlasContinuityLedgerState !== 'undefined' && (atlasContinuityLedgerState.selectedKnowledge
     || atlasContinuityLedgerState.selectedPromises || (typeof atlasPromiseFragmentPanel !== 'undefined' && atlasPromiseFragmentPanel)
-    || atlasContinuityLedgerState.authoredTimeKnowledge || atlasContinuityLedgerState.fragmentKnowledge
+    || atlasContinuityLedgerState.authoredTimeKnowledge || atlasContinuityLedgerState.fragmentKnowledge || atlasContinuityLedgerState.sceneKnowledgeAsk
     || atlasContinuityLedgerState.state === 'loading')) invalidateAtlasSelectedKnowledge();
   if (flowModeState.active) {
     flowModeState = {
