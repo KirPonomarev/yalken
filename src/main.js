@@ -17190,20 +17190,23 @@ async function bootstrapStage10ApplicationForProject(projectRoot, manifest, mode
   const bootstrap = createStage10ApplicationBootstrap({
     persistencePort,
   });
-  const existingState = await persistencePort.readStage10State(projectId);
+  const cleanReopen = mode === 'reopen' && options.publish !== false && !options.importCopyIntent
+    ? await bootstrap.tryReopenCleanProjectRuntime({ projectId })
+    : null;
+  const existingState = cleanReopen ? null : await persistencePort.readStage10State(projectId);
   await assertCurrent();
-  if (!existingState && Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')) {
+  if (!cleanReopen && !existingState && Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')) {
     const savedManifest = await readProjectManifestRawAtPath(path.join(projectRoot, PROJECT_MANIFEST_FILENAME));
     await assertAtlasStoryEventManifestAuthority(projectRoot, savedManifest.manifest, null);
     await assertCurrent();
   }
-  const result = mode === 'create' || !existingState || existingState.importCopyNeedsProjectCreate
+  const result = cleanReopen?.result ?? (mode === 'create' || !existingState || existingState.importCopyNeedsProjectCreate
     ? await bootstrap.createProjectRuntime({
       projectId,
       title: typeof manifest.projectName === 'string' ? manifest.projectName : projectId,
     })
-    : await bootstrap.reopenProjectRuntime({ projectId });
-  if (Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')
+    : await bootstrap.reopenProjectRuntime({ projectId }));
+  if (cleanReopen?.hasStoryEvents || Object.hasOwn(manifest.atlas ?? {}, 'storyEvents')
     || Object.hasOwn(existingState?.session?.coreState?.data?.projects?.[projectId]?.atlas ?? {}, 'storyEvents')) {
     const savedManifest = await readProjectManifestRawAtPath(path.join(projectRoot, PROJECT_MANIFEST_FILENAME));
     await assertAtlasStoryEventManifestAuthority(projectRoot, savedManifest.manifest, bootstrap.getRuntime().getSession());

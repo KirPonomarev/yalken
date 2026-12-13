@@ -3,7 +3,9 @@ import {
   STAGE10_ACTIVATION_MODES,
   createStage10ProductRuntime,
   reopenStage10ProductRuntime,
+  reopenStage10VerifiedProductRuntime,
 } from './stage10ProductWiring.mjs';
+import { readStage10VerifiedCleanReopen } from './stage10MainPersistenceAdapter.mjs';
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
@@ -94,6 +96,25 @@ export function createStage10ApplicationBootstrap(input = {}) {
     };
   }
 
+  async function tryReopenCleanProjectRuntime(projectInput) {
+    const requestedProjectId = normalizeString(projectInput.projectId);
+    const handle = await readStage10VerifiedCleanReopen(persistencePort, requestedProjectId);
+    if (!handle) return null;
+    const verified = await reopenStage10VerifiedProductRuntime({
+      projectId: requestedProjectId,
+      persistencePort,
+      uiPort,
+      now,
+      capabilitySnapshot: projectInput.capabilitySnapshot,
+    }, handle);
+    projectId = requestedProjectId;
+    runtime = verified.runtime;
+    return {
+      hasStoryEvents: verified.hasStoryEvents,
+      result: { ok: true, projectId, surface: runtime.getVisibleSurface(), readModels: verified.readModels },
+    };
+  }
+
   async function dispatchProjectCommand(commandId, payload = {}, activationInput = {}) {
     if (!runtime) {
       throw typedError('E_STAGE10_BOOTSTRAP_RUNTIME_MISSING', 'stage10.applicationBootstrap.dispatch', 'APPLICATION_BOOTSTRAP_RUNTIME_MISSING');
@@ -120,6 +141,7 @@ export function createStage10ApplicationBootstrap(input = {}) {
   return {
     createProjectRuntime,
     reopenProjectRuntime,
+    tryReopenCleanProjectRuntime,
     dispatchProjectCommand,
     dispatchCanonicalProjectCommand,
     getRuntime: () => runtime,
