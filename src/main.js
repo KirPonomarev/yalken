@@ -27044,7 +27044,7 @@ async function recoverLibraryOpenTarget(binding, assertOpenCurrent) {
 
 let projectLifecycleOpenIntent = 0;
 
-async function handleProjectLifecycleOpenCommand(payload = {}) {
+async function handleProjectLifecycleOpenCommand(payload = {}, { followSavedImportedOrder = false } = {}) {
   const normalized = normalizeProjectLifecyclePayload(payload);
   if (!normalized.projectId) {
     return makeProjectLifecycleError('E_PROJECT_ID_REQUIRED', 'PROJECT_ID_REQUIRED');
@@ -27164,7 +27164,7 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
     const settings = await loadSettings();
     if (recovered) assertRecoveredOpen();
     target = await resolveProjectContinueTarget(projectBindingForOpen, settings, {
-      followSavedImportedOrder: !recovered && !readOnlyProject,
+      followSavedImportedOrder: followSavedImportedOrder && !recovered && !readOnlyProject,
     });
     if (recovered) assertRecoveredOpen();
     if (!target.filePath) {
@@ -48267,7 +48267,7 @@ const MENU_COMMAND_HANDLERS = Object.freeze({
     return normalizeUiBridgeMenuResult(await handleProjectLifecycleCreateCommand(payload));
   },
   [PROJECT_LIFECYCLE_OPEN_COMMAND_ID]: async (payload = {}) => {
-    return normalizeUiBridgeMenuResult(await handleProjectLifecycleOpenCommand(payload));
+    return normalizeUiBridgeMenuResult(await handleProjectLifecycleOpenCommand(payload, { followSavedImportedOrder: true }));
   },
   [PROJECT_LIFECYCLE_CONTINUE_COMMAND_ID]: async () => {
     return normalizeUiBridgeMenuResult(await handleProjectLifecycleContinueCommand());

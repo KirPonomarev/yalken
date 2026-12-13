@@ -557,7 +557,7 @@ test('stock placement appends after the default spaced scene without changing pr
 
 test('registered Library Open without a last-active scene follows the saved Imported chapter order', async t => {
   const { createEnvelope } = require('../../src/core/ipc-envelope-v1.cjs');
-  const { readSessionContinuityV1 } = require('../../src/core/session-continuity-v1.cjs');
+  const { readSessionContinuityV1, SESSION_CONTINUITY_SETTINGS_KEY } = require('../../src/core/session-continuity-v1.cjs');
   const { readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, commitPathFor } =
     require('../../src/core/project-transaction-v1.cjs');
   const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
@@ -634,7 +634,7 @@ test('registered Library Open without a last-active scene follows the saved Impo
   const c = f.neighbor;
   const neighborBook = path.join(f.host.documents, 'craftsman', 'Synthetic other book');
   const neighborBytes = physical(neighborBook);
-  async function libraryOpen(projectId) {
+  async function libraryOpen(projectId, commandId = openId) {
     const previousPublication = f.host.editor.periodicBackupPublicationId;
     const sends = [];
     const send = contents.send, call = f.host.event(), frame = contents.mainFrame;
@@ -649,7 +649,8 @@ test('registered Library Open without a last-active scene follows the saved Impo
     };
     let reply;
     try {
-      reply = await f.host.handlers.get(channel)(call, createEnvelope(channel, openId, { projectId }));
+      const payload = commandId === openId ? { projectId } : {};
+      reply = await f.host.handlers.get(channel)(call, createEnvelope(channel, commandId, payload));
     } finally {
       contents.send = send;
       contents.mainFrame = frame;
@@ -689,9 +690,6 @@ test('registered Library Open without a last-active scene follows the saved Impo
     tree: children, wp201: input.map(item => ({ id: item.id, binding: item.node.bindingKey, body: sha(item.body),
       marker: sha(item.marker), transaction: item.transactionId })),
   }));
-  assert.equal(first.documentId, children[0]);
-  assert.equal(first.content, input[1].body.toString('utf8'));
-
   const explicit = await f.ok('cmd.project.document.open', { projectId: f.projectId, nodeId: a });
   assert.equal(explicit.documentId, a);
   const pointer = continuity();
@@ -702,4 +700,32 @@ test('registered Library Open without a last-active scene follows the saved Impo
   assert.deepEqual(await Promise.all([scene(a), scene(b)]), input);
   assert.deepEqual(fs.readFileSync(f.manifestPath), manifestBefore);
   assert.deepEqual(physical(neighborBook), neighborBytes);
+
+  // The owned profile models the older on-disk project pointer without a scene.
+  const legacy = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  delete legacy[SESSION_CONTINUITY_SETTINGS_KEY];
+  delete legacy.lastProjectRelativePath;
+  legacy.lastProjectId = f.projectId;
+  fs.writeFileSync(settingsPath, JSON.stringify(legacy));
+  const reader = readSessionContinuityV1(JSON.parse(fs.readFileSync(settingsPath, 'utf8')));
+  assert.deepEqual([reader.ok, reader.source, reader.projectId, reader.record], [true, 'legacy-project', f.projectId, null]);
+  const continued = await libraryOpen(f.projectId, 'cmd.project.lifecycle.continue');
+  const afterContinue = continuity();
+  assert.deepEqual(await order(), expectedTree);
+  assert.deepEqual(await Promise.all([scene(a), scene(b)]), input);
+  assert.deepEqual(fs.readFileSync(f.manifestPath), manifestBefore);
+  assert.deepEqual(physical(neighborBook), neighborBytes);
+  assert.deepEqual(fs.readFileSync(freeFile), freeBytes);
+  assert.equal(fs.readFileSync(source, 'utf8'), freeText);
+  t.diagnostic('LIBRARY_CONTINUE_PAIR ' + JSON.stringify({
+    projectId: f.projectId, a, b, tree: children, legacy: reader,
+    library: { documentId: first.documentId, source: first.source, publicationId: first.publicationId },
+    lastActive: { documentId: resumed.documentId, source: resumed.source, publicationId: resumed.publicationId },
+    continued: { documentId: continued.documentId, source: continued.source, publicationId: continued.publicationId },
+    persisted: afterContinue,
+  }));
+  assert.deepEqual([first.documentId, continued.documentId, continued.source], [children[0], a, 'first-scene']);
+  assert.deepEqual([first.content, continued.content], [input[1].body.toString('utf8'), input[0].body.toString('utf8')]);
+  assert.deepEqual([afterContinue.projectId, afterContinue.documentRelativePath], [f.projectId, input[0].node.bindingKey.slice('file:'.length)]);
+
 });
