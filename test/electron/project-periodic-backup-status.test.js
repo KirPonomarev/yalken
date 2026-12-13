@@ -896,109 +896,189 @@ function backupBarrier() {
   return { arrived, release, async pause() { mark(); await wait; } };
 }
 
-test('periodic backup protects existing metadata on a rejected Win32 replacement', { timeout: 30000 }, async t => {
-  for (const foreignTarget of [false, true]) {
-    await t.test(foreignTarget ? 'holds the original when a foreign target appears' : 'restores the original to backup history', async st => {
-      const fixture = await openRegisteredSaveDocument(st, {
-        ...registeredSceneOutsideImported, periodicBackup: true, fileManagerPlatform: 'win32',
-      });
-      const { host, events, command, manifestPath, scenePath, projectId, documentId } = fixture;
-      const run = () => host.main.runPeriodicBackupForTest();
-      const content = 'Prior useful backup 🧭 e\u0301.';
-      await fixture.edit(content);
-      await command('cmd.project.save', {});
-      assert.deepEqual(await run(), { success: true });
+test('periodic backup protects existing metadata at native publication and rollback', { timeout: 30000 }, async t => {
+  const cases = [
+    { name: 'restores the original to backup history', cancel: true },
+    { name: 'holds the original when a foreign target appears before rollback', cancel: true, collision: 'before-restore' },
+    { name: 'never replaces a foreign target arriving at native rollback', cancel: true, collision: 'restore' },
+    { name: 'never replaces a foreign target arriving at native publication', collision: 'publish' },
+    { name: 'publishes one new copy after an uncontested replacement', success: true },
+    { name: 'holds the original when exclusive publication and recovery are unavailable', unsupported: true },
+    { name: 'refuses a substituted recovery source without consuming either file', unknownSource: true },
+  ];
+  for (const control of cases) await t.test(control.name, async st => {
+    const fixture = await openRegisteredSaveDocument(st, {
+      ...registeredSceneOutsideImported, periodicBackup: true, fileManagerPlatform: 'win32',
+    });
+    const { host, events, command, manifestPath, scenePath, projectId, documentId } = fixture;
+    const run = () => host.main.runPeriodicBackupForTest();
+    const content = 'Prior useful backup 🧭 é.';
+    await fixture.edit(content);
+    await command('cmd.project.save', {});
+    assert.deepEqual(await run(), { success: true });
 
-      const root = path.dirname(manifestPath);
-      const readHistory = async () => (await host.main.readTreeCohortInventoryForTest(root)).inventory
-        .filter(row => ['backupMetadata', 'backupSnapshot'].includes(row.role));
-      const history = await readHistory();
-      assert.deepEqual(history.map(row => row.role), ['backupMetadata', 'backupSnapshot']);
-      const metadata = path.join(root, history[0].relativePath);
-      const priorCopy = path.join(root, history[1].relativePath);
-      const original = readPhysical(metadata);
-      const originalMode = fs.statSync(metadata).mode;
-      assert.deepEqual(JSON.parse(original.bytes), { originalPath: scenePath, baseName: path.basename(scenePath) });
-      assert.equal(Buffer.from(history[1].contentBase64, 'base64').toString('utf8'), content);
-      const physicalPaths = [scenePath, manifestPath, scenePath + '.wp201-commit.json', priorCopy];
-      const physical = physicalPaths.map(readPhysical);
-      const wp201 = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    const root = path.dirname(manifestPath);
+    const readHistory = async () => (await host.main.readTreeCohortInventoryForTest(root)).inventory
+      .filter(row => ['backupMetadata', 'backupSnapshot'].includes(row.role));
+    const history = await readHistory();
+    assert.deepEqual(history.map(row => row.role), ['backupMetadata', 'backupSnapshot']);
+    const metadata = path.join(root, history[0].relativePath);
+    const priorCopy = path.join(root, history[1].relativePath);
+    const cohort = path.dirname(metadata);
+    const original = readPhysical(metadata);
+    const originalMode = fs.statSync(metadata).mode;
+    assert.deepEqual(JSON.parse(original.bytes), { originalPath: scenePath, baseName: path.basename(scenePath) });
+    assert.equal(Buffer.from(history[1].contentBase64, 'base64').toString('utf8'), content);
+    const physicalPaths = [scenePath, manifestPath, scenePath + '.wp201-commit.json', priorCopy];
+    const physical = physicalPaths.map(readPhysical);
+    const wp201 = await readVerifiedProjectTransaction({ manifestPath, scenePath });
 
-      const barrier = backupBarrier();
+    let barrier, opened;
+    if (control.cancel) {
+      barrier = backupBarrier();
       host.main.observeFinalRegisteredOpenReadForTest(barrier.pause);
-      const opened = command('cmd.project.document.open', { projectId, nodeId: documentId });
+      opened = command('cmd.project.document.open', { projectId, nodeId: documentId });
       try {
         await Promise.race([barrier.arrived, opened.then(() => assert.fail('registered Open missed its final read'))]);
       } finally {
         host.main.observeFinalRegisteredOpenReadForTest(null);
       }
-      const staleText = 'Draft from the publication about to close.';
-      const snapshot = { ...host.editor, content: staleText, plainText: staleText };
-      assert.ok(snapshot.periodicBackupPublicationId);
-      const fromStatus = events.length;
-      const stockRename = fs.promises.rename;
-      let stagedPath, heldOriginal, foreign, attempts = 0;
-      const fault = st.mock.method(fs.promises, 'rename', async function (from, to) {
-        if (to === metadata && from.endsWith('.tmp')) {
-          assert.equal(++attempts, 1, 'a stale draft must never reach the second publication');
-          stagedPath = from;
-          throw Object.assign(new Error('Synthetic first rename failure'), { code: 'EACCES' });
-        }
-        if (from === metadata && to.endsWith('.old')) {
-          assert.ok(stagedPath);
-          await stockRename.call(this, from, to);
-          heldOriginal = to;
-          assert.equal(fs.existsSync(metadata), false);
-          assert.equal(readPhysical(to).ino, original.ino);
-          assert.deepEqual(readPhysical(to).bytes, original.bytes);
-          if (foreignTarget) {
-            fs.writeFileSync(metadata, '{"originalPath":"foreign","baseName":"foreign.txt"}', { flag: 'wx' });
-            foreign = readPhysical(metadata);
-          }
-          barrier.release();
-          assert.equal((await opened).ok, true);
-          assert.deepEqual([host.editor.projectId, host.editor.documentId], [projectId, documentId]);
-          assert.notEqual(host.editor.periodicBackupPublicationId, snapshot.periodicBackupPublicationId);
-          return;
-        }
-        return stockRename.call(this, from, to);
-      });
-      const observer = holdNextSnapshot(host);
-      try {
-        const operation = run();
-        const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing guarded request'))]);
-        await observer.deliver(request, snapshot);
-        assert.deepEqual(await operation, { success: false, code: 'E_BACKUP_AUTHORING_TARGET_STALE' });
-      } finally {
-        observer.restore();
-        fault.mock.restore();
+    }
+    const nextText = 'Draft from the publication under test.';
+    const snapshot = { ...host.editor, content: nextText, plainText: nextText };
+    assert.ok(snapshot.periodicBackupPublicationId);
+    const fromStatus = events.length;
+    const stockRename = fs.promises.rename, stockLink = fs.promises.link, stockUnlink = fs.promises.unlink;
+    let stagedPath, heldOriginal, foreign, retainedOriginal, substitutedOriginal;
+    const attempts = [];
+    function placeForeign() {
+      fs.writeFileSync(metadata, '{"originalPath":"foreign","baseName":"foreign.txt"}', { flag: 'wx' });
+      foreign = readPhysical(metadata);
+    }
+    async function afterMoveAside() {
+      assert.equal(fs.existsSync(metadata), false);
+      assert.equal(readPhysical(heldOriginal).ino, original.ino);
+      assert.deepEqual(readPhysical(heldOriginal).bytes, original.bytes);
+      const stages = fs.readdirSync(cohort).filter(name => /^meta\.json\.[a-f0-9]{10}\.tmp$/u.test(name));
+      assert.equal(stages.length, 1);
+      stagedPath = path.join(cohort, stages[0]);
+      if (control.collision === 'before-restore') placeForeign();
+      if (barrier) {
         barrier.release();
-        await opened;
+        assert.equal((await opened).ok, true);
+        assert.deepEqual([host.editor.projectId, host.editor.documentId], [projectId, documentId]);
+        assert.notEqual(host.editor.periodicBackupPublicationId, snapshot.periodicBackupPublicationId);
       }
-
-      assert.equal(attempts, 1);
-      assert.ok(heldOriginal);
-      assert.deepEqual(physicalPaths.map(readPhysical), physical);
-      assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), wp201);
-      assert.equal(events.slice(fromStatus).some(row => row.payload?.type === statusType), false);
-      const cohort = path.dirname(metadata);
-      const expected = [metadata, priorCopy];
-      if (foreignTarget) {
-        assert.deepEqual(readPhysical(metadata), foreign);
-        assert.equal(readPhysical(heldOriginal).ino, original.ino);
-        assert.deepEqual(readPhysical(heldOriginal).bytes, original.bytes);
-        assert.deepEqual(readPhysical(stagedPath).bytes, original.bytes);
-        expected.push(heldOriginal, stagedPath);
-        await assert.rejects(readHistory, { code: 'E_TREE_BACKUP_OWNER_INVALID' });
-      } else {
-        assert.deepEqual(await readHistory(), history, 'ordinary backup history must still see the previous metadata and copy');
-        assert.equal(readPhysical(metadata).ino, original.ino);
-        assert.deepEqual(readPhysical(metadata).bytes, original.bytes);
-        assert.equal(fs.statSync(metadata).mode, originalMode);
+    }
+    function atDestination(source, destination) {
+      if (destination !== metadata) return;
+      const phase = source === stagedPath ? 'publish' : source === heldOriginal ? 'restore' : '';
+      assert.ok(phase, 'only a known source may reach the final metadata name');
+      attempts.push(phase);
+      if (control.collision === phase) placeForeign();
+      if (control.unsupported) throw Object.assign(new Error('Exclusive link unavailable'), { code: 'ENOTSUP' });
+      if (control.unknownSource && phase === 'publish') {
+        retainedOriginal = path.join(host.root, 'held-original-backup-metadata');
+        fs.renameSync(heldOriginal, retainedOriginal);
+        fs.writeFileSync(heldOriginal, 'Foreign recovery source.', { flag: 'wx' });
+        substitutedOriginal = readPhysical(heldOriginal);
+        throw Object.assign(new Error('Publication refused with a substituted recovery source'), { code: 'EIO' });
       }
-      assert.deepEqual(fs.readdirSync(cohort).sort(), expected.map(file => path.basename(file)).sort());
+    }
+    const rename = st.mock.method(fs.promises, 'rename', async function (from, to) {
+      if (to === metadata && from.endsWith('.tmp') && !heldOriginal) {
+        throw Object.assign(new Error('Synthetic first rename failure'), { code: 'EACCES' });
+      }
+      atDestination(from, to);
+      const result = await stockRename.call(this, from, to);
+      if (from === metadata && to.endsWith('.old')) {
+        heldOriginal = to;
+        await afterMoveAside();
+      }
+      return result;
     });
-  }
+    const link = st.mock.method(fs.promises, 'link', async function (from, to) {
+      atDestination(from, to);
+      const result = await stockLink.call(this, from, to);
+      if (from === metadata && to.endsWith('.old')) heldOriginal = to;
+      return result;
+    });
+    const unlink = st.mock.method(fs.promises, 'unlink', async function (target) {
+      const result = await stockUnlink.call(this, target);
+      if (target === metadata && heldOriginal) await afterMoveAside();
+      return result;
+    });
+    const observer = holdNextSnapshot(host);
+    let outcome;
+    try {
+      const operation = run();
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing guarded request'))]);
+      await observer.deliver(request, snapshot);
+      outcome = await operation;
+    } finally {
+      observer.restore();
+      rename.mock.restore();
+      link.mock.restore();
+      unlink.mock.restore();
+      barrier?.release();
+      await opened;
+    }
+
+    assert.ok(heldOriginal);
+    assert.deepEqual(physicalPaths.map(readPhysical), physical);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), wp201);
+    if (control.collision) assert.deepEqual(readPhysical(metadata), foreign, 'native collision must preserve the foreign inode and bytes');
+    const status = events.slice(fromStatus).filter(row => row.payload?.type === statusType).map(row => row.payload.outcome);
+    const expected = [priorCopy];
+    if (control.success) {
+      assert.deepEqual(attempts, ['publish']);
+      assert.deepEqual(outcome, { success: true });
+      const current = await readHistory();
+      const written = current.filter(row => row.role === 'backupSnapshot' && row.relativePath !== history[1].relativePath);
+      assert.equal(written.length, 1);
+      assert.equal(Buffer.from(written[0].contentBase64, 'base64').toString('utf8'), nextText);
+      assert.deepEqual(current.filter(row => !written.includes(row)), history);
+      assert.deepEqual(status, ['written']);
+      expected.push(metadata, path.join(root, written[0].relativePath));
+    } else if (control.unknownSource) {
+      assert.deepEqual(attempts, ['publish']);
+      assert.equal(outcome, undefined);
+      assert.deepEqual(status, ['failed']);
+      assert.deepEqual(readPhysical(heldOriginal), substitutedOriginal);
+      assert.equal(readPhysical(retainedOriginal).ino, original.ino);
+      assert.deepEqual(readPhysical(retainedOriginal).bytes, original.bytes);
+      assert.deepEqual(readPhysical(stagedPath).bytes, original.bytes);
+      expected.push(heldOriginal, stagedPath);
+    } else if (control.collision || control.unsupported) {
+      assert.equal(fs.existsSync(heldOriginal), true);
+      assert.equal(readPhysical(heldOriginal).ino, original.ino);
+      assert.deepEqual(readPhysical(heldOriginal).bytes, original.bytes);
+      assert.deepEqual(readPhysical(stagedPath).bytes, original.bytes);
+      expected.push(heldOriginal, stagedPath);
+      if (control.collision) {
+        expected.push(metadata);
+        await assert.rejects(readHistory, { code: 'E_TREE_BACKUP_OWNER_INVALID' });
+      }
+      if (control.collision === 'publish' || control.unsupported) {
+        assert.deepEqual(attempts, ['publish', 'restore']);
+        assert.equal(outcome, undefined);
+        assert.deepEqual(status, ['failed']);
+      }
+      if (control.collision === 'restore') assert.deepEqual(attempts, ['restore']);
+    } else {
+      assert.deepEqual(attempts, ['restore']);
+      assert.deepEqual(await readHistory(), history, 'ordinary backup history must still see the previous metadata and copy');
+      assert.equal(readPhysical(metadata).ino, original.ino);
+      assert.deepEqual(readPhysical(metadata).bytes, original.bytes);
+      assert.equal(fs.statSync(metadata).mode, originalMode);
+      expected.push(metadata);
+    }
+    if (control.cancel) {
+      assert.deepEqual(outcome, { success: false, code: 'E_BACKUP_AUTHORING_TARGET_STALE' });
+      assert.deepEqual(status, []);
+    }
+    assert.deepEqual(fs.readdirSync(cohort).sort(), expected.map(file => path.basename(file)).sort());
+  });
 });
 
 test('periodic backup accepts only the current publication of the same registered scene', { timeout: 30000 }, async t => {
@@ -1164,42 +1244,41 @@ test('periodic backup accepts only the current publication of the same registere
 
   let retainedForeignStage;
   for (const foreign of [false, true]) await t.test(foreign
-    ? 'a substituted fallback stage is held for recovery'
-    : 'rejected fresh-target fallback removes only its owned staging', async st => {
+    ? 'a substituted fresh stage is held for recovery'
+    : 'a stale fresh-target operation removes only its owned staging', async st => {
     const finishOpen = await holdOpen();
     const cohort = path.dirname(old[0]);
     const beforeCopies = currentCopies.map(readPhysical);
     const fromStatus = events.length;
-    const stockRename = fs.promises.rename;
-    let stagedPath, requestedPath, fallbacks = 0;
-    const fault = st.mock.method(fs.promises, 'rename', async function (from, to) {
-      if (path.dirname(from) === cohort && path.basename(to).slice(14) === sceneName && from.endsWith('.tmp')) {
-        assert.equal(stagedPath, undefined, 'no late publication after fallback');
-        stagedPath = from; requestedPath = to;
-        throw Object.assign(new Error('Synthetic first rename failure'), { code: 'EACCES' });
-      }
-      if (from === requestedPath && to.endsWith('.old')) {
-        fallbacks++;
-        await assert.rejects(() => stockRename.call(this, from, to), { code: 'ENOENT' });
+    const stockOpen = fs.promises.open;
+    let stagedPath, requestedPath;
+    const fault = st.mock.method(fs.promises, 'open', async function (target, flags, ...args) {
+      const handle = await stockOpen.call(this, target, flags, ...args);
+      const name = path.basename(target).replace(/\.[a-f0-9]{10}\.tmp$/u, '');
+      if (flags !== 'wx' || path.dirname(target) !== cohort || name.slice(14) !== sceneName) return handle;
+      assert.equal(stagedPath, undefined, 'one staged body for this operation');
+      stagedPath = target;
+      requestedPath = path.join(cohort, name);
+      const write = handle.writeFile;
+      handle.writeFile = async function (...payload) {
+        await write.apply(this, payload);
         if (foreign) {
           fs.renameSync(stagedPath, path.join(host.root, 'retained-original-stage'));
           fs.writeFileSync(stagedPath, 'Foreign staging stays intact.', { flag: 'wx' });
           retainedForeignStage = { path: stagedPath, physical: readPhysical(stagedPath) };
         }
         await finishOpen();
-        throw Object.assign(new Error('Fresh target has no prior file'), { code: 'ENOENT' });
-      }
-      return stockRename.call(this, from, to);
+      };
+      return handle;
     });
     const observer = holdNextSnapshot(host);
     const snapshot = guardInput();
     try {
       const operation = run();
-      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing fallback request'))]);
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing fresh target request'))]);
       await observer.deliver(request, snapshot);
       assert.deepEqual(await operation, { success: false, code: 'E_BACKUP_AUTHORING_TARGET_STALE' });
     } finally { observer.restore(); fault.mock.restore(); await finishOpen(); }
-    assert.equal(fallbacks, 1);
     assert.ok(stagedPath);
     assert.equal(fs.existsSync(stagedPath), foreign);
     if (foreign) assert.deepEqual(readPhysical(stagedPath), retainedForeignStage.physical);
@@ -1219,10 +1298,10 @@ test('periodic backup accepts only the current publication of the same registere
     const before = copies(), originalCopies = before.map(readPhysical);
     assert.equal(before.length, 50);
     const from = events.length;
-    const stockRename = fs.promises.rename;
+    const stockLink = fs.promises.link;
     let accepted;
-    const fault = st.mock.method(fs.promises, 'rename', async function (source, target) {
-      const result = await stockRename.call(this, source, target);
+    const fault = st.mock.method(fs.promises, 'link', async function (source, target) {
+      const result = await stockLink.call(this, source, target);
       if (path.dirname(target) === cohort && path.basename(target).slice(14) === sceneName && source.endsWith('.tmp')) {
         assert.equal(accepted, undefined);
         accepted = target;
@@ -1255,6 +1334,63 @@ test('periodic backup accepts only the current publication of the same registere
     assert.equal(copies().length, 50);
     assert.deepEqual(copies().filter(file => file !== copies().at(-1)), [...before.slice(2), accepted].sort());
     assert.deepEqual(readPhysical(retainedForeignStage.path), retainedForeignStage.physical);
+  });
+
+  await t.test('fresh backup body refuses a native collision without rotating history', async st => {
+    const before = copies(), physical = before.map(readPhysical);
+    const beforeStatus = events.length;
+    const stockLink = fs.promises.link;
+    const snapshot = guardInput();
+    let foreign;
+    const fault = st.mock.method(fs.promises, 'link', async function (source, target) {
+      if (path.dirname(target) === path.dirname(before[0]) && path.basename(target).slice(14) === sceneName && source.endsWith('.tmp')) {
+        assert.equal(foreign, undefined);
+        fs.writeFileSync(target, 'Foreign body at the native destination.', { flag: 'wx' });
+        foreign = { source, target, physical: readPhysical(target) };
+      }
+      return stockLink.call(this, source, target);
+    });
+    const observer = holdNextSnapshot(host);
+    try {
+      const operation = run();
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing fresh collision request'))]);
+      await observer.deliver(request, { ...snapshot, content: 'Different bytes for the exclusive backup body.' });
+      assert.equal(await operation, undefined);
+    } finally { observer.restore(); fault.mock.restore(); }
+    assert.ok(foreign);
+    assert.deepEqual(readPhysical(foreign.target), foreign.physical);
+    assert.equal(readPhysical(foreign.source).bytes.toString('utf8'), 'Different bytes for the exclusive backup body.');
+    assert.deepEqual(copies(), [...before, foreign.target].sort());
+    assert.deepEqual(before.map(readPhysical), physical);
+    assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
+  });
+
+  await t.test('a body already occupying the next backup name remains untouched', async st => {
+    const before = copies(), physical = before.map(readPhysical);
+    const beforeStatus = events.length;
+    const stockLstat = fs.promises.lstat;
+    let foreign;
+    const fault = st.mock.method(fs.promises, 'lstat', async function (target, options) {
+      if (options?.bigint && path.dirname(target) === path.dirname(before[0]) && path.basename(target).slice(14) === sceneName && !foreign) {
+        fs.writeFileSync(target, 'Foreign body before the first identity read.', { flag: 'wx' });
+        foreign = { target, physical: readPhysical(target) };
+      }
+      return stockLstat.call(this, target, options);
+    });
+    const observer = holdNextSnapshot(host);
+    try {
+      const operation = run();
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing occupied target request'))]);
+      await observer.deliver(request, { ...guardInput(), content: 'Different bytes for an already occupied name.' });
+      assert.equal(await operation, undefined);
+    } finally { observer.restore(); fault.mock.restore(); }
+    assert.ok(foreign);
+    assert.deepEqual(readPhysical(foreign.target), foreign.physical);
+    assert.deepEqual(copies(), [...before, foreign.target].sort());
+    assert.deepEqual(before.map(readPhysical), physical);
+    assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
   });
 });
 

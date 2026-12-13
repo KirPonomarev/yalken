@@ -143,7 +143,26 @@ async function readFile(filePath) {
   }
 }
 
-async function writeFileAtomic(filePath, content, beforePublish, { guardStaging = false } = {}) {
+function assertOwnedBackupName(filePath, expected, links = 1n) {
+  const actual = fsSync.lstatSync(filePath, { bigint: true });
+  if (!expected || !actual.isFile() || actual.dev !== expected.dev || actual.ino !== expected.ino || actual.nlink !== links) {
+    throw new Error('Atomic backup file identity changed');
+  }
+}
+
+async function moveOwnedBackupExclusively(source, target, expected, assertPublication) {
+  assertOwnedBackupName(source, expected);
+  assertPublication?.();
+  // Both names are siblings. The link fails atomically if the target already
+  // exists. Retain the source until both names are proven to be our inode.
+  await fs.link(source, target);
+  assertOwnedBackupName(source, expected, 2n);
+  assertOwnedBackupName(target, expected, 2n);
+  await fs.unlink(source);
+  assertOwnedBackupName(target, expected);
+}
+
+async function writeFileAtomic(filePath, content, beforePublish, { guardStaging = false, createOnly = false } = {}) {
   const directory = path.dirname(filePath);
   const baseName = path.basename(filePath);
   const randomSuffix = crypto.randomBytes(5).toString('hex');
@@ -153,11 +172,12 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
   const preserveReplacementMode = process.platform !== 'win32';
   let replacementTarget = null, targetWasAbsent = false;
   try {
-    const stat = await fs.lstat(filePath);
+    const stat = await fs.lstat(filePath, { bigint: true });
+    if (createOnly) return { success: false, error: 'Atomic backup target already exists' };
     if (stat.isDirectory()) {
       return { success: false, error: 'Target path is a directory' };
     }
-    if (guardStaging && (!stat.isFile() || stat.nlink !== 1)) return { success: false, error: 'Target path is not an owned regular file' };
+    if (guardStaging && (!stat.isFile() || stat.nlink !== 1n)) return { success: false, error: 'Target path is not an owned regular file' };
     if (stat.isFile() && (guardStaging || preserveReplacementMode)) replacementTarget = stat;
   } catch (error) {
     if (error && error.code !== 'ENOENT') {
@@ -166,17 +186,13 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
     targetWasAbsent = true;
   }
 
-  const isAbsent = target => {
-    try { fsSync.lstatSync(target); return false; }
-    catch (error) { return error.code === 'ENOENT'; }
-  };
-  const replacementMode = preserveReplacementMode && replacementTarget ? replacementTarget.mode & 0o777 : null;
+  const replacementMode = preserveReplacementMode && replacementTarget ? Number(replacementTarget.mode & 0o777n) : null;
   async function assertCurrentReplacement() {
     if (!replacementTarget) return;
-    const current = await fs.lstat(filePath);
+    const current = await fs.lstat(filePath, { bigint: true });
     if (!current.isFile() || current.dev !== replacementTarget.dev || current.ino !== replacementTarget.ino
-      || (guardStaging && current.nlink !== 1)
-      || (replacementMode !== null && (current.mode & 0o777) !== replacementMode)) {
+      || (guardStaging && current.nlink !== 1n)
+      || (replacementMode !== null && Number(current.mode & 0o777n) !== replacementMode)) {
       throw new Error('Target file changed before replacement');
     }
   }
@@ -184,20 +200,15 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
   let tempOwned = false, stagingIdentity = null;
   const ownsStage = () => {
     if (!guardStaging) return tempOwned;
-    if (!stagingIdentity) return false;
     try {
-      const now = fsSync.lstatSync(tempPath);
-      return now.isFile() && now.nlink === 1 && now.dev === stagingIdentity.dev && now.ino === stagingIdentity.ino;
+      assertOwnedBackupName(tempPath, stagingIdentity);
+      return true;
     } catch { return false; }
   };
   const removeOwnedStage = async () => {
     if (ownsStage()) { try { await fs.unlink(tempPath); } catch {} }
   };
-  const assertStage = () => {
-    if (guardStaging && (!ownsStage() || targetWasAbsent && !isAbsent(filePath))) {
-      throw new Error('Atomic backup staging or target changed');
-    }
-  };
+  let assertPublication;
   try {
     if (guardStaging) (await beforePublish())();
     await fs.mkdir(directory, { recursive: true });
@@ -210,7 +221,7 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
       tempOwned = true;
       try {
         if (guardStaging) {
-          stagingIdentity = await handle.stat();
+          stagingIdentity = await handle.stat({ bigint: true });
           (await beforePublish())();
         }
         await handle.writeFile(content, 'utf-8');
@@ -219,14 +230,45 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
         await handle.close();
       }
     }
-    const assertPublication = beforePublish && await beforePublish();
+    assertPublication = beforePublish && await beforePublish();
     await assertCurrentReplacement();
-    assertStage();
+    if (guardStaging) assertOwnedBackupName(tempPath, stagingIdentity);
     assertPublication?.();
   } catch (error) {
     await removeOwnedStage();
     if (error?.code?.startsWith('E_NOTES_PUBLICATION_')) throw error;
     return { success: false, error: error.message };
+  }
+
+  if (guardStaging) {
+    let oldMoved = false;
+    try {
+      if (!targetWasAbsent) {
+        await moveOwnedBackupExclusively(filePath, oldPath, replacementTarget, assertPublication);
+        oldMoved = true;
+        assertPublication = await beforePublish();
+      }
+      await moveOwnedBackupExclusively(tempPath, filePath, stagingIdentity, assertPublication);
+    } catch (error) {
+      if (oldMoved) {
+        try {
+          await moveOwnedBackupExclusively(oldPath, filePath, replacementTarget);
+          await removeOwnedStage();
+        } catch { /* Leave both the foreign target and the recovery material. */ }
+      }
+      return { success: false, error: error.message };
+    }
+
+    if (oldMoved) {
+      try {
+        assertOwnedBackupName(filePath, stagingIdentity);
+        assertOwnedBackupName(oldPath, replacementTarget);
+        await fs.unlink(oldPath);
+      } catch (error) {
+        return { success: false, error: error.message };
+      }
+    }
+    return { success: true };
   }
 
   try {
@@ -237,7 +279,6 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
     try {
       const assertPublication = beforePublish && await beforePublish();
       await assertCurrentReplacement();
-      assertStage();
       assertPublication?.();
     } catch (error) {
       await removeOwnedStage();
@@ -257,7 +298,6 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
 
     try {
       const assertPublication = beforePublish && await beforePublish();
-      assertStage();
       assertPublication?.();
       await fs.rename(tempPath, filePath);
       if (oldMoved) {
@@ -269,19 +309,12 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
     } catch (secondError) {
       let restored = false;
       try {
-        const ownsPrior = () => {
-          if (!replacementTarget || !isAbsent(filePath)) return false;
-          const actual = fsSync.lstatSync(oldPath);
-          return actual.isFile() && actual.nlink === 1 && actual.dev === replacementTarget.dev && actual.ino === replacementTarget.ino;
-        };
-        if (oldMoved && (!guardStaging || ownsPrior())) {
+        if (oldMoved) {
           await fs.rename(oldPath, filePath);
           restored = true;
         }
       } catch {}
-      if (restored || guardStaging && targetWasAbsent && !oldMoved && isAbsent(oldPath) && isAbsent(filePath)) {
-        await removeOwnedStage();
-      }
+      if (restored) await removeOwnedStage();
       // Если восстановить не удалось — лучше оставить temp/old на диске, чем потерять данные.
       if (secondError?.code?.startsWith('E_NOTES_PUBLICATION_')) throw secondError;
       return { success: false, error: secondError.message || renameError.message };

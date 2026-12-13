@@ -38,7 +38,10 @@ async function writeReceiptOrBackupThroughAtomicGateway({
     observeGateway,
     executeGateway: async ({ authorityIdentity }) => {
       const writeResult = beforePublish
-        ? await fileManager.writeFileAtomic(targetPath, content, beforePublish, { guardStaging: true })
+        ? await fileManager.writeFileAtomic(targetPath, content, beforePublish, {
+          guardStaging: true,
+          createOnly: authorityIdentity.targetRole === ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.GENERIC_BACKUP_CONTENT,
+        })
         : await fileManager.writeFileAtomic(targetPath, content);
       return {
         ...writeResult,
@@ -80,7 +83,8 @@ async function createBackup(filePath, content, options = {}) {
     const fileId = crypto.createHash('sha256').update(identityPath).digest('hex');
     const backupsPath = await ensureBackupsFolder(fileId, basePath, beforePublish);
     if (location) await location.assertCurrent();
-    await writeMetaFile(backupsPath, identityPath, fileId, beforePublish);
+    const metadata = await writeMetaFile(backupsPath, identityPath, fileId, beforePublish);
+    if (beforePublish && !metadata.success) return metadata;
 
     const fileName = path.basename(safeFilePath);
     const timestamp = Date.now();
@@ -131,15 +135,15 @@ async function writeMetaFile(backupsPath, filePath, subjectDigest, beforePublish
       originalPath: filePath,
       baseName: path.basename(filePath)
     };
-    await writeReceiptOrBackupThroughAtomicGateway({
+    return await writeReceiptOrBackupThroughAtomicGateway({
       targetPath: metaPath,
       content: JSON.stringify(meta, null, 2),
       targetRole: ATOMIC_RECEIPT_BACKUP_TARGET_ROLES.GENERIC_BACKUP_METADATA,
       subjectDigest,
       beforePublish,
     });
-  } catch {
-    // Игнорируем сбои записи meta
+  } catch (error) {
+    return { success: false, error: error.message };
   }
 }
 
