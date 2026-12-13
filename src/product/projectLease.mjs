@@ -712,7 +712,7 @@ export function createProjectLeaseManager(input = {}) {
     return true;
   }
 
-  async function withLease(projectId, operation) {
+  async function runWithLease(projectId, operation, requireRelease) {
     if (typeof operation !== 'function') {
       throw typedError('E_PROJECT_LEASE_OPERATION_INVALID', 'PROJECT_LEASE_OPERATION_REQUIRED');
     }
@@ -721,9 +721,12 @@ export function createProjectLeaseManager(input = {}) {
     lease.renew = (binding) => renew(lease, binding);
     lease.publish = (publication) => publish(lease, publication);
     let stopHeartbeat = null;
+    let completed = false;
     try {
       stopHeartbeat = await startHeartbeat(lease);
-      return await operation(lease);
+      const result = await operation(lease);
+      completed = true;
+      return result;
     } finally {
       let heartbeatError = null;
       if (stopHeartbeat) {
@@ -733,8 +736,14 @@ export function createProjectLeaseManager(input = {}) {
           heartbeatError = error;
         }
       }
-      await release(lease);
+      const released = await release(lease);
       if (heartbeatError) throw heartbeatError;
+      if (requireRelease && completed && released !== true) {
+        throw typedError('E_PROJECT_LEASE_OWNERSHIP_LOST', 'PROJECT_LEASE_RELEASE_UNCONFIRMED', {
+          projectId: lease.projectId,
+          fencingGeneration: lease.fencingGeneration,
+        });
+      }
     }
   }
 
@@ -751,7 +760,8 @@ export function createProjectLeaseManager(input = {}) {
     renew,
     publish,
     release,
-    withLease,
+    withLease: (projectId, operation) => runWithLease(projectId, operation, false),
+    withConfirmedRelease: (projectId, operation) => runWithLease(projectId, operation, true),
     paths: pathsFor,
   });
 }

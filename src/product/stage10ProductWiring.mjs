@@ -330,7 +330,7 @@ async function maybeAwait(value) {
   return value && typeof value.then === 'function' ? await value : value;
 }
 
-function validatePersistedBundle(bundleInput, projectId) {
+export function validatePersistedBundle(bundleInput, projectId) {
   if (!isPlainObject(bundleInput)) {
     throw typedError('E_STAGE10_PERSISTED_BUNDLE_MISSING', 'stage10.productWiring.reopen', 'STAGE10_PERSISTED_BUNDLE_REQUIRED');
   }
@@ -1663,6 +1663,15 @@ export function buildStage10ProductReadModels(sessionInput, capabilitySnapshot =
 }
 
 export async function createStage10ProductRuntime(input = {}) {
+  return buildStage10ProductRuntime(input);
+}
+
+export async function reopenStage10VerifiedProductRuntime(input, handle) {
+  const { takeStage10VerifiedCleanReopen } = await import('./stage10MainPersistenceAdapter.mjs');
+  return buildStage10ProductRuntime(input, takeStage10VerifiedCleanReopen(input.persistencePort, input.projectId, handle));
+}
+
+async function buildStage10ProductRuntime(input, verifiedReopen = null) {
   assertAtlasAuthoredTimeKnowledgeCoreState(readAtlasAuthoredTimeKnowledgeOwnData(input, 'initialCoreState'));
   assertAtlasAuthoredDecisionCoreState(readAtlasAuthoredTimeKnowledgeOwnData(input, 'initialCoreState'));
   assertAtlasBookAuthoringCoreState(readAtlasAuthoredTimeKnowledgeOwnData(input, 'initialCoreState'));
@@ -1678,11 +1687,12 @@ export async function createStage10ProductRuntime(input = {}) {
   if (!projectId) {
     throw typedError('E_STAGE10_PROJECT_ID_REQUIRED', 'stage10.productWiring.createRuntime', 'PROJECT_ID_REQUIRED');
   }
-  const persisted = await maybeAwait(persistencePort.readStage10State(projectId));
-  let verifiedBundle;
+  const persisted = verifiedReopen ? null : await maybeAwait(persistencePort.readStage10State(projectId));
+  let verifiedBundle = verifiedReopen;
   if (persisted) {
     verifiedBundle = validatePersistedBundle(persisted, projectId);
-  } else {
+  }
+  if (!verifiedBundle) {
     if (input.requireExistingState === true) {
       throw typedError('E_STAGE10_PERSISTED_BUNDLE_MISSING', 'stage10.productWiring.reopen', 'STAGE10_PERSISTED_BUNDLE_REQUIRED');
     }
@@ -1939,7 +1949,7 @@ export async function createStage10ProductRuntime(input = {}) {
     });
   }
 
-  return {
+  const runtime = {
     dispatchVisibleCommand,
     commitNotesPublication,
     getPreviousCoreRevision,
@@ -1956,6 +1966,20 @@ export async function createStage10ProductRuntime(input = {}) {
     getCommandReceiptAuthorityHead: () => cloneJson(authorityState.store.currentHead),
     getIntegrityAnchor: () => cloneJson(authorityState.integrityAnchor),
     getVisibleSurface: () => buildSurface(session),
+  };
+  if (!verifiedReopen) return runtime;
+
+  const views = deriveViews(session, capabilitySnapshot, authorityState.store);
+  return {
+    runtime,
+    hasStoryEvents: Object.hasOwn(session.coreState.data.projects[projectId]?.atlas ?? {}, 'storyEvents'),
+    readModels: {
+      surface: buildSurface(session),
+      comments: views.comments,
+      history: views.history,
+      historyPacket: views.historyPacket,
+      replay: verifiedReopen.replay,
+    },
   };
 }
 

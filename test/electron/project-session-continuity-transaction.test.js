@@ -9,8 +9,9 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const test = require('node:test');
 const openMain = require('../support/atlas-reader-main.cjs');
-const { commitPathFor } = require('../../src/core/project-transaction-v1.cjs');
+const { commitPathFor, journalPathFor } = require('../../src/core/project-transaction-v1.cjs');
 
+const reopenProbeKey = Symbol.for('yalken.test.stage10-clean-reopen');
 const archived = 'Archive-only line works here.';
 const working = 'Working sentence includes anchor.';
 const position = { start: 8, end: 14 };
@@ -105,6 +106,123 @@ function firstStartupPublication(root) {
   return editor;
 }
 
+function cleanReopenProbe(root, projectId, fault) {
+  const child = spawnSync(process.execPath, [__filename, '--clean-reopen-probe', root, projectId, fault], {
+    encoding: 'utf8', timeout: 10000,
+  });
+  if (child.error) throw child.error;
+  assert.equal(child.status, 0, child.stderr + child.stdout);
+  return JSON.parse(child.stdout);
+}
+
+async function observeCleanReopen(root, projectId, fault) {
+  const events = [];
+  let active;
+  let replayed = false;
+  const heldLease = path.join(root, 'held-test-lease');
+  const heldSession = path.join(root, 'held-test-session');
+  const sameBytesStage = path.join(root, 'test-session-replacement');
+  globalThis[reopenProbeKey] = {
+    reportStarted(project) {
+      if (project === projectId) events.push({ phase: 'engine', generation: active?.fencingGeneration ?? null });
+    },
+    acquired(lease) {
+      if (lease.projectId !== projectId) return;
+      assert.equal(active, undefined);
+      active = lease;
+    },
+    beforeRelease(lease) {
+      if (active !== lease || !replayed || fault !== 'release-false') return;
+      const owner = JSON.parse(fs.readFileSync(lease.paths.metadata, 'utf8'));
+      assert.equal(owner.ownerPid, process.pid);
+      assert.equal(owner.ownerTokenDigest, lease.ownerTokenDigest);
+      assert.equal(owner.fencingGeneration, lease.fencingGeneration);
+      assert.ok(lease.paths.leaseDirectory.startsWith(path.join(root, 'userData') + path.sep));
+      fs.renameSync(lease.paths.leaseDirectory, heldLease);
+    },
+    released(lease, released) {
+      if (active !== lease) return;
+      events.push({ phase: 'release', generation: lease.fencingGeneration, released });
+      active = undefined;
+    },
+    afterReplay(project, replay) {
+      if (project !== projectId) return;
+      events.push({ phase: 'replay', generation: active?.fencingGeneration ?? null, hash: replay.replayHash });
+      replayed = true;
+      if (fault !== 'inode') return;
+      assert.ok(active);
+      const book = path.join(root, 'Documents', 'craftsman');
+      const files = fs.readdirSync(book, { recursive: true }).filter(file => file.endsWith('/product-session.v2.json'));
+      assert.equal(files.length, 1);
+      const session = path.join(book, files[0]);
+      assert.equal(fs.realpathSync(session), session);
+      const prior = fs.lstatSync(session);
+      assert.ok(prior.isFile() && prior.nlink === 1);
+      const raw = fs.readFileSync(session);
+      assert.equal(JSON.parse(raw).projectId, projectId);
+      fs.writeFileSync(sameBytesStage, raw, { flag: 'wx', mode: prior.mode & 0o777 });
+      fs.chmodSync(sameBytesStage, prior.mode & 0o777);
+      fs.linkSync(session, heldSession);
+      fs.renameSync(sameBytesStage, session);
+      const current = fs.lstatSync(session);
+      assert.notEqual(current.ino, prior.ino);
+      assert.equal(fs.lstatSync(heldSession).ino, prior.ino);
+      assert.deepEqual(fs.readFileSync(session), raw);
+      events.push({ phase: 'replace-session-inode', before: prior.ino, after: current.ino });
+    },
+  };
+  const probe = 'globalThis[Symbol.for("yalken.test.stage10-clean-reopen")]';
+  const sourceEdit = (source, oldLine, newLine) => {
+    assert.equal(source.split(oldLine).length, 2, oldLine);
+    return source.replace(oldLine, () => newLine);
+  };
+  const leasePath = path.resolve('src/product/projectLease.mjs');
+  let leaseSource = fs.readFileSync(leasePath, 'utf8');
+  leaseSource = sourceEdit(leaseSource, '    const lease = await acquire(projectId);',
+    '    const lease = await acquire(projectId);\n    ' + probe + '.acquired(lease);');
+  const start = leaseSource.indexOf('  async function release(lease) {');
+  const end = leaseSource.indexOf('\n  async function ', start + 1);
+  assert.ok(start >= 0 && end > start);
+  let releaseSource = leaseSource.slice(start, end);
+  releaseSource = sourceEdit(releaseSource, '  async function release(lease) {',
+    '  async function release(lease) {\n    ' + probe + '.beforeRelease(lease);');
+  for (const result of [true, false]) {
+    releaseSource = sourceEdit(releaseSource, 'return ' + result + ';',
+      probe + '.released(lease, ' + result + ');\n    return ' + result + ';');
+  }
+  leaseSource = leaseSource.slice(0, start) + releaseSource + leaseSource.slice(end);
+  const wiringPath = path.resolve('src/product/stage10ProductWiring.mjs');
+  const call = '  const replay = replayPersistedSession(session, verified.store);';
+  const wiringSource = sourceEdit(fs.readFileSync(wiringPath, 'utf8'), call,
+    call + '\n  ' + probe + '.afterReplay(projectId, replay);');
+  const replayPath = path.resolve('src/collab/eventLog.mjs');
+  const entry = 'export function buildOperationReplayReport(input = {}) {';
+  const replaySource = sourceEdit(fs.readFileSync(replayPath, 'utf8'), entry,
+    entry + '\n  ' + probe + '.reportStarted(input.projectId);');
+  const loader = [
+    'let sources;',
+    'export function initialize(data) { sources = data; }',
+    'export async function load(url, context, next) {',
+    '  const result = await next(url, context);',
+    '  return Object.hasOwn(sources, url) ? { ...result, source: sources[url] } : result;',
+    '}',
+  ].join('\n');
+  Module.register('data:text/javascript;base64,' + Buffer.from(loader).toString('base64'), {
+    parentURL: pathToFileURL(__filename).href,
+    data: {
+      [pathToFileURL(leasePath).href]: leaseSource,
+      [pathToFileURL(wiringPath).href]: wiringSource,
+      [pathToFileURL(replayPath).href]: replaySource,
+    },
+  });
+  try {
+    const { editor } = await startMain(root);
+    return { events, editor };
+  } catch (error) {
+    return { events, refusal: error.message };
+  }
+}
+
 async function fixture(t) {
   const host = await openMain(t);
   t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
@@ -135,6 +253,28 @@ async function fixture(t) {
   const settingsPath = path.join(host.root, 'userData', 'settings.json');
   const settings = () => JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
   const sceneAndMarker = () => [fs.readFileSync(scenePath), fs.readFileSync(commitPathFor(scenePath))];
+  const protectedReopenFiles = () => {
+    const anchors = path.join(host.root, 'userData', 'stage10-integrity-anchors');
+    const roles = [
+      [book, 'project.craftsman.json'],
+      [book, 'product-session.v2.json'],
+      [book, 'command-receipt-authority-store.v2.json'],
+      [anchors, 'integrity-anchor.v1.json'],
+      [anchors, 'integrity-anchor.recovery.v1.json'],
+    ];
+    for (const [directory, pending] of [[book, 'pending-transaction.v1.json'], [anchors, 'pending-transaction.v1.json'],
+      [anchors, 'import-copy-intent.v1.json']]) {
+      assert.equal(fs.readdirSync(directory, { recursive: true }).some(file => path.basename(file) === pending), false);
+    }
+    return roles.map(([directory, basename]) => {
+      const entries = fs.readdirSync(directory, { recursive: true }).filter(file => path.basename(file) === basename);
+      assert.equal(entries.length, 1, basename);
+      const file = path.join(directory, entries[0]);
+      const stat = fs.lstatSync(file);
+      assert.ok(stat.isFile() && stat.nlink === 1);
+      return { file, identity: [stat.dev, stat.ino, stat.uid, stat.mode], bytes: fs.readFileSync(file) };
+    });
+  };
 
   async function restoreArchived() {
     const capsule = settings()[continuityKey];
@@ -156,7 +296,7 @@ async function fixture(t) {
     assert.deepEqual(editor.selectionRange, selectionRange);
   }
   return {
-    host, scenePath, settings, settingsPath, restoreArchived, assertEditor, sceneAndMarker,
+    host, scenePath, settings, settingsPath, restoreArchived, assertEditor, sceneAndMarker, protectedReopenFiles,
     requestLibraryOpen: () => host.invoke('ui:command-bridge', 'cmd.project.lifecycle.open', { projectId }),
     startup: () => firstStartupPublication(host.root),
     async saveWithWrongSelectionIdentity() {
@@ -172,6 +312,128 @@ async function fixture(t) {
 }
 
 function registerTests() {
+  test('clean Library Open refuses a foreign canonical anchor before writing the fence', async t => {
+    const f = await fixture(t);
+    const projectId = f.host.editor.projectId;
+    const members = f.protectedReopenFiles();
+    const pathFor = basename => members.find(member => path.basename(member.file) === basename).file;
+    const manifest = pathFor('project.craftsman.json');
+    const anchor = pathFor('integrity-anchor.v1.json');
+    const anchorRoot = path.join(f.host.root, 'userData', 'stage10-integrity-anchors');
+    const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+    assert.equal(path.dirname(anchor), path.join(anchorRoot, stage10ProjectPathIdentity(projectId).canonicalKey));
+    const fence = path.join(path.dirname(anchor), 'fencing-generation.v1.json');
+    const markerBefore = f.sceneAndMarker();
+    assert.equal(fs.existsSync(journalPathFor(manifest)), false);
+    assert.equal(JSON.parse(fs.readFileSync(anchor)).projectId, projectId);
+
+    const other = await f.host.invoke('ui:command-bridge', 'cmd.project.lifecycle.create', {
+      projectName: 'Synthetic Foreign Anchor',
+    });
+    assert.equal(other.ok, true, JSON.stringify(other));
+    const otherId = other.value.projectId;
+    assert.notEqual(otherId, projectId);
+    assert.equal(f.host.editor.projectId, otherId);
+    const foreign = fs.readFileSync(path.join(anchorRoot, stage10ProjectPathIdentity(otherId).canonicalKey, path.basename(anchor)));
+    assert.equal(JSON.parse(foreign).projectId, otherId);
+    fs.writeFileSync(anchor, foreign);
+    const protectedBefore = members.map(({ file }) => fs.readFileSync(file));
+
+    const readFence = () => ({
+      raw: fs.readFileSync(fence, 'utf8'),
+      identity: fs.lstatSync(fence).ino,
+    });
+    const before = readFence();
+    assert.equal(JSON.parse(before.raw).projectId, projectId);
+    const { createStage10MainPersistenceAdapter } = await import('../../src/product/stage10MainPersistenceAdapter.mjs');
+    const stock = createStage10MainPersistenceAdapter({ projectRoot: path.dirname(manifest), anchorRoot });
+    await assert.rejects(stock.readStage10State(projectId), { code: 'E_STAGE10_PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT' });
+    assert.deepEqual(readFence(), before);
+
+    const editor = f.host.editor;
+    const sends = [];
+    const contents = f.host.window.webContents;
+    const send = contents.send;
+    contents.send = function(channel, ...args) {
+      if (channel === 'editor:set-text') sends.push(args[0]);
+      return send.call(this, channel, ...args);
+    };
+    let reply;
+    try { reply = await f.requestLibraryOpen(); }
+    finally { contents.send = send; }
+    const after = readFence();
+    t.diagnostic(JSON.stringify({ projectId, foreignAnchorProjectId: otherId, before, after, reply, publications: sends.length }));
+    assert.deepEqual(after, before);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, 'PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT');
+    assert.equal(reply.value.code, 'E_STAGE10_APPLICATION_BOOTSTRAP_FAILED_CLOSED');
+    assert.equal(reply.value.reason, 'PROJECT_KEY_MIGRATION_IDENTITY_CONFLICT');
+    assert.deepEqual(sends, []);
+    assert.equal(f.host.editor, editor);
+    assert.deepEqual(f.sceneAndMarker(), markerBefore);
+    assert.deepEqual(members.map(({ file }) => fs.readFileSync(file)), protectedBefore);
+    assert.equal(fs.existsSync(journalPathFor(manifest)), false);
+    for (const pending of ['pending-transaction.v1.json', 'import-copy-intent.v1.json']) {
+      assert.equal(fs.existsSync(path.join(path.dirname(anchor), pending)), false);
+    }
+  });
+
+  test('clean startup validates replay within its successful project lease', async t => {
+    const f = await fixture(t);
+    const before = f.sceneAndMarker();
+    const protectedBefore = f.protectedReopenFiles();
+    const projectId = f.settings()[continuityKey].projectId;
+    const result = cleanReopenProbe(f.host.root, projectId, 'none');
+    assert.equal(result.refusal, undefined);
+    const replay = result.events.filter(event => event.phase === 'replay');
+    assert.equal(replay.length, 1);
+    assert.ok(Number.isSafeInteger(replay[0].generation), JSON.stringify(result.events));
+    assert.deepEqual(result.events.filter(event => event.phase === 'engine'),
+      [{ phase: 'engine', generation: replay[0].generation }]);
+    const release = result.events.find(event => event.phase === 'release' && event.generation === replay[0].generation);
+    assert.deepEqual(release, { phase: 'release', generation: replay[0].generation, released: true });
+    assert.ok(result.events.indexOf(release) > result.events.indexOf(replay[0]));
+    f.assertEditor(result.editor, working, position);
+    assert.deepEqual(f.sceneAndMarker(), before);
+    assert.deepEqual(f.protectedReopenFiles(), protectedBefore);
+  });
+
+  for (const [fault, code] of [
+    ['inode', 'E_STAGE10_PERSISTENCE_REOPEN_SOURCE_CHANGED'],
+    ['release-false', 'E_PROJECT_LEASE_OWNERSHIP_LOST'],
+  ]) {
+    test('clean startup rejects ' + fault + ' after successful replay', async t => {
+      const f = await fixture(t);
+      const before = f.sceneAndMarker();
+      const protectedBefore = f.protectedReopenFiles();
+      const pointer = f.settings()[continuityKey];
+      const result = cleanReopenProbe(f.host.root, pointer.projectId, fault);
+      assert.equal(result.editor, undefined);
+      assert.equal(result.refusal, 'Yalken recovery required: Project recovery failed safely: ' + code);
+      const replay = result.events.filter(event => event.phase === 'replay');
+      assert.equal(replay.length, 1);
+      assert.deepEqual(result.events.filter(event => event.phase === 'engine'),
+        [{ phase: 'engine', generation: replay[0].generation }]);
+      assert.ok(Number.isSafeInteger(replay[0].generation), JSON.stringify(result.events));
+      const release = result.events.find(event => event.phase === 'release' && event.generation === replay[0].generation);
+      assert.deepEqual(release, { phase: 'release', generation: replay[0].generation, released: fault !== 'release-false' });
+      assert.ok(result.events.indexOf(release) > result.events.indexOf(replay[0]));
+      if (fault === 'inode') {
+        const [replacement] = result.events.filter(event => event.phase === 'replace-session-inode');
+        assert.ok(replacement);
+        assert.ok(result.events.indexOf(replacement) > result.events.indexOf(replay[0]));
+        assert.ok(result.events.indexOf(replacement) < result.events.indexOf(release));
+        const session = protectedBefore.find(member => path.basename(member.file) === 'product-session.v2.json');
+        assert.equal(session.identity[1], replacement.before);
+        assert.deepEqual(fs.readFileSync(path.join(f.host.root, 'held-test-session')), session.bytes);
+        session.identity[1] = replacement.after;
+      }
+      assert.deepEqual(f.sceneAndMarker(), before);
+      assert.deepEqual(f.protectedReopenFiles(), protectedBefore);
+      assert.deepEqual(f.settings()[continuityKey], pointer);
+    });
+  }
+
   test('startup and library reopen keep the position for the same committed scene', async t => {
     const f = await fixture(t);
     const capsule = f.settings()[continuityKey];
@@ -302,7 +564,13 @@ function registerTests() {
   });
 }
 
-if (process.argv[2] === '--startup') {
+if (process.argv[2] === '--clean-reopen-probe') {
+  observeCleanReopen(process.argv[3], process.argv[4], process.argv[5]).then(result => {
+    process.stdout.write(JSON.stringify(result), () => process.exit(0));
+  }, error => {
+    process.stderr.write(String(error.stack || error), () => process.exit(1));
+  });
+} else if (process.argv[2] === '--startup') {
   startMain(process.argv[3]).then(result => {
     process.stdout.write(JSON.stringify(result), () => process.exit(0));
   }, error => {

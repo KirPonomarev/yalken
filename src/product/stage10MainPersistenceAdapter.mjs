@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
 import { createStage10IntegrityAnchor, validateStage10IntegrityAnchor, stage10SessionDigest, stage10AuthorityStoreDigest } from './stage10IntegrityAnchor.mjs';
-import { validateStage10MissingAnchorRecoveryPair } from './stage10ProductWiring.mjs';
+import { validatePersistedBundle, validateStage10MissingAnchorRecoveryPair } from './stage10ProductWiring.mjs';
 import { STAGE10_NOTES_PUBLICATION_COMMAND, verifyNotesPublicationAuthority } from './stage10CommandReceiptAuthorityHead.mjs';
 import projectTransactions from '../core/project-transaction-v1.cjs';
 import { createMainProjectManifestAuthority } from './mainProjectManifestAuthority.mjs';
@@ -31,6 +31,23 @@ const AUTHORITY_FILENAME = 'command-receipt-authority-store.v2.json';
 const RECOVERY_DIRNAME = 'recovery';
 const PROJECT_TRUTH_RECOVERY_FILENAME = 'project-truth.latest.v1.json';
 const PROJECT_SERIALIZATION_QUEUES = new Map();
+const CLEAN_REOPEN_READERS = new WeakMap();
+const CLEAN_REOPEN_RESULTS = new WeakMap();
+
+export async function readStage10VerifiedCleanReopen(port, projectId) {
+  const read = CLEAN_REOPEN_READERS.get(port);
+  return read ? read(projectId) : null;
+}
+
+export function takeStage10VerifiedCleanReopen(port, projectId, handle) {
+  const result = CLEAN_REOPEN_RESULTS.get(handle);
+  if (!result || result.port !== port || result.projectId !== projectId) {
+    throw typedError('E_STAGE10_PERSISTED_BUNDLE_INVALID', 'VERIFIED_REOPEN_HANDLE_REQUIRED');
+  }
+  CLEAN_REOPEN_RESULTS.delete(handle);
+  result.assertCurrent();
+  return result.verified;
+}
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
@@ -602,7 +619,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       : boundedExpiryMs);
   }
 
-  async function ensureProjectAnchorRootBinding(projectId) {
+  async function ensureProjectAnchorRootBinding(projectId, { allowLegacyMigration = true } = {}) {
     const identity = projectIdentity(projectId);
     const canonicalRoot = path.join(anchorRoot, identity.canonicalKey);
     const legacyRoot = path.join(anchorRoot, identity.legacyKey);
@@ -632,6 +649,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         }
         return { identity, migrated: false };
       }
+      if (!allowLegacyMigration) return null;
       if (!legacy.exists) return { identity, migrated: false };
       if (!legacy.projectId) {
         if (legacy.entries.length === 0) return { identity, migrated: false };
@@ -1462,14 +1480,14 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) copyReject('COPY_DIRECTORY_BOUNDARY');
     }
   }
-  async function copyRaw(base, target, optional = false, consume = null, links = 1n) {
+  async function copyRaw(base, target, optional = false, consume = null, links = 1n, sizeLimit = 32n * 1024n * 1024n) {
     let parent, handle;
     try {
       await copyDirectory(base, path.dirname(target));
       parent = await fs.open(path.dirname(target), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
       const parentBefore = await parent.stat({ bigint: true });
       const before = await fs.lstat(target, { bigint: true });
-      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== links || before.size > 32n * 1024n * 1024n) copyReject('COPY_RAW_FILE_BOUNDARY');
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== links || (sizeLimit !== null && before.size > sizeLimit)) copyReject('COPY_RAW_FILE_BOUNDARY');
       handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
       const opened = await handle.stat({ bigint: true });
       if (opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== links || !opened.isFile()) copyReject('COPY_RAW_OPEN_CHANGED');
@@ -1829,6 +1847,113 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     const { intent } = last.details;
     await assertNotesIntentImage(intent, last.status === 'PREPARED' ? intent.beforeNotesDigest : intent.afterNotesDigest);
     await lease.assertOwned();
+  }
+
+  async function readVerifiedCleanReopen(projectId) {
+    const paths = pathsFor(projectId);
+    const manifest = path.join(projectRoot, 'project.craftsman.json');
+    const leasePaths = leaseManager.paths(projectId);
+    const excluded = [
+      paths.transaction,
+      path.join(paths.anchorRoot, 'import-copy-intent.v1.json'),
+      path.join(anchorRoot, paths.legacyProjectKey),
+      projectTransactions.journalPathFor(manifest),
+      leasePaths.legacyMetadataV1,
+      leasePaths.legacyMetadataV2,
+    ];
+    const required = [paths.anchor, paths.session, paths.authority];
+    function present(target) {
+      try { lstatSync(target); return true; }
+      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    }
+    const eligible = () => !input.importCopyIntent && !excluded.some(present) && required.every(present);
+    if (!eligible()) return null;
+
+    return serializeProjectOperation(projectId, async () => {
+      if (!eligible()) return null;
+      const canonical = await ensureProjectAnchorRootBinding(projectId, { allowLegacyMigration: false });
+      if (!canonical || !eligible()) return null;
+      const prepared = await leaseManager.withConfirmedRelease(projectId, async lease => {
+        await lease.assertOwned();
+        if (!eligible()) return null;
+
+        const members = [
+          ['manifest', projectRoot, manifest],
+          ['session', projectRoot, paths.session],
+          ['authorityStore', projectRoot, paths.authority],
+          ['integrityAnchor', anchorRoot, paths.anchor],
+          ['previousIntegrityAnchor', anchorRoot, paths.anchorRecovery, true],
+          ['fence', anchorRoot, lease.paths.fence],
+        ];
+        const directories = new Map();
+        const recheck = [];
+        function directoryIdentity(directory) {
+          const current = lstatSync(directory, { bigint: true });
+          if (!current.isDirectory() || current.isSymbolicLink()) copyReject('COPY_DIRECTORY_BOUNDARY');
+          return [current.dev, current.ino, current.uid, current.mode];
+        }
+        function sourceChanged(error) {
+          if (error?.code === 'E_STAGE10_IMPORT_COPY_INVALID' || error?.code === 'ENOENT') {
+            throw typedError('E_STAGE10_PERSISTENCE_REOPEN_SOURCE_CHANGED', 'CLEAN_REOPEN_COHORT_CHANGED', {
+              reason: error.reason || error.code,
+            });
+          }
+          throw error;
+        }
+        function assertCurrent() {
+          try {
+            if (!eligible()) copyReject('CLEAN_REOPEN_ROLE_CHANGED');
+            for (const [directory, identity] of directories) {
+              if (!directoryIdentity(directory).every((field, index) => field === identity[index])) {
+                copyReject('COPY_DIRECTORY_COHORT_CHANGED');
+              }
+            }
+            for (const assertMember of recheck) assertMember();
+          } catch (error) { sourceChanged(error); }
+        }
+        const decoded = {};
+        try {
+          directories.set(path.dirname(anchorRoot), directoryIdentity(path.dirname(anchorRoot)));
+          for (const [, base, target] of members) {
+            for (let directory = path.dirname(target); !directories.has(directory); directory = path.dirname(directory)) {
+              directories.set(directory, directoryIdentity(directory));
+              if (directory === base) break;
+            }
+          }
+          for (const [role, base, target, optional] of members) {
+            // The ordinary local reader has no Copy-file size limit.
+            const raw = await copyRaw(base, target, optional, ({ stat, parentStat }) => {
+              recheck.push(() => copyAssertRawCohort(base, target, { stat, parentStat }));
+            }, 1n, null);
+            if (raw === null) {
+              recheck.push(() => { if (present(target)) copyReject('CLEAN_REOPEN_ROLE_CHANGED'); });
+              decoded[role] = null;
+            } else {
+              try { decoded[role] = JSON.parse(raw.toString('utf8')); }
+              catch { throw typedError('E_STAGE10_PERSISTENCE_JSON_INVALID', 'PERSISTENCE_JSON_INVALID', { label: role }); }
+            }
+          }
+        } catch (error) { sourceChanged(error); }
+        const { manifest: savedManifest, fence, ...bundle } = decoded;
+        if (savedManifest?.projectId !== projectId || fence?.projectId !== projectId ||
+            fence.fencingGeneration !== lease.fencingGeneration || fence.ownerTokenDigest !== lease.ownerTokenDigest ||
+            fence.processInstanceId !== lease.processInstanceId) {
+          throw typedError('E_STAGE10_PERSISTENCE_REOPEN_SOURCE_CHANGED', 'CLEAN_REOPEN_OWNER_MISMATCH');
+        }
+        await lease.assertOwned();
+        assertCurrent();
+        assertRawAuthoredTimeBundle(bundle);
+        const verified = validatePersistedBundle(bundle, projectId);
+        await lease.assertOwned();
+        assertCurrent();
+        return { verified, assertCurrent };
+      });
+      if (!prepared) return null;
+      prepared.assertCurrent();
+      const handle = Object.freeze({});
+      CLEAN_REOPEN_RESULTS.set(handle, { port, projectId, ...prepared });
+      return handle;
+    });
   }
 
   const port = {
@@ -2344,5 +2469,6 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       return { ...pathsFor(projectId) };
     },
   };
+  CLEAN_REOPEN_READERS.set(port, readVerifiedCleanReopen);
   return port;
 }

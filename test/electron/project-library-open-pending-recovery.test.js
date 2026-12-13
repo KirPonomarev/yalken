@@ -663,6 +663,39 @@ if(process.argv[2]){
   run.then(()=>process.exit(0),error=>{process.stderr.write(String(error?.stack||error?.message||JSON.stringify(error)));process.exit(1);});
 }else{
   const test=require('node:test');
+  test('a Notes selection port cannot inherit the clean reopen reader from its underlying adapter', async t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'yalken-cold-notes-one-shot-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { createStage10MainPersistenceAdapter } = await import('../../src/product/stage10MainPersistenceAdapter.mjs');
+    const { createStage10ApplicationBootstrap } = await import('../../src/product/stage10ApplicationBootstrap.mjs');
+    const adapter = createStage10MainPersistenceAdapter({
+      projectRoot: path.join(root, 'book-b'),
+      anchorRoot: path.join(root, 'profile', 'anchors'),
+    });
+    const selected = 'project-notes-choice-b';
+    const foreign = 'project-notes-choice-a';
+    const reads = [];
+    let consumed = false;
+    const bootstrap = createStage10ApplicationBootstrap({ persistencePort: {
+      ...adapter,
+      readStage10VerifiedCleanReopen() { assert.fail('caller property must not select a reader'); },
+      readStage10State(id) {
+        reads.push(id);
+        if (consumed || id !== selected) throw Object.assign(new Error('stale choice'), { code: 'E_COLD_NOTES_SELECTION_STALE' });
+        consumed = true;
+        return null;
+      },
+    } });
+    assert.equal(await bootstrap.tryReopenCleanProjectRuntime({ projectId: selected }), null);
+    assert.deepEqual(reads, []);
+    await assert.rejects(bootstrap.reopenProjectRuntime({ projectId: foreign }), { code: 'E_COLD_NOTES_SELECTION_STALE' });
+    // The test port presents no bundle. Only its selected read can reach the usual missing-state check.
+    await assert.rejects(bootstrap.reopenProjectRuntime({ projectId: selected }), { code: 'E_STAGE10_PERSISTED_BUNDLE_MISSING' });
+    await assert.rejects(bootstrap.reopenProjectRuntime({ projectId: selected }), { code: 'E_COLD_NOTES_SELECTION_STALE' });
+    assert.deepEqual(reads, [foreign, selected, selected]);
+    assert.deepEqual(fs.readdirSync(root), []);
+  });
+
   test('An anchored copied Notes update excludes other writers and qualifies the cold chooser', async t => {
     const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'yalken-cold-notes-publication-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
