@@ -2378,3 +2378,211 @@ test('registered Relation Dossier retracts an ordinary author association and re
     sceneWP201: [initialA, initialB].map(saved => ({ id: saved.id, sceneDigest: saved.wp201.sceneDigest, marker: saved.markerSha })),
   }));
 });
+
+test('registered Dossier Locate selects the restored scene after retained Delete and Undo', { timeout: 30000 }, async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, buildAtlasDossierLayoutPresentation, hashCanonicalValue,
+    positionForTextOffset, textOffsetForPosition };
+  const openId = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+  const entityId = 'retained-undo-locate-anna';
+  const text = '🧭 Anna crossed the bridge.';
+  const f = await openSavedTopologyDossierBook(t, 'Dossier Locate after retained Undo',
+    [{ blocks: [text] }, { name: 'Same quote B', blocks: [text] }], entityId, openId);
+  const [a, b] = f.ids;
+  await f.ok('atlas.entity.create', { projectId: f.projectId, editorMode: 'tiptap', entityId, name: 'Anna', entityKind: 'character' });
+
+  const liveScenes = node => node.kind === 'scene' ? [node.nodeId] : (node.children || []).flatMap(liveScenes);
+  const observation = (view, sceneId) => view.evidenceLedger.rows.find(row => row.sceneId === sceneId && row.rowKind === 'observation');
+  const expectedEvidence = (view, sceneId) => {
+    const row = observation(view, sceneId);
+    assert.deepEqual([row?.sceneId, row?.evidenceAnchor?.sceneId, row?.quote, row?.startOffset, row?.endOffset],
+      [sceneId, sceneId, 'Anna', 3, 7]);
+    return row;
+  };
+  const baseline = await Promise.all([f.saved(a), f.saved(b)]);
+  const initialTree = await f.tree();
+  assert.deepEqual(liveScenes(initialTree.root), f.ids);
+  const original = await f.dossier();
+  const originalA = expectedEvidence(original, a), originalB = expectedEvidence(original, b);
+  assert.notEqual(originalA.ledgerRowId, originalB.ledgerRowId);
+  const retainedBytes = () => baseline.map(scene => [readFileSync(scene.nodePath), readFileSync(commitPathFor(scene.nodePath))]);
+  const originalBytes = retainedBytes();
+  const beforeManifest = readFileSync(f.manifestPath, 'utf8');
+
+  function mount(target, projection, { initialRefreshGate, hold } = {}) {
+    let run, requested, wire, sent, failure;
+    registerProjectCommands({ registerCommand(spec, handler) {
+      if (spec.id === openId) run = handler;
+    } }, { electronAPI: { async invokeUiCommandBridge({ commandId, payload, route }) {
+      assert.deepEqual([commandId, route, payload.projectId, payload.nodeId, payload.atlasDossierLocate],
+        [openId, 'command.bus', f.projectId, target, true]);
+      assert.equal(requested, undefined);
+      requested = payload.nodeId;
+      const send = f.contents.send, frame = f.contents.mainFrame;
+      f.contents.send = function(channel, message) {
+        if (channel === 'editor:set-text') {
+          assert.equal(this, f.contents);
+          assert.equal(this.mainFrame, frame);
+          assert.equal(sent, undefined);
+          sent = structuredClone(message);
+        }
+        return send.call(this, channel, message);
+      };
+      try {
+        try { wire = await f.raw(commandId, payload); } finally { f.contents.send = send; }
+        if (hold) await hold(wire);
+        else if (wire.ok) ui.receive(sent);
+        return wire;
+      } catch (error) {
+        failure = error;
+        throw error;
+      }
+    } } });
+    assert.equal(typeof run, 'function');
+    const ui = mountPublishedDossier({
+      projectId: f.projectId, entityId, sceneId: target, projection, api, initialRefreshGate,
+      bridges: { query: f.query, open: (id, payload) => {
+        assert.equal(id, openId);
+        return run(payload);
+      } },
+    });
+    return { ui, result() {
+      assert.ifError(failure);
+      assert.equal(requested, target);
+      assert.ok(wire);
+      return { wire, sent, accepted: ui.snapshot() };
+    } };
+  }
+
+  function assertSuccessfulOpen(result, target) {
+    const { wire, sent } = result;
+    assert.equal(wire.ok, true, JSON.stringify(wire));
+    assert.deepEqual([wire.value.documentId, sent?.documentId, sent?.projectId], [target, target, f.projectId]);
+    assert.match(sent.periodicBackupPublicationId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u);
+    assert.equal(wire.value.editorPublicationId, sent.periodicBackupPublicationId);
+    assert.equal(sent.content, baseline[f.ids.indexOf(target)].bytes.toString('utf8'));
+  }
+
+  const entered = Promise.withResolvers(), returnReply = Promise.withResolvers();
+  const delayed = mount(a, original, { hold(wire) { entered.resolve(wire); return returnReply.promise; } });
+  delayed.ui.receive(await f.openScene(b));
+  await delayed.ui.awaitRefresh();
+  const waiting = delayed.ui.locate();
+  let deletion, inverse, restored, oldPublication, deletedOutcome, delayedOutcome;
+  try {
+    const delayedWire = await Promise.race([
+      entered.promise,
+      waiting.then(() => assert.fail('The pre-Delete Locate finished before its registered response was retained')),
+    ]);
+    assert.equal(delayedWire.ok, true, JSON.stringify(delayedWire));
+    const preDeleteOpen = delayed.result();
+    assertSuccessfulOpen(preDeleteOpen, a);
+    oldPublication = preDeleteOpen.sent.periodicBackupPublicationId;
+    assert.equal(preDeleteOpen.accepted.documentId, b);
+
+    const refreshedB = await f.openScene(b);
+    delayed.ui.receive(refreshedB);
+    await delayed.ui.awaitRefresh();
+    const newer = delayed.ui.snapshot();
+    assert.notEqual(newer.periodicBackupPublicationId, oldPublication);
+
+    deletion = await f.ok('cmd.project.tree.deleteNode', { projectId: f.projectId, nodeId: a });
+    assert.deepEqual([deletion.nodeId, deletion.removed, deletion.treeRevision, deletion.lastMutation?.canUndo],
+      [a, true, initialTree.treeRevision + 1, true]);
+    const removed = await f.tree();
+    assert.deepEqual([liveScenes(removed.root), removed.treeRevision, removed.lastMutation.id],
+      [[b], deletion.treeRevision, deletion.transactionId]);
+    const removedNode = f.manifest().treeIdentity.nodes[a];
+    assert.deepEqual([removedNode.present, removedNode.trashReservation.relativePath],
+      [false, path.relative(f.root, baseline[0].nodePath).split(path.sep).join('/')]);
+    assert.deepEqual(retainedBytes(), originalBytes, 'retained Delete preserves both physical bodies and markers');
+    const missing = await f.dossier();
+    assert.equal(observation(missing, a), undefined);
+    assert.deepEqual(expectedEvidence(missing, b), originalB);
+
+    const refresh = Promise.withResolvers();
+    const deleted = mount(a, original, { initialRefreshGate: refresh.promise });
+    deleted.ui.receive(refreshedB);
+    const beforeRefusal = deleted.ui.snapshot();
+    try { await deleted.ui.locate(); } finally { refresh.resolve(); await deleted.ui.awaitRefresh(); }
+    const refused = deleted.result();
+    assert.equal(refused.wire.ok, false, JSON.stringify(refused.wire));
+    assert.ok([refused.wire.reason, refused.wire.code, refused.wire.value?.error].includes('E_TREE_NODE_NOT_FOUND'), JSON.stringify(refused.wire));
+    assert.equal(refused.sent, undefined);
+    assert.deepEqual(refused.accepted, beforeRefusal);
+    assert.deepEqual(deleted.ui.effects, []);
+    assert.match(deleted.ui.statuses.at(-1), /Источник Atlas недоступен/u);
+    deletedOutcome = { retained: true, reason: 'E_TREE_NODE_NOT_FOUND', accepted: refused.accepted.documentId,
+      publicationId: refused.accepted.periodicBackupPublicationId, effects: deleted.ui.effects, selection: refused.accepted.selectionRange };
+
+    inverse = await f.ok('cmd.project.tree.undoLastMutation', { projectId: f.projectId,
+      expectedTreeRevision: deletion.treeRevision, mutationId: removed.lastMutation.id });
+    assert.equal(inverse.treeRevision, deletion.treeRevision + 1);
+    const currentTree = await f.tree();
+    assert.deepEqual([liveScenes(currentTree.root), currentTree.treeRevision, currentTree.lastMutation.id],
+      [f.ids, inverse.treeRevision, inverse.transactionId]);
+    const manifest = f.manifest();
+    const retainedHead = manifest.retainedSceneHeadV1;
+    delete manifest.retainedSceneHeadV1;
+    assert.deepEqual(manifest, JSON.parse(beforeManifest));
+    assert.deepEqual(retainedHead, { operationId: inverse.transactionId, phase: 'retained-scene-undo', treeRevision: inverse.treeRevision });
+    const restoredPhysical = await Promise.all([f.saved(a), f.saved(b)]);
+    for (const [index, saved] of restoredPhysical.entries()) {
+      const expected = baseline[index];
+      assert.deepEqual([saved.id, saved.nodePath, saved.bytes, saved.markerSha, saved.wp201.sceneDigest],
+        [expected.id, expected.nodePath, expected.bytes, expected.markerSha, expected.wp201.sceneDigest]);
+    }
+    restored = await f.dossier();
+    assert.deepEqual(expectedEvidence(restored, a), originalA);
+    assert.deepEqual(expectedEvidence(restored, b), originalB);
+    delayed.ui.receive(await f.openScene(b));
+    await delayed.ui.awaitRefresh();
+    const beforeDelivery = delayed.ui.snapshot();
+    assert.notEqual(beforeDelivery.periodicBackupPublicationId, oldPublication);
+    returnReply.resolve();
+    await waiting;
+    assert.deepEqual(delayed.ui.snapshot(), beforeDelivery);
+    assert.deepEqual(delayed.ui.effects, []);
+    delayedOutcome = { rawId: delayedWire.value.documentId, receipt: delayedWire.value.editorPublicationId,
+      accepted: beforeDelivery.documentId, publicationId: beforeDelivery.periodicBackupPublicationId,
+      effects: delayed.ui.effects, selection: beforeDelivery.selectionRange };
+  } finally {
+    returnReply.resolve();
+    await waiting;
+  }
+
+  async function locateFresh(origin, target, row) {
+    const { ui, result } = mount(target, restored);
+    ui.receive(await f.openScene(origin));
+    await ui.awaitRefresh();
+    const before = ui.snapshot();
+    await ui.locate();
+    await ui.awaitRefresh();
+    const observed = result();
+    assertSuccessfulOpen(observed, target);
+    assert.equal(ui.evidenceId, row.ledgerRowId);
+    const uuid = observed.wire.value.editorPublicationId;
+    assert.notEqual(uuid, oldPublication);
+    assert.notEqual(uuid, before.periodicBackupPublicationId);
+    assert.deepEqual([observed.accepted.documentId, observed.accepted.periodicBackupPublicationId], [target, uuid]);
+    assert.deepEqual(observed.accepted.selectionRange, { start: 3, end: 7 });
+    assert.deepEqual(ui.effects, [['focus', target], ['select', target, 3, 7, 'Anna']]);
+    return { from: origin, rawId: observed.wire.value.documentId, sentId: observed.sent.documentId,
+      accepted: observed.accepted.documentId, receipt: uuid, sent: observed.sent.periodicBackupPublicationId,
+      publicationId: observed.accepted.periodicBackupPublicationId, selection: observed.accepted.selectionRange, effects: ui.effects };
+  }
+  const freshA = await locateFresh(b, a, originalA);
+  const freshB = await locateFresh(a, b, originalB);
+  assert.deepEqual(retainedBytes(), originalBytes);
+  assert.equal((await f.tree()).lastMutation.id, inverse.transactionId);
+  t.diagnostic('LOCATE_RETAINED_UNDO ' + JSON.stringify({
+    projectId: f.projectId, a, b, treeRevisions: [initialTree.treeRevision, deletion.treeRevision, inverse.treeRevision],
+    deleteId: deletion.transactionId, undoId: inverse.transactionId, oldPublication, deleted: deletedOutcome,
+    delayed: delayedOutcome, restored: freshA, neighbor: freshB, range: [3, 7],
+    physical: baseline.map(scene => ({ id: scene.id, body: scene.wp201.sceneDigest, marker: scene.markerSha })),
+  }));
+});
