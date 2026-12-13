@@ -26353,7 +26353,7 @@ async function collectProjectTextFiles(rootPath, output = []) {
   return output;
 }
 
-async function resolveProjectContinueTarget(projectBinding, settings = {}) {
+async function resolveProjectContinueTarget(projectBinding, settings = {}, { followSavedImportedOrder = false } = {}) {
   await assertRetainedSceneAdmission(projectBinding.manifestPath,projectBinding.manifest);
   const identity = await loadProjectTreeIdentityModule();
   const reservations = identity.readProjectTreeTrashReservations(projectBinding.manifest?.treeIdentity);
@@ -26381,7 +26381,22 @@ async function resolveProjectContinueTarget(projectBinding, settings = {}) {
     resolveSymlinks: false,
   });
   const files = await collectProjectTextFiles(romanRoot);
-  const first = files.find(file => available(path.relative(projectBinding.projectRoot, file).split(path.sep).join('/')));
+  const eligible = file => available(path.relative(projectBinding.projectRoot, file).split(path.sep).join('/'));
+  let first = files.find(eligible);
+  const importedPath = joinPathSegmentsWithinRoot(romanRoot, ['Imported'], { resolveSymlinks: false });
+  if (followSavedImportedOrder && first && path.dirname(first) === importedPath) {
+    const kinds = new Map(Object.values(projectBinding.manifest?.treeIdentity?.nodes || {})
+      .filter(node => node?.present === true)
+      .map(node => [node.bindingKey, node.kind]));
+    const isRegisteredScene = file => kinds.get(toProjectTreeBindingKey(projectBinding.projectRoot, file)) === 'scene';
+    if (isRegisteredScene(first)) {
+      // Keep the chapter chosen by the fallback and use the same sibling order as Project Tree.
+      const chapter = await buildImportedRomanTree(romanRoot, kinds);
+      const candidates = new Set(files.filter(file => path.dirname(file) === importedPath && eligible(file)));
+      const visible = chapter?.children.find(node => candidates.has(node.path));
+      if (visible && isRegisteredScene(visible.path)) first = visible.path;
+    }
+  }
   return first
     ? { filePath: first, source: 'first-scene' }
     : { filePath: '', source: 'none' };
@@ -27148,7 +27163,9 @@ async function handleProjectLifecycleOpenCommand(payload = {}) {
   try {
     const settings = await loadSettings();
     if (recovered) assertRecoveredOpen();
-    target = await resolveProjectContinueTarget(projectBindingForOpen, settings);
+    target = await resolveProjectContinueTarget(projectBindingForOpen, settings, {
+      followSavedImportedOrder: !recovered && !readOnlyProject,
+    });
     if (recovered) assertRecoveredOpen();
     if (!target.filePath) {
       return restoreActiveProjectOnFailedOpen(makeProjectLifecycleError('E_PROJECT_EMPTY', 'PROJECT_EMPTY'));
