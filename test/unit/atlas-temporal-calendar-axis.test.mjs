@@ -228,6 +228,8 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   let dispatch;
   const frame = { detached: false };
   const sender = { isDestroyed: () => false, mainFrame: frame };
+  const manifestStamp = () => ({ isFile: () => true, dev: 1n, ino: 1n, mode: 0o100600n, nlink: 1n,
+    size: BigInt(Buffer.byteLength(manifestText)), mtimeNs: 0n, ctimeNs: 0n });
   const ports = {
     mainWindow: { webContents: sender, isDestroyed: () => false },
     activeStage10ApplicationBootstrap: {}, app: { getPath: () => '/test-user' }, getProjectRootPath: () => root,
@@ -255,10 +257,26 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
     },
     fsSync: {
       constants: fsSync.constants,
-      readFileSync(filePath, options) {
+      lstatSync(filePath) {
         assert.equal(filePath, manifestPath);
-        assert.equal(options.flag, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
-        return Buffer.from(manifestText);
+        return manifestStamp();
+      },
+      openSync(filePath, flags) {
+        assert.equal(filePath, manifestPath);
+        const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+        assert.equal(flags, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        return 1;
+      },
+      fstatSync(fd) {
+        assert.equal(fd, 1);
+        return manifestStamp();
+      },
+      readSync(fd, target, offset, length, position) {
+        assert.equal(fd, 1);
+        return Buffer.from(manifestText).copy(target, offset, position, position + length);
+      },
+      closeSync(fd) {
+        assert.equal(fd, 1);
       },
     },
     fs: { async readFile(filePath, encoding) {
@@ -1887,6 +1905,131 @@ test('Atlas Timeline renders only the current saved scene date', async t => {
   assert.equal(hashCoreState(state), before, 'all query and UI observations leave authored state unchanged');
 });
 
+test('registered Overview bounds both manifest fences before publication', async t => {
+  let active, scheduler;
+  const { first, second, manifestPath, overview } = await openSavedOverviewBook(t, 'Overview manifest descriptor',
+    async (input, stock) => {
+      scheduler = stock;
+      const result = await stock.schedule(input);
+      if (active) {
+        active.proposal = result.scheduler?.mode;
+        active.phase = 'publication';
+      }
+      return result;
+    });
+  const original = readFileSync(manifestPath);
+  const warm = await overview();
+  assertOverviewCoverage(warm, [first, second], 2);
+  const initial = scheduler.inspect();
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+  const boundFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+
+  const methods = ['lstatSync', 'openSync', 'fstatSync', 'readSync', 'closeSync', 'readFileSync'];
+  const real = Object.fromEntries(methods.map(name => [name, fsSync[name]]));
+  const isFence = file => active && file === manifestPath && /isOverviewManifestCurrent/u.test(new Error().stack);
+  const fault = (row, value) => row.phase === active.faultPhase && active.fault === value;
+  const rowForName = () => active.rows[active.phase];
+  const descriptors = new Map();
+  t.mock.method(fsSync, 'readFileSync', (file, options) => {
+    if (isFence(file)) rowForName().namedReads++;
+    return real.readFileSync(file, options);
+  });
+  t.mock.method(fsSync, 'lstatSync', (file, options) => {
+    const stat = real.lstatSync(file, options);
+    if (!isFence(file)) return stat;
+    const row = rowForName();
+    row.pathStats++;
+    if (fault(row, 'unsuitable path')) return { isFile: () => false };
+    if (fault(row, 'length changed')) return { ...stat, isFile: () => true, size: stat.size + 1n };
+    if (row.pathStats === 2 && fault(row, 'path moved')) return { ...stat, isFile: () => true, ino: stat.ino + 1n };
+    return stat;
+  });
+  t.mock.method(fsSync, 'openSync', (file, flags, mode) => {
+    const fd = real.openSync(file, flags, mode);
+    if (isFence(file) && flags === boundFlags) {
+      const row = rowForName();
+      row.flags.push(flags);
+      descriptors.set(fd, row);
+    }
+    return fd;
+  });
+  t.mock.method(fsSync, 'fstatSync', (fd, options) => {
+    const stat = real.fstatSync(fd, options);
+    const row = descriptors.get(fd);
+    if (row && fault(row, 'different descriptor')) return { ...stat, isFile: () => true, ino: stat.ino + 1n };
+    return stat;
+  });
+  t.mock.method(fsSync, 'readSync', (fd, buffer, offset, length, position) => {
+    const row = descriptors.get(fd);
+    if (!row) return real.readSync(fd, buffer, offset, length, position);
+    let count;
+    if (fault(row, 'short read')) count = 0;
+    else if (position === original.length && fault(row, 'grew at EOF')) count = 1;
+    else count = real.readSync(fd, buffer, offset, length, position);
+    row.reads.push([position, length, count]);
+    return count;
+  });
+  t.mock.method(fsSync, 'closeSync', fd => {
+    real.closeSync(fd);
+    const row = descriptors.get(fd);
+    if (row) row.closes++;
+    descriptors.delete(fd);
+  });
+
+  const makeRow = phase => ({ phase, pathStats: 0, namedReads: 0, flags: [], reads: [], closes: 0 });
+  const observations = [];
+  for (const [faultPhase, failure] of [
+    ['admission', 'unsuitable path'], ['admission', 'length changed'],
+    ['publication', 'different descriptor'], ['publication', 'short read'],
+    ['publication', 'grew at EOF'], ['publication', 'path moved'],
+    ['publication', null],
+  ]) {
+    active = { phase: 'admission', fault: failure, faultPhase,
+      rows: { admission: makeRow('admission'), publication: makeRow('publication') } };
+    let reply;
+    try { reply = await overview(); } finally {
+      assert.equal(descriptors.size, 0);
+      observations.push({ ...active, reply });
+      active = undefined;
+    }
+  }
+  const complete = [[0, original.length, original.length], [original.length, 1, 0]];
+  t.diagnostic('OVERVIEW_MANIFEST_DESCRIPTOR ' + JSON.stringify({
+    size: original.length, boundFlags, observations: observations.map(({ fault, faultPhase, proposal, rows, reply }) => ({
+      fault, faultPhase, proposal, rows, ok: reply.ok, code: reply.error?.code,
+      hasOverview: Object.hasOwn(reply, 'atlasOverview'), jobId: reply.analyticsScheduler?.jobId,
+    })),
+  }));
+  for (const { fault: failure, faultPhase, proposal, rows, reply } of observations) {
+    for (const row of Object.values(rows)) {
+      assert.equal(row.namedReads, 0);
+      const refusedEarly = faultPhase === 'admission';
+      const isFault = failure && row.phase === faultPhase;
+      const noDescriptor = refusedEarly;
+      const reads = noDescriptor || (isFault && failure === 'different descriptor') ? []
+        : isFault && failure === 'short read' ? [[0, original.length, 0]]
+          : isFault && failure === 'grew at EOF' ? [...complete.slice(0, -1), [original.length, 1, 1]] : complete;
+      assert.deepEqual(row.flags, noDescriptor ? [] : [boundFlags], JSON.stringify({ failure, row }));
+      assert.deepEqual(row.reads, reads, JSON.stringify({ failure, row }));
+      assert.equal(row.closes, row.flags.length);
+    }
+    if (failure) {
+      assert.deepEqual([reply.ok, reply.error?.code, Object.hasOwn(reply, 'atlasOverview')],
+        [false, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', false], failure);
+      assert.equal(proposal, faultPhase === 'admission' ? undefined : 'retained');
+    } else {
+      assertOverviewCoverage(reply, [first, second], 2);
+      assert.deepEqual([proposal, reply.analyticsScheduler.mode, reply.analyticsScheduler.jobId],
+        ['retained', 'retained', warm.analyticsScheduler.jobId]);
+    }
+  }
+  const after = scheduler.inspect();
+  assert.deepEqual(after.retainedJobs, initial.retainedJobs);
+  assert.equal(after.counters.retainedHits, initial.counters.retainedHits + 1);
+  assert.equal(after.counters.invalidations, initial.counters.invalidations);
+  assert.deepEqual(readFileSync(manifestPath), original);
+});
+
 test('registered Overview after retained Undo rejects stale work and reads both restored mentions', async t => {
   const entityId = 'retained-overview-lena';
   const sceneTexts = ['🔹 Лена.', 'До 🔹 Лена.'];
@@ -2012,13 +2155,43 @@ test('registered Overview after retained Undo rejects stale work and reads both 
         const bytes = readSync(file, options);
         if (scope && file === manifestPath) {
           const site = new Error().stack.split('\n').slice(1).find(line => /\/src\/main\.js:/u.test(line)) || '';
-          const isFence = /isOverviewManifestCurrent/u.test(site);
-          const phase = isFence && scope.trace.request ? 'publication' : scope.phase;
-          scope.trace.reads.push({ phase, role: isFence ? 'manifest-fence' : 'sync-other', kind: 'manifest', sceneId: null,
+          scope.trace.reads.push({ phase: scope.phase, role: 'sync-other', kind: 'manifest', sceneId: null,
             encoding: typeof options === 'string' ? options : options?.encoding || 'buffer',
             bytes: Buffer.byteLength(bytes), sha256: sha(bytes), site: site.trim().replace(/^.*\/src\//u, '') });
         }
         return bytes;
+      });
+      const { openSync, readSync: readDescriptor, closeSync } = fsSync;
+      const manifestDescriptors = new Map();
+      st.mock.method(fsSync, 'openSync', (file, flags, mode) => {
+        const fd = openSync(file, flags, mode);
+        const scope = byRequest.getStore();
+        if (scope && file === manifestPath && /isOverviewManifestCurrent/u.test(new Error().stack)) {
+          const phase = scope.trace.request ? 'publication' : scope.phase;
+          manifestDescriptors.set(fd, {
+            trace: scope.trace, hash: crypto.createHash('sha256'),
+            row: { phase, role: 'manifest-fence', kind: 'manifest', sceneId: null, encoding: 'buffer', bytes: 0, calls: [] },
+          });
+        }
+        return fd;
+      });
+      st.mock.method(fsSync, 'readSync', (fd, buffer, offset, length, position) => {
+        const count = readDescriptor(fd, buffer, offset, length, position);
+        const descriptor = manifestDescriptors.get(fd);
+        if (descriptor) {
+          descriptor.hash.update(buffer.subarray(offset, offset + count));
+          descriptor.row.bytes += count;
+          descriptor.row.calls.push([position, length, count]);
+        }
+        return count;
+      });
+      st.mock.method(fsSync, 'closeSync', fd => {
+        closeSync(fd);
+        const descriptor = manifestDescriptors.get(fd);
+        if (descriptor) {
+          descriptor.trace.reads.push({ ...descriptor.row, sha256: descriptor.hash.digest('hex') });
+          manifestDescriptors.delete(fd);
+        }
       });
 
       const traceFor = hold => ({ hold, reads: [], finalEntries: 0 });
@@ -2134,6 +2307,11 @@ test('registered Overview after retained Undo rejects stale work and reads both 
         scenes: oldReply.atlasOverview?.sceneCoverage.map(row => row.sceneId) || [] };
       const direct = fresh.reads.filter(row => row.kind === 'scene' && ['source-revision', 'core-source'].includes(row.role));
       const auxiliary = fresh.reads.filter(row => row.kind === 'scene' && !direct.includes(row));
+      const fences = fresh.reads.filter(row => row.role === 'manifest-fence');
+      assert.deepEqual(fences.map(({ phase, bytes, sha256 }) => [phase, bytes, sha256]),
+        ['revision-in', 'publication'].map(phase => [phase, activeManifest.length, sha(activeManifest)]));
+      for (const fence of fences) assert.deepEqual(fence.calls.at(-1), [activeManifest.length, 1, 0]);
+      assert.equal(manifestDescriptors.size, 0);
       st.diagnostic('OVERVIEW_RETAINED_UNDO ' + JSON.stringify({
         mode, projectId: id, a, b, deleteId: deletion.transactionId, undoId: inverse.transactionId,
         wp201, boundaryHits, oldFinalEntries: old.finalEntries, oldJobId: old.jobId || null, oldRequest: old.request,
@@ -2146,7 +2324,8 @@ test('registered Overview after retained Undo rejects stale work and reads both 
         counts: { directScene: direct.length, retainedScene: auxiliary.filter(row => row.role === 'retained-proof').length,
           otherScene: auxiliary.filter(row => row.role !== 'retained-proof').length,
           manifest: fresh.reads.filter(row => row.kind === 'manifest').length,
-          manifestFences: fresh.reads.filter(row => row.role === 'manifest-fence').length,
+          manifestFences: fences.length,
+          manifestFenceReads: fences.reduce((count, row) => count + row.calls.length, 0),
           markers: fresh.reads.filter(row => row.kind === 'marker').length,
           shards: shardBuilds ?? null },
         reads: final ? fresh.reads : undefined, heldReads: old.reads,
