@@ -150,16 +150,18 @@ function assertOwnedBackupName(filePath, expected, links = 1n) {
   }
 }
 
-async function moveOwnedBackupExclusively(source, target, expected, assertPublication, onLinkRefused) {
+async function moveOwnedBackupExclusively(source, target, expected, assertPublication, onUnpublished) {
   assertOwnedBackupName(source, expected);
-  assertPublication?.();
   // Both names are siblings. The link fails atomically if the target already
   // exists. Retain the source until both names are proven to be our inode.
+  let linkSubmitted = false;
   try {
+    assertPublication?.();
+    linkSubmitted = true;
     await fs.link(source, target);
   } catch (error) {
-    if (onLinkRefused && ['EEXIST', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error?.code)) {
-      await onLinkRefused();
+    if (!linkSubmitted || ['EEXIST', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error?.code)) {
+      await onUnpublished?.();
     }
     throw error;
   }
@@ -248,21 +250,23 @@ async function writeFileAtomic(filePath, content, beforePublish, { guardStaging 
   }
 
   if (guardStaging) {
-    let oldMoved = false;
+    let oldMoved = false, stageUnpublished = true;
     try {
       if (!targetWasAbsent) {
-        await moveOwnedBackupExclusively(filePath, oldPath, replacementTarget, assertPublication);
+        await moveOwnedBackupExclusively(filePath, oldPath, replacementTarget, assertPublication, removeOwnedStage);
         oldMoved = true;
         assertPublication = await beforePublish();
       }
-      // Only a fresh target has no prior file whose rollback may require recovery.
-      await moveOwnedBackupExclusively(tempPath, filePath, stagingIdentity, assertPublication,
-        targetWasAbsent ? removeOwnedStage : undefined);
+      stageUnpublished = false;
+      await moveOwnedBackupExclusively(tempPath, filePath, stagingIdentity, assertPublication, async () => {
+        stageUnpublished = true;
+        if (!oldMoved) await removeOwnedStage();
+      });
     } catch (error) {
       if (oldMoved) {
         try {
           await moveOwnedBackupExclusively(oldPath, filePath, replacementTarget);
-          await removeOwnedStage();
+          if (stageUnpublished) await removeOwnedStage();
         } catch { /* Leave both the foreign target and the recovery material. */ }
       }
       return { success: false, error: error.message };

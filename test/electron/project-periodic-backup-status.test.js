@@ -1081,6 +1081,139 @@ test('periodic backup protects existing metadata at native publication and rollb
   });
 });
 
+test('periodic metadata link failures retire only unpublished owned staging', { timeout: 30000 }, async t => {
+  const cases = [
+    { name: 'unsupported first metadata link leaves prior history readable', fault: 'unsupported', clean: true, readable: true },
+    { name: 'a first metadata collision preserves the occupied recovery name', fault: 'collision', clean: true },
+    { name: 'a refused first metadata link preserves a substituted stage', fault: 'substituted' },
+    { name: 'an unknown first metadata link retains both original names and the stage', fault: 'unknown' },
+    { name: 'a refused metadata replacement restores readable prior history', fault: 'unsupported', replacement: true, clean: true, readable: true },
+    { name: 'an unknown metadata replacement retains staging after restoring the old name', fault: 'unknown', replacement: true },
+    { name: 'an incomplete post-link cleanup retains both new names and the original metadata', fault: 'unlink', replacement: true },
+  ];
+  for (const control of cases) await t.test(control.name, async st => {
+    const fixture = await openRegisteredSaveDocument(st, { ...registeredSceneOutsideImported, periodicBackup: true });
+    const { host, events, command, manifestPath, scenePath } = fixture;
+    const run = () => host.main.runPeriodicBackupForTest();
+    const previousText = 'Saved source for a useful earlier backup.';
+    await fixture.edit(previousText);
+    await command('cmd.project.save', {});
+    assert.deepEqual(await run(), { success: true });
+
+    const root = path.dirname(manifestPath);
+    const readHistory = async () => (await host.main.readTreeCohortInventoryForTest(root)).inventory
+      .filter(row => ['backupMetadata', 'backupSnapshot'].includes(row.role));
+    const before = await readHistory();
+    assert.deepEqual(before.map(row => row.role), ['backupMetadata', 'backupSnapshot']);
+    const metadata = path.join(root, before[0].relativePath);
+    const priorCopy = path.join(root, before[1].relativePath);
+    const cohort = path.dirname(metadata);
+    const original = readPhysical(metadata);
+    assert.deepEqual(JSON.parse(original.bytes), { originalPath: scenePath, baseName: path.basename(scenePath) });
+    assert.equal(Buffer.from(before[1].contentBase64, 'base64').toString('utf8'), previousText);
+    const protectedPaths = [scenePath, manifestPath, scenePath + '.wp201-commit.json', priorCopy];
+    const physical = protectedPaths.map(readPhysical);
+    const saved = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    const beforeStatus = events.length;
+
+    const stockLink = fs.promises.link, stockUnlink = fs.promises.unlink;
+    const attempts = [];
+    let attempt, displaced, foreign;
+    const fault = st.mock.method(fs.promises, 'link', async function (from, to) {
+      if (from === metadata && path.dirname(to) === cohort && to.endsWith('.old')) {
+        attempts.push('move');
+        const stages = fs.readdirSync(cohort).filter(leaf => /^meta\.json\.[a-f0-9]{10}\.tmp$/u.test(leaf));
+        assert.equal(stages.length, 1);
+        const stage = path.join(cohort, stages[0]);
+        attempt = { stage, staged: readPhysical(stage), old: to };
+        assert.deepEqual(attempt.staged.bytes, original.bytes);
+        assert.equal(fs.existsSync(to), false);
+        if (control.replacement) return stockLink.call(this, from, to);
+        if (control.fault === 'collision') {
+          fs.writeFileSync(to, 'Foreign recovery target.', { flag: 'wx' });
+          foreign = readPhysical(to);
+          return stockLink.call(this, from, to);
+        }
+        if (control.fault === 'substituted') {
+          displaced = path.join(host.root, 'held-original-metadata-stage');
+          fs.renameSync(stage, displaced);
+          fs.writeFileSync(stage, 'Foreign metadata stage.', { flag: 'wx' });
+          foreign = readPhysical(stage);
+        }
+        if (control.fault === 'unknown') {
+          await stockLink.call(this, from, to);
+          throw Object.assign(new Error('Synthetic unknown original-link outcome'), { code: 'EIO' });
+        }
+        throw Object.assign(new Error('Synthetic unsupported original link'), { code: 'ENOTSUP' });
+      }
+      if (from === attempt?.stage && to === metadata) {
+        attempts.push('publish');
+        assert.equal(control.replacement, true);
+        assert.equal(fs.existsSync(metadata), false);
+        assert.equal(readPhysical(attempt.old).ino, original.ino);
+        if (control.fault === 'unlink') return stockLink.call(this, from, to);
+        const code = control.fault === 'unknown' ? 'EIO' : 'ENOTSUP';
+        throw Object.assign(new Error('Synthetic metadata replacement refusal'), { code });
+      }
+      if (from === attempt?.old && to === metadata) attempts.push('restore');
+      assert.ok(path.dirname(to) !== cohort || to === metadata, 'metadata refusal cannot reach a new backup body');
+      return stockLink.call(this, from, to);
+    });
+    const unlink = st.mock.method(fs.promises, 'unlink', async function (target) {
+      if (target === attempt?.stage && control.fault === 'unlink') {
+        throw Object.assign(new Error('Synthetic refused unlink after native link'), { code: 'EIO' });
+      }
+      return stockUnlink.call(this, target);
+    });
+    const observer = holdNextSnapshot(host);
+    try {
+      const operation = run();
+      const request = await Promise.race([observer.request, operation.then(() => assert.fail('missing metadata snapshot request'))]);
+      const content = 'Different bytes for the backup whose metadata update is refused.';
+      await observer.deliver(request, { ...host.editor, content, plainText: content });
+      assert.equal(await operation, undefined);
+    } finally { observer.restore(); fault.mock.restore(); unlink.mock.restore(); }
+    assert.ok(attempt);
+    assert.deepEqual(attempts, control.replacement ? ['move', 'publish', 'restore'] : ['move']);
+    assert.deepEqual(protectedPaths.map(readPhysical), physical);
+    assert.deepEqual(await readVerifiedProjectTransaction({ manifestPath, scenePath }), saved);
+    assert.deepEqual(events.slice(beforeStatus).filter(event => event.payload?.type === statusType).map(event => event.payload.outcome), ['failed']);
+
+    if (control.readable) assert.deepEqual(await readHistory(), before);
+    assert.equal(fs.existsSync(attempt.stage), !control.clean);
+    if (control.fault === 'unlink') {
+      for (const file of [metadata, attempt.stage]) {
+        const stat = fs.lstatSync(file, { bigint: true });
+        assert.deepEqual([stat.ino, stat.nlink], [attempt.staged.ino, 2n]);
+        assert.deepEqual(fs.readFileSync(file), attempt.staged.bytes);
+      }
+      assert.equal(readPhysical(attempt.old).ino, original.ino);
+      assert.deepEqual(readPhysical(attempt.old).bytes, original.bytes);
+      await assert.rejects(readHistory, { code: 'E_TREE_COHORT_PATH_UNSAFE' });
+    } else if (control.fault === 'unknown' && !control.replacement) {
+      for (const file of [metadata, attempt.old]) {
+        const stat = fs.lstatSync(file, { bigint: true });
+        assert.deepEqual([stat.ino, stat.nlink], [original.ino, 2n]);
+        assert.deepEqual(fs.readFileSync(file), original.bytes);
+      }
+      assert.deepEqual(readPhysical(attempt.stage), attempt.staged);
+      await assert.rejects(readHistory, { code: 'E_TREE_COHORT_PATH_UNSAFE' });
+    } else {
+      assert.equal(readPhysical(metadata).ino, original.ino);
+      assert.deepEqual(readPhysical(metadata).bytes, original.bytes);
+      if (control.fault === 'collision') assert.deepEqual(readPhysical(attempt.old), foreign);
+      else assert.equal(fs.existsSync(attempt.old), false);
+      if (control.fault === 'substituted') {
+        assert.deepEqual(readPhysical(attempt.stage), foreign);
+        assert.equal(readPhysical(displaced).ino, attempt.staged.ino);
+        assert.deepEqual(readPhysical(displaced).bytes, attempt.staged.bytes);
+      }
+      if (control.fault === 'unknown') assert.deepEqual(readPhysical(attempt.stage), attempt.staged);
+      if (!control.readable) await assert.rejects(readHistory, { code: 'E_TREE_BACKUP_OWNER_INVALID' });
+    }
+  });
+});
+
 test('periodic backup accepts only the current publication of the same registered scene', { timeout: 30000 }, async t => {
   const fixture = await openRegisteredSaveDocument(t, { ...registeredSceneOutsideImported, periodicBackup: true });
   const { host, events, command, manifestPath, scenePath, projectId, documentId } = fixture;
