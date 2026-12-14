@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { hashCanonicalValue } from '../core/browser-safe-hash.mjs';
 import { createStage10IntegrityAnchor, validateStage10IntegrityAnchor, stage10SessionDigest, stage10AuthorityStoreDigest } from './stage10IntegrityAnchor.mjs';
-import { validatePersistedBundle, validateStage10MissingAnchorRecoveryPair } from './stage10ProductWiring.mjs';
+import { STAGE10_ATLAS_SESSION_SIZE_LIMIT_ERROR, validatePersistedBundle, validateStage10MissingAnchorRecoveryPair } from './stage10ProductWiring.mjs';
 import { STAGE10_NOTES_PUBLICATION_COMMAND, verifyNotesPublicationAuthority } from './stage10CommandReceiptAuthorityHead.mjs';
 import projectTransactions from '../core/project-transaction-v1.cjs';
 import { createMainProjectManifestAuthority } from './mainProjectManifestAuthority.mjs';
@@ -28,6 +28,7 @@ const STAGE10_LEGACY_MAIN_TRANSACTION_SCHEMA_V4 = 'yalken.stage10.mainPersistenc
 
 const SESSION_FILENAME = 'product-session.v2.json';
 const AUTHORITY_FILENAME = 'command-receipt-authority-store.v2.json';
+const STAGE10_HISTORY_FILE_MAX_BYTES = 32 * 1024 * 1024;
 const RECOVERY_DIRNAME = 'recovery';
 const PROJECT_TRUTH_RECOVERY_FILENAME = 'project-truth.latest.v1.json';
 const PROJECT_SERIALIZATION_QUEUES = new Map();
@@ -89,6 +90,23 @@ function safeSnapshotKey(snapshotId) {
 
 function jsonText(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+export function prepareStage10AtlasSessionText(session) {
+  const text = jsonText(session);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > STAGE10_HISTORY_FILE_MAX_BYTES) {
+    return {
+      ok: false,
+      storageWritten: false,
+      error: typedError(STAGE10_ATLAS_SESSION_SIZE_LIMIT_ERROR, 'ATLAS_SESSION_SIZE_LIMIT', {
+        bytes,
+        maxBytes: STAGE10_HISTORY_FILE_MAX_BYTES,
+        storageWritten: false,
+      }),
+    };
+  }
+  return { ok: true, text };
 }
 
 async function defaultAtomicWrite(targetPath, content) {
@@ -368,7 +386,6 @@ function validateBundleIntegrity(projectId, bundle, previousAnchor) {
 // candidate for comparison and never supplies or modifies an anchor.
 export function inspectStage10ArchiveRestoreAdmission({ projectId, anchorRoot, sessionBytes, authorityBytes }) {
   const maxAnchorBytes = 256 * 1024;
-  const maxHistoryBytes = 32 * 1024 * 1024;
   const statIfPresent = file => {
     try { return lstatSync(file, { bigint: true }); }
     catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
@@ -421,7 +438,8 @@ export function inspectStage10ArchiveRestoreAdmission({ projectId, anchorRoot, s
         previous: readAnchor(path.join(projectRoot, 'integrity-anchor.recovery.v1.json')) };
     };
     const bound = capture();
-    if (!bound.current || sessionBytes.length > maxHistoryBytes || authorityBytes.length > maxHistoryBytes) return null;
+    if (!bound.current || sessionBytes.length > STAGE10_HISTORY_FILE_MAX_BYTES
+        || authorityBytes.length > STAGE10_HISTORY_FILE_MAX_BYTES) return null;
     const utf8 = new TextDecoder('utf-8', { fatal: true });
     const decode = bytes => JSON.parse(utf8.decode(bytes));
     const session = decode(sessionBytes), authorityStore = decode(authorityBytes);
@@ -706,11 +724,11 @@ export function createStage10MainPersistenceAdapter(input = {}) {
     };
   }
 
-  async function writeJson(targetPath, value, label, lease = null) {
+  async function writeJson(targetPath, value, label, lease = null, preparedText = null) {
     const publication = async () => {
       if (importCopyPublication && !importedCopyCompleted) await importCopyPublication.validate();
       await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      const result = await writeFileAtomic(targetPath, jsonText(value));
+      const result = await writeFileAtomic(targetPath, preparedText ?? jsonText(value));
       if (result?.success === false || result?.ok === false) {
         throw typedError('E_STAGE10_PERSISTENCE_WRITE_REJECTED', 'PERSISTENCE_WRITE_REJECTED', { label });
       }
@@ -1192,11 +1210,11 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       rawSessionDigest:pair.rawSessionDigest,rawAuthorityStoreDigest:pair.rawAuthorityStoreDigest,...snapshot})};
   }
 
-  async function writeBundlePair(projectId, bundle, lease = null) {
+  async function writeBundlePair(projectId, bundle, lease = null, sessionText = null) {
     const paths = pathsFor(projectId);
     await writeJson(paths.authority, bundle.authorityStore, 'authority', lease);
     await killpoint('after-authority-write');
-    await writeJson(paths.session, bundle.session, 'session', lease);
+    await writeJson(paths.session, bundle.session, 'session', lease, sessionText);
     await killpoint('after-session-write');
   }
 
@@ -1625,7 +1643,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
       const file = binding.files[i];
       if (!isPlainObject(file) || Object.keys(file).sort().join(',') !== 'bytes,name,relativePath,sha256'
         || file.name !== copyNames[i] || file.relativePath !== copyRelative(file.name)
-        || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > 32 * 1024 * 1024
+        || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > STAGE10_HISTORY_FILE_MAX_BYTES
         || !/^[a-f0-9]{64}$/u.test(file.sha256)) copyReject('COPY_SOURCE_ROSTER_INVALID');
     }
   }
@@ -2182,9 +2200,17 @@ export function createStage10MainPersistenceAdapter(input = {}) {
         }
       };
       const notesLease = notesCommits.get(options);
+      const canonicalAtlasWrite = typeof reason === 'string' && reason.startsWith('atlas.')
+        && event?.commandId === reason && envelope?.commandId === reason && envelope.projectId === projectId
+        && events.length === options.expectedPreviousRevision + 1 && isPlainObject(options.projectTruthMutation);
+      // The same owned bundle and session bytes go through admission, the WAL and final publication.
+      const checkedAtlasBundle = canonicalAtlasWrite ? cloneJson(nextBundleInput) : null;
+      const checkedAtlasSession = checkedAtlasBundle ? prepareStage10AtlasSessionText(checkedAtlasBundle.session) : null;
+      if (checkedAtlasSession?.ok === false) return checkedAtlasSession;
       const commit = async lease => {
-        assertRawAuthoredTimeBundle(nextBundleInput);
-        const nextBundle = cloneJson(nextBundleInput);
+        const bundleInput = checkedAtlasBundle ?? nextBundleInput;
+        assertRawAuthoredTimeBundle(bundleInput);
+        const nextBundle = checkedAtlasBundle ?? cloneJson(bundleInput);
         if (!isPlainObject(nextBundle.session) || !isPlainObject(nextBundle.authorityStore) || !isPlainObject(nextBundle.integrityAnchor)) {
           throw typedError('E_STAGE10_PERSISTENCE_BUNDLE_INVALID', 'PERSISTENCE_BUNDLE_REQUIRED');
         }
@@ -2340,7 +2366,7 @@ export function createStage10MainPersistenceAdapter(input = {}) {
             await lease.renew();
           }
         }
-        await writeBundlePair(projectId, nextBundle, lease);
+        await writeBundlePair(projectId, nextBundle, lease, checkedAtlasSession?.text);
         await lease.renew();
         await lease.assertOwned();
         const pairReadback = await Promise.all([
