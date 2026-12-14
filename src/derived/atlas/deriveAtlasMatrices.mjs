@@ -596,7 +596,7 @@ export function deriveAtlasMatrices(input = {}) {
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, undefined, aggregate);
       if (!temporal.ok) {
         throw createDerivedError(
           temporal.error?.code || 'E_ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE',
