@@ -29482,6 +29482,37 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
   };
 }
 
+function readArchiveCopyMixedMoveReceiptPaths({ manifest, entries }, sourceProjectId) {
+  if (manifest.schemaVersion !== 'yalken-project-archive.v3') return null;
+  const treePath = treeCommitPathFor(PROJECT_MANIFEST_FILENAME);
+  const read = (entry, maxBytes) => {
+    if (!entry || entry.size > maxBytes) return null;
+    try { return decodeArchiveCopyLocalJson(entry.buffer); } catch { return null; }
+  };
+  const move = read(entries.find(entry => entry.relativePath === treePath), ARCHIVE_COPY_REVIEW_MARKER_BYTES);
+  if (move?.kind !== 'move' || move.projectId !== sourceProjectId || !/^[a-f0-9]{64}$/u.test(move.transactionId)) return null;
+
+  const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
+  const donor = byPath.get(PROJECT_MANIFEST_FILENAME);
+  const project = read(donor, ARCHIVE_COPY_REVIEW_SCENE_BYTES);
+  if (project?.projectId !== sourceProjectId || !isPlainObjectValue(project.treeIdentity?.nodes)) return null;
+  const savedReceipts = [], moveReceipts = [];
+  for (const node of Object.values(project.treeIdentity.nodes)) {
+    if (node?.kind !== 'scene' || node.present !== true || typeof node.bindingKey !== 'string'
+      || !node.bindingKey.startsWith('file:roman/')) continue;
+    const scenePath = node.bindingKey.slice('file:'.length);
+    const scene = byPath.get(scenePath);
+    const receiptPath = commitPathFor(scenePath);
+    const record = read(byPath.get(receiptPath), ARCHIVE_COPY_REVIEW_MARKER_BYTES);
+    if (!scene || !record || record.sceneDigest !== scene.sha256) continue;
+    if (record.schemaVersion === COMMIT_SCHEMA_VERSION && record.manifestDigest === donor.sha256
+      && record.transactionId !== move.transactionId) savedReceipts.push(receiptPath);
+    if (record.schemaVersion === 'yalken.project-transaction.commit.v7'
+      && record.transactionId === move.transactionId) moveReceipts.push(receiptPath);
+  }
+  return savedReceipts.length && moveReceipts.length ? new Set([treePath, ...savedReceipts, ...moveReceipts]) : null;
+}
+
 async function planArchiveCopyReceiptHistory(archivePayload, sourceProjectId) {
   const { entries, directories } = archivePayload;
   const byPath = new Map(entries.map(entry => [entry.relativePath, entry]));
@@ -39140,6 +39171,29 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   }
   const plainCopy = portableCopy || portableRefusal;
   const earlierReceipt = mode === 'copy' && !reviewedCopy && !plainCopy ? findArchiveCopyEarlierReceipt(archivePayload) : null;
+  const mixedMovePaths = (mode === 'copy' || !payload.confirmed) && !reviewedCopy && !plainCopy && !earlierReceipt
+    ? readArchiveCopyMixedMoveReceiptPaths(archivePayload, archiveProjectId) : null;
+  let moveCopyPayload = null, moveCopyRefusal = null;
+  if (mixedMovePaths) {
+    try {
+      moveCopyPayload = await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
+      // The generic planner can preserve a donor receipt as an active file.
+      // A Save after Move can leave two such receipts tied to the old book.
+      if (moveCopyPayload.entries.some(entry => mixedMovePaths.has(entry.relativePath))) {
+        moveCopyRefusal = projectLocationFailure('E_PROJECT_ARCHIVE_COPY_MOVE_HISTORY_UNSUPPORTED');
+      }
+    } catch (error) {
+      moveCopyRefusal = error;
+    }
+    if (moveCopyRefusal && payload.confirmed) {
+      return makeTypedProjectArchiveImportError(moveCopyRefusal.code,
+        moveCopyRefusal.reason || moveCopyRefusal.message, {
+          projectId: archiveProjectId, copyAvailable: false,
+          publication: { namePublished: false, publicationOutcome: 'NOT_STARTED', directorySynced: false, readbackVerified: false },
+          cleanup: 'NO_OWNED_STAGING',
+        });
+    }
+  }
   if (earlierReceipt) {
     let registry;
     try {
@@ -39186,7 +39240,8 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
   } else if (portableRefusal && payload.confirmed) {
     return makeTypedProjectArchiveImportError(portableRefusal.code, portableRefusal.message);
-  } else if (!plainCopy && !earlierReceipt && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
+  } else if (!moveCopyRefusal && !plainCopy && !earlierReceipt
+    && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
     const recoveryFailure = await recoverImportJournal();
     if (recoveryFailure) return recoveryFailure;
   }
@@ -39236,7 +39291,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
       { projectId: archiveProjectId, copyAvailable: false, restoreAvailable: !collision },
     );
   }
-  let copyAvailable = !unsupportedSplitCopy && !sameHostRefusal && !portableRefusal;
+  let copyAvailable = !unsupportedSplitCopy && !sameHostRefusal && !portableRefusal && !moveCopyRefusal;
   if (nativeCopy && payload.confirmed !== true && copyAvailable) {
     try { await planArchiveCopyNativeAnnotations(archivePayload, archiveProjectId, archiveProjectId); }
     catch { copyAvailable = false; }
@@ -39317,7 +39372,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
   let copyPayload = null, verifiedStoryScenes;
   if (mode === 'copy') {
     try {
-      copyPayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload
+      copyPayload = reviewedCopyPayload || sameHostCopy?.payload || portableCopy?.payload || moveCopyPayload
         || await planArchiveCopyReceiptHistory(archivePayload, archiveProjectId);
       // Qualify the exact bytes that stock staging and final readback will compare before acquiring destination authority.
       verifiedStoryScenes = await readAtlasStoryEventArchiveScenes(archiveProjectId, copyPayload, archivePayload);
