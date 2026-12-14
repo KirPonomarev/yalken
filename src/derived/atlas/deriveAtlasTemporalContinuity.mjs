@@ -14,6 +14,7 @@ import {
 } from './atlasTemporalTypes.mjs';
 
 const VIEW_ID = 'derived.atlas.temporalContinuity.v1';
+const uniqueSortCollator = new Intl.Collator('en', { sensitivity: 'variant' });
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -29,7 +30,7 @@ function normalizeString(value) {
 
 function uniqueSorted(values) {
   return [...new Set(values.filter((value) => typeof value === 'string' && value.length > 0))]
-    .sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'variant' }));
+    .sort(uniqueSortCollator.compare);
 }
 
 function getProject(coreState, projectId) {
