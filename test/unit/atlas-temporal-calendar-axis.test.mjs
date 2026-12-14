@@ -1731,6 +1731,146 @@ test('Overview computes one Temporal model family while keeping a fresh complete
   assert.notEqual(changed.atlasOverview.evidence.sourceHashes.temporalHash, first.atlasOverview.evidence.sourceHashes.temporalHash);
 });
 
+test('Temporal hashes each cooccurrence pair once per model and preserves its exact evidence', async t => {
+  const ids = sceneIds.slice(0, 3);
+  const [a, b, c] = ids;
+  let coreState = authoredState([ordinal(0), ordinal(1), ordinal(2)], [], ids);
+  const project = coreState.data.projects[projectId];
+  const texts = ['🧭 Anna met Mira. Anna returned.', 'Anna spoke to Mira. Anna waited.', 'Boris.'];
+  for (const [index, id] of ids.entries()) project.scenes[id].text = texts[index];
+  project.atlas.entities = Object.fromEntries([
+    ['anna-east', 'Anna'], ['anna-west', 'Anna'], ['mira', 'Mira'], ['boris', 'Boris'],
+  ].map(([id, name]) => [id, { id, entityKind: 'character', name, aliases: {} }]));
+  const input = {
+    coreState, params: { projectId }, capabilitySnapshot: { platformId: 'node' },
+  };
+  const initial = deriveAtlasObservationAggregate(input);
+  assert.equal(initial.ok, true, JSON.stringify(initial.error));
+  const witness = initial.value.observations.find(row =>
+    row.sceneId === a && row.entityId === 'anna-east' && row.startOffset === 3);
+  assert.ok(witness);
+  assert.equal(witness.endOffset, 7);
+  const suppressed = applyCoreSequence(coreState, [{
+    type: CORE_COMMAND_IDS.ATLAS_OBSERVATION_SUPPRESS,
+    payload: {
+      projectId, sceneId: a, entityId: witness.entityId, observationId: witness.observationId,
+      mentionId: witness.mentionId, evidenceAnchor: witness.evidenceAnchor, reason: 'Wrong Anna at this occurrence',
+    },
+  }]);
+  assert.equal(suppressed.ok, true, JSON.stringify(suppressed.error));
+  coreState = suppressed.state;
+  const query = { ...input, coreState };
+  const aggregate = deriveAtlasObservationAggregate(query);
+  assert.equal(aggregate.ok, true, JSON.stringify(aggregate.error));
+  assert.deepEqual(aggregate.value.observations.filter(row => row.suppressionState === 'SUPPRESSED')
+    .map(row => row.evidenceAnchorId), [witness.evidenceAnchorId]);
+
+  // Observe only the pair-shaped hash operands while executing the original Temporal module.
+  const sourceUrl = new URL('../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs', import.meta.url);
+  const source = readFileSync(sourceUrl, 'utf8');
+  const hashImport = 'deriveView, hashCanonicalValue }';
+  assert.equal(source.split(hashImport).length, 2);
+  const observedSource = source.replace(hashImport, 'deriveView, hashCanonicalValue as stockHash }')
+    .replace(/(from\s+)(['"])(\.[^'"]+)\2/g, (_match, from, _quote, specifier) =>
+      from + JSON.stringify(new URL(specifier, sourceUrl).href));
+  const observed = await import('data:text/javascript;base64,' + Buffer.from(observedSource + `
+    export const pairOperands = [];
+    function hashCanonicalValue(value) {
+      if (value && Object.hasOwn(value, 'leftEntityId') && Object.hasOwn(value, 'rightEntityId')
+        && Object.keys(value).length === 2) pairOperands.push([value.leftEntityId, value.rightEntityId]);
+      return stockHash(value);
+    }
+  `).toString('base64'));
+  const { output, counts } = await countDerivedCalls(() => deriveAtlasTemporalContinuity(query),
+    ['deriveAtlasTemporalContinuity.mjs', 'buildCooccurrences']);
+  assert.equal(output.ok, true, JSON.stringify(output.error));
+  assert.deepEqual(observed.deriveAtlasTemporalContinuity(query), output);
+  assert.equal(counts.buildCooccurrences, 3);
+  const { cooccurrences, entityAppearances, parityProof, summary } = output.value;
+  assert.equal(parityProof.matches, true);
+  assert.equal(parityProof.fullHash, summary.temporalHash);
+  assert.equal(parityProof.incrementalHash, summary.temporalHash);
+  const pair = { leftEntityId: 'anna-east', rightEntityId: 'anna-west' };
+  const pairId = 'atlas-cooccurrence:' + hashCanonicalValue(pair);
+  const annas = cooccurrences.find(row => row.pairId === pairId);
+  assert.deepEqual([annas.leftEntityId, annas.rightEntityId], Object.values(pair));
+  assert.deepEqual(annas.sceneRefs.map(row => row.sceneId), [a, b]);
+  assert.deepEqual(annas.sceneRefs.map(row => row.evidenceAnchorIds.length), [3, 4]);
+  for (const sceneRef of annas.sceneRefs) {
+    const expected = aggregate.value.observations.filter(row =>
+      row.sceneId === sceneRef.sceneId && row.suppressionState !== 'SUPPRESSED'
+      && Object.values(pair).includes(row.entityId)).map(row => row.evidenceAnchorId).sort();
+    assert.deepEqual([...sceneRef.evidenceAnchorIds].sort(), expected);
+  }
+  assert.deepEqual([...annas.evidenceAnchorIds].sort(), annas.sceneRefs.flatMap(row => row.evidenceAnchorIds).sort());
+  assert.equal(cooccurrences.length, 3);
+  assert.ok(cooccurrences.every(row => !row.sceneIds.includes(c) && !row.evidenceAnchorIds.includes(witness.evidenceAnchorId)));
+  assert.deepEqual(entityAppearances.find(row => row.entityId === 'boris').appearances.map(row => row.sceneId), [c]);
+
+  const oneModel = [['anna-east', 'anna-west'], ['anna-east', 'mira'], ['anna-west', 'mira']];
+  t.diagnostic('TEMPORAL_COOCCURRENCE_PAIR_HASHES ' + JSON.stringify({
+    models: counts.buildCooccurrences,
+    calls: observed.pairOperands.length,
+    temporalHash: summary.temporalHash,
+    projectionSHA256: crypto.createHash('sha256').update(JSON.stringify(output)).digest('hex'),
+  }));
+  assert.deepEqual(observed.pairOperands, [...oneModel, ...oneModel, ...oneModel]);
+});
+
+test('Temporal preserves exact orientations and anchor order when legacy strings collate equally', t => {
+  const ids = sceneIds.slice(0, 2);
+  const [a, b] = ids;
+  const coreState = authoredState([ordinal(0), ordinal(1)], [], ids);
+  const project = coreState.data.projects[projectId];
+  project.scenes[a].text = 'Anna Boris Anna Anna.';
+  project.scenes[b].text = 'Boris Anna.';
+  const anna = 'e\u0301';
+  const boris = '\u00e9';
+  const early = 'a\u0301';
+  const late = '\u00e1';
+  assert.notEqual(anna, boris);
+  assert.notEqual(early, late);
+  assert.equal(anna.localeCompare(boris, 'en', { sensitivity: 'variant' }), 0);
+  assert.equal(early.localeCompare(late, 'en', { sensitivity: 'variant' }), 0);
+  project.atlas.entities = {
+    [anna]: { id: anna, entityKind: 'character', name: 'Anna', aliases: {} },
+    [boris]: { id: boris, entityKind: 'character', name: 'Boris', aliases: {} },
+  };
+  const query = { coreState, params: { projectId }, capabilitySnapshot: { platformId: 'node' } };
+  const index = deriveAtlasMentionIndex(query);
+  assert.equal(index.ok, true, JSON.stringify(index.error));
+  const anchors = {
+    [a]: { 0: 'root', 5: early, 11: late, 16: early },
+    [b]: { 0: 'b-boris', 6: 'b-anna' },
+  };
+  assert.deepEqual(index.value.mentions.map(row => [row.sceneId, row.startOffset, row.entityId]), [
+    [a, 0, anna], [a, 5, boris], [a, 11, anna], [a, 16, anna], [b, 0, boris], [b, 6, anna],
+  ]);
+  for (const mention of index.value.mentions) {
+    mention.evidenceAnchor.anchorId = anchors[mention.sceneId][mention.startOffset];
+  }
+  const temporal = deriveAtlasTemporalContinuity(query, () => index);
+  assert.equal(temporal.ok, true, JSON.stringify(temporal.error));
+  const { cooccurrences, parityProof, summary } = temporal.value;
+  const expected = [[anna, boris, a, [early, late, 'root']], [boris, anna, b, ['b-anna', 'b-boris']]];
+  assert.deepEqual(cooccurrences.map(row => [row.leftEntityId, row.rightEntityId, row.sceneIds[0], row.evidenceAnchorIds]), expected);
+  for (const [index, [leftEntityId, rightEntityId, sceneId, evidenceAnchorIds]] of expected.entries()) {
+    const row = cooccurrences[index];
+    assert.equal(row.pairId, 'atlas-cooccurrence:' + hashCanonicalValue({ leftEntityId, rightEntityId }));
+    assert.deepEqual(row.sceneIds, [sceneId]);
+    assert.deepEqual(row.sceneRefs, [{ sceneId, sceneOrdinal: index, evidenceAnchorIds }]);
+  }
+  assert.notEqual(cooccurrences[0].pairId, cooccurrences[1].pairId);
+  assert.equal(parityProof.matches, true);
+  assert.equal(parityProof.fullHash, summary.temporalHash);
+  assert.equal(parityProof.incrementalHash, summary.temporalHash);
+  t.diagnostic('TEMPORAL_COOCCURRENCE_LEGACY_ORDER ' + JSON.stringify({
+    pairIds: cooccurrences.map(row => row.pairId),
+    temporalHash: summary.temporalHash,
+    projectionSHA256: crypto.createHash('sha256').update(JSON.stringify(temporal)).digest('hex'),
+  }));
+});
+
 test('Temporal only reuses a successful Overview Aggregate for the same input', async t => {
   const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
   const fixture = timelineWireFixture(overviewBook(ids), ids);
