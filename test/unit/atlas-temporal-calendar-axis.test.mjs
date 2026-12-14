@@ -532,6 +532,7 @@ module.exports.observeOverviewInput = observe => {
     assert.equal(savedGenerations.at(-1), generation);
     const actual = await projectTransaction.readVerifiedProjectTransaction({ scenePath: scenePath(id), manifestPath });
     assert.equal(actual.sceneDigest, crypto.createHash('sha256').update(readFileSync(scenePath(id))).digest('hex'));
+    return actual;
   }
   await save(first, sceneTexts[0]);
   await save(second, sceneTexts[1]);
@@ -540,7 +541,7 @@ module.exports.observeOverviewInput = observe => {
     await command('atlas.entity.create', { entityId, entityKind: 'character', name });
   }
   const overview = (limit = 5) => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId, limit });
-  return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, command, overview };
+  return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, save, command, overview };
 }
 
 function assertOverviewCoverage(reply, expectedIds, expectedObservations) {
@@ -1011,6 +1012,148 @@ async function countShardBuilds(call) {
   const { output, counts } = await countDerivedCalls(call, ['deriveAtlasMentionIndex.mjs', 'deriveSceneShard']);
   return { output, count: counts.deriveSceneShard };
 }
+
+test('registered Matrices builds one mention index and keeps scoped saved evidence', async t => {
+  const sceneTexts = ['🧭 Anna crossed the bridge. Later.', 'By 🧭 Boris.'];
+  const entities = [['matrix-anna', 'Anna'], ['matrix-boris', 'Boris']];
+  const requests = [];
+  const { host, projectId, first: a, second: b, scenePath, manifestPath, save } = await openSavedOverviewBook(t,
+    'Matrices single mention index', (input, scheduler) => {
+      if (input.queryId === queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_MATRICES) {
+        requests.push({ key: input.requestKey, revision: input.sourceRevision });
+      }
+      return scheduler.schedule(input);
+    }, { sceneTexts, entities });
+  assert.equal(new URL(host.url).searchParams.get('PRODUCT_PROFILE'), 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21');
+  const matrices = payload => workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_MATRICES, { projectId, ...payload });
+  const measure = () => countDerivedCalls(matrices,
+    ['deriveAtlasMentionIndex.mjs', 'deriveAtlasMentionIndex', 'buildAtlasMentionIndex'],
+    ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']);
+  const cellsIn = matrix => matrix.entitySceneMatrix.rows.flatMap(row => row.cells);
+  const omitted = matrix => ['omittedEntityCount', 'omittedSceneCount', 'omittedEntitySceneCellCount', 'omittedRelationCellCount']
+    .map(key => matrix.summary[key]);
+  // The fixture uses only strings and flat records of scalar values for these ID digests.
+  const canonicalHash = value => crypto.createHash('sha256').update(JSON.stringify(typeof value === 'string' ? value
+    : Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])))).digest('hex');
+  const savedText = sceneId => {
+    const parsed = documentEnvelope.parseObservablePayload(readFileSync(scenePath(sceneId), 'utf8'));
+    assert.equal(parsed.issue, null);
+    return parsed.text;
+  };
+  const exactEvidence = (sceneId, entityId, quote, startOffset, endOffset, text) => {
+    assert.equal(text.slice(startOffset, endOffset), quote);
+    const term = { projectId, sceneId, entityId, termId: 'entity-name:' + entityId,
+      startOffset, endOffset, quoteHash: canonicalHash(quote) };
+    const anchorId = 'atlas-anchor:' + canonicalHash({ ...term, sceneTextHash: canonicalHash(text) });
+    const mentionId = 'atlas-mention:' + canonicalHash(term);
+    const candidateId = 'atlas-candidate:' + canonicalHash({ analyzerId: 'BASIC_EXACT_TERM_V1', mentionId, anchorId });
+    const observationId = 'atlas-observation:' + canonicalHash({ candidateId, evidenceAnchorId: anchorId, entityId, sceneId });
+    return { anchorId, observationId };
+  };
+  const sceneIds = [a, b];
+  const names = [entities[0][0], entities[1][0]];
+  const texts = sceneIds.map(savedText);
+  assert.deepEqual(texts, sceneTexts);
+  const expected = [
+    exactEvidence(a, names[0], 'Anna', 3, 7, texts[0]),
+    exactEvidence(b, names[1], 'Boris', 6, 11, texts[1]),
+  ];
+  const checkCell = (cell, evidence) => {
+    assert.ok(cell);
+    assert.deepEqual([cell.appearanceCount, cell.hasEvidence, cell.observationIds, cell.evidenceAnchorIds], evidence
+      ? [1, true, [evidence.observationId], [evidence.anchorId]] : [0, false, [], []]);
+  };
+  const first = await measure();
+  const matrix = first.output.atlasMatrices;
+  assert.deepEqual([first.output.ok, first.output.analyticsScheduler.mode, matrix?.state], [true, 'completed', 'ready']);
+  assert.deepEqual(omitted(matrix), [0, 0, 0, 0]);
+  const cells = cellsIn(matrix);
+  assert.equal(cells.length, 4);
+  for (const [i, entityId] of names.entries()) {
+    for (const [j, sceneId] of sceneIds.entries()) {
+      checkCell(cells.find(cell => cell.entityId === entityId && cell.sceneId === sceneId), i === j ? expected[i] : null);
+    }
+  }
+  t.diagnostic('REGISTERED_MATRICES_INDEX ' + JSON.stringify({
+    counts: first.counts, mode: first.output.analyticsScheduler.mode, omitted: omitted(matrix), sceneIds, expected,
+  }));
+  assert.deepEqual(first.counts, { deriveAtlasMentionIndex: 1, buildAtlasMentionIndex: 1, deriveAtlasObservationAggregate: 1 });
+  const repeated = await measure();
+  assert.deepEqual([repeated.output.analyticsScheduler.mode, repeated.output.analyticsScheduler.jobId, repeated.output.atlasMatrices],
+    ['retained', first.output.analyticsScheduler.jobId, matrix]);
+  assert.deepEqual(repeated.counts, { deriveAtlasMentionIndex: 0, buildAtlasMentionIndex: 0, deriveAtlasObservationAggregate: 0 });
+
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  async function physical(sceneId) {
+    const file = scenePath(sceneId);
+    const marker = projectTransaction.commitPathFor(file);
+    const wp201 = await projectTransaction.readVerifiedProjectTransaction({
+      manifestPath, scenePath: file, verifyManifestContinuation: proof => authority.verifyManifestContinuation({ ...proof, projectId }),
+    });
+    const bytes = readFileSync(file);
+    assert.equal(wp201.sceneDigest, sha(bytes));
+    return { file, sceneSHA256: sha(bytes), markerSHA256: sha(readFileSync(marker)), wp201 };
+  }
+  async function sceneHash(sceneId, expectedText) {
+    const plainText = savedText(sceneId);
+    assert.equal(plainText, expectedText);
+    const digest = hashCanonicalValue(plainText);
+    assert.equal(digest, canonicalHash(plainText));
+    const reply = await workspaceQuery(host, queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId, nodeId: sceneId });
+    assert.deepEqual([reply.ok, reply.atlasCurrentScene?.sceneId, reply.atlasCurrentScene?.summary?.sceneTextHash], [true, sceneId, digest]);
+    return digest;
+  }
+  const fragment = sceneTextHash => ({ kind: 'FRAGMENT', sceneId: a, sceneTextHash, startOffset: 3, endOffset: 7 });
+  const scoped = sourceScope => matrices({ sourceScope });
+  const assertFragment = (reply, sourceScope, evidence) => {
+    const value = reply.atlasMatrices;
+    assert.deepEqual([reply.ok, value?.state, value?.sourceScope], [true, 'ready', sourceScope]);
+    assert.deepEqual(value.entitySceneMatrix.columns.map(column => column.sceneId), [a]);
+    assert.deepEqual(omitted(value), [0, 0, 0, 0]);
+    const contributing = cellsIn(value).filter(cell => cell.appearanceCount);
+    assert.deepEqual(contributing.map(cell => [cell.entityId, cell.sceneId]), [[names[0], a]]);
+    checkCell(contributing[0], evidence);
+  };
+  const before = await Promise.all(sceneIds.map(physical));
+  const oldScope = fragment(await sceneHash(a, texts[0]));
+  const oldReady = await scoped(oldScope);
+  assertFragment(oldReady, oldScope, expected[0]);
+  const editedText = '🧭 Anna crossed the bridge. Latxr.';
+  const savedA = await save(a, editedText);
+  const after = await Promise.all(sceneIds.map(physical));
+  assert.deepEqual(after[1], before[1]);
+  assert.equal(after[0].file, before[0].file);
+  assert.notEqual(after[0].sceneSHA256, before[0].sceneSHA256);
+  assert.notEqual(after[0].markerSHA256, before[0].markerSHA256);
+  assert.notEqual(savedA.transactionId, before[0].wp201.transactionId);
+  assert.equal(savedA.revision, host.editor.generation);
+  assert.deepEqual(after[0].wp201, savedA);
+
+  const newScope = fragment(await sceneHash(a, editedText));
+  assert.notEqual(oldScope.sceneTextHash, newScope.sceneTextHash);
+  const refused = await scoped(oldScope);
+  const fallback = refused.atlasMatrices;
+  assert.deepEqual([refused.ok, fallback?.state, fallback?.unavailableReason, fallback?.error?.code,
+    fallback?.entitySceneMatrix?.rows, fallback?.relationMatrix?.rows],
+  [true, 'unavailable', 'ATLAS_MATRICES_SCOPE_SOURCE_CHANGED', 'E_ATLAS_MATRICES_SCOPE_SOURCE_CHANGED', [], []]);
+  const next = await scoped(newScope);
+  const newEvidence = exactEvidence(a, names[0], 'Anna', 3, 7, editedText);
+  assertFragment(next, newScope, newEvidence);
+  const [oldRequest, refusedRequest, nextRequest] = requests.slice(-3);
+  assert.equal(oldRequest.key, refusedRequest.key);
+  assert.notEqual(oldRequest.revision, refusedRequest.revision);
+  assert.equal(refusedRequest.revision, nextRequest.revision);
+  assert.notEqual(refusedRequest.key, nextRequest.key);
+  assert.notEqual(refused.analyticsScheduler.jobId, next.analyticsScheduler.jobId);
+  assert.deepEqual(await Promise.all(sceneIds.map(physical)), after);
+  t.diagnostic('REGISTERED_MATRICES_SCOPE ' + JSON.stringify({
+    retained: repeated.counts, oldScope, newScope, oldRequest, refusedRequest, nextRequest,
+    refusal: { state: fallback.state, reason: fallback.unavailableReason, code: fallback.error.code },
+    savedGeneration: savedA.revision, before, after, freshEvidence: newEvidence,
+  }));
+});
 
 test('Overview computes one Temporal model family while keeping a fresh complete projection', async t => {
   const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
