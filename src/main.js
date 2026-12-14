@@ -29483,7 +29483,8 @@ async function planPlainArchiveCopyBasis(archivePayload, sourceProjectId) {
 }
 
 function readArchiveCopyMixedMoveReceiptPaths({ manifest, entries }, sourceProjectId) {
-  if (manifest.schemaVersion !== 'yalken-project-archive.v3') return null;
+  if (manifest.schemaVersion !== 'yalken-project-archive.v2'
+    && manifest.schemaVersion !== 'yalken-project-archive.v3') return null;
   const treePath = treeCommitPathFor(PROJECT_MANIFEST_FILENAME);
   const read = (entry, maxBytes) => {
     if (!entry || entry.size > maxBytes) return null;
