@@ -1941,7 +1941,7 @@ test('Temporal hashes each cooccurrence pair once per model and preserves its ex
   t.diagnostic('TEMPORAL_PARITY_DIVERGENT ' + JSON.stringify(divergentProof));
 });
 
-test('Temporal preserves exact orientations and anchor order when legacy strings collate equally', t => {
+test('Temporal preserves exact orientations and anchor order when legacy strings collate equally', async t => {
   const ids = sceneIds.slice(0, 2);
   const [a, b] = ids;
   const coreState = authoredState([ordinal(0), ordinal(1)], [], ids);
@@ -1988,6 +1988,59 @@ test('Temporal preserves exact orientations and anchor order when legacy strings
   assert.equal(parityProof.matches, true);
   assert.equal(parityProof.fullHash, summary.temporalHash);
   assert.equal(parityProof.incrementalHash, summary.temporalHash);
+  assert.equal(crypto.createHash('sha256').update(JSON.stringify(temporal)).digest('hex'),
+    'a1e181792a781a805329073fbfd1f1f4f743de2f51bdc3f53d0a951e3b79af94');
+
+  const constructions = [];
+  const comparisons = [];
+  let inUniqueSorted = false;
+  const observerKey = Symbol.for('yalken.test.temporal.uniqueSorted');
+  globalThis[observerKey] = {
+    Collator: function (...options) {
+      constructions.push(options);
+      const compare = new Intl.Collator(...options).compare;
+      return {
+        compare(left, right) {
+          assert.equal(inUniqueSorted, true);
+          const order = compare(left, right);
+          comparisons.push([left, right, order]);
+          return order;
+        },
+      };
+    },
+    uniqueSorted(run) {
+      inUniqueSorted = true;
+      try {
+        return run();
+      } finally {
+        inUniqueSorted = false;
+      }
+    },
+  };
+  try {
+    const sourceUrl = new URL('../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs', import.meta.url);
+    const entry = 'function uniqueSorted(values) {';
+    const source = readFileSync(sourceUrl, 'utf8');
+    assert.equal(source.split(entry).length, 2);
+    const rebound = source.replace(/(from\s+)(['"])(\.[^'"]+)\2/g, (_match, from, _quote, specifier) =>
+      from + JSON.stringify(new URL(specifier, sourceUrl).href))
+      .replace(entry, entry + ' return observer.uniqueSorted(() => stockUniqueSorted(values)); }\n'
+        + 'function stockUniqueSorted(values) {');
+    const instrumented = "const observer = globalThis[Symbol.for('yalken.test.temporal.uniqueSorted')];\n"
+      + 'const Intl = { Collator: observer.Collator };\n' + rebound;
+    const observed = await import('data:text/javascript;base64,' + Buffer.from(instrumented).toString('base64'));
+    assert.deepEqual(observed.deriveAtlasTemporalContinuity(query, () => index), temporal);
+    assert.deepEqual(constructions, [['en', { sensitivity: 'variant' }]]);
+    assert.ok(comparisons.some(([left, right, order]) => left === anna && right === boris && order === 0));
+    assert.ok(comparisons.some(([left, right, order]) => left === boris && right === anna && order === 0));
+    assert.ok(comparisons.some(([left, right, order]) => left === early && right === 'root' && order < 0));
+    t.diagnostic('TEMPORAL_UNIQUE_SORT_COLLATOR ' + JSON.stringify({
+      constructors: constructions.length, comparisons: comparisons.length,
+    }));
+  } finally {
+    delete globalThis[observerKey];
+  }
+
   t.diagnostic('TEMPORAL_COOCCURRENCE_LEGACY_ORDER ' + JSON.stringify({
     pairIds: cooccurrences.map(row => row.pairId),
     temporalHash: summary.temporalHash,
