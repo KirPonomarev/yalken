@@ -118,13 +118,25 @@ function buildEntityAppearances({ aggregate, scenePackets }) {
 
 function buildCooccurrences({ scenePackets }) {
   const pairs = new Map();
+  const pairIds = new Map();
   for (const packet of scenePackets) {
-    const entityIds = uniqueSorted(packet.observations.map((observation) => observation.entityId));
+    const anchorsByEntity = new Map();
+    for (const [position, { entityId, evidenceAnchorId }] of packet.observations.entries()) {
+      if (!anchorsByEntity.has(entityId)) anchorsByEntity.set(entityId, []);
+      anchorsByEntity.get(entityId).push({ position, evidenceAnchorId });
+    }
+    const entityIds = uniqueSorted([...anchorsByEntity.keys()]);
     for (let i = 0; i < entityIds.length; i += 1) {
+      const leftEntityId = entityIds[i];
+      if (!pairIds.has(leftEntityId)) pairIds.set(leftEntityId, new Map());
+      const idsByRightEntity = pairIds.get(leftEntityId);
       for (let j = i + 1; j < entityIds.length; j += 1) {
-        const leftEntityId = entityIds[i];
         const rightEntityId = entityIds[j];
-        const pairId = `atlas-cooccurrence:${hashCanonicalValue({ leftEntityId, rightEntityId })}`;
+        let pairId = idsByRightEntity.get(rightEntityId);
+        if (pairId === undefined) {
+          pairId = `atlas-cooccurrence:${hashCanonicalValue({ leftEntityId, rightEntityId })}`;
+          idsByRightEntity.set(rightEntityId, pairId);
+        }
         if (!pairs.has(pairId)) {
           pairs.set(pairId, {
             schemaVersion: ATLAS_COOCCURRENCE_SCHEMA_VERSION,
@@ -136,9 +148,10 @@ function buildCooccurrences({ scenePackets }) {
           });
         }
         const item = pairs.get(pairId);
-        const evidenceAnchorIds = uniqueSorted(packet.observations
-          .filter((observation) => observation.entityId === leftEntityId || observation.entityId === rightEntityId)
-          .map((observation) => observation.evidenceAnchorId));
+        // Packet order breaks ties between distinct anchor IDs that collate equally.
+        const evidenceAnchorIds = uniqueSorted([...anchorsByEntity.get(leftEntityId), ...anchorsByEntity.get(rightEntityId)]
+          .sort((a, b) => a.position - b.position)
+          .map((anchor) => anchor.evidenceAnchorId));
         item.sceneRefs.push({
           sceneId: packet.sceneId,
           sceneOrdinal: packet.sceneOrdinal,
