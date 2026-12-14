@@ -5263,94 +5263,385 @@ function mac16FirstFailure() {
   };
 }
 
-// These four non-pausing sites belong to one exact emitted renderer. A changed
-// bundle or moved V8 location makes the query observation unavailable.
-const mac16NotesBundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
-const mac16NotesSites = [
-  ['ack', 649, 2397, 'Af()'],
-  ['send', 594, 31560, 'Se(fj,{projectId:t})'],
-  ['reply', 594, 31581, 'e!==P4'],
-  ['accept', 594, 31603, 'Jz(r!=null&&r.ok&&r.projectId===t?r:null)'],
-];
+// Recognize the emitted form of this one stock route. Unknown shapes stay
+// unavailable until they can be bound to the same semantic operands.
+function mac16NotesBinding(bytes) {
+  const source = bytes.toString('utf8');
+  if (!Buffer.from(source).equals(bytes)) return { failure: 'notes-binding-invalid-utf8' };
+  const identifier = '[A-Za-z_$][\\w$]*';
+  const id = '(' + identifier + ')';
+  const literal = value => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  class BindingError extends Error {
+    constructor(reason) { super('notes-binding-' + reason); }
+  }
+  function one(input, pattern, stage) {
+    const matches = input.matchAll(pattern);
+    const first = matches.next();
+    if (first.done) throw new BindingError('missing-' + stage);
+    if (!matches.next().done) throw new BindingError('ambiguous-' + stage);
+    return first.value;
+  }
+  // These emitted bodies use strings and template interpolations but no
+  // slash tokens. Refuse an unfamiliar shape inside a candidate body.
+  function body(start, stage) {
+    const limit = Math.min(start + 16 * 1024, source.length);
+    function close(at, delimiter, depth) {
+      if (depth > 32) throw new BindingError('unsupported-' + stage);
+      for (let i = at; i < limit; i += 1) {
+        const char = source[i];
+        if (char === delimiter) return i;
+        if (delimiter === '}') {
+          if (char === '/') break;
+          if (char === '{' || char === '"' || char === "'" || char === '`') {
+            i = close(i + 1, char === '{' ? '}' : char, depth + 1);
+          }
+        } else if (char === '\\') i += 1;
+        else if (delimiter === '`' && char === '$' && source[i + 1] === '{') i = close(i + 2, '}', depth + 1);
+      }
+      throw new BindingError('unsupported-' + stage);
+    }
+    return source.slice(start, close(start, '}', 0));
+  }
+  const pattern = (value) => new RegExp(value, 'gu');
+  function point(index) {
+    const before = source.slice(0, index);
+    const lines = before.split(/\r\n|[\n\r\u2028\u2029]/u);
+    return { lineNumber: lines.length - 1, columnNumber: lines.at(-1).length };
+  }
+  try {
+    const chain = one(source, pattern('async function ' + id + '\\(\\)\\{if\\(!' + identifier + '\\|\\|!' + id + '\\|\\|!' + id +
+      '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\2,' + id + '=\\3,' + id + '=await ' + id +
+      '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + id +
+      '\\(\\8!=null&&\\8\\.ok&&\\8\\.projectId===\\6\\?\\8:null\\)\\}'), 'chain');
+    const [, refresh, project, scene, request, latest, queryProject, queryScene, result, bridge, query, adopt] = chain;
+    const bridgeSignature = one(source, pattern('async function ' + literal(bridge) + '\\(' + id + ',' + id + '=\\{\\}\\)\\{'), 'bridge');
+    one(body(bridgeSignature.index + bridgeSignature[0].length, 'bridge'),
+      pattern('window\\.electronAPI\\.invokeWorkspaceQueryBridge\\(\\{queryId:' + literal(bridgeSignature[1]) +
+        ',payload:' + literal(bridgeSignature[2]) + '\\}\\)'), 'bridge-call');
+    const [, catalog] = one(source, pattern('[,;]\\s*' + literal(query) + '=' + id + '\\.PROJECT_NOTES(?=[,;])'), 'query-alias');
+    const [, imported] = one(source, pattern('\\{WORKSPACE_QUERY_IDS:' + literal(catalog) + '(?:,[^{}]+)?\\}=' + id + '\\.default'), 'catalog-import');
+    const [, module] = one(source, pattern('var ' + literal(imported) + '=' + identifier + '\\(' + id + '\\(\\)\\);'), 'catalog-module');
+    const moduleStart = one(source, pattern('var ' + literal(module) + '=' + identifier + '\\(\\(' + id + ',' + id + '\\)=>\\{'), 'catalog-definition');
+    const catalogBody = body(moduleStart.index + moduleStart[0].length, 'catalog-definition');
+    const [, table] = one(catalogBody, pattern(literal(moduleStart[2]) + '\\.exports=Object\\.freeze\\(\\{WORKSPACE_QUERY_IDS:' + id + '[,}]'), 'catalog-export');
+    const notes = one(catalogBody, pattern('var ' + literal(table) + '=Object\\.freeze\\(\\{([^{}]*)\\}\\)'), 'catalog-table');
+    one(notes[1], /(?:^|,)PROJECT_NOTES:"query\.projectNotes"(?=,|$)/gu, 'project-notes');
+
+    // Link the chosen consumer to the actual editor dispatch and the plugin
+    // that adopts its transaction metadata. The wrapper's name is incidental.
+    const wrapper = one(source, pattern('function ' + literal(adopt) + '\\(' + id + '\\)\\{' + id +
+      '\\(' + id + ',\\1,' + identifier + '\\)\\}'), 'adoption-wrapper');
+    const [, , apply, currentEditor] = wrapper;
+    const applicator = one(source, pattern('function ' + literal(apply) + '\\(' + id + ',' + id + ',' + id + '\\)\\{'), 'adoption-function');
+    const [, editor, projection] = applicator;
+    const applyStart = applicator.index + applicator[0].length;
+    const applyBody = body(applyStart, 'adoption-function');
+    one(applyBody, pattern('^if\\(!' + literal(editor) + '\\|\\|' + literal(editor) + '\\.isDestroyed\\)return;let ' +
+      identifier + '=' + literal(projection) + '==null\\?void 0:' + literal(projection) + '\\.manuscriptAuthoring,'), 'adoption-input');
+    one(applyBody, /\.className="manuscript-note-reference"/gu, 'adoption-widget');
+    const application = one(applyBody, pattern('(?:^|;)' + literal(editor) + '\\.view\\.dispatch\\(' +
+      literal(editor) + '\\.state\\.tr\\.setMeta\\(' + id + ',' + id + '\\.create\\(' + literal(editor) +
+      '\\.state\\.doc,' + identifier + '\\)\\)\\.setMeta\\("addToHistory",!1\\)\\)$'), 'adoption-dispatch');
+    const [, key, decorationSet] = application;
+    const dispatcher = one(source, pattern(identifier + '\\.prototype\\.dispatch=function\\(' + id + '\\)\\{let ' + id +
+      '=this\\._props\\.dispatchTransaction;\\2\\?\\2\\.call\\(this,\\1\\):this\\.updateState\\(this\\.state\\.apply\\(\\1\\)\\)\\}'),
+    'view-dispatch');
+    const plugin = one(source, pattern('(?:^|[;,])(?:var )?' + literal(key) + '=new ' + identifier +
+      '\\("manuscriptNoteReferences"\\),' + identifier + '=' + identifier +
+      '\\.create\\(\\{name:"manuscriptNoteReferences",'), 'adoption-plugin');
+    const pluginStart = plugin.index + plugin[0].length;
+    const pluginBody = body(pluginStart, 'adoption-plugin');
+    const pluginApply = one(pluginBody, pattern('\\{key:' + literal(key) + ',state:\\{init:\\(\\)=>' + literal(decorationSet) +
+      '\\.empty,apply:\\(' + id + ',' + id + '\\)=>\\{var ' + id + ';return\\(\\3=\\1\\.getMeta\\(' +
+      literal(key) + '\\)\\)!=null\\?\\3:[^{}]*\\}\\},props:\\{decorations:' + id + '=>' +
+      literal(key) + '\\.getState\\(\\4\\)\\}\\}'), 'adoption-plugin-state');
+    const [, pluginTransaction, pluginPrevious, pluginResult] = pluginApply;
+
+    const callback = one(source, pattern('window\\.electronAPI\\.onSetDirty\\(' + id + '=>\\{'), 'ack-handler');
+    const callbackStart = callback.index + callback[0].length;
+    const callbackBody = body(callbackStart, 'ack-handler');
+    const call = one(callbackBody, pattern(id + '\\|\\|' + literal(refresh) + '\\(\\)'), 'ack-call');
+    const dirty = call[1], message = callback[1];
+    const guard = one(callbackBody, pattern('let ' + id + '=' + literal(message) +
+      '\\.ack;if\\(\\1&&\\1\\.kind==="SAVED"\\)\\{[^{}]{0,150}\\1\\.savedGeneration===' + id + '\\)\\{'), 'saved-ack');
+    const savedBody = body(callbackStart + guard.index + guard[0].length, 'saved-generation');
+    if (guard.index + guard[0].length + savedBody.length >= call.index ||
+        !pattern('(?:[;,])' + literal(dirty) + '=!1(?=[,;])').test(savedBody)) throw new BindingError('missing-clean-ack');
+
+    const at = part => chain.index + one(chain[0], pattern(literal(part)), 'position').index;
+    const refreshEnd = chain.index + chain[0].length - 1;
+    const applyEnd = applyStart + applyBody.length;
+    const pluginEnd = pluginStart + pluginApply.index + pluginApply[0].indexOf('}},props:');
+    return {
+      hash: sha256(bytes), project, scene, request, latest, queryProject, queryScene, result,
+      dirty, message, generation: guard[2], editor, currentEditor, projection, key,
+      dispatchTransaction: dispatcher[1], pluginTransaction, pluginPrevious, pluginResult,
+      sites: {
+        ack: point(callbackStart + call.index + dirty.length + 2),
+        send: point(at(bridge + '(' + query + ',{projectId:' + queryProject + '})')),
+        reply: point(at(request + '!==' + latest)),
+        dispatch: point(dispatcher.index + dispatcher[0].indexOf('_props.dispatchTransaction')),
+        plugin: point(pluginEnd),
+        applied: point(applyEnd),
+        accept: point(refreshEnd),
+      },
+      returnEnds: { plugin: point(pluginEnd + 1), applied: point(applyEnd + 1), accept: point(refreshEnd + 1) },
+      dispatchCall: point(applyStart + application.index + application[0].indexOf('dispatch(')),
+      applyCall: point(wrapper.index + wrapper[0].indexOf('{') + 1),
+      adoptCall: point(at(adopt + '(' + result + '!=null')),
+    };
+  } catch (error) {
+    if (!(error instanceof BindingError)) throw error;
+    return { failure: error.message };
+  }
+}
+
+// Run in the captured renderer context with the original objects as CDP
+// arguments. Remote object IDs are handles, so equality belongs in the
+// renderer. The comparison only reads the editor, view and plugin state.
+function mac16NotesTransition(ackView, sendEditor, sendView, replyEditor, replyView,
+  dispatchEditor, dispatchView, transaction, beforeState, beforeNotes, metadata,
+  pluginEditor, pluginView, pluginTransaction, pluginPrevious, pluginResult,
+  appliedEditor, appliedView, afterState, afterNotes, key, acceptEditor, acceptView, epoch, scene) {
+  const views = document.querySelectorAll('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+  const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
+    .filter(row => row.isConnected && row.getClientRects().length);
+  if ([sendEditor, replyEditor, dispatchEditor, pluginEditor, appliedEditor, acceptEditor].some(editor => editor !== this) ||
+      [sendView, replyView, dispatchView, pluginView, appliedView, acceptView].some(view => view !== ackView) ||
+      views.length !== 1 || !views[0]?.isConnected || views[0].editor !== this || ackView.dom !== views[0] ||
+      this.view !== ackView || this.state !== ackView.state ||
+      document.querySelector('#status')?.ordinarySaveDocumentEpoch !== epoch ||
+      rows.length !== 1 || rows[0].dataset.documentId !== scene) return 'FOREIGN';
+  return transaction === pluginTransaction && beforeState !== afterState && beforeNotes === pluginPrevious &&
+    beforeNotes !== metadata && metadata === pluginResult && afterNotes === metadata &&
+    key.getState(ackView.state) === afterNotes ? 'ACCEPTED' : 'NO_ACCEPT';
+}
+
+// Compare the already captured editor and view in the same context. Opaque
+// CDP handles for the same object need not have equal string values.
+function mac16NotesOwner(ackView, ...pairs) {
+  for (let i = 0; i < pairs.length; i += 2) {
+    if (pairs[i] !== this || pairs[i + 1] !== ackView) return 'FOREIGN';
+  }
+  return 'OWNED';
+}
+
+const mac16NotesRefCount = Object.freeze({ ack: 2, send: 2, reply: 2, dispatch: 6, plugin: 5, applied: 5, accept: 2 });
+
+function mac16NotesProgress(marks, query) {
+  const expected = Object.keys(mac16NotesRefCount);
+  const stages = [...new Set(marks.map(mark => mark.kind))];
+  const progress = { stages, firstMissing: null, ordinal: null, issue: null };
+  const ambiguous = () => ({ ...progress, issue: 'ambiguous' });
+  if (!['NO_ACK', 'NO_SEND', 'NO_REPLY', 'NO_ACCEPT', 'ACCEPTED'].includes(query.state)) return ambiguous();
+
+  let prior = -1;
+  for (const mark of marks) {
+    const position = expected.indexOf(mark.kind);
+    if (position <= prior) return ambiguous();
+    prior = position;
+  }
+  const early = { NO_ACK: 0, NO_SEND: 1, NO_REPLY: 2 }[query.state];
+  if (early !== undefined && marks.length !== early) return ambiguous();
+  if (early === undefined) {
+    // The existing verdict qualifies ACK, send and reply. Downstream marks
+    // can still trail a gap, where the original verdict stops reading them.
+    if (!query.sceneHash || query.request !== query.reply) return ambiguous();
+    for (const mark of marks.slice(3)) {
+      if (mark.latest !== query.request ||
+          (mark.kind === 'dispatch' && !mark.fromDispatch) ||
+          (mark.kind === 'applied' && (!mark.fromAdoption || typeof mark.installed !== 'boolean')) ||
+          (mark.kind === 'accept' && (!mark.requestOwner || mark.request !== query.request)) ||
+          (['applied', 'accept'].includes(mark.kind) && (!mark.ok || !mark.notes || mark.sceneHash !== query.sceneHash))) {
+        return ambiguous();
+      }
+    }
+  }
+  const absent = expected.findIndex(stage => !stages.includes(stage) ||
+    (stage === 'applied' && marks.some(mark => mark.kind === stage && mark.installed === false)));
+  if (absent >= 0) {
+    const stage = expected[absent];
+    return { ...progress, firstMissing: stages.includes(stage) ? 'installed' : stage, ordinal: absent + 1 };
+  }
+  return { ...progress, issue: query.state === 'ACCEPTED' ? null : 'transition-unqualified' };
+}
+
+function mac16NotesEofFields(query) {
+  if (!query?.progress) return {};
+  const { stages, firstMissing, ordinal, issue } = query.progress;
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const attributed = firstMissing || issue === null || issue === 'transition-unqualified';
+  return { checkpoint: 'notes-observation', code: query.state, check: stages.join('-') || 'none',
+    ...(positive(query.generation) ? { revision: query.generation } : {}),
+    ...(attributed && positive(query.request) ? { name: 'notes-request-' + query.request } : {}),
+    ...(firstMissing || issue ? { operand: firstMissing ?? issue } : {}),
+    ...(ordinal !== null ? { step: ordinal } : {}),
+  };
+}
 
 function mac16NotesObserver() {
-  let frame, context, script, send, pin, enabled = false, fault, active = false;
+  let frame, context, script, send, pin, binding, enabled = false, fault, active = false, final;
   const token = 'mac16-' + randomUUID();
   const marks = [];
+  function atSite(location, site) {
+    return location?.scriptId === script && location.url === pin.url &&
+      location.lineNumber === site.lineNumber && location.columnNumber === site.columnNumber;
+  }
   function event(message) {
-    if (!frame || message.sessionId !== frame.sessionId) return;
+    if (!frame || !binding?.hash || final) return;
     const p = message.params ?? {};
+    if (message.method === 'Target.detachedFromTarget' &&
+        (p.sessionId === frame.sessionId || p.targetId === frame.targetId)) fault ??= 'FOREIGN';
+    if (message.sessionId !== frame.sessionId) return;
     if (message.method === 'Runtime.executionContextCreated') {
       const c = p.context;
       if (c?.auxData?.isDefault && c.auxData.frameId === frame.frameId) {
-        if (context && context !== c.id) fault = 'FOREIGN';
+        if (context && context !== c.id) fault ??= 'FOREIGN';
         context = c.id;
       }
     }
     if (message.method === 'Debugger.scriptParsed' && p.url === pin.url && p.executionContextId === context) {
-      if (script || p.hash !== mac16NotesBundle) fault = 'FOREIGN';
+      if (script || p.hash !== binding.hash) fault ??= 'FOREIGN';
       else script = p.scriptId;
     }
     if ((message.method === 'Page.frameNavigated' && p.frame?.id === frame.frameId && p.frame.loaderId !== frame.loaderId) ||
         (message.method === 'Page.frameDetached' && p.frameId === frame.frameId) ||
         (message.method === 'Runtime.executionContextDestroyed' && p.executionContextId === context) ||
-        (message.method === 'Runtime.executionContextsCleared' && context)) fault = 'FOREIGN';
+        (message.method === 'Runtime.executionContextsCleared' && context)) fault ??= 'FOREIGN';
     if (!active || message.method !== 'Runtime.consoleAPICalled' || p.args?.[0]?.value !== token) return;
     try {
-      const kind = p.args[1]?.value, site = mac16NotesSites.find(s => s[0] === kind);
+      const kind = p.args[1]?.value, site = Object.hasOwn(binding.sites, kind) && binding.sites[kind];
       const stack = p.stackTrace?.callFrames ?? [];
       const index = stack.findIndex(f => f.scriptId === script && f.url === pin.url);
-      const at = stack[index], caller = stack[index + 1], raw = p.args[2]?.value;
+      const raw = p.args[2]?.value;
+      const refs = p.args.slice(3).map(arg => arg?.type === 'object' && typeof arg.objectId === 'string' &&
+        arg.objectId.length > 0 && arg.objectId.length <= 256 ? arg.objectId : null);
       assert.ok(site && marks.length < 16 && p.type === 'debug' && p.executionContextId === context &&
-        at?.lineNumber === site[1] && at.columnNumber === site[2] && typeof raw === 'string' && raw.length < 1024);
+        atSite(stack[index], site) && typeof raw === 'string' && raw.length < 1024 &&
+        refs.length === mac16NotesRefCount[kind]);
       const data = JSON.parse(raw);
-      marks.push({ ...data, kind, fromAck: caller?.scriptId === script && caller.url === pin.url &&
-        caller.lineNumber === mac16NotesSites[0][1] && caller.columnNumber === mac16NotesSites[0][2] });
-    } catch { fault = 'UNAVAILABLE'; }
+      marks.push({ ...data, kind, refs, fromAck: atSite(stack[index + 1], binding.sites.ack),
+        fromAdoption: atSite(stack[index + 1], binding.applyCall) && atSite(stack[index + 2], binding.adoptCall),
+        fromDispatch: atSite(stack[index + 1], binding.dispatchCall) &&
+          atSite(stack[index + 2], binding.applyCall) && atSite(stack[index + 3], binding.adoptCall) });
+    } catch { fault ??= 'FOREIGN'; }
   }
-  async function arm(driver, ownerFrame, owner, bundleHash) {
-    frame = ownerFrame; pin = owner; send = driver.send;
+  async function arm(driver, ownerFrame, owner, notesBinding) {
+    frame = ownerFrame; pin = owner; binding = notesBinding; send = driver.send;
+    if (!binding?.hash) {
+      fault = 'UNAVAILABLE';
+      return;
+    }
     const armDeadline = performance.now() + 1500;
     const setup = (method, params) => send(method, params, workTimeout(armDeadline, 1000));
     try {
-      assert.equal(bundleHash, mac16NotesBundle);
+      assert.ok(driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
+      const { project, scene, generation, request, latest, queryProject, queryScene, result, dirty, message,
+        editor, currentEditor, projection, key, dispatchTransaction, pluginTransaction, pluginPrevious, pluginResult } = binding;
       const literal = JSON.stringify;
-      const ownerFields = 'owner:y===' + literal(pin.project) + '&&w===' + literal(pin.scene) + ',epoch:Y?.ordinarySaveDocumentEpoch,generation:W';
-      const requestFields = ',request:e,latest:P4,requestOwner:t===' + literal(pin.project) + '&&n===' + literal(pin.scene);
-      const responseFields = ',ok:r?.ok===true&&r.projectId===t&&r.manuscriptAuthoring?.projectId===t&&r.manuscriptAuthoring.available===true' +
-        '&&r.manuscriptAuthoring.sceneId===' + literal(pin.leaf) +
-        '&&r.manuscriptAuthoring.sourceTextSha256===' + literal(pin.textHash) +
-        ',sceneHash:r?.manuscriptAuthoring?.expectedSceneSha256,notes:r?.notes?.length===2' +
+      const ownerFields = `owner:${project}===${literal(pin.project)}&&${scene}===${literal(pin.scene)},` +
+        `epoch:document.querySelector("#status")?.ordinarySaveDocumentEpoch,generation:${generation}`;
+      const requestFields = `,request:${request},latest:${latest},requestOwner:` +
+        `${queryProject}===${literal(pin.project)}&&${queryScene}===${literal(pin.scene)}`;
+      const responseFields = (value, receivedProject) => `,ok:${value}?.ok===true&&${value}.projectId===${receivedProject}` +
+        `&&${value}.manuscriptAuthoring?.projectId===${receivedProject}&&${value}.manuscriptAuthoring.available===true` +
+        `&&${value}.manuscriptAuthoring.sceneId===${literal(pin.leaf)}` +
+        `&&${value}.manuscriptAuthoring.sourceTextSha256===${literal(pin.textHash)}` +
+        `,sceneHash:${value}?.manuscriptAuthoring?.expectedSceneSha256,notes:${value}?.notes?.length===2` +
         '&&' + [pin.selectedNote, pin.peerNote].map(({ id, leaf, offset, body, textHash }) =>
-          'r.notes.some(v=>v.id===' + literal(id) + '&&v.deleted!==true&&v.manuscript?.kind==="footnote"&&v.body===' +
+          value + '.notes.some(v=>v.id===' + literal(id) + '&&v.deleted!==true&&v.manuscript?.kind==="footnote"&&v.body===' +
           literal(body) + '&&v.manuscript.reference?.sceneId===' + literal(leaf) +
           '&&v.manuscript.reference.offsetUtf16===' + offset + '&&v.manuscript.reference.sourceTextSha256===' + literal(textHash) + ')').join('&&');
+      const applicationFields = `,latest:${latest}` + responseFields(projection, literal(pin.project)) +
+        `,installed:${editor}===${currentEditor}&&${editor}?.view?.state===${editor}?.state&&` +
+        `((widgets)=>widgets?.length===1&&${projection}?.notes?.some(note=>note.id===${literal(pin.selectedNote.id)}&&` +
+        `/^[a-f0-9]{64}$/.test(note.contentHash)&&widgets[0].spec?.key===note.id+":"+note.contentHash+":1")===true)` +
+        `(${key}.getState(${editor}.state)?.find())`;
+      const editorRefs = `${currentEditor},${currentEditor}?.view`;
+      const metadata = `${dispatchTransaction}.getMeta(${key})`;
+      const dispatchRefs = `${currentEditor},this,${dispatchTransaction},this.state,${key}.getState(this.state),${metadata}`;
+      const pluginRefs = `${editorRefs},${pluginTransaction},${pluginPrevious},${pluginResult}`;
+      const appliedRefs = `${editor},${editor}.view,${editor}.state,${key}.getState(${editor}.state),${key}`;
       await setup('Runtime.enable');
       enabled = true;
       await setup('Debugger.enable');
       assert.ok(context && script && !fault);
-      for (const [kind, lineNumber, columnNumber] of mac16NotesSites) {
-        const location = { scriptId: script, lineNumber, columnNumber };
-        const fields = kind === 'ack' ? ',saved:e?.ack?.savedGeneration,latest:e?.ack?.latestEditGeneration,clean:!te&&e?.ack?.kind==="SAVED"'
-          : requestFields + (kind === 'send' ? '' : responseFields);
-        const condition = '(console.debug(' + literal(token) + ',' + literal(kind) + ',JSON.stringify({' + ownerFields + fields + '})),false)';
+      for (const [kind, point] of Object.entries(binding.sites)) {
+        const location = { scriptId: script, ...point };
+        if (Object.hasOwn(binding.returnEnds, kind)) {
+          const returns = await setup('Debugger.getPossibleBreakpoints', {
+            start: location, end: { scriptId: script, ...binding.returnEnds[kind] },
+          });
+          assert.deepEqual(returns.locations, [{ ...location, type: 'return' }]);
+        }
+        let fields = requestFields, refs = editorRefs, guard = '';
+        if (kind === 'ack') fields = `,saved:${message}?.ack?.savedGeneration,latest:${message}?.ack?.latestEditGeneration,clean:!${dirty}&&${message}?.ack?.kind==="SAVED"`;
+        else if (kind === 'dispatch') {
+          fields = `,latest:${latest}`;
+          refs = dispatchRefs;
+          guard = `${metadata}!=null&&`;
+        } else if (kind === 'plugin') {
+          fields = `,latest:${latest}`;
+          refs = pluginRefs;
+          guard = `${pluginResult}!=null&&`;
+        } else if (kind === 'applied') {
+          fields = applicationFields;
+          refs = appliedRefs;
+        } else if (kind !== 'send') fields += responseFields(result, queryProject);
+        const condition = '(' + guard + 'console.debug(' + literal(token) + ',' + literal(kind) +
+          ',JSON.stringify({' + ownerFields + fields + '}),' + refs + '),false)';
         const b = await setup('Debugger.setBreakpoint', { location, condition });
         assert.deepEqual(b.actualLocation, location);
       }
-      active = true;
+      active = !fault;
     } catch { fault ??= 'UNAVAILABLE'; }
   }
-  function snapshot(epoch, generation) {
-    return { ...mac16QueryReadback(marks, epoch, generation, fault), bundle: script ? mac16NotesBundle : null,
-      frame: frame ? sha256(JSON.stringify(frame)) : null };
-  }
-  return { arm, event, snapshot, async finish(epoch, generation) {
-    active = false;
-    const observed = snapshot(epoch, generation);
-    if (enabled) {
-      try { await send('Debugger.disable', {}, 1000); } catch { observed.detachUnconfirmed = true; }
+  function readSnapshot(epoch, generation, transition, owner) {
+    const result = mac16QueryReadback(marks, epoch, generation, fault);
+    if (result.state === 'ACCEPTED') result.state = transition ?? 'NO_ACCEPT';
+    const progress = mac16NotesProgress(marks, result);
+    if ((progress.firstMissing && owner !== 'OWNED') ||
+        (progress.issue === 'transition-unqualified' && transition !== 'NO_ACCEPT')) {
+      progress.firstMissing = null;
+      progress.ordinal = null;
+      progress.issue = owner === 'FOREIGN' ? 'owner-mismatch' : 'owner-unverified';
     }
-    return observed;
+    return { ...result, bundle: script ? binding.hash : null,
+      frame: frame ? sha256(JSON.stringify(frame)) : null, progress };
+  }
+  async function qualify(comparison, held, allowed, values = []) {
+    const [objectId, ...refs] = held;
+    if (!objectId || refs.some(ref => !ref)) return 'UNAVAILABLE';
+    try {
+      const reply = await send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: comparison.toString(), returnByValue: true, silent: true,
+        arguments: [...refs.map(id => ({ objectId: id })), ...values.map(value => ({ value }))],
+      }, 1000);
+      const value = reply.result?.value;
+      if (!reply.exceptionDetails && allowed.includes(value)) return value;
+    } catch { /* A missing or expired handle is unavailable. */ }
+    return 'UNAVAILABLE';
+  }
+  function snapshot(epoch, generation) {
+    return final && final.epoch === epoch && final.generation === generation ? final : readSnapshot(epoch, generation);
+  }
+  return { arm, event, snapshot, eofFields: () => mac16NotesEofFields(final), async finish(epoch, generation) {
+    active = false;
+    const provisional = mac16QueryReadback(marks, epoch, generation, fault);
+    let transition, owner;
+    if (provisional.state === 'ACCEPTED') {
+      transition = await qualify(mac16NotesTransition, marks.flatMap(mark => mark.refs),
+        ['ACCEPTED', 'NO_ACCEPT', 'FOREIGN'], [epoch, pin.scene]);
+    } else if (marks.length > 1 && mac16NotesProgress(marks, provisional).firstMissing) {
+      owner = await qualify(mac16NotesOwner, marks.flatMap(mark => mark.refs.slice(0, 2)), ['OWNED', 'FOREIGN']);
+    }
+    final = readSnapshot(epoch, generation, transition, owner);
+    if (enabled) {
+      const refs = new Set(marks.flatMap(mark => mark.refs).filter(Boolean));
+      await Promise.allSettled([...refs].map(async objectId => send('Runtime.releaseObject', { objectId }, 1000)));
+      try { await send('Debugger.disable', {}, 1000); } catch { final.detachUnconfirmed = true; }
+    }
+    return final;
   } };
 }
 
@@ -5369,8 +5660,9 @@ function mac16WidgetOnScreen(state) {
 function mac16QueryReadback(marks, epoch, generation, fault) {
   const result = { state: fault ?? 'NO_ACK', epoch, generation };
   if (fault || !marks.some(m => m.kind === 'ack')) return result;
-  const [ack, send, reply, accept] = marks;
+  const [ack, send, reply, dispatch, plugin, applied, accept] = marks;
   if (marks.some(m => !m.owner || m.epoch !== epoch || m.generation !== generation) ||
+      marks.filter(m => m.kind === 'ack').length !== 1 ||
       ack.kind !== 'ack' || !ack.clean || ack.saved !== generation || ack.latest !== generation) return { ...result, state: 'FOREIGN' };
   if (!send) return { ...result, state: 'NO_SEND' };
   if (send.kind !== 'send' || !send.fromAck || !send.requestOwner || !Number.isSafeInteger(send.request) ||
@@ -5381,9 +5673,19 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
   result.sceneHash = typeof reply.sceneHash === 'string' && /^[a-f0-9]{64}$/u.test(reply.sceneHash) ? reply.sceneHash : null;
   if (reply.kind !== 'reply' || !reply.requestOwner || !reply.ok || !reply.notes) return { ...result, state: 'FOREIGN' };
   if (reply.request !== send.request || reply.latest !== send.request) return { ...result, state: 'STALE' };
+  if (dispatch?.kind !== 'dispatch' || plugin?.kind !== 'plugin') return { ...result, state: 'NO_ACCEPT' };
+  if (!dispatch.fromDispatch) return { ...result, state: 'FOREIGN' };
+  if (dispatch.latest !== send.request || plugin.latest !== send.request) return { ...result, state: 'STALE' };
+  if (!applied || applied.kind === 'accept' || (applied.kind === 'applied' && !applied.installed)) {
+    return { ...result, state: 'NO_ACCEPT' };
+  }
+  if (applied.kind !== 'applied' || !applied.fromAdoption || !applied.ok || !applied.notes || applied.sceneHash !== reply.sceneHash) {
+    return { ...result, state: 'FOREIGN' };
+  }
+  if (applied.latest !== send.request) return { ...result, state: 'STALE' };
   if (!accept) return { ...result, state: 'NO_ACCEPT' };
   result.accept = Number.isSafeInteger(accept.request) ? accept.request : null;
-  if (marks.length !== 4 || accept.kind !== 'accept' || accept.latest !== send.request ||
+  if (marks.length !== 7 || accept.kind !== 'accept' || accept.latest !== send.request ||
       accept.request !== send.request) return { ...result, state: 'STALE' };
   return { ...result, state: accept.requestOwner && accept.ok && accept.notes && accept.sceneHash === reply.sceneHash ? 'ACCEPTED' : 'FOREIGN' };
 }
@@ -5526,7 +5828,7 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
       child.unref();
     }
     trace.at('eof-receipt');
-    receipt('mac16-history-eof', { phaseName: phase, pid: child.pid, outcome, alreadyExited });
+    receipt('mac16-history-eof', { phaseName: phase, pid: child.pid, outcome, alreadyExited, ...notesObserver?.eofFields() });
     if (completed) {
       trace.at('eof-confirm-sequence');
       confirm?.complete();
@@ -6020,7 +6322,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     url: pathToFileURL(join(dirname(rendererPath), 'editor.bundle.js')).href,
     selectedNote: { id: firstNote.id, leaf: selected.leaf, offset: 82, body: noteText, textHash: sha256(current) },
     peerNote: { id: neighborNote.id, leaf: neighbor.leaf, offset: 25, body: siblingNoteText, textHash: sha256(siblingText) } };
-  await notesObserver.arm(driver, frame, expectedNotes, diagnostic.bundleHash);
+  await notesObserver.arm(driver, frame, expectedNotes, diagnostic.notesBinding);
   const observedEditor = async timeout => {
     const state = await evaluate('(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())', timeout);
     if (state) {
@@ -6254,6 +6556,27 @@ async function mac16ColdHistory({ driver, cdp, rendererPath, pid, trace, mark },
   return qualified;
 }
 
+function mac16VerifyPackage({ readSource, readPackaged, readSeals, head, tree }, trace, emit = receipt) {
+  let renderer;
+  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
+    trace.at('package-source-role');
+    const expected = readSource(path);
+    trace.at('package-role-equivalence');
+    assert.ok(readPackaged(path).equals(expected), 'MAC-16 packaged source role mismatch');
+    if (path === 'src/renderer/editor.bundle.js') renderer = expected;
+  }
+  trace.at('package-seal');
+  const sealed = readSeals();
+  let notesBinding;
+  try { notesBinding = mac16NotesBinding(renderer); }
+  catch { notesBinding = { failure: 'notes-binding-error' }; }
+  // The collector already preserves this package receipt through its
+  // diagnostic cap, independently of the original MAC-16 outcome.
+  emit('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256,
+    ...(notesBinding.failure ? { code: 'UNAVAILABLE', operand: notesBinding.failure } : {}) });
+  return { sealed, notesBinding };
+}
+
 async function mainMac16History(trace) {
   trace.at('host-platform');
   assert.equal(process.platform, 'darwin');
@@ -6279,20 +6602,13 @@ async function mainMac16History(trace) {
   const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   trace.at('asar-reader');
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
-  let bundleHash;
-  for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
-    trace.at('package-source-role');
-    const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
-      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 });
-    trace.at('package-role-equivalence');
-    assert.ok(extractFile(asar, path).equals(expected), 'MAC-16 packaged source role mismatch');
-    if (path === 'src/renderer/editor.bundle.js') {
-      const lines = expected.toString().split('\n');
-      if (mac16NotesSites.every(([, line, col, prefix]) => lines[line]?.startsWith(prefix, col))) bundleHash = sha256(expected);
-    }
-  }
-  trace.at('package-seal');
-  const sealed = [markdownFile(asar).proof, markdownFile(executable).proof];
+  const { sealed, notesBinding } = mac16VerifyPackage({
+    head, tree,
+    readSource: path => path.includes('.bundle.') ? readOwnedFile(resolve(path))
+      : execFileSync('git', ['--no-optional-locks', 'show', head + ':' + path], { maxBuffer: 8 * 1024 * 1024 }),
+    readPackaged: path => extractFile(asar, path),
+    readSeals: () => [markdownFile(asar).proof, markdownFile(executable).proof],
+  }, trace);
   trace.at('profile-parent-resolution');
   const tmp = realpathSync(tmpdir());
   trace.at('profile-create');
@@ -6308,11 +6624,9 @@ async function mainMac16History(trace) {
   try {
     if (realpathSync(process.argv[1]) === modulePath) observer = markdownFile(modulePath).proof.sha256;
   } catch { /* The collector will classify missing module identity separately. */ }
-  const diagnostic = { bundleHash,
+  const diagnostic = { notesBinding,
     binding: { head, tree, asar: sealed[0].sha256, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, observer } };
   const session = { root, executable, asar, sealed, tmp, assertProfile, diagnostic };
-  trace.at('package-receipt');
-  receipt('mac16-history-package', { head, tree, asarSha256: sealed[0].sha256 });
   await runMac16History(session, trace);
 }
 
@@ -7424,7 +7738,7 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical };
+export { mac16NotesBinding, mac16NotesEofFields, mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16VerifyPackage };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--mac16-history-selftest') await testMac16History();

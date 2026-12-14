@@ -410,13 +410,236 @@ test('Product retains MAC-07 qualified failure facts without a payload or invent
   assert.equal((await run({ ...physical, write: { ...write, timing: 'after-preview' } })).receipts[0].write, undefined);
 });
 
-// Feed the stock observer's installed conditions the three distinct V8 operands.
+const notesRefresh = 'async function Refresh(){if(!ready||!project||!scene)return;let request=++latest,book=project,doc=scene,answer=await Bridge(Notes,{projectId:book});request!==latest||book!==project||doc!==scene||Adopt(answer!=null&&answer.ok&&answer.projectId===book?answer:null)}';
+const notesAdopter = 'function Adopt(value){Project(activeEditor,value,position)}function Audit(value){}';
+const notesApplicator = 'function Project(editor,projection,position){if(!editor||editor.isDestroyed)return;let source=projection==null?void 0:projection.manuscriptAuthoring,widgets=projection.notes.map(note=>{let widget={};return widget.className="manuscript-note-reference",widget});editor.view.dispatch(editor.state.tr.setMeta(NoteKey,Decorations.create(editor.state.doc,widgets)).setMeta("addToHistory",!1))}';
+function notesRenderer() {
+  return [
+    'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
+    'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
+    'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
+    'const unicode="🧭";View.prototype.dispatch=function(tx){let run=this._props.dispatchTransaction;run?run.call(this,tx):this.updateState(this.state.apply(tx))};' +
+      'var NoteKey=new Key("manuscriptNoteReferences"),Ext=Extension.create({name:"manuscriptNoteReferences",addProseMirrorPlugins(){return[new Plugin({key:NoteKey,state:{init:()=>Decorations.empty,apply:(tr,prev)=>{var next;return(next=tr.getMeta(NoteKey))!=null?next:prev}},props:{decorations:state=>NoteKey.getState(state)}})]}});' +
+      notesApplicator + notesAdopter + notesRefresh,
+    'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
+  ].join('\n');
+}
+
+test('MAC-16 computes the Notes path from the verified emitted source', async () => {
+  const { mac16NotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
+  const fixture = notesRenderer();
+  const bind = source => mac16NotesBinding(Buffer.from(source));
+  const result = bind(fixture);
+  const lines = fixture.split('\n');
+  assert.equal(result.hash, require('node:crypto').createHash('sha256').update(fixture).digest('hex'));
+  for (const [site, expected] of [['ack', 'Refresh()'], ['send', 'Bridge(Notes'], ['reply', 'request!==latest'],
+    ['dispatch', '_props.dispatchTransaction'], ['plugin', '}},props:'],
+    ['applied', '}function Adopt'], ['accept', '}']]) {
+    const { lineNumber, columnNumber } = result.sites[site];
+    assert.ok(lines[lineNumber].startsWith(expected, columnNumber), site);
+  }
+  assert.equal(result.sites.send.lineNumber, 3);
+  assert.equal(result.sites.send.columnNumber, lines[3].indexOf('Bridge(Notes'));
+  const renamed = fixture.replaceAll('Refresh', 'NotesForView').replaceAll(/\bBridge\b/gu, 'Query')
+    .replaceAll('generation', '$generation').replaceAll(/\bAdopt\b/gu, 'Consume').replaceAll(/\bProject\b/gu, 'ApplyProjection');
+  const moved = bind('\n' + renamed);
+  assert.ok(moved.hash);
+  assert.notEqual(moved.hash, result.hash);
+  assert.equal(moved.generation, '$generation');
+  assert.equal(moved.sites.ack.lineNumber, result.sites.ack.lineNumber + 1);
+  assert.ok(renamed.split('\n').at(-1).startsWith('NotesForView()', moved.sites.ack.columnNumber));
+
+  const wrongAck = fixture.replace('dirty||Refresh()', 'dirty||Foreign()');
+  assert.equal(wrongAck.indexOf('Foreign()'), fixture.lastIndexOf('Refresh()'));
+  assert.equal(bind(wrongAck).failure, 'notes-binding-missing-ack-call');
+  assert.equal(bind(fixture.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
+  assert.equal(bind(fixture.replace('request!==latest', 'request===latest')).failure, 'notes-binding-missing-chain');
+  assert.equal(bind(fixture.replace('dirty=!1', 'dirty=!0')).failure, 'notes-binding-missing-clean-ack');
+  assert.equal(bind(fixture.replace('tr.setMeta(NoteKey', 'tr.setMeta(ForeignKey')).failure, 'notes-binding-missing-adoption-plugin');
+  assert.equal(bind(fixture.replace('tr.getMeta(NoteKey)', 'tr.getMeta(ForeignKey)')).failure, 'notes-binding-missing-adoption-plugin-state');
+  assert.equal(bind(fixture.replace('editor.view.dispatch(', 'editor.view.inspect(')).failure, 'notes-binding-missing-adoption-dispatch');
+  assert.equal(bind(fixture.replace('View.prototype.dispatch=', 'View.prototype.inspect=')).failure, 'notes-binding-missing-view-dispatch');
+  assert.equal(bind(fixture + '\n' + notesRefresh.replace('Refresh()', 'Foreign()')).failure, 'notes-binding-ambiguous-chain');
+});
+
+test('MAC-16 refuses a same-position Notes consumer that never applies the projection', async () => {
+  const vm = require('node:vm');
+  const switched = notesRefresh.replace('||Adopt(answer', '||Audit(answer');
+  assert.equal(switched.length, notesRefresh.length);
+  assert.equal(switched.indexOf('Audit(answer'), notesRefresh.indexOf('Adopt(answer'));
+  async function measure(refresh) {
+    let queries = 0, applied = 0;
+    await vm.runInNewContext(notesAdopter + refresh + ';Refresh()', {
+      ready: true, project: 'book', scene: 'scene', latest: 0, Notes: 'query.projectNotes', activeEditor: {}, position: () => 0,
+      Bridge: (id, payload) => { assert.equal(id, 'query.projectNotes'); queries += 1; return { ok: true, projectId: payload.projectId }; },
+      Project: () => { applied += 1; },
+    });
+    return { queries, applied };
+  }
+  assert.deepEqual(await measure(notesRefresh), { queries: 1, applied: 1 });
+  assert.deepEqual(await measure(switched), { queries: 1, applied: 0 });
+  assert.equal((await observeMac16Query()).state, 'ACCEPTED');
+  const other = await observeMac16Query({ renderer: notesRenderer().replace(notesRefresh, switched) });
+  assert.equal(other.state, 'UNAVAILABLE');
+});
+
+test('MAC-16 requires a new Notes transition in the editor and view captured at Save ACK', async () => {
+  const observed = await observeMac16Query();
+  assert.deepEqual([observed.state, observed.request, observed.reply, observed.accept], ['ACCEPTED', 4, 4, 4]);
+  const preexisting = await observeMac16Query({ preexisting: true });
+  const replaced = await observeMac16Query({ replaced: true });
+  assert.deepEqual([preexisting.state, replaced.state], ['NO_ACCEPT', 'FOREIGN']);
+});
+
+test('MAC-16 identifies the first missing observation after the owned Notes reply', async t => {
+  const stages = ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied', 'accept'];
+  const cases = [
+    [{ skipStage: 'dispatch' }, 'dispatch', 4],
+    [{ skipStage: 'plugin' }, 'plugin', 5],
+    [{ skipStage: 'applied' }, 'applied', 6],
+    [{ wrongWidget: true }, 'installed', 6],
+    [{ skipStage: 'accept' }, 'accept', 7],
+  ];
+  const observations = [];
+  for (const [control] of cases) {
+    const query = await observeMac16Query(control);
+    assert.deepEqual([query.state, query.generation, query.request, query.reply], ['NO_ACCEPT', 2, 4, 4]);
+    observations.push(query);
+  }
+  assert.deepEqual(observations.map(query => query.progress), cases.map(([{ skipStage }, firstMissing, ordinal]) => ({
+    stages: stages.filter(stage => stage !== skipStage), firstMissing, ordinal, issue: null,
+  })));
+  const healthy = await observeMac16Query();
+  assert.equal(healthy.state, 'ACCEPTED');
+  assert.deepEqual(healthy.progress, { stages, firstMissing: null, ordinal: null, issue: null });
+  const noTransition = await observeMac16Query({ preexisting: true });
+  assert.equal(noTransition.state, 'NO_ACCEPT');
+  assert.deepEqual(noTransition.progress, { stages, firstMissing: null, ordinal: null, issue: 'transition-unqualified' });
+  for (const control of [{ duplicateDispatch: true }, { skipStage: 'plugin', staleAfterGap: true }]) {
+    const uncertain = await observeMac16Query(control);
+    assert.equal(uncertain.state, 'NO_ACCEPT');
+    assert.equal(uncertain.progress.issue, 'ambiguous');
+    assert.equal(uncertain.progress.firstMissing, null);
+    assert.equal(uncertain.progress.ordinal, null);
+  }
+
+  const { mac16NotesEofFields } = await import('./support/packaged-scene-review-docx.mjs');
+  const { runProductConsumer } = await productEvidence();
+  for (const query of [...observations, healthy]) {
+    const fields = mac16NotesEofFields(query);
+    const stockRows = historyReceipts.map(row => row.phaseName === 'warm' ? { ...row, ...fields } : row);
+    const stock = await runProductConsumer('mac16', sealed, async () => sealed,
+      async () => processResult([...Array(45).fill({ phase: 'mac16-history-caret' }), ...stockRows]));
+    assert.equal(stock.status, 'PASS');
+    const warmEof = stock.receipts.find(row => row.phase === 'mac16-history-eof' && row.phaseName === 'warm');
+    assert.deepEqual(warmEof, stockRows.find(row => row.phaseName === 'warm'));
+    assert.deepEqual([warmEof.revision, warmEof.name, warmEof.check], [2, 'notes-request-4', query.progress.stages.join('-')]);
+    assert.equal(warmEof.operand, query.progress.firstMissing ?? undefined);
+    assert.equal(warmEof.step, query.progress.ordinal ?? undefined);
+    t.diagnostic(JSON.stringify(fields));
+  }
+  const firstFailure = { phase: 'mac16-history-first-failure', operand: 'widget-missing' };
+  const failureRows = [...historyReceipts.slice(0, 1), firstFailure,
+    { ...historyReceipts.find(row => row.phaseName === 'warm'), ...mac16NotesEofFields(observations[0]), outcome: null }];
+  const failure = await runProductConsumer('mac16', sealed, async () => sealed, async () => processResult(failureRows, 1));
+  assert.equal(failure.status, 'FAIL');
+  assert.deepEqual(failure.receipts.find(row => row.phase === firstFailure.phase), firstFailure);
+});
+
+test('MAC-16 attributes an incomplete Notes sequence only to the editor and view at ACK', async t => {
+  const { mac16NotesEofFields } = await import('./support/packaged-scene-review-docx.mjs');
+  const incomplete = { wrongWidget: true, skipStage: 'accept' };
+  const owned = await observeMac16Query(incomplete);
+  const replaced = await observeMac16Query({ ...incomplete, replaced: true });
+  const replacedView = await observeMac16Query({ ...incomplete, replacedView: true });
+  const missingHandle = await observeMac16Query({ ...incomplete, missingReplyView: true });
+  const fullForeign = await observeMac16Query({ replaced: true });
+  assert.equal(fullForeign.state, 'FOREIGN');
+  for (const query of [owned, replaced, replacedView, missingHandle]) {
+    assert.deepEqual([query.state, query.frame, query.epoch, query.generation, query.request, query.reply],
+      ['NO_ACCEPT', owned.frame, 5, 2, 4, 4]);
+    assert.deepEqual(query.progress.stages, ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied']);
+    t.diagnostic(JSON.stringify(mac16NotesEofFields(query)));
+  }
+  assert.deepEqual([owned.progress.firstMissing, owned.progress.ordinal, owned.progress.issue], ['installed', 6, null]);
+  assert.deepEqual([replaced, replacedView, missingHandle].map(({ progress }) => [progress.firstMissing, progress.ordinal, progress.issue]),
+    [[null, null, 'owner-mismatch'], [null, null, 'owner-mismatch'], [null, null, 'owner-unverified']]);
+  const { runProductConsumer } = await productEvidence();
+  for (const query of [replaced, replacedView, missingHandle]) {
+    const warmReport = mac16NotesEofFields(query);
+    const rows = historyReceipts.map(row => row.phaseName === 'warm' ? { ...row, ...warmReport } : row);
+    const stock = await runProductConsumer('mac16', sealed, async () => sealed, async () => processResult(rows));
+    const receipt = stock.receipts.find(row => row.phase === 'mac16-history-eof' && row.phaseName === 'warm');
+    assert.equal(stock.status, 'PASS');
+    assert.deepEqual([receipt.code, receipt.operand, receipt.step, receipt.name], ['NO_ACCEPT', query.progress.issue, undefined, undefined]);
+  }
+});
+
+test('MAC-16 keeps stock Save behind package integrity and independent of Notes observation availability', async () => {
+  const { mac16NotesObserver, mac16ObserveSaveWindow, mac16VerifyPackage } =
+    await import('./support/packaged-scene-review-docx.mjs');
+  const { runProductConsumer } = await productEvidence();
+  const rendererRole = 'src/renderer/editor.bundle.js';
+  const renderer = notesRenderer();
+  const spaced = renderer.replace('return;let request', 'return; let request');
+  assert.notEqual(spaced, renderer);
+  const phases = [], rows = [];
+  const emit = (phase, fields) => { phases.push(phase); rows.push({ phase, ...structuredClone(fields) }); };
+  const trace = { at: phase => phases.push(phase) };
+  const fixture = (bytes, packaged = bytes) => ({
+    head, tree, readSource: path => Buffer.from(path === rendererRole ? bytes : path),
+    readPackaged: path => Buffer.from(path === rendererRole ? packaged : path),
+    readSeals: () => [{ sha256: asar }, { sha256: '6'.repeat(64) }],
+  });
+  const foreign = fixture(spaced, renderer);
+  assert.throws(() => mac16VerifyPackage(foreign, trace, emit), /packaged source role mismatch/);
+  assert.equal(phases.at(-1), 'package-role-equivalence');
+  assert.deepEqual(rows, []);
+  const unsealed = { ...fixture(spaced), readSeals() { throw Error('unowned package'); } };
+  assert.throws(() => mac16VerifyPackage(unsealed, trace, emit), /unowned package/);
+  assert.equal(phases.at(-1), 'package-seal');
+  assert.deepEqual(rows, []);
+
+  const qualified = mac16VerifyPackage(fixture(spaced), trace, emit);
+  const [packageRow] = rows;
+  assert.deepEqual(packageRow, { ...historyReceipts[0], code: 'UNAVAILABLE', operand: 'notes-binding-missing-chain' });
+  assert.equal(qualified.notesBinding.failure, packageRow.operand);
+  assert.equal(rows.length, 1);
+  const observer = mac16NotesObserver();
+  const protocol = [];
+  await observer.arm({ send(method) { protocol.push(method); } }, { frameId: 'fixture' }, {}, qualified.notesBinding);
+  const fixtureSave = { epoch: 5, ack: 2, physical: {} };
+  await mac16ObserveSaveWindow(fixtureSave, observer, {
+    async save() { phases.push('stock-save'); return 'fixture-transaction'; },
+    async widget() { phases.push('stock-widget'); },
+    async physical(durable) { phases.push('physical-readback'); assert.equal(durable, 'fixture-transaction'); },
+    firstFailure: assert.fail,
+    emit,
+  });
+  assert.deepEqual(protocol, []);
+  assert.deepEqual(phases.slice(-6), ['mac16-history-package', 'stock-save', 'stock-widget', 'physical-readback',
+    'mac16-post-save-capture', 'mac16-post-save']);
+  assert.equal(rows[1].query.state, 'UNAVAILABLE');
+  assert.equal(rows[2].query.state, 'UNAVAILABLE');
+
+  const stock = await runProductConsumer('mac16', sealed, async () => sealed,
+    async () => processResult([...rows, ...historyReceipts.slice(1)]));
+  assert.equal(stock.status, 'PASS');
+  assert.deepEqual(stock.receipts.find(row => row.phase === packageRow.phase), packageRow);
+  assert.notEqual(stock.receipts.find(row => row.phase === 'mac16-post-save').grade, 'OBSERVED');
+  const healthy = mac16VerifyPackage(fixture(renderer), trace, emit);
+  assert.deepEqual(rows.at(-1), historyReceipts[0]);
+  assert.deepEqual(Object.keys(healthy.notesBinding.sites), ['ack', 'send', 'reply', 'dispatch', 'plugin', 'applied', 'accept']);
+});
+
+// Feed the observer's installed conditions the distinct V8 operands.
 // No renderer, project command or native process is started by this control.
 async function observeMac16Query(change = {}) {
-  const { mac16NotesObserver } = await import('./support/packaged-scene-review-docx.mjs');
+  const { mac16NotesObserver, mac16NotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
   const vm = require('node:vm');
   const observer = mac16NotesObserver();
-  const bundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
+  const binding = mac16NotesBinding(Buffer.from(change.renderer ?? notesRenderer()));
+  const bundle = binding.hash;
   const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
   const url = 'file:///synthetic/editor.bundle.js';
   const note = { id: 'note-selected', leaf: 'selected', offset: 82, textHash: 'A', body: 'selected body' };
@@ -426,40 +649,109 @@ async function observeMac16Query(change = {}) {
   const points = [];
   const event = (method, params) => observer.event({ sessionId: frame.sessionId, method, params });
   const commands = [];
-  const driver = { async send(method, params) {
+  const handles = new Map();
+  let mounted;
+  const row = { isConnected: true, getClientRects: () => [{}], dataset: { documentId: pin.scene } };
+  const document = { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }),
+    querySelectorAll: selector => selector.startsWith('#editor') ? [mounted.view.dom] : [row] };
+  const driver = { targetId: frame.targetId, sessionId: frame.sessionId, async send(method, params) {
     commands.push(method);
     if (method === 'Runtime.enable') event('Runtime.executionContextCreated', {
       context: { id: 7, auxData: { isDefault: true, frameId: frame.frameId } },
     });
-    if (method === 'Debugger.enable') event('Debugger.scriptParsed', { url, executionContextId: 7, scriptId: '8', hash: bundle });
+    if (method === 'Debugger.enable') event('Debugger.scriptParsed', {
+      url, executionContextId: 7, scriptId: '8', hash: change.wrongBundle ? '0'.repeat(64) : bundle,
+    });
+    if (method === 'Debugger.getPossibleBreakpoints') {
+      return { locations: [{ ...params.start, type: change.noReturn ? 'call' : 'return' }] };
+    }
     if (method === 'Debugger.setBreakpoint') {
       points.push(params);
-      return { actualLocation: params.location };
+      return { actualLocation: change.movedBreakpoint ? { ...params.location, columnNumber: params.location.columnNumber + 1 } : params.location };
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      if (change.driftDuringProof) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
+      const compare = vm.runInNewContext('(' + params.functionDeclaration + ')', { document });
+      const refs = params.arguments.map(arg => Object.hasOwn(arg, 'objectId') ? handles.get(arg.objectId) : arg.value);
+      return { result: { value: Reflect.apply(compare, handles.get(params.objectId), refs) } };
     }
   } };
-  await observer.arm(driver, frame, pin, bundle);
-  assert.equal(points.length, 4);
+  await observer.arm(driver, frame, pin, binding);
+  if (binding.failure || change.wrongBundle || change.noReturn || change.movedBreakpoint) return observer.finish(5, 2);
+  assert.equal(points.length, 7);
   const stack = point => ({ ...point.location, url });
-  const entries = [note, peer].map(n => ({ id: n.id, body: n.body, manuscript: { kind: 'footnote',
+  const entries = [note, peer].map(n => ({ id: n.id, body: n.body, contentHash: '7'.repeat(64), manuscript: { kind: 'footnote',
     reference: { sceneId: n.leaf, offsetUtf16: n.offset, sourceTextSha256: n.textHash } } }));
   const r = { ok: true, projectId: pin.project, notes: entries, manuscriptAuthoring: { available: true, projectId: pin.project, sceneId: note.leaf,
     expectedSceneSha256: '5'.repeat(64), sourceTextSha256: note.textHash } };
+  const installed = change.wrongWidget ? peer.id : note.id;
+  const matchingWidgets = [{ spec: { key: installed + ':' + entries[0].contentHash + ':1' } }];
+  const metadata = { find: () => matchingWidgets };
+  const beforeNotes = { find: () => change.preexisting ? matchingWidgets : [] };
+  const before = { notes: beforeNotes };
+  const after = change.preexisting ? before : { notes: change.wrongMetadata ? { ...metadata } : metadata };
+  const makeEditor = () => {
+    const editor = { state: before, view: { state: before } };
+    editor.view.dom = { editor, isConnected: true };
+    return editor;
+  };
+  const active = makeEditor(), replacement = makeEditor(), anotherView = makeEditor().view;
+  anotherView.dom.editor = active;
+  const tx = { getMeta: () => metadata }, unrelatedTx = { getMeta: () => metadata };
+  const NoteKey = { getState: current => current.notes };
+  const stages = Object.keys(binding.sites);
+  let deliverLate;
   for (const [i, point] of points.entries()) {
     if (i === change.stopAt) break;
-    const operand = { y: pin.project, w: pin.scene, t: pin.project, n: pin.scene, W: 2, Y: { ordinarySaveDocumentEpoch: 5 },
-      te: false, e: i === 0 ? { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } } : 4,
-      P4: i === 2 && change.stale ? 5 : 4, r: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r };
-    operand.console = { debug(token, kind, value) {
+    const stage = stages[i];
+    if (stage === change.skipStage || (stage === 'applied' && change.skipApplication) || (stage === 'plugin' && change.skipPlugin)) continue;
+    const editor = change.replaced && i >= 2 ? replacement : active;
+    if (change.replacedView && i >= 2) editor.view = anotherView;
+    if (stage === 'applied' || stage === 'accept') editor.state = editor.view.state = after;
+    mounted = editor;
+    const operand = { project: pin.project, scene: pin.scene, book: pin.project, doc: pin.scene,
+      generation: i === 2 && change.generation ? 3 : 2, document,
+      dirty: false, message: { ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
+      request: i === 2 && change.stale ? 3 : 4, latest: stage === 'applied' && change.staleAfterGap ? 5 : 4,
+      answer: i === 2 && change.foreign ? { ...r, projectId: 'other' } : r,
+      editor, activeEditor: change.otherEditor ? { ...editor } : editor, projection: r,
+      NoteKey, dispatchView: editor.view, tx, tr: change.wrongTransaction ? unrelatedTx : tx, prev: beforeNotes,
+      next: change.wrongPluginResult ? { ...metadata } : metadata };
+    operand.console = { debug(token, kind, value, ...refs) {
       const callFrames = [stack(point)];
-      if (i === 1 && !change.otherCaller) callFrames.push(stack(points[0]));
-      event('Runtime.consoleAPICalled', { type: 'debug', executionContextId: 7, stackTrace: { callFrames },
-        args: [token, kind, value].map(v => ({ value: v })) });
+      if (stage === 'send' && !change.otherCaller) callFrames.push(stack(points[0]));
+      if (stage === 'dispatch') callFrames.push(stack({ location: { scriptId: '8', ...binding.dispatchCall } }));
+      if (stage === 'dispatch' || stage === 'applied') {
+        callFrames.push(stack({ location: { scriptId: '8', ...binding.applyCall } }));
+        const source = change.otherAdopter && stage === 'applied' ? binding.sites.ack : binding.adoptCall;
+        callFrames.push(stack({ location: { scriptId: '8', ...source } }));
+      }
+      const objects = refs.map((ref, index) => {
+        if (change.missingReplyView && stage === 'reply' && index === 1) return { type: 'object' };
+        const objectId = 'object:' + handles.size;
+        handles.set(objectId, ref);
+        return { type: 'object', objectId };
+      });
+      const sample = { type: 'debug', executionContextId: i === 2 && change.context ? 9 : 7, stackTrace: { callFrames },
+        args: [...[token, kind, value].map(v => ({ value: v })), ...objects] };
+      if (i === 2 && change.late) {
+        deliverLate = () => event('Runtime.consoleAPICalled', sample);
+        return;
+      }
+      event('Runtime.consoleAPICalled', sample);
+      if (i === 0 && change.duplicateAck) event('Runtime.consoleAPICalled', sample);
+      if (stage === 'dispatch' && change.duplicateDispatch) event('Runtime.consoleAPICalled', sample);
     } };
-    assert.equal(vm.runInNewContext(point.condition, operand), false);
+    assert.equal(vm.runInNewContext('(function () { return ' + point.condition + '; }).call(dispatchView)', operand), false);
+    if (deliverLate) break;
   }
   if (change.navigate) event('Page.frameNavigated', { frame: { id: frame.frameId, loaderId: 'later' } });
   const observation = await observer.finish(5, 2);
   assert.equal(commands.at(-1), 'Debugger.disable');
+  if (deliverLate) {
+    deliverLate();
+    assert.deepEqual(observer.snapshot(5, 2), observation);
+  }
   return observation;
 }
 
@@ -519,7 +811,15 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   assert.equal(complete.collector, sha(1));
   assert.equal(complete.physical.notes, sha(7));
   for (const [control, state] of [[{ stopAt: 0 }, 'NO_ACK'], [{ stopAt: 1 }, 'NO_SEND'], [{ stopAt: 3 }, 'NO_ACCEPT'],
-    [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE']]) {
+    [{ otherCaller: true }, 'FOREIGN'], [{ foreign: true }, 'FOREIGN'], [{ navigate: true }, 'FOREIGN'], [{ stale: true }, 'STALE'],
+    [{ duplicateAck: true }, 'FOREIGN'], [{ generation: true }, 'FOREIGN'], [{ context: true }, 'FOREIGN'], [{ late: true }, 'NO_REPLY'],
+    [{ skipApplication: true }, 'NO_ACCEPT'], [{ otherEditor: true }, 'NO_ACCEPT'], [{ wrongWidget: true }, 'NO_ACCEPT'],
+    [{ otherAdopter: true }, 'FOREIGN'], [{ stopAt: 4 }, 'NO_ACCEPT'],
+    [{ skipStage: 'dispatch' }, 'NO_ACCEPT'], [{ skipStage: 'accept' }, 'NO_ACCEPT'], [{ skipPlugin: true }, 'NO_ACCEPT'],
+    [{ wrongTransaction: true }, 'NO_ACCEPT'], [{ wrongPluginResult: true }, 'NO_ACCEPT'],
+    [{ wrongMetadata: true }, 'NO_ACCEPT'], [{ replacedView: true }, 'FOREIGN'], [{ driftDuringProof: true }, 'FOREIGN'],
+    [{ renderer: notesRenderer().replace('return;let request', 'return; let request') }, 'UNAVAILABLE'],
+    [{ wrongBundle: true }, 'FOREIGN'], [{ movedBreakpoint: true }, 'UNAVAILABLE'], [{ noReturn: true }, 'UNAVAILABLE']]) {
     const sample = await observeMac16Query(control);
     assert.equal(sample.state, state);
     assert.equal((await observe({ ...row, query: sample })).grade, 'PARTIAL');
