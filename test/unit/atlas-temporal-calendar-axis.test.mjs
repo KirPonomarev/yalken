@@ -545,6 +545,113 @@ module.exports.observeOverviewInput = observe => {
   return { host, projectId, first, second, manifest, manifestPath, scenePath, tree, walk, open, save, command, overview };
 }
 
+test('registered Atlas refuses an oversized next session before entering its commit lease', async t => {
+  const book = await openSavedOverviewBook(t, 'Atlas session budget', undefined, { entities: [['budget-seed', 'Anna']] });
+  const { host, projectId, first, second, manifestPath, scenePath } = book;
+  const { stage10ProjectPathIdentity } = await import('../../src/product/stage10ProjectIdentityKey.mjs');
+  const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+  const anchorRoot = path.join(host.root, 'userData', 'stage10-integrity-anchors');
+  const projectAnchor = path.join(anchorRoot, stage10ProjectPathIdentity(projectId).canonicalKey);
+  const local = path.join(path.dirname(manifestPath), '.stage10-local');
+  const sessionFile = path.join(local, 'product-session.v2.json');
+  const authorityFile = path.join(local, 'command-receipt-authority-store.v2.json');
+  const pendingWrite = path.join(projectAnchor, 'pending-transaction.v1.json');
+  const protectedFiles = [
+    manifestPath, sessionFile, authorityFile, path.join(local, 'recovery', 'project-truth.latest.v1.json'),
+    ...['integrity-anchor.v1.json', 'integrity-anchor.recovery.v1.json', 'fencing-generation.v1.json']
+      .map(name => path.join(projectAnchor, name)),
+    ...[first, second].flatMap(id => [scenePath(id), projectTransaction.commitPathFor(scenePath(id))]),
+  ];
+  const snapshot = () => protectedFiles.map(file => readFileSync(file));
+  const observer = new AsyncLocalStorage();
+  const byteLength = Buffer.byteLength;
+  const mkdir = fs.mkdir;
+  const maxBytes = 32 * 1024 * 1024;
+  const checked = [];
+  const commitAttempts = [];
+  const byteMeter = t.mock.method(Buffer, 'byteLength', (text, encoding) => {
+    const bytes = byteLength(text, encoding);
+    const attempt = observer.getStore();
+    if (!attempt || typeof text !== 'string' || !text.startsWith('{\n') || !text.endsWith('\n')
+      || !text.includes('"schemaVersion": "yalken.stage10.localProductSession.v2"')
+      || !text.includes(attempt.entityId)) return bytes;
+    const session = JSON.parse(text);
+    if (session.projectId !== projectId || session.eventLog?.events.at(-1)?.operationEnvelope?.payload?.entityId !== attempt.entityId) {
+      return bytes;
+    }
+    checked.push({ entityId: attempt.entityId, text, bytes, encoding });
+    // The registered candidate stays small. The separate boundary test uses real UTF-8 bytes.
+    return attempt.overBudget ? maxBytes + 1 : bytes;
+  });
+  const commitGuard = t.mock.method(fs, 'mkdir', (target, options) => {
+    if (observer.getStore()?.overBudget && typeof target === 'string'
+      && (target === projectAnchor || target.startsWith(projectAnchor + path.sep))) {
+      commitAttempts.push(path.relative(projectAnchor, target));
+      throw Object.assign(new Error('Test stopped the refused candidate before commit I/O'), { code: 'E_TEST_COMMIT_ATTEMPT' });
+    }
+    return mkdir(target, options);
+  });
+  const register = entityId => host.invoke('ui:command-bridge', 'atlas.entity.create', {
+    projectId, editorMode: 'tiptap', entityId, entityKind: 'object', name: entityId,
+  });
+  const before = snapshot();
+  const beforeSession = JSON.parse(before[1]);
+  const beforeAuthority = JSON.parse(before[2]);
+  const authority = createMainProjectManifestAuthority({ anchorRoot });
+  const readWP201 = id => projectTransaction.readVerifiedProjectTransaction({ scenePath: scenePath(id), manifestPath,
+    verifyManifestContinuation: request => authority.verifyManifestContinuation({ ...request, projectId }) });
+  let refused, admitted;
+  try {
+    refused = await observer.run({ entityId: 'budget-refused-candidate', overBudget: true }, () => register('budget-refused-candidate'));
+    t.diagnostic(JSON.stringify({ refusal: refused, commitAttempts, checks: checked.map(({ bytes, encoding }) => ({ bytes, encoding })) }));
+    assert.equal(refused.ok, false, JSON.stringify(refused));
+    assert.deepEqual([refused.value?.error?.code, refused.value?.storageWritten, refused.value?.error?.details?.bytes],
+      ['E_STAGE10_ATLAS_SESSION_SIZE_LIMIT', false, maxBytes + 1]);
+    assert.equal(Object.hasOwn(refused.value, 'receipt'), false);
+    assert.deepEqual(commitAttempts, []);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(fsSync.existsSync(pendingWrite), false);
+    for (const id of [first, second]) assert.ok((await readWP201(id)).transactionId);
+    admitted = await observer.run({ entityId: 'budget-admitted-candidate' }, () => register('budget-admitted-candidate'));
+  } finally {
+    byteMeter.mock.restore();
+    commitGuard.mock.restore();
+  }
+
+  assert.equal(admitted.ok, true, JSON.stringify(admitted.error));
+  assert.equal(admitted.value.receipt.status, 'APPLIED');
+  assert.deepEqual(checked.map(({ entityId, encoding }) => [entityId, encoding]),
+    [['budget-refused-candidate', 'utf8'], ['budget-admitted-candidate', 'utf8']]);
+  assert.equal(readFileSync(sessionFile, 'utf8'), checked[1].text);
+  const acceptedSession = JSON.parse(checked[1].text);
+  const acceptedAuthority = JSON.parse(readFileSync(authorityFile));
+  assert.deepEqual(acceptedSession.eventLog.events.slice(0, -1), beforeSession.eventLog.events);
+  assert.deepEqual(acceptedAuthority.receipts, [...beforeAuthority.receipts, admitted.value.receipt]);
+  assert.equal(acceptedSession.eventLog.events.at(-1).operationEnvelope.payload.entityId, 'budget-admitted-candidate');
+
+  const saved = await book.save(second, 'Boris arrives after the Atlas size refusal.');
+  assert.ok(saved.transactionId);
+  assert.equal((await readWP201(first)).sceneDigest, crypto.createHash('sha256').update(readFileSync(scenePath(first))).digest('hex'));
+  assert.equal((await book.overview()).atlasOverview.state, 'ready');
+});
+
+test('Atlas session size uses the complete persisted UTF-8 wire at the inclusive limit', async () => {
+  const { prepareStage10AtlasSessionText } = await import('../../src/product/stage10MainPersistenceAdapter.mjs');
+  const maxBytes = 32 * 1024 * 1024;
+  const empty = { scene: '' };
+  const withoutText = Buffer.byteLength(prepareStage10AtlasSessionText(empty).text, 'utf8');
+  const room = maxBytes - withoutText;
+  const scene = 'я'.repeat(Math.floor(room / 2)) + (room % 2 ? 'a' : '');
+  const exact = prepareStage10AtlasSessionText({ scene });
+  assert.equal(exact.ok, true);
+  assert.equal(Buffer.byteLength(exact.text, 'utf8'), maxBytes);
+  assert.equal(exact.text, JSON.stringify({ scene }, null, 2) + '\n');
+  const excess = prepareStage10AtlasSessionText({ scene: scene + 'a' });
+  assert.deepEqual([excess.ok, excess.storageWritten, excess.error.code, excess.error.details.bytes, excess.error.details.maxBytes],
+    [false, false, 'E_STAGE10_ATLAS_SESSION_SIZE_LIMIT', maxBytes + 1, maxBytes]);
+  assert.equal(Object.hasOwn(excess, 'text'), false);
+});
+
 function assertOverviewCoverage(reply, expectedIds, expectedObservations) {
   assert.equal(reply.ok, true, JSON.stringify(reply.error));
   assert.equal(reply.atlasOverview.state, 'ready');

@@ -61,6 +61,7 @@ import {
 export const STAGE10_PRODUCT_SESSION_SCHEMA = 'yalken.stage10.localProductSession.v2';
 export const STAGE10_PRODUCT_SURFACE_SCHEMA = 'yalken.stage10.localProductSurface.v1';
 export const STAGE10_PROJECT_TRUTH_RECOVERY_COMMAND_ID = 'system.projectTruth.recover';
+export const STAGE10_ATLAS_SESSION_SIZE_LIMIT_ERROR = 'E_STAGE10_ATLAS_SESSION_SIZE_LIMIT';
 export {
   STAGE10_COMMAND_RECEIPT_AUTHORITY_HEAD_SCHEMA,
   STAGE10_COMMAND_RECEIPT_AUTHORITY_STORE_SCHEMA,
@@ -475,7 +476,10 @@ async function commitCommandState({ session, authorityState, persistencePort, re
   const sourceErrors = reason === ATLAS_STORY_EVENT_COMMAND
     ? [ATLAS_STORY_EVENT_SOURCE_STALE, ATLAS_STORY_EVENT_RECOVERY_REQUIRED]
     : reason === 'atlas.association.record' ? [ATLAS_CAUSAL_SOURCE_STALE, ATLAS_CAUSAL_RECOVERY_REQUIRED] : [];
-  if (committed?.ok === false && committed.storageWritten === false && sourceErrors.includes(committed.error?.code)) return committed;
+  if (committed?.ok === false && committed.storageWritten === false
+    && (sourceErrors.includes(committed.error?.code) || committed.error?.code === STAGE10_ATLAS_SESSION_SIZE_LIMIT_ERROR)) {
+    return committed;
+  }
   if (committed?.ok !== true || committed.storageWritten !== true || committed.readbackVerified !== true) {
     throw typedError('E_STAGE10_TRANSACTION_COMMIT_FAILED', 'stage10.productWiring.commit', 'STAGE10_TRANSACTION_COMMIT_NOT_ACKNOWLEDGED');
   }
