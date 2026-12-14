@@ -39240,7 +39240,7 @@ async function handleImportProjectArchive(payloadRaw = {}, options = {}) {
     }
   } else if (portableRefusal && payload.confirmed) {
     return makeTypedProjectArchiveImportError(portableRefusal.code, portableRefusal.message);
-  } else if (!moveCopyRefusal && !plainCopy && !earlierReceipt
+  } else if ((mode === 'restore' || !moveCopyRefusal) && !plainCopy && !earlierReceipt
     && ((!restoreHistory && (libraryPreview || deferUnboundRecovery)) || deferCopyRecovery)) {
     const recoveryFailure = await recoverImportJournal();
     if (recoveryFailure) return recoveryFailure;

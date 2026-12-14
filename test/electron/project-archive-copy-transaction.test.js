@@ -695,6 +695,49 @@ async function checkUnsupportedMoveCopy(root, h, donor) {
   } finally { fileManager.writeFileAtomic = writeFileAtomic; }
 }
 
+async function checkMixedMoveRestorePreview(root, h, donor) {
+  const commandId = 'cmd.project.importFullArchiveV1';
+  const original = archiveAt(root, donor.archiveName);
+  const unchanged = inputGuard(donor, original);
+  const archive = readProjectArchivePayload(fs.readFileSync(original));
+  const stagePair = [sessionName, authorityName].map(name => stateDir + '/' + name);
+  assert.ok(stagePair.every(name => archive.entries.some(row => row.relativePath === name)));
+  const files = archive.entries.filter(row => !row.relativePath.startsWith(stateDir + '/'));
+  const bytes = await resealGraphArchive(archive, files);
+  const variant = readProjectArchivePayload(bytes);
+  assert.equal(variant.manifest.schemaVersion, archive.manifest.schemaVersion);
+  assert.equal(variant.manifest.project.manifestSha256, archive.manifest.project.manifestSha256);
+  assert.deepEqual(variant.entries.map(row => [row.relativePath, row.sha256]),
+    files.map(row => [row.relativePath, row.sha256]));
+  const file = archiveAt(root, 'move-mixed-no-stage10');
+  fs.writeFileSync(file, bytes, { flag: 'wx' });
+  const sealed = readArchiveTestFile(file);
+
+  assert.deepEqual(fs.readdirSync(h.library), []);
+  const targetRoot = path.join(h.library, 'Interrupted Archive Import');
+  const tempRoot = targetRoot + '.project-archive-import-1-1234abcd.tmp';
+  fs.mkdirSync(tempRoot);
+  fs.writeFileSync(path.join(tempRoot, manifestName), files.find(row => row.relativePath === manifestName).buffer);
+  const pending = { schemaVersion: 'project-lifecycle-journal.v1', commandId, projectId: 'project-' + randomUUID(),
+    sourceProjectId: donor.projectId, phase: 'importing-to-temp', targetRoot, tempRoot };
+  fs.writeFileSync(path.join(h.library, '.project-lifecycle-journal.v1.json'), JSON.stringify(pending) + '\n', { flag: 'wx' });
+  const before = readArchiveTestTree(h.root);
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  const copy = await h.command(commandId, { requestId: 'move-mixed-pending-copy', mode: 'copy' });
+  assert.equal(copy.archiveManifest.archiveSha256, variant.archiveSha256);
+  assert.equal(copy.copyAvailable, false);
+  const restore = await h.call(commandId, { requestId: 'move-mixed-pending-restore', mode: 'restore' });
+  assert.deepEqual(readArchiveTestTree(h.root), before);
+  assert.deepEqual(readArchiveTestFile(file), sealed);
+  unchanged();
+  assert.equal(restore.ok, false, JSON.stringify({ preview: restore.value?.preview, copyAvailable: restore.value?.copyAvailable,
+    restoreAvailable: restore.value?.restoreAvailable, error: restore.value?.error?.code }));
+  assert.equal(restore.value?.error?.code, 'E_PROJECT_ARCHIVE_IMPORT_RECOVERY_REQUIRED');
+  assert.equal(restore.value.error.details.projectId, pending.projectId);
+  assert.equal(restore.value.error.details.phase, pending.phase);
+  assert.equal(restore.value.error.details.objectsPreserved, true);
+}
+
 async function copyTreeHistoryArchive(root, phase, h, donor) {
   const restore = ['rename-restore', 'move-restore', 'terminal-restore'].includes(phase);
   const savedTwice = phase === 'rename-saved-twice';
@@ -3838,6 +3881,7 @@ if (process.argv[2] === '--archive-copy-phase') {
     }
     const donor = json(path.join(root, 'donor.json'));
     if (phase === 'move-mixed') return checkUnsupportedMoveCopy(root, h, donor);
+    if (phase === 'move-mixed-restore-pending') return checkMixedMoveRestorePreview(root, h, donor);
     if (phase === 'split-refusal' || phase === 'split-restore') return checkUnsupportedSplitCopy(root, h, donor, phase === 'split-restore');
     if (coldTreeHistory) return coldTreeHistorySave(root, h, donor, copy);
     if (['rename', 'move', 'terminal'].some(prefix => phase.startsWith(prefix))) {
@@ -3921,7 +3965,7 @@ if (process.argv[2] === '--archive-copy-phase') {
   archiveTest('Full Archive Copy keeps the whole donor roster for a Move with multiple bindings',
     ['move-multi-donor', 'move-multi']);
   archiveTest('Full Archive Copy refuses mixed Save and Move receipts before destination effects',
-    ['move-mixed-donor', 'move-mixed']);
+    ['move-mixed-donor', 'move-mixed', 'move-mixed-restore-pending']);
   archiveTest('Full Archive Copy opens and saves after a verified terminal Save following the first Rename',
     ['terminal-donor', 'terminal-save', 'terminal-cold', 'terminal-restore', 'terminal-backup', 'terminal-marker',
       'terminal-path', 'terminal-foreign', 'terminal-pending', 'terminal-notes', 'terminal-comments']);
