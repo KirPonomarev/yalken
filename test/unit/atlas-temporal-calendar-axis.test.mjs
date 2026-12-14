@@ -18,7 +18,7 @@ import { createOverviewIndexSession, deriveAtlasOverview } from '../../src/deriv
 import { deriveAtlasObservationAggregate } from '../../src/derived/atlas/deriveAtlasObservationAggregate.mjs';
 import { deriveAtlasRelationDossier } from '../../src/derived/atlas/deriveAtlasRelationDossier.mjs';
 import { deriveAtlasLocalGraph } from '../../src/derived/atlas/deriveAtlasLocalGraph.mjs';
-import { deriveAtlasTemporalContinuity } from '../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs';
+import { buildAtlasTemporalContinuityParityProof, deriveAtlasTemporalContinuity } from '../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs';
 import { buildAtlasProductRevisionBridge } from '../../src/product/atlasProductRevisionBridge.mjs';
 import projectIdDomain from '../../src/product/projectIdDomain.cjs';
 import queryRegistry from '../../src/shared/workspaceQueryRegistry.cjs';
@@ -1689,6 +1689,58 @@ test('registered Matrices builds one mention index and keeps scoped saved eviden
   }));
 });
 
+test('registered Overview computes both Temporal parity operands once per fresh saved revision', async t => {
+  const calls = [];
+  const book = await openSavedOverviewBook(t, 'Overview Temporal parity', undefined, {
+    sceneTexts: ['Anna met Mira.', 'Boris met Mira.'],
+    entities: [['parity-anna', 'Anna'], ['parity-boris', 'Boris'], ['parity-mira', 'Mira']],
+    observeOverview(derive, input, readIndex) {
+      const result = derive(input, readIndex);
+      calls.push({ input, result });
+      return result;
+    },
+  });
+  const measure = () => countDerivedCalls(book.overview, [
+    'deriveAtlasTemporalContinuity.mjs',
+    'buildAtlasTemporalContinuityFromObservationAggregate',
+    'buildAtlasTemporalContinuityIncrementally',
+    'buildTemporalModelFromPackets',
+  ], ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']);
+
+  const before = await measure();
+  const retained = await measure();
+  await book.save(book.first, 'Anxa met Mira.');
+  const after = await measure();
+
+  assert.deepEqual([before, retained, after].map(({ output }) => [output.ok, output.analyticsScheduler.mode]),
+    [[true, 'completed'], [true, 'retained'], [true, 'completed']]);
+  assert.equal(retained.output.analyticsScheduler.jobId, before.output.analyticsScheduler.jobId);
+  assert.notEqual(after.output.analyticsScheduler.jobId, before.output.analyticsScheduler.jobId);
+  assert.notEqual(after.output.analyticsScheduler.sourceRevision, before.output.analyticsScheduler.sourceRevision);
+  assert.deepEqual(retained.output.atlasOverview, before.output.atlasOverview);
+  assert.equal(calls.length, 2);
+  for (const [index, completed] of [before, after].entries()) {
+    const { input, result } = calls[index];
+    const project = input.coreState.data.projects[book.projectId];
+    assert.deepEqual(project.sceneOrder, [book.first, book.second]);
+    assert.deepEqual(result.value, completed.output.atlasOverview);
+  }
+  assert.notEqual(after.output.atlasOverview.summary.invalidationKey, before.output.atlasOverview.summary.invalidationKey);
+  assert.deepEqual([before, after].map(({ output }) => output.atlasOverview.summary.activeObservationCount), [4, 3]);
+  const counts = [before.counts, retained.counts, after.counts];
+  t.diagnostic('REGISTERED_TEMPORAL_PARITY ' + JSON.stringify({
+    counts, projectId: book.projectId,
+    sourceRevisions: [before, retained, after].map(({ output }) => output.analyticsScheduler.sourceRevision),
+    overviewHashes: [before, retained, after].map(({ output }) => output.atlasOverview.summary.overviewHash),
+  }));
+  assert.deepEqual(counts, [2, 0, 2].map(models => ({
+    buildAtlasTemporalContinuityFromObservationAggregate: models / 2,
+    buildAtlasTemporalContinuityIncrementally: models / 2,
+    buildTemporalModelFromPackets: models,
+    deriveAtlasObservationAggregate: models / 2,
+  })));
+});
+
 test('Overview computes one Temporal model family while keeping a fresh complete projection', async t => {
   const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
   const fixture = timelineWireFixture(overviewBook(ids), ids);
@@ -1715,7 +1767,7 @@ test('Overview computes one Temporal model family while keeping a fresh complete
     t.diagnostic('OVERVIEW_AGGREGATE_CALLS ' + JSON.stringify({
       observations, counts, mode: output.analyticsScheduler.mode, sourceHashes: output.atlasOverview.evidence.sourceHashes,
     }));
-    assert.deepEqual(counts, { deriveAtlasTemporalContinuity: 1, buildTemporalModelFromPackets: 3, deriveAtlasObservationAggregate: 1 });
+    assert.deepEqual(counts, { deriveAtlasTemporalContinuity: 1, buildTemporalModelFromPackets: 2, deriveAtlasObservationAggregate: 1 });
     return output;
   }
   fixture.bytes.set(ids[0], Buffer.from('Лена.'));
@@ -1765,16 +1817,40 @@ test('Temporal hashes each cooccurrence pair once per model and preserves its ex
   assert.deepEqual(aggregate.value.observations.filter(row => row.suppressionState === 'SUPPRESSED')
     .map(row => row.evidenceAnchorId), [witness.evidenceAnchorId]);
 
-  // Observe only the pair-shaped hash operands while executing the original Temporal module.
+  // Keep the real builders and observe each model at its named entry point.
   const sourceUrl = new URL('../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs', import.meta.url);
   const source = readFileSync(sourceUrl, 'utf8');
   const hashImport = 'deriveView, hashCanonicalValue }';
   assert.equal(source.split(hashImport).length, 2);
-  const observedSource = source.replace(hashImport, 'deriveView, hashCanonicalValue as stockHash }')
+  let observedSource = source.replace(hashImport, 'deriveView, hashCanonicalValue as stockHash }')
     .replace(/(from\s+)(['"])(\.[^'"]+)\2/g, (_match, from, _quote, specifier) =>
       from + JSON.stringify(new URL(specifier, sourceUrl).href));
+  for (const [branch, name] of [
+    ['full', 'buildAtlasTemporalContinuityFromObservationAggregate'],
+    ['incremental', 'buildAtlasTemporalContinuityIncrementally'],
+  ]) {
+    const entry = 'export function ' + name + '(';
+    assert.equal(observedSource.split(entry).length, 2);
+    observedSource = observedSource.replace(entry,
+      'export function ' + name + '(input) { return traceModel(' + JSON.stringify(branch)
+      + ', input, stock_' + name + '); }\nfunction stock_' + name + '(');
+  }
+  const leaf = 'function buildTemporalModelFromPackets(';
+  assert.equal(observedSource.split(leaf).length, 2);
+  observedSource = observedSource.replace(leaf, leaf + 'input) {\n'
+    + '  modelCalls.at(-1).leaves.push(input);\n  return buildTemporalModelFromPacketsStock(input);\n'
+    + '}\nfunction buildTemporalModelFromPacketsStock(');
   const observed = await import('data:text/javascript;base64,' + Buffer.from(observedSource + `
     export const pairOperands = [];
+    export const modelCalls = [];
+    export const parityControl = { prepareIncremental: input => input };
+    function traceModel(branch, input, build) {
+      const operand = branch === 'incremental' ? parityControl.prepareIncremental(input) : input;
+      const call = { branch, input: operand, leaves: [] };
+      modelCalls.push(call);
+      call.result = build(operand);
+      return call.result;
+    }
     function hashCanonicalValue(value) {
       if (value && Object.hasOwn(value, 'leftEntityId') && Object.hasOwn(value, 'rightEntityId')
         && Object.keys(value).length === 2) pairOperands.push([value.leftEntityId, value.rightEntityId]);
@@ -1785,7 +1861,7 @@ test('Temporal hashes each cooccurrence pair once per model and preserves its ex
     ['deriveAtlasTemporalContinuity.mjs', 'buildCooccurrences']);
   assert.equal(output.ok, true, JSON.stringify(output.error));
   assert.deepEqual(observed.deriveAtlasTemporalContinuity(query), output);
-  assert.equal(counts.buildCooccurrences, 3);
+  assert.equal(counts.buildCooccurrences, 2);
   const { cooccurrences, entityAppearances, parityProof, summary } = output.value;
   assert.equal(parityProof.matches, true);
   assert.equal(parityProof.fullHash, summary.temporalHash);
@@ -1814,7 +1890,55 @@ test('Temporal hashes each cooccurrence pair once per model and preserves its ex
     temporalHash: summary.temporalHash,
     projectionSHA256: crypto.createHash('sha256').update(JSON.stringify(output)).digest('hex'),
   }));
-  assert.deepEqual(observed.pairOperands, [...oneModel, ...oneModel, ...oneModel]);
+  assert.deepEqual(observed.pairOperands, [...oneModel, ...oneModel]);
+
+  const checkCalls = calls => {
+    assert.deepEqual(calls.map(call => call.branch), ['full', 'incremental']);
+    assert.equal(new Set(calls).size, 2);
+    for (const call of calls) {
+      assert.equal(call.leaves.length, 1, call.branch);
+      assert.equal(call.leaves[0].aggregate, call.input.aggregate);
+      assert.deepEqual(call.leaves[0].sceneOrder, call.input.sceneOrder);
+      assert.deepEqual(call.leaves[0].scenePackets.map(packet => packet.sceneId), ids);
+      assert.equal(call.leaves[0].invalidationKey, summary.invalidationKey);
+    }
+  };
+  const calls = observed.modelCalls.splice(0);
+  checkCalls(calls);
+  const [full, incremental] = calls;
+  assert.equal(full.input.aggregate, incremental.input.aggregate);
+  assert.equal(full.input.sceneOrder, incremental.input.sceneOrder);
+  const { parityProof: _proof, ...returnedModel } = output.value;
+  assert.deepEqual(full.result, returnedModel);
+  assert.deepEqual([parityProof.fullHash, parityProof.incrementalHash],
+    [full.result.summary.temporalHash, incremental.result.summary.temporalHash]);
+  const standalone = await countDerivedCalls(() => buildAtlasTemporalContinuityParityProof(full.input),
+    ['deriveAtlasTemporalContinuity.mjs', 'buildAtlasTemporalContinuityFromObservationAggregate',
+      'buildAtlasTemporalContinuityIncrementally', 'buildTemporalModelFromPackets']);
+  assert.deepEqual(standalone.output, parityProof);
+  assert.deepEqual(standalone.counts, {
+    buildAtlasTemporalContinuityFromObservationAggregate: 1,
+    buildAtlasTemporalContinuityIncrementally: 1,
+    buildTemporalModelFromPackets: 2,
+  });
+
+  observed.parityControl.prepareIncremental = input => ({
+    ...input,
+    aggregate: { ...input.aggregate, observations: input.aggregate.observations.filter(row => row.sceneId !== c) },
+  });
+  const { parityProof: divergentProof, ...divergentModel } = observed.deriveAtlasTemporalContinuity(query).value;
+  checkCalls(observed.modelCalls);
+  const [divergentFull, divergentIncremental] = observed.modelCalls;
+  assert.deepEqual(divergentModel, returnedModel);
+  assert.deepEqual(divergentFull.result, returnedModel);
+  assert.equal(divergentIncremental.input.aggregate.observations.length, divergentFull.input.aggregate.observations.length - 1);
+  assert.notEqual(divergentIncremental.result.summary.temporalHash, full.result.summary.temporalHash);
+  assert.deepEqual(divergentProof, {
+    ...parityProof,
+    incrementalHash: divergentIncremental.result.summary.temporalHash,
+    matches: false,
+  });
+  t.diagnostic('TEMPORAL_PARITY_DIVERGENT ' + JSON.stringify(divergentProof));
 });
 
 test('Temporal preserves exact orientations and anchor order when legacy strings collate equally', t => {

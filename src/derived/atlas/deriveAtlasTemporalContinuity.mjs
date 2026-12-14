@@ -286,6 +286,10 @@ export function buildAtlasTemporalContinuityIncrementally({ aggregate, sceneOrde
 export function buildAtlasTemporalContinuityParityProof({ aggregate, sceneOrder, invalidationKey = '' } = {}) {
   const full = buildAtlasTemporalContinuityFromObservationAggregate({ aggregate, sceneOrder, invalidationKey });
   const incremental = buildAtlasTemporalContinuityIncrementally({ aggregate, sceneOrder, invalidationKey });
+  return compareTemporalModels(full, incremental);
+}
+
+function compareTemporalModels(full, incremental) {
   return {
     schemaVersion: ATLAS_TEMPORAL_PARITY_PROOF_SCHEMA_VERSION,
     fullHash: full.summary.temporalHash,
@@ -369,19 +373,16 @@ export function deriveAtlasTemporalContinuity(input = {}, readMentionIndex, over
         );
       }
       const sceneOrder = requireAtlasSceneOrder(project, VIEW_ID);
-      const model = buildAtlasTemporalContinuityFromObservationAggregate({
+      const modelInput = {
         aggregate: aggregateResult.value,
         sceneOrder,
         invalidationKey: meta.invalidationKey,
-      });
-      const parityProof = buildAtlasTemporalContinuityParityProof({
-        aggregate: aggregateResult.value,
-        sceneOrder,
-        invalidationKey: meta.invalidationKey,
-      });
+      };
+      const model = buildAtlasTemporalContinuityFromObservationAggregate(modelInput);
+      const incremental = buildAtlasTemporalContinuityIncrementally(modelInput);
       return {
         ...model,
-        parityProof,
+        parityProof: compareTemporalModels(model, incremental),
       };
     },
   });
