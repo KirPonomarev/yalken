@@ -320,6 +320,7 @@ function timelineWireFixture(core, wireIds, scheduler = schedulerModule.createAt
   };
   const slices = [
     'let activeOverviewBook = null;',
+    stockFunction('captureAtlasAnalyticsOwner'),
     stockFunction('captureOverviewRequest'),
     ...ids.map(id => 'const ' + id + '_QUERY_ID = WORKSPACE_QUERY_IDS.' + id + ';'),
     'const ATLAS_ANALYTICS_QUERY_IDS = new Set([' + analyticsIds.map(id => id + '_QUERY_ID').join(',') + ']);',
@@ -1013,6 +1014,222 @@ async function countShardBuilds(call) {
   return { output, count: counts.deriveSceneShard };
 }
 
+test('registered BOOK Matrices rejects an old saved revision after Save', async t => {
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const stamp = file => {
+    const stat = fsSync.lstatSync(file, { bigint: true });
+    assert.ok(stat.isFile());
+    return ['dev', 'ino', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'].map(key => String(stat[key]));
+  };
+  const cells = reply => reply.atlasMatrices?.entitySceneMatrix.rows.flatMap(row => row.cells)
+    .filter(cell => cell.appearanceCount).map(cell => ({
+      entityId: cell.entityId, sceneId: cell.sceneId, count: cell.appearanceCount,
+      observations: cell.observationIds, evidence: cell.evidenceAnchorIds,
+    }));
+  const sceneTexts = ['🧭 Anna crossed the bridge. Later.', 'By 🧭 Boris.'];
+  const editedText = '🧭 Anxa crossed the bridge. Later.';
+  const entities = [['matrix-anna', 'Anna'], ['matrix-boris', 'Boris']];
+  const id = queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_MATRICES;
+
+  for (const mode of ['changed manifest', 'unchanged manifest', 'new result first', 'late retained proposal', 'late coalesced proposal']) {
+    await t.test(mode, { timeout: 30000 }, async st => {
+      const byRequest = new AsyncLocalStorage();
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      const joined = Promise.withResolvers();
+      const pauseProposal = mode === 'late retained proposal' || mode === 'late coalesced proposal';
+      const old = { reads: [], finalEntries: 0, hits: 0 };
+      const reach = async () => {
+        old.hits++;
+        entered.resolve();
+        await release.promise;
+      };
+      let scheduler;
+      const { host, projectId, first: a, second: b, open, scenePath, manifestPath, command } =
+        await openSavedOverviewBook(st, 'BOOK Matrices Save ' + mode, async (input, stock) => {
+          scheduler = stock;
+          const scope = byRequest.getStore();
+          if (scope?.join && input.queryId === id) {
+            const result = stock.schedule(input);
+            joined.resolve();
+            return result;
+          }
+          if (!scope?.old || input.queryId !== id) return stock.schedule(input);
+          old.input = { key: input.requestKey, revision: input.sourceRevision };
+          const reply = await stock.schedule({ ...input, getCurrentRevision: async () => {
+            old.finalEntries++;
+            return byRequest.run({ finalRevision: true }, input.getCurrentRevision);
+          } });
+          old.proposal = reply.scheduler;
+          if (pauseProposal) await reach();
+          return reply;
+        }, { sceneTexts, entities });
+      assert.equal(new URL(host.url).searchParams.get('PRODUCT_PROFILE'), 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21');
+      await open(a);
+      assert.equal(host.editor.documentId, a);
+      const query = extra => workspaceQuery(host, id, { projectId, sourceScope: { kind: 'BOOK' }, ...extra });
+      const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+      const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+      const paths = [a, b].map(scenePath);
+      const physical = async file => {
+        const bytes = readFileSync(file);
+        const wp201 = await projectTransaction.readVerifiedProjectTransaction({
+          scenePath: file, manifestPath, verifyManifestContinuation: proof => authority.verifyManifestContinuation({ ...proof, projectId }),
+        });
+        assert.equal(wp201.sceneDigest, sha(bytes));
+        const parsed = documentEnvelope.parseObservablePayload(bytes.toString('utf8'));
+        assert.equal(parsed.issue, null);
+        return { digest: wp201.sceneDigest, marker: sha(readFileSync(projectTransaction.commitPathFor(file))), wp201, text: parsed.text };
+      };
+      const manifestBefore = readFileSync(manifestPath), stampBefore = stamp(manifestPath);
+      const prior = await Promise.all(paths.map(physical));
+      assert.deepEqual(prior.map(row => row.text), sceneTexts);
+
+      const warm = await query();
+      const initial = cells(warm);
+      const boris = initial.find(cell => cell.entityId === entities[1][0]);
+      assert.deepEqual([warm.ok, warm.analyticsScheduler.mode, warm.atlasMatrices.state], [true, 'completed', 'ready']);
+      assert.deepEqual(initial.map(cell => [cell.entityId, cell.sceneId, cell.count]),
+        [[entities[0][0], a, 1], [entities[1][0], b, 1]]);
+      assert.ok(initial.every(cell => cell.observations.length === 1 && cell.evidence.length === 1));
+      const assertRetained = (reply, origin) => {
+        assert.deepEqual([reply.ok, reply.analyticsScheduler.mode, reply.analyticsScheduler.jobId,
+          reply.analyticsScheduler.sourceRevision, reply.atlasMatrices],
+        [true, 'retained', origin.analyticsScheduler.jobId, origin.analyticsScheduler.sourceRevision, origin.atlasMatrices]);
+      };
+      assertRetained(await query(), warm);
+      const generation = host.editor.generation + 1;
+      const content = documentEnvelope.composeObservablePayload({ doc: documentEnvelope.buildParagraphDocumentFromText(editedText) });
+      host.editor = { ...host.editor, generation, plainText: editedText, content };
+      const dirty = await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+      assert.equal(dirty.ok, true, JSON.stringify(dirty));
+      assertRetained(await query(), warm);
+
+      const acks = [];
+      const send = host.window.webContents.send.bind(host.window.webContents);
+      host.window.webContents.send = (channel, payload) => {
+        if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') acks.push(payload.ack.savedGeneration);
+        return send(channel, payload);
+      };
+      const readFile = fs.readFile;
+      const roles = new Map([[manifestPath, 'manifest'], [paths[0], a], [paths[1], b]]);
+      st.mock.method(fs, 'readFile', async (file, options) => {
+        const role = roles.get(file);
+        const trace = byRequest.getStore()?.old && role && /readAtlasAnalyticsSourceRecord/u.test(new Error().stack);
+        const bytes = await readFile(file, options);
+        if (trace) {
+          old.reads.push({ role, sha: sha(bytes) });
+          if (!pauseProposal && file === paths[1] && !old.input) await reach();
+        }
+        return bytes;
+      });
+
+      let clockHits = 0, current, currentAtRelease, after, manifestAfter, stampAfter;
+      const alternate = mode === 'late coalesced proposal' ? { rowLimit: 7 } : undefined;
+      let joinPending;
+      const pending = byRequest.run({ old: true }, () => query(alternate));
+      try {
+        await Promise.race([entered.promise,
+          pending.then(reply => assert.fail('BOOK Matrices returned before the observed boundary: ' + JSON.stringify(reply.error)))]);
+        assert.equal(old.hits, 1);
+        const readManifests = old.reads.filter(row => row.role === 'manifest');
+        assert.ok(readManifests.length > 0);
+        assert.ok(readManifests.every(row => row.sha === sha(manifestBefore)));
+        assert.deepEqual(old.reads.slice(readManifests.length), [
+          { role: a, sha: prior[0].digest }, { role: b, sha: prior[1].digest },
+        ]);
+        if (mode === 'late retained proposal') {
+          assert.deepEqual([old.proposal.mode, old.proposal.jobId, old.finalEntries], ['retained', warm.analyticsScheduler.jobId, 0]);
+        } else if (mode === 'late coalesced proposal') {
+          assert.deepEqual([old.proposal.mode, old.finalEntries], ['completed', 1]);
+          const beforeJoin = scheduler.inspect();
+          assert.equal(beforeJoin.retainedJobs.some(job => job.jobId === old.proposal.jobId), false);
+          joinPending = byRequest.run({ join: true }, () => query(alternate));
+          await Promise.race([joined.promise, joinPending.then(() => assert.fail('Join returned before entering the Scheduler'))]);
+          assert.equal(scheduler.inspect().counters.coalesced, beforeJoin.counters.coalesced + 1);
+        } else {
+          assert.equal(old.input, undefined);
+        }
+        if (mode === 'unchanged manifest') {
+          const invalidation = JSON.parse(manifestBefore).proDataInvalidation;
+          assert.ok(invalidation.changedSceneIds.includes(path.relative(path.dirname(manifestPath), paths[0])));
+          const toISOString = Date.prototype.toISOString;
+          const clock = st.mock.method(Date.prototype, 'toISOString', function () {
+            if (byRequest.getStore()?.save && /applyFreeEditProDataInvalidation.+proRoundtripPreservation\.mjs:/u.test(new Error().stack)) {
+              clockHits++;
+              return invalidation.updatedAtUtc;
+            }
+            return toISOString.call(this);
+          });
+          try {
+            assert.equal((await byRequest.run({ save: true }, () => command('cmd.project.save'))).ok, true);
+          } finally { clock.mock.restore(); }
+          assert.equal(clockHits, 1);
+        } else {
+          assert.equal((await command('cmd.project.save')).ok, true);
+        }
+        assert.deepEqual(acks, [generation]);
+        assert.deepEqual([host.editor.documentId, host.editor.generation], [a, generation]);
+        assert.deepEqual([a, b].map(scenePath), paths);
+        after = await Promise.all(paths.map(physical));
+        assert.deepEqual(after[1], prior[1]);
+        assert.equal(after[0].text, editedText);
+        assert.equal(after[0].wp201.revision, generation);
+        assert.notEqual(after[0].wp201.transactionId, prior[0].wp201.transactionId);
+        assert.notEqual(after[0].marker, prior[0].marker);
+        assert.notEqual(after[0].digest, prior[0].digest);
+        manifestAfter = readFileSync(manifestPath);
+        stampAfter = stamp(manifestPath);
+        if (mode === 'unchanged manifest') {
+          assert.deepEqual([manifestAfter, stampAfter], [manifestBefore, stampBefore]);
+        } else {
+          assert.notDeepEqual(manifestAfter, manifestBefore);
+        }
+        if (mode === 'new result first') {
+          current = await query();
+          assert.deepEqual(cells(current), [boris]);
+          currentAtRelease = scheduler.inspect();
+        }
+      } finally { release.resolve(); }
+      const obsolete = await pending;
+      const obsoleteJoin = await joinPending;
+      const afterOld = scheduler.inspect();
+      const fresh = current || await query();
+      const retained = await countDerivedCalls(query, ['deriveAtlasMentionIndex.mjs', 'deriveAtlasMentionIndex', 'buildAtlasMentionIndex']);
+      st.diagnostic('REGISTERED_MATRICES_SAVE ' + JSON.stringify({
+        mode, hits: old.hits, acks, clockHits, oldReads: old.reads, oldSchedule: old.input, oldFinalReads: old.finalEntries,
+        warm: warm.analyticsScheduler, oldProposal: old.proposal, oldReply: { ok: obsolete.ok, error: obsolete.error,
+          scheduler: obsolete.analyticsScheduler, cells: cells(obsolete) },
+        joinedReply: obsoleteJoin && { ok: obsoleteJoin.ok, error: obsoleteJoin.error },
+        fresh: fresh.analyticsScheduler, freshCells: cells(fresh), repeat: retained.output.analyticsScheduler, repeatCounts: retained.counts,
+        manifests: { before: sha(manifestBefore), after: sha(manifestAfter), stampBefore, stampAfter },
+        before: prior, after, retainedAtRelease: currentAtRelease?.retainedJobs, retainedAfterOld: afterOld.retainedJobs,
+        invalidationsAtRelease: currentAtRelease?.counters.invalidations, invalidationsAfterOld: afterOld.counters.invalidations,
+      }));
+      for (const reply of [obsolete, ...(obsoleteJoin ? [obsoleteJoin] : [])]) {
+        assert.equal(reply.ok, false, 'An obsolete Matrices result must not be published');
+        assert.equal(reply.error?.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+        assert.equal(reply.atlasMatrices, undefined);
+      }
+      if (obsoleteJoin) {
+        assert.equal(afterOld.activeJobs.length, 0);
+        assert.equal(afterOld.retainedJobs.some(job => job.jobId === old.proposal.jobId), false);
+      }
+      assert.deepEqual([fresh.ok, fresh.analyticsScheduler.mode, fresh.atlasMatrices.state], [true, 'completed', 'ready']);
+      assert.notEqual(fresh.analyticsScheduler.sourceRevision, warm.analyticsScheduler.sourceRevision);
+      assert.notEqual(fresh.analyticsScheduler.jobId, warm.analyticsScheduler.jobId);
+      assert.deepEqual(cells(fresh), [boris]);
+      assert.deepEqual(fresh.atlasMatrices.entitySceneMatrix.columns.map(column => column.sceneId), [a, b]);
+      if (currentAtRelease) {
+        assert.deepEqual(afterOld.retainedJobs, currentAtRelease.retainedJobs);
+        assert.equal(afterOld.counters.invalidations, currentAtRelease.counters.invalidations);
+      }
+      assertRetained(retained.output, fresh);
+      assert.deepEqual(retained.counts, { deriveAtlasMentionIndex: 0, buildAtlasMentionIndex: 0 });
+      assert.deepEqual(await Promise.all(paths.map(physical)), after);
+    });
+  }
+});
+
 test('registered Matrices builds one mention index and keeps scoped saved evidence', async t => {
   const sceneTexts = ['🧭 Anna crossed the bridge. Later.', 'By 🧭 Boris.'];
   const entities = [['matrix-anna', 'Anna'], ['matrix-boris', 'Boris']];
@@ -1142,7 +1359,7 @@ test('registered Matrices builds one mention index and keeps scoped saved eviden
   const newEvidence = exactEvidence(a, names[0], 'Anna', 3, 7, editedText);
   assertFragment(next, newScope, newEvidence);
   const [oldRequest, refusedRequest, nextRequest] = requests.slice(-3);
-  assert.equal(oldRequest.key, refusedRequest.key);
+  assert.notEqual(oldRequest.key, refusedRequest.key);
   assert.notEqual(oldRequest.revision, refusedRequest.revision);
   assert.equal(refusedRequest.revision, nextRequest.revision);
   assert.notEqual(refusedRequest.key, nextRequest.key);
