@@ -393,10 +393,13 @@ async function createRenameArchives(root, h, renameCount, { savesBetween = 0, te
   }));
 }
 
-async function createMoveArchive(root, h, { multiple = false, splitAfterRichSave = false, saveAfterMove = false } = {}) {
+async function createMoveArchive(root, h, {
+  multiple = false, splitAfterRichSave = false, saveAfterMove = false, saveNeighborAfterMove = false,
+  archiveSchemaVersion = ARCHIVE_SCHEMA_VERSION_V2,
+} = {}) {
   const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
   const book = path.join(h.library, donorName), manifest = manifestAt(book);
-  if (saveAfterMove) {
+  if (archiveSchemaVersion === 'yalken-project-archive.v3') {
     const registered = await h.command('atlas.entity.create', {
       projectId, editorMode: 'tiptap', entityId: 'lena', entityKind: 'character', name: 'Лена',
     });
@@ -468,36 +471,48 @@ async function createMoveArchive(root, h, { multiple = false, splitAfterRichSave
     await exportSplitAfterMove(root, h, { projectId, documentId, book, manifest, scene, move: tree });
     return;
   }
-  const sceneText = saveAfterMove ? afterText : beforeText;
+  const sceneText = saveAfterMove && !saveNeighborAfterMove ? afterText : beforeText;
   let mixedHistory;
   if (saveAfterMove) {
     assert.deepEqual(plan.pathBindings.map(binding => binding.nodeId), [documentId]);
     const neighborPath = relative(savedNeighbor);
     const neighborFile = path.join(book, neighborPath);
-    const movedMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, scene) });
+    const movedFile = path.join(book, scene);
+    const movedMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: movedFile });
     const neighborMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: neighborFile });
     assert.equal(movedMarker.schemaVersion, 'yalken.project-transaction.commit.v7');
     assert.equal(neighborMarker.schemaVersion, movedMarker.schemaVersion);
+    assert.equal(movedMarker.transactionId, tree.receipt.transactionId);
     assert.equal(neighborMarker.transactionId, tree.receipt.transactionId);
-    const neighborBytes = fs.readFileSync(neighborFile);
-    const neighborCommitBytes = fs.readFileSync(neighborFile + suffix);
-    await h.save(sceneText);
-    const currentMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: path.join(book, scene) });
+    const savedId = saveNeighborAfterMove ? savedNeighbor : documentId;
+    const savedFile = saveNeighborAfterMove ? neighborFile : movedFile;
+    const retainedFile = saveNeighborAfterMove ? movedFile : neighborFile;
+    const retainedBytes = fs.readFileSync(retainedFile);
+    const retainedCommitBytes = fs.readFileSync(retainedFile + suffix);
+    if (saveNeighborAfterMove) {
+      const opened = await h.command('cmd.project.document.open', { projectId, nodeId: savedId });
+      assert.equal(opened.documentId, savedId);
+    }
+    assert.equal(h.host.editor.documentId, savedId);
+    await h.save(afterText);
+    const currentMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: savedFile });
     assert.equal(currentMarker.schemaVersion, 'yalken.project-transaction.commit.v1');
-    assert.equal(currentMarker.sceneDigest, sha(sceneText));
+    assert.equal(currentMarker.sceneDigest, sha(afterText));
     assert.ok(currentMarker.revision > movedMarker.revision);
-    assert.deepEqual(fs.readFileSync(neighborFile), neighborBytes);
-    assert.deepEqual(fs.readFileSync(neighborFile + suffix), neighborCommitBytes);
+    assert.deepEqual(fs.readFileSync(retainedFile), retainedBytes);
+    assert.deepEqual(fs.readFileSync(retainedFile + suffix), retainedCommitBytes);
     const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
     const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(h.root, 'userData', 'stage10-integrity-anchors') });
-    const retained = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: neighborFile,
+    const retained = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: retainedFile,
       verifyManifestContinuation: proof => authority.verifyManifestContinuation({ ...proof, projectId }) });
-    assert.equal(retained.transactionId, neighborMarker.transactionId);
+    assert.equal(retained.schemaVersion, movedMarker.schemaVersion);
+    assert.equal(retained.transactionId, tree.receipt.transactionId);
     assert.notEqual(currentMarker.manifestDigest, retained.manifestDigest);
+    assert.equal(json(manifest).treeIdentity.nodes[documentId].bindingKey, 'file:' + scene);
     assert.equal(json(manifest).treeIdentity.nodes[savedNeighbor].bindingKey, 'file:' + neighborPath);
     mixedHistory = {
-      movedId: documentId, neighborId: savedNeighbor, neighborPath,
-      movedMarkerSha: sha(fs.readFileSync(path.join(book, scene + suffix))), neighborMarkerSha: sha(neighborCommitBytes),
+      movedId: documentId, savedId, neighborId: savedNeighbor, neighborPath,
+      movedMarkerSha: sha(fs.readFileSync(movedFile + suffix)), neighborMarkerSha: sha(fs.readFileSync(neighborFile + suffix)),
     };
   }
   const receipt = path.basename(treeCommitPathFor(manifest));
@@ -519,7 +534,7 @@ async function createMoveArchive(root, h, { multiple = false, splitAfterRichSave
   assert.equal(exported.publication.writeHandleClosed, true);
   assert.equal(exported.archiveSha256, sha(archive));
   assert.equal(archive.readUInt32LE(archive.length - 22), 0x06054b50);
-  if (saveAfterMove) assert.equal(readProjectArchivePayload(archive).manifest.schemaVersion, 'yalken-project-archive.v3');
+  assert.equal(readProjectArchivePayload(archive).manifest.schemaVersion, archiveSchemaVersion);
 
   const variants = {};
   if (!multiple && !saveAfterMove) {
@@ -543,7 +558,8 @@ async function createMoveArchive(root, h, { multiple = false, splitAfterRichSave
     }
   }
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
-    projectId, documentId, book, scene, sceneText, records, archiveName, variants, mixedHistory, archiveSha: exported.archiveSha256,
+    projectId, documentId, book, scene, sceneText, records, archiveName, archiveSchemaVersion, variants, mixedHistory,
+    archiveSha: exported.archiveSha256,
     ...(createReceipt ? { createReceipt, createPacketPath } : {}),
   }));
 }
@@ -649,7 +665,7 @@ async function checkUnsupportedMoveCopy(root, h, donor) {
     assert.equal(preview.preview, true);
     assert.equal(preview.imported, false);
     assert.equal(preview.archiveManifest.projectId, donor.projectId);
-    assert.equal(preview.archiveManifest.schemaVersion, 'yalken-project-archive.v3');
+    assert.equal(preview.archiveManifest.schemaVersion, donor.archiveSchemaVersion);
     assert.equal(preview.archiveManifest.archiveSha256, donor.archiveSha);
     assert.deepEqual(archiveFixtureRoster(h.root), before);
     assert.equal(journalWrites, 0);
@@ -692,6 +708,8 @@ async function checkUnsupportedMoveCopy(root, h, donor) {
     // A different request picks the archive again without inheriting Preview.
     assertRefusal(await h.call('cmd.project.importFullArchiveV1', { ...confirm, requestId: 'move-mixed-direct' }));
     assert.equal(dialogs, 2);
+    console.log(JSON.stringify({ archiveSchemaVersion: donor.archiveSchemaVersion, movedId: donor.mixedHistory.movedId,
+      savedId: donor.mixedHistory.savedId, copyAvailable: preview.copyAvailable, journalWrites }));
   } finally { fileManager.writeFileAtomic = writeFileAtomic; }
 }
 
@@ -747,7 +765,11 @@ async function copyTreeHistoryArchive(root, phase, h, donor) {
   assert.deepEqual(fs.readdirSync(h.library), []);
   h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] });
   const request = { requestId: phase, mode: restore ? 'restore' : 'copy' };
-  await h.command('cmd.project.importFullArchiveV1', request);
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  if (phase === 'move') {
+    assert.equal(preview.archiveManifest.schemaVersion, ARCHIVE_SCHEMA_VERSION_V2);
+    assert.equal(preview.copyAvailable, true);
+  }
   const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, confirmed: true, openAfterImport: false, projectName: copyName });
   if (phase === 'rename-collision') {
     assert.equal(wire.value?.error?.code, 'E_PROJECT_ARCHIVE_COPY_HISTORY_COLLISION', JSON.stringify(wire));
@@ -3865,7 +3887,8 @@ if (process.argv[2] === '--archive-copy-phase') {
     }
     const coldTreeHistory = ['rename-cold', 'move-cold', 'terminal-cold'].includes(phase);
     const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
-    const h = await openHost(copy?.root, coldTreeHistory || phase === 'split-donor' || phase === 'move-mixed-donor');
+    const mixedMoveDonor = ['move-mixed-donor', 'move-v2-mixed-donor', 'move-v2-neighbor-mixed-donor'].includes(phase);
+    const h = await openHost(copy?.root, coldTreeHistory || phase === 'split-donor' || mixedMoveDonor);
     if (phase === 'native-archive-copy-registered') return checkRegisteredNativeArchiveCopy(root, h);
     if (phase === 'donor') return createArchives(root, h);
     if (phase === 'rename-donor') return createRenameArchives(root, h, 1);
@@ -3875,12 +3898,16 @@ if (process.argv[2] === '--archive-copy-phase') {
     if (phase === 'rename-two-saves-donor') return createRenameArchives(root, h, 2, { savesBetween: 2 });
     if (phase === 'terminal-donor') return createRenameArchives(root, h, 1, { terminalSaves: 1 });
     if (phase === 'terminal-two-saves-donor') return createRenameArchives(root, h, 1, { terminalSaves: 2 });
-    if (['move-donor', 'move-multi-donor', 'split-donor', 'move-mixed-donor'].includes(phase)) {
+    if (mixedMoveDonor) {
+      return createMoveArchive(root, h, { saveAfterMove: true, saveNeighborAfterMove: phase === 'move-v2-neighbor-mixed-donor',
+        archiveSchemaVersion: phase === 'move-mixed-donor' ? 'yalken-project-archive.v3' : ARCHIVE_SCHEMA_VERSION_V2 });
+    }
+    if (['move-donor', 'move-multi-donor', 'split-donor'].includes(phase)) {
       return createMoveArchive(root, h, { multiple: phase === 'move-multi-donor',
-        splitAfterRichSave: phase === 'split-donor', saveAfterMove: phase === 'move-mixed-donor' });
+        splitAfterRichSave: phase === 'split-donor' });
     }
     const donor = json(path.join(root, 'donor.json'));
-    if (phase === 'move-mixed') return checkUnsupportedMoveCopy(root, h, donor);
+    if (['move-mixed', 'move-v2-mixed', 'move-v2-neighbor-mixed'].includes(phase)) return checkUnsupportedMoveCopy(root, h, donor);
     if (phase === 'move-mixed-restore-pending') return checkMixedMoveRestorePreview(root, h, donor);
     if (phase === 'split-refusal' || phase === 'split-restore') return checkUnsupportedSplitCopy(root, h, donor, phase === 'split-restore');
     if (coldTreeHistory) return coldTreeHistorySave(root, h, donor, copy);
@@ -3966,6 +3993,10 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['move-multi-donor', 'move-multi']);
   archiveTest('Full Archive Copy refuses mixed Save and Move receipts before destination effects',
     ['move-mixed-donor', 'move-mixed', 'move-mixed-restore-pending']);
+  archiveTest('Full V2 Archive Copy refuses mixed Save and Move receipts before destination effects',
+    ['move-v2-mixed-donor', 'move-v2-mixed']);
+  archiveTest('Full V2 Archive Copy refuses mixed receipts after Save in the unmoved scene',
+    ['move-v2-neighbor-mixed-donor', 'move-v2-neighbor-mixed']);
   archiveTest('Full Archive Copy opens and saves after a verified terminal Save following the first Rename',
     ['terminal-donor', 'terminal-save', 'terminal-cold', 'terminal-restore', 'terminal-backup', 'terminal-marker',
       'terminal-path', 'terminal-foreign', 'terminal-pending', 'terminal-notes', 'terminal-comments']);
