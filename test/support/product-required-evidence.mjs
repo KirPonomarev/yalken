@@ -585,6 +585,29 @@ async function mac16ModulePins(root, head) {
 const postSavePhase = 'mac16-post-save';
 const beforeWidgetPhase = 'mac16-post-save-capture';
 
+// This first DOM sample is supplemental. The query and the Product verdict
+// retain their existing, separate evidence gates.
+function mac16DecorationReceipt(sample, { capture, identity, callbacks, durable, prefixFrame, frame, renderer }) {
+  const unavailable = { state: 'UNAVAILABLE', ackState: 'UNKNOWN' };
+  const foreign = { state: 'FOREIGN', ackState: 'UNKNOWN' };
+  if (!sample || typeof sample !== 'object' || Array.isArray(sample)) return unavailable;
+  if (sample.state === 'FOREIGN') return foreign;
+  if (sample.state !== 'OBSERVED' || capture !== 'FINAL' || !identity || !count(callbacks) ||
+      !hash(prefixFrame) || !hash(frame) || !hash(renderer) || !hash(sample.frame) || !hash(sample.bundle)) return unavailable;
+  if (sample.frame !== prefixFrame || sample.frame !== frame || sample.bundle !== renderer) return foreign;
+  const ackState = callbacks === 1 ? 'EXACT' : 'AMBIGUOUS';
+  if (Object.keys(sample).sort().join(',') !== 'ackState,bundle,buttons,count,expectedButton,frame,matchesExpected,onScreen,state' ||
+      sample.ackState !== ackState || !nonNegativeCount(sample.count) || sample.count > 16 ||
+      !nonNegativeCount(sample.buttons) || sample.buttons > 16 ||
+      (sample.matchesExpected !== null && typeof sample.matchesExpected !== 'boolean') ||
+      typeof sample.expectedButton !== 'boolean' || typeof sample.onScreen !== 'boolean' ||
+      (sample.matchesExpected && !sample.count) || (sample.expectedButton && sample.buttons !== 1) ||
+      (sample.onScreen && sample.buttons !== 1)) return unavailable;
+  return { state: 'OBSERVED', ackState, frame: sample.frame, bundle: sample.bundle, count: sample.count,
+    matchesExpected: durable ? sample.matchesExpected : null, buttons: sample.buttons,
+    expectedButton: sample.expectedButton, onScreen: sample.onScreen };
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -624,8 +647,9 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   if (prefixFrame && query.frame && prefixFrame !== query.frame) return { ...provenance, grade: 'FOREIGN' };
   const widget = ['EXPECTED', 'MISSING', 'OTHER', 'FOREIGN'].includes(row.widget) ? row.widget : 'UNOBSERVED';
   const ids = Object.fromEntries(['project', 'scene', 'peer', 'note', 'peerNote'].map(k => [k, id(row[k])]));
-  const owned = Object.values(ids).every(Boolean) && ids.scene !== ids.peer && ids.note !== ids.peerNote &&
-    count(row.epoch) && count(row.ack) && row.ackCount === 1;
+  const identity = Object.values(ids).every(Boolean) && ids.scene !== ids.peer && ids.note !== ids.peerNote &&
+    count(row.epoch) && count(row.ack);
+  const owned = identity && row.ackCount === 1;
   const durable = !physical.readFailed && physical.authority && physical.v5 && physical.revision === row.ack &&
     physical.transaction && physical.transaction !== base.transactionId && physical.marker && physical.scene && physical.manifest &&
     physical.notes && physical.afterDigest === physical.notes && physical.notesExact && physical.peerExact &&
@@ -636,8 +660,13 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     query.sceneHash === physical.scene;
   const complete = capture === 'FINAL' && prefixes.length === 1 && owned && durable && adopted &&
     widget === 'EXPECTED' && row.onScreen === true;
+  const ownedDecoration = Object.hasOwn(row, 'ownedDecoration') ? mac16DecorationReceipt(row.ownedDecoration, {
+    capture, identity, callbacks: row.ackCount, durable, prefixFrame, frame: query.frame,
+    renderer: sealed.roles?.['src/renderer/editor.bundle.js']?.sha256,
+  }) : undefined;
   return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
-    ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null, grade: complete ? 'OBSERVED' : 'PARTIAL' };
+    ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
+    grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {

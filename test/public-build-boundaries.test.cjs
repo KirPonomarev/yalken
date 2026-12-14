@@ -532,6 +532,43 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   assert.equal((await observe({ ...row, driverPid: 333 })).grade, 'FOREIGN');
   assert.equal((await observe({ ...row, query: { ...row.query, reply: 6 } })).grade, 'PARTIAL');
   assert.equal((await observe({ ...row, physical: { ...row.physical, afterDigest: sha(9) } })).grade, 'PARTIAL');
+  const unavailableQuery = { state: 'UNAVAILABLE', frame: query.frame };
+  const decoration = { state: 'OBSERVED', ackState: 'EXACT', frame: query.frame, bundle: query.bundle, count: 1,
+    matchesExpected: true, buttons: 0, expectedButton: false, onScreen: false };
+  const missing = { ...row, query: unavailableQuery, widget: 'MISSING', onScreen: false, ownedDecoration: decoration };
+  const owned = await observe(missing);
+  assert.deepEqual([owned.grade, owned.query.state, owned.widget, owned.ownedDecoration],
+    ['PARTIAL', 'UNAVAILABLE', 'MISSING', decoration]);
+  for (const [changed, result] of [
+    [{ ...decoration, count: 0, matchesExpected: false }, 'OBSERVED'],
+    [{ ...decoration, frame: sha(9) }, 'FOREIGN'],
+    [{ ...decoration, bundle: sha(9) }, 'FOREIGN'],
+    [{ state: 'FOREIGN' }, 'FOREIGN'],
+    [{ state: 'UNAVAILABLE' }, 'UNAVAILABLE'],
+    [{ ...decoration, count: 0 }, 'UNAVAILABLE'],
+    [{ ...decoration, rawText: 'fixture-secret' }, 'UNAVAILABLE'],
+  ]) {
+    const receipt = await observe({ ...missing, ownedDecoration: changed });
+    assert.equal(receipt.ownedDecoration.state, result);
+    assert.equal(receipt.grade, 'PARTIAL');
+    assert.doesNotMatch(JSON.stringify(receipt), /fixture-secret|rawText/);
+  }
+  for (const ackCount of [0, 2]) {
+    assert.equal((await observe({ ...missing, ackCount })).ownedDecoration.state, 'UNAVAILABLE');
+  }
+  const ambiguous = await observe({ ...missing, ackCount: 2, ownedDecoration: { ...decoration, ackState: 'AMBIGUOUS' } });
+  assert.deepEqual([ambiguous.ownedDecoration.state, ambiguous.ownedDecoration.ackState,
+    ambiguous.grade, ambiguous.query.state, ambiguous.widget], ['OBSERVED', 'AMBIGUOUS', 'PARTIAL', 'UNAVAILABLE', 'MISSING']);
+  const noAuthority = await observe({ ...missing, physical: { ...row.physical, authority: false } });
+  assert.equal(noAuthority.ownedDecoration.matchesExpected, null);
+  assert.equal((await observe(missing, fail, { prefixOnly: true })).ownedDecoration.state, 'UNAVAILABLE');
+  assert.equal((await observe(missing, fail, { prefixQuery: { state: 'UNAVAILABLE' } })).ownedDecoration.state, 'UNAVAILABLE');
+  const noReply = { ...query, state: 'NO_REPLY', reply: null, accept: null };
+  assert.equal((await observe({ ...missing, query: noReply })).ownedDecoration.state, 'OBSERVED');
+  const shown = { ...decoration, buttons: 1, expectedButton: true, onScreen: true };
+  const visible = await observe({ ...missing, widget: 'EXPECTED', onScreen: true, ownedDecoration: shown });
+  assert.deepEqual([visible.grade, visible.query.state, visible.ownedDecoration], ['PARTIAL', 'UNAVAILABLE', shown]);
+
   const bounded = await observe({ ...row, leaked: '/private/fixture', query: { ...row.query, rawText: 'private text' } });
   assert.doesNotMatch(JSON.stringify(bounded), /private|rawText|leaked/);
 });
@@ -557,4 +594,128 @@ test('MAC-16 starts the original widget read before physical diagnostics and pre
   assert.equal(samples[0][1].query.state, 'NO_REPLY');
   assert.equal(samples[1][1].physical.readFailed, true);
   assert.equal(samples[1][1].query.state, 'NO_ACCEPT');
+});
+
+test('MAC-16 reads the installed Notes DecorationSet only on the pre-Save owned view', async () => {
+  const { runInNewContext } = require('node:vm');
+  const [{ Schema }, { EditorState }, { Editor }, { ManuscriptNoteReferences, applyManuscriptNoteProjection },
+    { positionForTextOffset }, { computeNotesHash, toPublicNote }, { sha256Hex }, { mac16ReadOwnedDecoration, mac16MatchOwnedDecoration }] = await Promise.all([
+    import('@tiptap/pm/model'), import('@tiptap/pm/state'), import('@tiptap/core'),
+    import('../src/renderer/tiptap/manuscriptNotes.mjs'), import('../src/renderer/tiptap/textCoordinates.mjs'),
+    import('../src/core/notesStorage.mjs'), import('../src/core/browser-safe-hash.mjs'),
+    import('./support/packaged-scene-review-docx.mjs'),
+  ]);
+  const schema = new Schema({ nodes: { doc: { content: 'paragraph+' }, paragraph: { content: 'text*' }, text: {} } });
+  const doc = schema.node('doc', null, ['🧭 A.', 'B.'].map(value => schema.node('paragraph', null, schema.text(value))));
+  const plugin = ManuscriptNoteReferences.config.addProseMirrorPlugins().at(0);
+  let state = EditorState.create({ doc, plugins: [plugin] });
+  const view = { get state() { return state; }, dispatch(transaction) { state = state.apply(transaction); } };
+  const editor = { view, schema, get state() { return state; }, isDestroyed: false, getText: Editor.prototype.getText };
+  let selected;
+  const document = { querySelector() { return selected; } };
+  const dom = { editor, ownerDocument: document, isConnected: true };
+  view.dom = dom;
+  selected = dom;
+  const window = { __mac16FocusDocument: document, __mac16FocusOwner: { view: dom, editor } };
+  const sample = runInNewContext('(' + mac16ReadOwnedDecoration + ')', { document, window });
+  const result = expected => JSON.parse(JSON.stringify(sample({}, expected)));
+  const body = 'Fixture', id = 'note-selected', offset = 3;
+  const expected = { noteId: id, offset };
+  assert.deepEqual(result(null), { state: 'OWNED' });
+  assert.deepEqual(result(expected), { state: 'OBSERVED', count: 0, noteHash: null });
+  const textHash = sha256Hex('🧭 A.\nB.');
+  const source = { available: true, sceneId: 'published-scene', sourceTextSha256: textHash };
+  const rawNote = { id, body, scope: 'manuscript', manuscript: { schemaVersion: 1, kind: 'footnote',
+    body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: body }] }] },
+    reference: { sceneId: source.sceneId, sourceTextSha256: textHash, offsetUtf16: offset, affinity: 'after' } } };
+  const note = toPublicNote(rawNote);
+  const sibling = toPublicNote({ ...rawNote, id: 'notes-peer', manuscript: {
+    ...rawNote.manuscript, reference: { ...rawNote.manuscript.reference, sceneId: 'sibling-scene' },
+  } });
+  applyManuscriptNoteProjection(editor, { manuscriptAuthoring: source, notes: [note, sibling] },
+    (instance, point) => positionForTextOffset(instance.state.doc, point));
+  assert.notEqual(note.contentHash, computeNotesHash({ body }));
+  const snapshot = result(expected);
+  assert.deepEqual(snapshot, { state: 'OBSERVED', count: 1, noteHash: note.contentHash });
+  const safe = { state: snapshot.state, count: snapshot.count };
+  assert.deepEqual(mac16MatchOwnedDecoration(safe, snapshot.noteHash, note.contentHash),
+    { state: 'OBSERVED', count: 1, matchesExpected: true });
+  assert.deepEqual(mac16MatchOwnedDecoration(safe, snapshot.noteHash, null),
+    { state: 'OBSERVED', count: 1, matchesExpected: null });
+  assert.deepEqual(mac16MatchOwnedDecoration(safe, snapshot.noteHash, computeNotesHash({ body })),
+    { state: 'OBSERVED', count: 1, matchesExpected: false });
+  assert.deepEqual(result({ ...expected, offset: offset + 1 }), { state: 'OBSERVED', count: 1, noteHash: null });
+  assert.deepEqual(result({ ...expected, noteId: sibling.id }), { state: 'OBSERVED', count: 1, noteHash: null });
+  selected = { ...dom };
+  assert.deepEqual(result(expected), { state: 'FOREIGN' });
+  selected = dom;
+  window.__mac16FocusDocument = {};
+  assert.deepEqual(result(expected), { state: 'FOREIGN' });
+  window.__mac16FocusDocument = document;
+  window.__mac16FocusOwner = null;
+  assert.deepEqual(result(expected), { state: 'UNAVAILABLE' });
+  window.__mac16FocusOwner = { view: dom, editor };
+  state = EditorState.create({ doc });
+  assert.deepEqual(result(expected), { state: 'UNAVAILABLE' });
+});
+
+test('MAC-16 keeps the first bound DecorationSet sample when a later poll finds the button', async () => {
+  const { runInNewContext } = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, 'support/packaged-scene-review-docx.mjs'), 'utf8');
+  const before = '\n  const observedEditor = async timeout => {';
+  const after = '\n  await mac16ObserveSaveWindow(observed, notesObserver, {';
+  assert.equal(source.split(before).length, 2);
+  assert.equal(source.split(after).length, 2);
+  const handler = source.slice(source.indexOf(before), source.indexOf(after));
+  const projectId = 'owned-project', first = 'owned-scene';
+  const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader' };
+  const noteHash = 'b'.repeat(64);
+  const wire = { serial: 3, ack: { saved: 7, latest: 7, dirty: false }, ackCount: 2,
+    last: { projectId, documentId: first } };
+  const markup = { sceneId: first, epoch: 5, wire, sameView: true, pending: false, save: 'Save: saved',
+    doc: 'fixture', ownedDecoration: { state: 'OBSERVED', count: 1, noteHash } };
+  const plain = value => JSON.parse(JSON.stringify(value));
+  function scenario({ callbacks = 1, firstSample = markup } = {}) {
+    const observed = { ack: 7, ackCount: callbacks, epoch: 5,
+      ownedDecoration: { state: 'UNAVAILABLE', ackState: 'UNKNOWN' } };
+    const scripts = [];
+    const scope = {
+      sampledDecoration: false, observedNoteHash: null, observed, frame, caretFrame: {}, focusFrame: { focusCurrent: () => true },
+      stockWidgetRead: 'stock', withOwnedDecoration: read => 'owned:' + read, expectedDecoration: {},
+      beforeOwned: { ...markup, wire: { ...wire, ackCount: wire.ackCount - callbacks }, ownedDecoration: { state: 'OWNED' } },
+      diagnostic: { rendererSHA: 'a'.repeat(64) }, sha256: value => require('node:crypto').createHash('sha256').update(value).digest('hex'),
+      first, projectId, current: 'fixture', noteText: 'Fixture',
+      documentCodec: { deriveVisibleTextFromDocument: doc => doc },
+      async evaluate(expression, timeout) {
+        scripts.push([expression, timeout]);
+        return expression === 'owned:stock' ? { ...firstSample, widgets: [], onScreen: null } :
+          { ...markup, widgets: [{ label: 'Сноска 1: Fixture', ordinal: '1', offset: 82 }], onScreen: true };
+      },
+    };
+    return { reader: runInNewContext(handler + '\nobservedEditor', scope), observed, scripts, scope };
+  }
+  const exact = scenario();
+  assert.equal((await exact.reader(700)).widgets.length, 0);
+  assert.equal(exact.observed.widget, 'MISSING');
+  assert.deepEqual(plain(exact.observed.ownedDecoration), {
+    state: 'OBSERVED', ackState: 'EXACT', count: 1, frame: require('node:crypto').createHash('sha256').update(JSON.stringify(frame)).digest('hex'),
+    bundle: 'a'.repeat(64), buttons: 0, expectedButton: false, onScreen: false,
+  });
+  assert.equal(exact.scope.observedNoteHash, noteHash);
+  assert.ok(!JSON.stringify(exact.observed).includes(noteHash));
+  const held = exact.observed.ownedDecoration;
+  assert.equal((await exact.reader(650)).widgets.length, 1);
+  assert.equal(exact.observed.widget, 'EXPECTED');
+  assert.strictEqual(exact.observed.ownedDecoration, held);
+  assert.deepEqual(exact.scripts, [['owned:stock', 700], ['stock', 650]]);
+  const twice = scenario({ callbacks: 2 });
+  await twice.reader(700);
+  assert.deepEqual(plain(twice.observed.ownedDecoration), { ...plain(held), ackState: 'AMBIGUOUS' });
+  assert.equal(twice.observed.widget, 'MISSING');
+  const foreign = scenario({ callbacks: 2, firstSample: { ...markup, ownedDecoration: { state: 'FOREIGN' } } });
+  await foreign.reader(700);
+  assert.deepEqual(plain(foreign.observed.ownedDecoration), { state: 'FOREIGN', ackState: 'UNKNOWN' });
+  const stale = scenario({ callbacks: 2, firstSample: { ...markup, wire: { ...wire, ack: { ...wire.ack, latest: 8 } } } });
+  await stale.reader(700);
+  assert.deepEqual(plain(stale.observed.ownedDecoration), { state: 'UNAVAILABLE', ackState: 'UNKNOWN' });
 });
