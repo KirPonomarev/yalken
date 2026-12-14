@@ -1,5 +1,5 @@
 import { createDerivedError, deriveView, hashCanonicalValue } from '../deriveView.mjs';
-import { deriveAtlasObservationAggregate } from './deriveAtlasObservationAggregate.mjs';
+import { ATLAS_OBSERVATION_AGGREGATE_VIEW_ID, deriveAtlasObservationAggregate } from './deriveAtlasObservationAggregate.mjs';
 import { requireAtlasSceneOrder } from './atlasSceneOrder.mjs';
 import {
   ATLAS_ABSENCE_INTERVAL_SCHEMA_VERSION,
@@ -293,7 +293,7 @@ function isAtlasTemporalCapabilityEnabled(snapshot) {
   return true;
 }
 
-export function deriveAtlasTemporalContinuity(input = {}, readMentionIndex) {
+export function deriveAtlasTemporalContinuity(input = {}, readMentionIndex, overviewAggregate) {
   const projectId = normalizeString(input?.params?.projectId);
   const languageCode = normalizeString(input?.params?.languageCode);
   if (!projectId) {
@@ -334,9 +334,17 @@ export function deriveAtlasTemporalContinuity(input = {}, readMentionIndex) {
           { projectId: params.projectId },
         );
       }
-      const aggregateResult = deriveAtlasObservationAggregate({
+      const aggregateParams = { projectId: params.projectId, languageCode: params.languageCode };
+      // Overview can supply the successful Aggregate from this calculation.
+      const canReuseAggregate = overviewAggregate?.ok === true
+        && overviewAggregate.value?.projectId === aggregateParams.projectId
+        && overviewAggregate.meta?.viewId === ATLAS_OBSERVATION_AGGREGATE_VIEW_ID
+        && overviewAggregate.meta.coreStateHash === meta.coreStateHash
+        && overviewAggregate.meta.capabilityHash === meta.capabilityHash
+        && overviewAggregate.meta.paramsHash === hashCanonicalValue(aggregateParams);
+      const aggregateResult = canReuseAggregate ? overviewAggregate : deriveAtlasObservationAggregate({
         coreState,
-        params: { projectId: params.projectId, languageCode: params.languageCode },
+        params: aggregateParams,
         capabilitySnapshot,
       }, readMentionIndex);
       if (!aggregateResult.ok) {

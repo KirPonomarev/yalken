@@ -15,6 +15,7 @@ import profiles from '../../src/core/writer-local-profile-v1.cjs';
 import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs';
 import { deriveAtlasMentionIndex } from '../../src/derived/atlas/deriveAtlasMentionIndex.mjs';
 import { createOverviewIndexSession, deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
+import { deriveAtlasObservationAggregate } from '../../src/derived/atlas/deriveAtlasObservationAggregate.mjs';
 import { deriveAtlasRelationDossier } from '../../src/derived/atlas/deriveAtlasRelationDossier.mjs';
 import { deriveAtlasLocalGraph } from '../../src/derived/atlas/deriveAtlasLocalGraph.mjs';
 import { deriveAtlasTemporalContinuity } from '../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs';
@@ -935,10 +936,14 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
   assert.equal(initial.ok, true, JSON.stringify(initial.error));
   const reopened = await host.main.handleProjectLifecycleOpenCommand({ projectId });
   assert.equal(reopened.ok, true, JSON.stringify(reopened));
-  const again = await countShardBuilds(overview);
+  const again = await countDerivedCalls(overview,
+    ['deriveAtlasMentionIndex.mjs', 'deriveSceneShard'], ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']);
   assert.equal(again.output.analyticsScheduler.mode, 'completed');
-  assert.equal(again.count, 1);
   assert.deepEqual(again.output.atlasOverview, initial.atlasOverview);
+  t.diagnostic('REGISTERED_OVERVIEW_AGGREGATE_CALLS ' + JSON.stringify({
+    mode: again.output.analyticsScheduler.mode, counts: again.counts, sourceHashes: again.output.atlasOverview.evidence.sourceHashes,
+  }));
+  assert.deepEqual(again.counts, { deriveSceneShard: 1, deriveAtlasObservationAggregate: 1 });
   await fs.writeFile(scene.nodePath, 'Anna arrives.');
 
   const reads = [];
@@ -947,25 +952,19 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
     if (file === scene.nodePath) reads.push(options ?? 'buffer');
     return readFile(file, options);
   });
-  const coverage = new Session();
-  coverage.connect();
-  let edited, builds;
+  let edited, changes;
   try {
-    await coverage.post('Profiler.enable');
-    await coverage.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
-    edited = await overview();
-    const { result } = await coverage.post('Profiler.takePreciseCoverage');
-    const url = new URL('../../src/derived/atlas/deriveAtlasMentionIndex.mjs', import.meta.url).href;
-    builds = result.filter(script => script.url === url).flatMap(script => script.functions)
-      .filter(fn => fn.functionName === 'buildAtlasMentionIndex').map(fn => fn.ranges[0].count);
+    ({ output: edited, counts: changes } = await countDerivedCalls(overview,
+      ['deriveAtlasMentionIndex.mjs', 'buildAtlasMentionIndex'],
+      ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']));
   } finally {
-    coverage.disconnect();
     reader.mock.restore();
   }
   assert.equal(edited.ok, true, JSON.stringify(edited.error));
   assert.equal(edited.analyticsScheduler.mode, 'completed');
   assert.notEqual(edited.analyticsScheduler.sourceRevision, initial.analyticsScheduler.sourceRevision);
-  assert.deepEqual({ reads, builds }, { reads: ['buffer', 'buffer', 'buffer'], builds: [1] });
+  assert.deepEqual(reads, ['buffer', 'buffer', 'buffer']);
+  assert.deepEqual(changes, { buildAtlasMentionIndex: 1, deriveAtlasObservationAggregate: 1 });
 
   const tree = await query(queryRegistry.WORKSPACE_QUERY_IDS.PROJECT_TREE, { tab: 'roman' });
   assert.equal(tree.ok, true, JSON.stringify(tree.error));
@@ -988,7 +987,7 @@ test('Overview reads both source revisions and one Core snapshot with one mentio
   assert.equal(current.analyticsScheduler.mode, 'completed');
 });
 
-async function countDerivedCalls(call, filename, names) {
+async function countDerivedCalls(call, ...targets) {
   const session = new Session();
   session.connect();
   try {
@@ -996,10 +995,12 @@ async function countDerivedCalls(call, filename, names) {
     await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
     const output = await call();
     const { result } = await session.post('Profiler.takePreciseCoverage');
-    const url = new URL('../../src/derived/atlas/' + filename, import.meta.url).href;
-    const functions = result.filter(script => script.url === url).flatMap(script => script.functions);
-    const counts = Object.fromEntries(names.map(name => [name, functions
-      .filter(fn => fn.functionName === name).reduce((sum, fn) => sum + fn.ranges[0].count, 0)]));
+    const counts = Object.fromEntries(targets.flatMap(([filename, ...names]) => {
+      const url = new URL('../../src/derived/atlas/' + filename, import.meta.url).href;
+      const functions = result.filter(script => script.url === url).flatMap(script => script.functions);
+      return names.map(name => [name, functions
+        .filter(fn => fn.functionName === name).reduce((sum, fn) => sum + fn.ranges[0].count, 0)]);
+    }));
     return { output, counts };
   } finally {
     session.disconnect();
@@ -1007,16 +1008,17 @@ async function countDerivedCalls(call, filename, names) {
 }
 
 async function countShardBuilds(call) {
-  const { output, counts } = await countDerivedCalls(call, 'deriveAtlasMentionIndex.mjs', ['deriveSceneShard']);
+  const { output, counts } = await countDerivedCalls(call, ['deriveAtlasMentionIndex.mjs', 'deriveSceneShard']);
   return { output, count: counts.deriveSceneShard };
 }
 
-test('Overview computes one Temporal model family while keeping a fresh complete projection', async () => {
+test('Overview computes one Temporal model family while keeping a fresh complete projection', async t => {
   const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
   const fixture = timelineWireFixture(overviewBook(ids), ids);
   const capabilities = { atlasOverview: true, atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasLocalGraph: true };
-  const measure = () => countDerivedCalls(fixture.overview, 'deriveAtlasTemporalContinuity.mjs',
-    ['deriveAtlasTemporalContinuity', 'buildTemporalModelFromPackets']);
+  const measure = () => countDerivedCalls(fixture.overview,
+    ['deriveAtlasTemporalContinuity.mjs', 'deriveAtlasTemporalContinuity', 'buildTemporalModelFromPackets'],
+    ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']);
   async function check(observations) {
     const { output, counts } = await measure();
     assert.equal(output.ok, true, JSON.stringify(output.error));
@@ -1033,15 +1035,86 @@ test('Overview computes one Temporal model family while keeping a fresh complete
       aggregateHash: temporal.value.summary.aggregateHash, temporalHash: temporal.value.summary.temporalHash,
       graphHash: graph.value.summary.graphHash,
     });
-    assert.deepEqual(counts, { deriveAtlasTemporalContinuity: 1, buildTemporalModelFromPackets: 3 });
-    return output.atlasOverview;
+    t.diagnostic('OVERVIEW_AGGREGATE_CALLS ' + JSON.stringify({
+      observations, counts, mode: output.analyticsScheduler.mode, sourceHashes: output.atlasOverview.evidence.sourceHashes,
+    }));
+    assert.deepEqual(counts, { deriveAtlasTemporalContinuity: 1, buildTemporalModelFromPackets: 3, deriveAtlasObservationAggregate: 1 });
+    return output;
   }
   fixture.bytes.set(ids[0], Buffer.from('Лена.'));
   const first = await check(1);
+  const repeated = await measure();
+  assert.equal(repeated.output.analyticsScheduler.mode, 'retained');
+  assert.equal(repeated.output.analyticsScheduler.jobId, first.analyticsScheduler.jobId);
+  assert.deepEqual(repeated.output.atlasOverview, first.atlasOverview);
+  assert.deepEqual(repeated.counts, { deriveAtlasTemporalContinuity: 0, buildTemporalModelFromPackets: 0, deriveAtlasObservationAggregate: 0 });
   fixture.bytes.set(ids[1], Buffer.from('Лена.'));
   const changed = await check(2);
-  assert.notEqual(changed.summary.invalidationKey, first.summary.invalidationKey);
-  assert.notEqual(changed.evidence.sourceHashes.temporalHash, first.evidence.sourceHashes.temporalHash);
+  assert.notEqual(changed.atlasOverview.summary.invalidationKey, first.atlasOverview.summary.invalidationKey);
+  assert.notEqual(changed.atlasOverview.evidence.sourceHashes.temporalHash, first.atlasOverview.evidence.sourceHashes.temporalHash);
+});
+
+test('Temporal only reuses a successful Overview Aggregate for the same input', async t => {
+  const ids = ['a', 'b', 'c', 'd'].map(hex => 'tree-node-' + hex.repeat(32));
+  const fixture = timelineWireFixture(overviewBook(ids), ids);
+  fixture.bytes.set(ids[0], Buffer.from('Лена.'));
+  const coreState = fixture.snapshot().coreState;
+  const enabled = { atlasTemporalContinuity: true, atlasObservationAggregate: true };
+  const input = {
+    coreState, params: { projectId, languageCode: 'ru' }, capabilitySnapshot: { capabilities: enabled },
+  };
+  const aggregate = deriveAtlasObservationAggregate(input);
+  assert.equal(aggregate.ok, true, JSON.stringify(aggregate.error));
+  const original = JSON.stringify({ coreState, aggregate });
+  const measure = (current, offered) => countDerivedCalls(() => deriveAtlasTemporalContinuity(current, undefined, offered),
+    ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate']);
+  const standalone = await measure(input);
+  assert.equal(standalone.output.ok, true, JSON.stringify(standalone.output.error));
+  assert.equal(standalone.counts.deriveAtlasObservationAggregate, 1);
+  assert.equal(standalone.output.value.parityProof.matches, true);
+  assert.equal(standalone.output.value.summary.aggregateHash, aggregate.value.summary.aggregateHash);
+  const normalized = await measure({ ...input, params: { projectId: ` ${projectId} `, languageCode: ' ru ' } }, aggregate);
+  assert.equal(normalized.counts.deriveAtlasObservationAggregate, 0);
+  assert.deepEqual(normalized.output, standalone.output);
+
+  const changedCore = structuredClone(coreState);
+  changedCore.data.projects[projectId].scenes[ids[0]].text = 'Лена и Лена.';
+  const foreignCore = structuredClone(coreState);
+  foreignCore.data.projects['foreign-book'] = { ...foreignCore.data.projects[projectId], id: 'foreign-book' };
+  const localFromBoth = deriveAtlasObservationAggregate({ ...input, coreState: foreignCore });
+  assert.equal(localFromBoth.ok, true, JSON.stringify(localFromBoth.error));
+  const mismatchCounts = {};
+  for (const [label, current, offered] of [
+    ['Core', { ...input, coreState: changedCore }, aggregate],
+    ['project', { ...input, coreState: foreignCore, params: { ...input.params, projectId: 'foreign-book' } }, localFromBoth],
+    ['language', { ...input, params: { ...input.params, languageCode: 'en' } }, aggregate],
+    ['capability', { ...input, capabilitySnapshot: { platformId: 'node', capabilities: enabled } }, aggregate],
+    ['view', input, { ...aggregate, meta: { ...aggregate.meta, viewId: 'other.derived.view' } }],
+    ['failed', input, { ok: false, error: { code: 'UNAVAILABLE' }, meta: aggregate.meta }],
+  ]) {
+    const result = await measure(current, offered);
+    mismatchCounts[label] = result.counts.deriveAtlasObservationAggregate;
+    assert.equal(mismatchCounts[label], 1, label);
+    const fallback = deriveAtlasTemporalContinuity(current);
+    assert.equal(fallback.ok, true, JSON.stringify(fallback.error));
+    assert.deepEqual(result.output, fallback, label);
+  }
+  for (const [capabilityId, reason, calls] of [
+    ['atlasObservationAggregate', 'ATLAS_OBSERVATION_AGGREGATE_DISABLED', 1],
+    ['atlasTemporalContinuity', 'ATLAS_TEMPORAL_CONTINUITY_DISABLED', 0],
+  ]) {
+    const current = { ...input, capabilitySnapshot: { capabilities: { ...enabled, [capabilityId]: false } } };
+    const result = await measure(current, aggregate);
+    mismatchCounts[capabilityId] = result.counts.deriveAtlasObservationAggregate;
+    assert.equal(mismatchCounts[capabilityId], calls);
+    assert.deepEqual(result.output, deriveAtlasTemporalContinuity(current));
+    assert.deepEqual([result.output.ok, result.output.error.code, result.output.error.reason, Object.hasOwn(result.output, 'value')],
+      [false, 'E_CAPABILITY_DISABLED_FOR_COMMAND', reason, false]);
+  }
+  assert.equal(JSON.stringify({ coreState, aggregate }), original);
+  t.diagnostic('TEMPORAL_AGGREGATE_FALLBACK ' + JSON.stringify({
+    standalone: standalone.counts.deriveAtlasObservationAggregate, matching: normalized.counts.deriveAtlasObservationAggregate, mismatchCounts,
+  }));
 });
 
 test('LocalGraph preserves its limits and checks the scope of Overview Temporal reuse', async () => {
@@ -1061,7 +1134,7 @@ test('LocalGraph preserves its limits and checks the scope of Overview Temporal 
   assert.equal(temporal.value.parityProof.matches, true);
   assert.equal(temporal.value.entityAppearances.length, 2);
   const measure = current => countDerivedCalls(() => deriveAtlasLocalGraph(current, undefined, temporal),
-    'deriveAtlasTemporalContinuity.mjs', ['deriveAtlasTemporalContinuity']);
+    ['deriveAtlasTemporalContinuity.mjs', 'deriveAtlasTemporalContinuity']);
   const standalone = deriveAtlasLocalGraph(input);
   assert.equal(standalone.ok, true, JSON.stringify(standalone.error));
   assert.equal(standalone.value.summary.nodeCount, 1);
@@ -1086,7 +1159,7 @@ test('LocalGraph preserves its limits and checks the scope of Overview Temporal 
   assert.equal(foreignTemporal.ok, true);
   const foreignInput = { ...input, coreState: foreignCore, params: { ...input.params, projectId: 'foreign-book' } };
   const foreign = await countDerivedCalls(() => deriveAtlasLocalGraph(foreignInput, undefined, foreignTemporal),
-    'deriveAtlasTemporalContinuity.mjs', ['deriveAtlasTemporalContinuity']);
+    ['deriveAtlasTemporalContinuity.mjs', 'deriveAtlasTemporalContinuity']);
   assert.equal(foreign.counts.deriveAtlasTemporalContinuity, 1);
   assert.deepEqual(foreign.output, deriveAtlasLocalGraph(foreignInput));
 
