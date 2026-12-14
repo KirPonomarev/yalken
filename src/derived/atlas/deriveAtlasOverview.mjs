@@ -402,7 +402,7 @@ export function deriveAtlasOverview(input = {}, buildIndex = deriveAtlasMentionI
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      }, readMentionIndex);
+      }, readMentionIndex, aggregate);
       if (!temporal.ok) {
         return unavailable(params.projectId, temporal.error?.reason || 'ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE', temporal.error || null);
       }
