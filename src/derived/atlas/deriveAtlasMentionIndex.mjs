@@ -8,7 +8,7 @@ import {
 import atlasMultilingualMatcher from '../../shared/atlasMultilingualMatcher.cjs';
 
 const VIEW_ID = 'derived.atlas.mentionIndex.v1';
-const { collectAtlasMultilingualMatches } = atlasMultilingualMatcher;
+const { prepareAtlasMultilingualMatcher } = atlasMultilingualMatcher;
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -212,19 +212,14 @@ function collectTermMentions({
   sceneId,
   sceneText,
   getCoordinateIndex,
+  getMatcherSegments,
   term,
   languageTags,
 }) {
   const out = [];
   if (term.scope === 'scene' && term.sceneId !== sceneId) return out;
-  const matcherSegments = buildLanguageMatcherSegments({ project, tags: languageTags, sceneId, sceneText });
-  for (const segment of matcherSegments) {
-    const segmentText = sceneText.slice(segment.startOffset, segment.endOffset);
-    const matches = collectAtlasMultilingualMatches({
-      sourceText: segmentText,
-      needle: term.value,
-      languageCode: segment.languageCode,
-    }).matches;
+  for (const segment of getMatcherSegments()) {
+    const matches = segment.match(term.value).matches;
     for (const match of matches) {
       const found = segment.startOffset + match.startOffset;
       const endOffset = segment.startOffset + match.endOffset;
@@ -291,6 +286,15 @@ function deriveSceneShard(project, projectId, sceneId, scene, terms, languageTag
     if (!coordinateIndex) coordinateIndex = buildAtlasTextCoordinateIndex(sceneText);
     return coordinateIndex;
   };
+  let matcherSegments;
+  const getMatcherSegments = () => {
+    matcherSegments ??= buildLanguageMatcherSegments({ project, tags: languageTags, sceneId, sceneText })
+      .map(({ startOffset, endOffset, languageCode }) => ({
+        startOffset,
+        match: prepareAtlasMultilingualMatcher({ sourceText: sceneText.slice(startOffset, endOffset), languageCode }),
+      }));
+    return matcherSegments;
+  };
   const mentions = [];
   for (const term of terms) {
     mentions.push(...collectTermMentions({
@@ -299,6 +303,7 @@ function deriveSceneShard(project, projectId, sceneId, scene, terms, languageTag
       sceneId,
       sceneText,
       getCoordinateIndex,
+      getMatcherSegments,
       term,
       languageTags,
     }));

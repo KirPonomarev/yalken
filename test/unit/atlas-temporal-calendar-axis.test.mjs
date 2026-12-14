@@ -1105,7 +1105,7 @@ async function countDerivedCalls(call, ...targets) {
     const output = await call();
     const { result } = await session.post('Profiler.takePreciseCoverage');
     const counts = Object.fromEntries(targets.flatMap(([filename, ...names]) => {
-      const url = new URL('../../src/derived/atlas/' + filename, import.meta.url).href;
+      const url = (filename instanceof URL ? filename : new URL('../../src/derived/atlas/' + filename, import.meta.url)).href;
       const functions = result.filter(script => script.url === url).flatMap(script => script.functions);
       return names.map(name => [name, functions
         .filter(fn => fn.functionName === name).reduce((sum, fn) => sum + fn.ranges[0].count, 0)]);
@@ -2156,6 +2156,153 @@ test('Overview reuses only unchanged scenes of this book and clears on a new own
   await check(4, 3);
   fixture.bytes.set(ids[1], Buffer.from('other'));
   await check(1, 2);
+});
+
+test('MentionIndex prepares each eligible scene segment once and preserves the exact multilingual matches', async t => {
+  const matcherUrl = new URL('../../src/shared/atlasMultilingualMatcher.cjs', import.meta.url);
+  const a = 'tree-node-' + 'a'.repeat(32);
+  const b = 'tree-node-' + 'b'.repeat(32);
+  const textA = '🔹 I Cafe\u0301 i.';
+  const textB = 'B Cafe\u0301.';
+  const projectId = 'project-p16-folded-probe';
+  const entityId = 'entity-i';
+  const checksum = value => crypto.createHash('sha256').update(value).digest('hex');
+  const digest = value => checksum(JSON.stringify(value));
+  const measure = input => countDerivedCalls(() => deriveAtlasMentionIndex(input),
+    ['deriveAtlasMentionIndex.mjs', 'deriveSceneShard'],
+    [matcherUrl, 'buildFoldedIndex', 'collectAtlasMultilingualMatches', 'matchAtlasMultilingualTerm']);
+
+  function fixture(languageCode, includeB, firstText = textA) {
+    const entries = [[a, firstText], ...(includeB ? [[b, textB]] : [])];
+    const scenes = Object.fromEntries(entries.map(([id,text])=>[id,{id,title:id,text,sceneRevision:'sha256:'+checksum(text)}]));
+    const aliases = { 'cafe-project': { value: 'Café', scope: 'project' } };
+    if (includeB) aliases['cafe-scene-b'] = { value: 'Café', scope: 'scene', sceneId: b };
+    const atlas = { entities: { [entityId]: { id: entityId, entityKind: 'character', name: 'i', aliases } } };
+    if (languageCode === 'tr') atlas.languageTags = {
+      scenes: { [a]: { id: 'tag-scene-a-tr', scopeKind: 'scene', sceneId: a, languageCode } },
+    };
+    return {
+      coreState: { version: 1, data: { lastCommandId: 0, projects: { [projectId]: {
+        id: projectId, title: 'P16 folded index witness', sceneOrder: entries.map(([id]) => id), scenes, atlas,
+      } } } },
+      params: { projectId },
+      capabilitySnapshot: { platformId: 'node' },
+    };
+  }
+
+  // Full result digests captured from the protected MentionIndex before the preparation change.
+  const cases = [
+    ['und', false, '60df974abf2771d248df033175315b1cad31eec5ea0adcdfc6e7b1b57046d926'],
+    ['tr', false, 'dc542b75cfbf63b6de064b430e872f9e47424a24dee075ccaba7bd69ccdfda5f'],
+    ['und', true, '3cf716330a9a5d8cf9514b5e5b8c01cef0069e5c1938afffd186622a64fac3c4'],
+    ['tr', true, 'f960375cb29fd6989cd645f3d6ac5a5570d3d21c1baf55f7d18531224ee17a3e'],
+  ];
+  const observed = [];
+  for (const [language, includeB, protectedSHA256] of cases) {
+    const { output, counts } = await measure(fixture(language, includeB));
+    assert.equal(output.ok, true, JSON.stringify(output.error));
+    assert.equal(digest(output), protectedSHA256);
+    const aRows = output.value.mentions.filter(row => row.sceneId === a);
+    assert.deepEqual(aRows.map(row => [row.startOffset, row.endOffset, row.aliasId]), [
+      ...(language === 'und' ? [[3, 4, '']] : []), [5, 10, 'cafe-project'], [11, 12, ''],
+    ]);
+    assert.ok(aRows.every(row => row.languageRoute.languageCode === language
+      && row.languageRoute.sourceTagId === (language === 'tr' ? 'tag-scene-a-tr' : '')));
+    assert.deepEqual(output.value.mentions.filter(row => row.sceneId === b).map(row => row.aliasId),
+      includeB ? ['cafe-project', 'cafe-scene-b'] : []);
+    observed.push({
+      language, includeB, fullIndexSHA256: protectedSHA256,
+      folded: counts.buildFoldedIndex, searches: counts.matchAtlasMultilingualTerm || counts.collectAtlasMultilingualMatches,
+      shards: counts.deriveSceneShard,
+    });
+  }
+  t.diagnostic('FOLDED_SEGMENT_MENTION_INDEX ' + JSON.stringify(observed));
+  assert.deepEqual(observed.map(row => [row.folded, row.searches, row.shards]),
+    [[1, 2, 1], [1, 2, 1], [2, 5, 2], [2, 5, 2]]);
+
+  // Observe the actual map construction and compare the raw verdicts to the protected fixture.
+  const matcherSource = readFileSync(matcherUrl, 'utf8');
+  const mapReturn = 'return { text, languageCode: normalizeLanguageCode(languageCode), foldedText, graphemes: foldedSegments };';
+  assert.equal(matcherSource.split(mapReturn).length, 2);
+  const observerPath = fileURLToPath(new URL('./atlas-folded-map-observer.cjs', import.meta.url));
+  const observedMatcher = new Module(observerPath);
+  observedMatcher.maps = [];
+  observedMatcher._compile(matcherSource.replace(mapReturn,
+    mapReturn.replace('return {', 'const result = {') + ' module.maps.push(result); return result;'), observerPath);
+  const { collectAtlasMultilingualMatches, countAtlasMultilingualMatches, prepareAtlasMultilingualMatcher } = observedMatcher.exports;
+  for (const [sourceText, languageCode, needles, mapHash, searchHash] of [
+    [textA, 'und', ['i','Café'], '71fcf2f860c8d32495b79f123db61506ec17db51e112a81cc96643643933e2bc',
+      'f98223c3ad3bbe3e55179d33a3bb9a561220babc52042fa4e0c19a6708cd438e'],
+    [textA, 'tr', ['i','Café'], '43ec82aa44f27005543a22ff2ebc883b633dfe6e34d8622ec3cbf8b3dbbf753e',
+      '560325deb7c2c653dcfc95c211898dd42452f375e38d1e1e586883d5660fd5b0'],
+    [textB, 'und', ['i','Café','Café'], 'caed8596e373f81758057d2570076a22d79ed925202ae3438dc2fa5f5ee1dc27',
+      'ecfc2e30044ed249ed08f0e7105d52ee31ac0621a917cadc8a4816f187d13f51'],
+  ]) {
+    const inputs = needles.map(needle => ({ sourceText, needle, languageCode }));
+    const baseline = inputs.map(input => ({ input, answer: collectAtlasMultilingualMatches(input) }));
+    const rawMaps = observedMatcher.maps.splice(0);
+    assert.equal(rawMaps.length, needles.length);
+    assert.ok(rawMaps.every(map => digest(map) === mapHash));
+    if (sourceText === textA) {
+      const accent = rawMaps[0].graphemes.find(segment => segment.text === 'e\u0301');
+      assert.deepEqual([accent.utf16Start, accent.utf16End, accent.foldedStart, accent.foldedEnd], [8, 10, 8, 9]);
+    }
+    assert.equal(digest(baseline), searchHash);
+    const search = prepareAtlasMultilingualMatcher({ sourceText, languageCode });
+    assert.deepEqual(observedMatcher.maps, []);
+    assert.deepEqual(search(''), collectAtlasMultilingualMatches({ sourceText, needle: '', languageCode }));
+    assert.deepEqual(observedMatcher.maps, []);
+    const prepared = inputs.map(input => ({ input, answer: search(input.needle) }));
+    assert.deepEqual(prepared, baseline);
+    assert.deepEqual(observedMatcher.maps.splice(0), [rawMaps[0]]);
+  }
+
+  const replaceInput = { sourceText: textA, needle: 'i', languageCode: 'und' };
+  assert.equal(textA.slice(11, 12), 'i');
+  assert.equal(countAtlasMultilingualMatches(replaceInput), 2);
+
+  const rangeProjectId = 'project-p16-folded-language-ranges';
+  const id = 'tree-node-' + 'e'.repeat(32);
+  const text = '🧭 I i I\u0307 '.repeat(2);
+  const ranged = {
+    coreState: { version: 1, data: { lastCommandId: 0, projects: { [rangeProjectId]: {
+      id: rangeProjectId, title: 'Folded range isolation', sceneOrder: [id],
+      scenes: { [id]: { id, title: id, text, sceneRevision: 'sha256:' + checksum(text) } },
+      atlas: {
+        entities: {
+          dotted: { id: 'dotted', entityKind: 'character', name: 'i', aliases: {} },
+          dotless: { id: 'dotless', entityKind: 'character', name: 'ı', aliases: {} },
+        },
+        languageTags: { ranges: {
+          en: { id: 'range-en', scopeKind: 'range', sceneId: id, startOffset: 0, endOffset: 10, languageCode: 'en' },
+          tr: { id: 'range-tr', scopeKind: 'range', sceneId: id, startOffset: 10, endOffset: 20, languageCode: 'tr' },
+        } },
+      },
+    } } } },
+    params: { projectId: rangeProjectId },
+    capabilitySnapshot: { platformId: 'node' },
+  };
+  const segmented = await measure(ranged);
+  assert.equal(segmented.output.ok, true);
+  const rows = segmented.output.value.mentions;
+  const matches = rows.map(row => [
+    row.entityId, row.startOffset, row.endOffset, row.matchedText, row.languageRoute.languageCode, row.languageRoute.sourceTagId,
+  ]);
+  assert.deepEqual(matches, [
+    ['dotted', 3, 4, 'I', 'en', 'range-en'], ['dotted', 5, 6, 'i', 'en', 'range-en'],
+    ['dotless', 13, 14, 'I', 'tr', 'range-tr'], ['dotted', 15, 16, 'i', 'tr', 'range-tr'],
+    ['dotted', 17, 19, 'I\u0307', 'tr', 'range-tr'],
+  ]);
+  const [leftI, rightI] = [rows[1], rows[3]];
+  assert.equal(leftI.evidenceAnchor.quoteHash, rightI.evidenceAnchor.quoteHash);
+  assert.notEqual(leftI.mentionId, rightI.mentionId);
+  assert.notEqual(leftI.evidenceAnchor.anchorId, rightI.evidenceAnchor.anchorId);
+  const fullIndexSHA256 = digest(segmented.output);
+  assert.equal(fullIndexSHA256, '903ffcbf87abc70e8167ec471cd76e35c3da036b83a389a059ee60d582a3853a');
+  assert.deepEqual([segmented.counts.buildFoldedIndex, segmented.counts.matchAtlasMultilingualTerm], [2, 4]);
+  t.diagnostic('FOLDED_SEGMENT_LANGUAGE_RANGES ' + JSON.stringify({
+    matches, fullIndexSHA256, folded: segmented.counts.buildFoldedIndex, searches: segmented.counts.matchAtlasMultilingualTerm,
+  }));
 });
 
 test('Overview binds reuse to full language provenance, the dictionary, merges and capability', async () => {

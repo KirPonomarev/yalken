@@ -208,6 +208,18 @@ function collectAtlasMultilingualMatches(input = {}) {
   const sourceText = plainString(input.sourceText);
   const needle = plainString(input.needle);
   const policy = normalizeAtlasMatcherPolicy({ languageCode: input.languageCode });
+  return matchAtlasMultilingualTerm(sourceText, needle, policy);
+}
+
+function prepareAtlasMultilingualMatcher({ sourceText, languageCode } = {}) {
+  const text = plainString(sourceText);
+  const policy = normalizeAtlasMatcherPolicy({ languageCode });
+  let index;
+  const getIndex = () => index ??= buildFoldedIndex(text, policy.languageCode);
+  return (needle) => matchAtlasMultilingualTerm(text, plainString(needle), { ...policy }, getIndex);
+}
+
+function matchAtlasMultilingualTerm(sourceText, needle, policy, getIndex) {
   if (!sourceText || !needle) {
     return {
       schemaVersion: ATLAS_MULTILINGUAL_MATCHER_SCHEMA_VERSION,
@@ -217,7 +229,7 @@ function collectAtlasMultilingualMatches(input = {}) {
     };
   }
 
-  const index = buildFoldedIndex(sourceText, policy.languageCode);
+  const index = getIndex ? getIndex() : buildFoldedIndex(sourceText, policy.languageCode);
   const foldedNeedle = foldForLanguage(needle, policy.languageCode);
   const matches = [];
   let cursor = 0;
@@ -276,4 +288,5 @@ module.exports = Object.freeze({
   collectAtlasMultilingualMatches,
   countAtlasMultilingualMatches,
   normalizeAtlasMatcherPolicy,
+  prepareAtlasMultilingualMatcher,
 });
