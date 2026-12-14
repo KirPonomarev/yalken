@@ -12,7 +12,7 @@ import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
-import { buildEmptyNotesDocument, computeNotesHash } from '../../src/core/notesStorage.mjs';
+import { buildEmptyNotesDocument, buildNotesReadModel, computeNotesHash } from '../../src/core/notesStorage.mjs';
 import { isMac07FinalizedSizeRefusal } from './product-required-evidence.mjs';
 
 const profile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
@@ -4494,6 +4494,50 @@ function mac16ReadEditor() {
   };
 }
 
+// Read the first widget sample from an already pinned DOM/editor pair. This
+// is a snapshot of view state, independent of the Notes request observer.
+function mac16ReadOwnedDecoration(sample, expected = null) {
+  try {
+    const owner = window.__mac16FocusOwner;
+    if (!sample || !owner?.view || !owner.editor || !window.__mac16FocusDocument) return { state: 'UNAVAILABLE' };
+    const dom = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror');
+    if (window.__mac16FocusDocument !== document || dom !== owner.view || dom?.editor !== owner.editor ||
+        owner.editor.view?.dom !== dom || dom.ownerDocument !== document || !dom.isConnected ||
+        owner.editor.isDestroyed !== false) return { state: 'FOREIGN' };
+    if (!expected) return { state: 'OWNED' };
+    const state = owner.editor.view.state;
+    const plugins = state?.plugins;
+    if (!Array.isArray(plugins)) return { state: 'UNAVAILABLE' };
+    const matching = plugins.filter(plugin => typeof plugin.spec?.key?.key === 'string' &&
+      /^manuscriptNoteReferences\$(?:[1-9]\d*)?$/u.test(plugin.spec.key.key) && plugin.key === plugin.spec.key.key);
+    if (matching.length !== 1) return { state: 'UNAVAILABLE' };
+    const [plugin] = matching;
+    const decorations = plugin.getState(state);
+    if (!decorations || plugin.props.decorations(state) !== decorations || typeof decorations.find !== 'function') {
+      return { state: 'UNAVAILABLE' };
+    }
+    const items = decorations.find();
+    if (!Array.isArray(items) || items.length > 16 || items.some(item =>
+      typeof item.spec?.key !== 'string' || !Number.isSafeInteger(item.from) || item.from < 0 ||
+      item.from !== item.to || item.from > state.doc.content.size)) return { state: 'UNAVAILABLE' };
+    const prefix = expected.noteId + ':';
+    const suffix = ':1';
+    const matches = items.filter(item => item.spec.key.startsWith(prefix) && item.spec.key.endsWith(suffix) &&
+      state.doc.textBetween(0, item.from, '\n').length === expected.offset);
+    if (matches.length > 1) return { state: 'UNAVAILABLE' };
+    const noteHash = matches[0]?.spec.key.slice(prefix.length, -suffix.length) ?? null;
+    if (noteHash !== null && !/^[a-f0-9]{64}$/u.test(noteHash)) return { state: 'UNAVAILABLE' };
+    return { state: 'OBSERVED', count: items.length, noteHash };
+  } catch {
+    return { state: 'UNAVAILABLE' };
+  }
+}
+
+function mac16MatchOwnedDecoration(snapshot, observedNoteHash, savedNoteHash) {
+  if (snapshot?.state !== 'OBSERVED') return snapshot;
+  return { ...snapshot, matchesExpected: savedNoteHash === null ? null : observedNoteHash === savedNoteHash };
+}
+
 function mac16PrepareInsertionSelection(browser, readEditor, { before, projectId, sourceText, offset, revision, steps }, ingress) {
   const { document, __mac16FocusOwner: owner, __mac16Authoring: wire } = browser;
   const { view, editor } = owner || {};
@@ -5462,6 +5506,14 @@ async function mac16PostSavePhysical(out, prepared, readback, durable) {
   out.authority = verified.transactionId === durable?.transactionId && verified.revision === durable.revision &&
     verified.sceneDigest === out.scene && verified.manifestDigest === out.manifest &&
     verified.transactionId === marker.transactionId && verified.noteState?.afterDigest === out.notes;
+  if (!out.authority || !out.v5 || !out.notesExact || !out.peerExact) return null;
+  try {
+    const projection = buildNotesReadModel(notes, { projectId });
+    const [note] = projection.notes.filter(item => item.id === firstNote.id && !item.deleted);
+    return digest(note?.contentHash);
+  } catch {
+    return null; // Optional projection identity cannot change the physical evidence.
+  }
 }
 
 async function mac16HistorySession(session, phase, exercise, trace, deadline = performance.now() + workWindowMs) {
@@ -5853,11 +5905,11 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
       if (line) await send('Input.insertText', { text: line });
     }
   };
-  const save = async (id, text, observation) => {
+  const save = async (id, text, observation, readBefore = editor) => {
     trace.at('save-dirty-status');
     await waitSave('Save: unsaved', 'MAC-16 scoped author input');
     trace.at('save-initial-editor');
-    const before = await editor();
+    const before = await readBefore();
     trace.at('save-reply');
     await command('mac16-setup-save', 'cmd.project.save');
     trace.at('save-saved-status');
@@ -6015,14 +6067,30 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     assert.deepEqual(currentSource, caretSource, 'MAC-16 unchanged insertion source cohort');
   });
   const observed = { ...diagnostic.binding, driverPid: process.pid, appPid: pid, project: projectId, scene: first,
-    peer: prepared.sibling, note: firstNote.id, peerNote: neighborNote.id, widget: 'UNOBSERVED', physical: {} };
+    peer: prepared.sibling, note: firstNote.id, peerNote: neighborNote.id, widget: 'UNOBSERVED',
+    ownedDecoration: { state: 'UNAVAILABLE', ackState: 'UNKNOWN' }, physical: {} };
   const expectedNotes = { project: projectId, scene: first, leaf: selected.leaf, textHash: sha256(current),
     url: pathToFileURL(join(dirname(rendererPath), 'editor.bundle.js')).href,
     selectedNote: { id: firstNote.id, leaf: selected.leaf, offset: 82, body: noteText, textHash: sha256(current) },
     peerNote: { id: neighborNote.id, leaf: neighbor.leaf, offset: 25, body: siblingNoteText, textHash: sha256(siblingText) } };
   await notesObserver.arm(driver, frame, expectedNotes, diagnostic.bundleHash);
+  const stockWidgetRead = '(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())';
+  const withOwnedDecoration = (read, expected) => '(() => { const sample = ' + read +
+    '; if (sample) sample.ownedDecoration = (' + mac16ReadOwnedDecoration + ')(sample, ' + JSON.stringify(expected) +
+    '); return sample; })()';
+  let beforeOwned, sampledDecoration = false, observedNoteHash = null, savedNoteHash = null;
+  const readBeforeOwned = async () => {
+    const frameCurrent = focusFrame.focusCurrent(frame, caretFrame);
+    const state = frameCurrent ? await evaluate(withOwnedDecoration('(' + mac16ReadEditor + ')()', null)) : await editor();
+    beforeOwned = frameCurrent && focusFrame.focusCurrent(frame, caretFrame) ? state : null;
+    return state;
+  };
+  const expectedDecoration = { noteId: firstNote.id, offset: offset(current) };
   const observedEditor = async timeout => {
-    const state = await evaluate('(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())', timeout);
+    const firstPoll = !sampledDecoration;
+    sampledDecoration = true;
+    const frameCurrent = firstPoll && focusFrame.focusCurrent(frame, caretFrame);
+    const state = await evaluate(frameCurrent ? withOwnedDecoration(stockWidgetRead, expectedDecoration) : stockWidgetRead, timeout);
     if (state) {
       const owned = state.sceneId === first && state.epoch === observed.epoch && state.wire?.last?.projectId === projectId &&
         state.wire.last.documentId === first && state.wire.ack?.saved === observed.ack && state.sameView !== false &&
@@ -6031,14 +6099,41 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
         state.widgets.length === 1 && state.widgets[0].label === 'Сноска 1: ' + noteText &&
         state.widgets[0].ordinal === '1' && state.widgets[0].offset === 82 ? 'EXPECTED' : 'OTHER';
       observed.onScreen = typeof state.onScreen === 'boolean' ? state.onScreen : null;
+      if (firstPoll) {
+        const sample = state.ownedDecoration;
+        const currentBinding = state.sceneId === first && state.wire?.last?.projectId === projectId &&
+          state.wire.last.documentId === first && state.sameView !== false;
+        if (!frameCurrent || !focusFrame.focusCurrent(frame, caretFrame) || !currentBinding ||
+            beforeOwned?.ownedDecoration?.state === 'FOREIGN' || sample?.state === 'FOREIGN' ||
+            (beforeOwned && (beforeOwned.sceneId !== first || beforeOwned.epoch !== state.epoch ||
+              beforeOwned.wire?.last?.projectId !== projectId || beforeOwned.wire?.last?.documentId !== first ||
+              beforeOwned.wire?.serial !== state.wire?.serial))) {
+          observed.ownedDecoration = { state: 'FOREIGN', ackState: 'UNKNOWN' };
+        } else {
+          const callbacks = state.wire?.ackCount - beforeOwned?.wire?.ackCount;
+          if (beforeOwned?.ownedDecoration?.state === 'OWNED' && sample?.state === 'OBSERVED' && owned &&
+              Number.isSafeInteger(observed.ack) && observed.ack > 0 && state.wire.ack?.latest === observed.ack &&
+              state.wire.ack.dirty === false && Number.isSafeInteger(callbacks) && callbacks >= 1 && callbacks === observed.ackCount) {
+            observedNoteHash = sample.noteHash;
+            observed.ownedDecoration = { state: 'OBSERVED', ackState: callbacks === 1 ? 'EXACT' : 'AMBIGUOUS',
+              count: sample.count, frame: sha256(JSON.stringify(frame)), bundle: diagnostic.rendererSHA,
+              buttons: state.widgets.length, expectedButton: observed.widget === 'EXPECTED', onScreen: observed.onScreen === true };
+          }
+        }
+      }
     }
     return state;
   };
   await mac16ObserveSaveWindow(observed, notesObserver, {
-    save: () => save(first, current, observed),
+    save: () => save(first, current, observed, readBeforeOwned),
     widget: () => mac16VisibleReference(observedEditor, first, noteText, offset(current), trace),
-    physical: durable => mac16PostSavePhysical(observed.physical, prepared, readback, durable),
-    firstFailure: trace.fail, emit: receipt,
+    async physical(durable) {
+      savedNoteHash = await mac16PostSavePhysical(observed.physical, prepared, readback, durable);
+    },
+    firstFailure: trace.fail,
+    emit(phase, value) {
+      receipt(phase, { ...value, ownedDecoration: mac16MatchOwnedDecoration(value.ownedDecoration, observedNoteHash, savedNoteHash) });
+    },
   });
   trace.at('current-v2-read');
   const fresh = readOwnedFile(selected.file);
@@ -6279,7 +6374,7 @@ async function mainMac16History(trace) {
   const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   trace.at('asar-reader');
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
-  let bundleHash;
+  let bundleHash, rendererSHA;
   for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
     trace.at('package-source-role');
     const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
@@ -6288,7 +6383,8 @@ async function mainMac16History(trace) {
     assert.ok(extractFile(asar, path).equals(expected), 'MAC-16 packaged source role mismatch');
     if (path === 'src/renderer/editor.bundle.js') {
       const lines = expected.toString().split('\n');
-      if (mac16NotesSites.every(([, line, col, prefix]) => lines[line]?.startsWith(prefix, col))) bundleHash = sha256(expected);
+      rendererSHA = sha256(expected);
+      if (mac16NotesSites.every(([, line, col, prefix]) => lines[line]?.startsWith(prefix, col))) bundleHash = rendererSHA;
     }
   }
   trace.at('package-seal');
@@ -6308,7 +6404,7 @@ async function mainMac16History(trace) {
   try {
     if (realpathSync(process.argv[1]) === modulePath) observer = markdownFile(modulePath).proof.sha256;
   } catch { /* The collector will classify missing module identity separately. */ }
-  const diagnostic = { bundleHash,
+  const diagnostic = { bundleHash, rendererSHA,
     binding: { head, tree, asar: sealed[0].sha256, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, observer } };
   const session = { root, executable, asar, sealed, tmp, assertProfile, diagnostic };
   trace.at('package-receipt');
@@ -7424,7 +7520,7 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical };
+export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
