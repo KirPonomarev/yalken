@@ -21274,7 +21274,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
   };
 }
 
-async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphRequest, overviewRequest, matricesRequest) {
+async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphRequest, overviewRequest, savedSourceRequest) {
   const languageAnalysisRequested = payload?.analyzeLanguage === true && queryId === ATLAS_CURRENT_SCENE_QUERY_ID;
   const languageContext = languageAnalysisRequested ? [mainWindow, activeStage10ApplicationBootstrap, getProjectRootPath(),
     app.getPath('userData'), currentLifecycleSubjectId(), commentAuthoringSessionId, lastSignaledEditGeneration,
@@ -21312,7 +21312,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
     source = await readAtlasAnalyticsSourceRecord(requestedProjectId, timelineSceneId, queryId);
     // A prior saved snapshot must not replace the Scheduler's current dependencies.
-    if (matricesRequest && !matricesRequest.current()) {
+    if (savedSourceRequest && !savedSourceRequest.current()) {
       return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
     }
     if (overviewRequest) {
@@ -21353,7 +21353,9 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
   const requestKey = computeHash(JSON.stringify(canonicalizeComparableValue({ queryId, payload,
     // Equal decoded text can have different raw Core revisions. Fence both cache hits and joins.
     ...(overviewRequest ? { overviewOwner: overviewRequest.key, overviewBasis } : {}),
-    ...(matricesRequest ? { matricesSavedOwner: matricesRequest.savedKey } : {}),
+    ...(savedSourceRequest ? {
+      [queryId === ATLAS_MATRICES_QUERY_ID ? 'matricesSavedOwner' : 'timelineSavedOwner']: savedSourceRequest.savedKey,
+    } : {}),
     ...(diagnosticsPolicy ? { diagnosticsPolicyHash } : {}),
     ...(pulseSnapshot ? { pulseHash, historyHeadDigest } : {}),
     ...(graphRequest ? { graphRequestGeneration: graphRequest.generation } : {}),
@@ -21377,7 +21379,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       canPublish: ({ jobId, sourceRevision }) => overviewJobIsCurrent(jobId, sourceRevision)
         && !findUnreadOverviewFile(overviewRequiredScenes),
     } : {}),
-    ...(matricesRequest ? { canPublish: () => matricesRequest.current() && authoredContextCurrent() } : {}),
+    ...(savedSourceRequest ? { canPublish: () => savedSourceRequest.current() && authoredContextCurrent() } : {}),
     run: async ({ signal, jobId, sourceRevision }) => {
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
@@ -21412,12 +21414,12 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     return { ok: false, error: { code, reason: code } };
   });
   if (!languageContextCurrent()) return { ok: false, error: { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' } };
-  if (matricesRequest && !matricesRequest.current()) {
+  if (savedSourceRequest && !savedSourceRequest.current()) {
     scheduled.confirmPublication?.(false);
     return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
   }
   if (!authoredContextCurrent()) {
-    if (matricesRequest) scheduled.confirmPublication?.(false);
+    if (savedSourceRequest) scheduled.confirmPublication?.(false);
     return { ok: false, error: { code: 'E_ATLAS_AUTHORED_ASSOCIATION_CONTEXT_REVOKED' } };
   }
   if (!scheduled.ok) {
@@ -21457,7 +21459,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     }
   }
   // A coalesced reader only receives a result after the scheduling owner confirms it.
-  if (matricesRequest && scheduled.scheduler.mode !== 'coalesced' && scheduled.confirmPublication?.(true) !== true) {
+  if (savedSourceRequest && scheduled.scheduler.mode !== 'coalesced' && scheduled.confirmPublication?.(true) !== true) {
     return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
   }
   if (diagnosticsPolicy && diagnosticsPolicyHash !== computeHash(JSON.stringify(readAtlasDiagnosticsPolicySnapshot()))) {
@@ -43437,7 +43439,10 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
     if (!request) return { ok: false, error: { code: 'E_ATLAS_OVERVIEW_OWNER' } };
     return runScheduledAtlasAnalyticsQuery(queryId, scheduledPayload, handler, null, request);
   }
-  if (queryId === ATLAS_MATRICES_QUERY_ID) {
+  const timelineBook = queryId === ATLAS_TEMPORAL_LAYOUT_QUERY_ID && payload.explicitOpen === true
+    && !Object.hasOwn(payload, 'sceneTimeSelection')
+    && Object.keys(payload).every(key => ['projectId', 'explicitOpen', 'sceneLimit', 'segmentLimit', 'sliderValue'].includes(key));
+  if (queryId === ATLAS_MATRICES_QUERY_ID || timelineBook) {
     const request = captureAtlasAnalyticsOwner(_, queryId);
     if (!request) return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
     return runScheduledAtlasAnalyticsQuery(queryId, scheduledPayload, handler, null, null, request);

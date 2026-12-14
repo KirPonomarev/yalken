@@ -1014,6 +1014,216 @@ async function countShardBuilds(call) {
   return { output, count: counts.deriveSceneShard };
 }
 
+test('registered BOOK Timeline rejects a saved revision superseded while a source read waits', async t => {
+  const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+  const sceneTexts = ['Anna met Mira.', 'Boris met Mira.'];
+  const editedText = 'Anxa met Mira.';
+  const entities = [['timeline-anna', 'Anna'], ['timeline-boris', 'Boris'], ['timeline-mira', 'Mira']];
+  const id = queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_TEMPORAL_LAYOUT;
+  const stamp = file => {
+    const stat = fsSync.lstatSync(file, { bigint: true });
+    assert.ok(stat.isFile());
+    return ['dev', 'ino', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'].map(key => String(stat[key]));
+  };
+
+  for (const mode of ['changed manifest', 'unchanged manifest', 'new result first']) {
+    await t.test(mode, { timeout: 30000 }, async st => {
+      const byRequest = new AsyncLocalStorage();
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      const seen = { inputs: [], finalEntries: 0, hits: 0 };
+      let scheduler;
+      const { host, projectId, first: a, second: b, open, scenePath, manifestPath, command } =
+        await openSavedOverviewBook(st, 'BOOK Timeline Save ' + mode, async (input, stock) => {
+          scheduler = stock;
+          if (!byRequest.getStore()?.old || input.queryId !== id) return stock.schedule(input);
+          seen.scheduled = { requestKey: input.requestKey, sourceRevision: input.sourceRevision };
+          const result = await stock.schedule({ ...input, getCurrentRevision: async () => {
+            seen.finalEntries++;
+            const current = await byRequest.run({ finalRevision: true }, input.getCurrentRevision);
+            seen.finalRevision = current;
+            return current;
+          } });
+          seen.proposal = result.scheduler;
+          return result;
+        }, { sceneTexts, entities });
+      assert.equal(new URL(host.url).searchParams.get('PRODUCT_PROFILE'), 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21');
+      await open(a);
+      assert.equal(host.editor.documentId, a);
+      const query = () => workspaceQuery(host, id, { projectId, explicitOpen: true, sceneLimit: 48, segmentLimit: 32, sliderValue: null });
+      const { createMainProjectManifestAuthority } = await import('../../src/product/mainProjectManifestAuthority.mjs');
+      const authority = createMainProjectManifestAuthority({ anchorRoot: path.join(host.root, 'userData', 'stage10-integrity-anchors') });
+      const nodes = [a, b], paths = nodes.map(scenePath);
+      const physical = async file => {
+        const bytes = readFileSync(file);
+        const wp201 = await projectTransaction.readVerifiedProjectTransaction({
+          scenePath: file, manifestPath, verifyManifestContinuation: proof => authority.verifyManifestContinuation({ ...proof, projectId }),
+        });
+        assert.equal(wp201.sceneDigest, sha(bytes));
+        const parsed = documentEnvelope.parseObservablePayload(bytes.toString('utf8'));
+        assert.equal(parsed.issue, null);
+        return { digest: wp201.sceneDigest, marker: sha(readFileSync(projectTransaction.commitPathFor(file))), wp201, text: parsed.text };
+      };
+      const prior = await Promise.all(paths.map(physical));
+      assert.deepEqual(prior.map(row => row.text), sceneTexts);
+      const manifestBefore = readFileSync(manifestPath), stampBefore = stamp(manifestPath);
+
+      // Flat records use canonical key order and fixture-owned UTF-16 coordinates.
+      const expectedAnchor = (sceneId, text, [entityId, quote], startOffset, endOffset) => {
+        assert.equal(text.slice(startOffset, endOffset), quote);
+        return 'atlas-anchor:' + sha(JSON.stringify({ endOffset, entityId, projectId,
+          quoteHash: sha(JSON.stringify(quote)), sceneId, sceneTextHash: sha(JSON.stringify(text)),
+          startOffset, termId: 'entity-name:' + entityId }));
+      };
+      const anchors = [
+        [expectedAnchor(a, prior[0].text, entities[0], 0, 4), expectedAnchor(a, prior[0].text, entities[2], 9, 13)].sort(),
+        [expectedAnchor(b, prior[1].text, entities[1], 0, 5), expectedAnchor(b, prior[1].text, entities[2], 10, 14)].sort(),
+      ];
+      const sceneRows = rows => rows.map(row => [row.sceneId, row.relationSegmentCount]);
+      const segmentEvidence = segment => ({
+        segmentId: segment.segmentId, pairId: segment.pairId, sceneIds: segment.sceneIds, evidenceAnchorIds: segment.evidenceAnchorIds,
+      });
+      const projection = (reply, counts) => {
+        assert.equal(reply.ok, true, JSON.stringify(reply.error));
+        const result = reply.atlasTemporalLayout;
+        assert.equal(Object.hasOwn(result, 'selectedSceneTime'), false);
+        assert.equal(result.projectId, projectId);
+        assert.deepEqual([result.listParity.equivalentToTimeline, result.listParity.omittedRowCount], [true, 0]);
+        for (const rows of [result.layoutPacket.events, result.listParity.rows]) {
+          assert.deepEqual(sceneRows(rows), nodes.map((nodeId, i) => [nodeId, counts[i]]));
+        }
+        assert.equal(result.summary.relationSegmentCount, counts[0] + counts[1]);
+        assert.equal(result.layoutPacket.segments.length, result.summary.relationSegmentCount);
+        return result.layoutPacket.segments;
+      };
+      const warm = await query();
+      const initial = projection(warm, [1, 1]);
+      assert.equal(warm.analyticsScheduler.mode, 'completed');
+      const [anna, boris] = nodes.map(sceneId => initial.find(segment => segment.sceneIds.includes(sceneId)));
+      for (const [i, segment] of [anna, boris].entries()) {
+        assert.deepEqual(segment.sceneIds, [nodes[i]]);
+        assert.deepEqual([segment.leftEntityId, segment.rightEntityId].sort(), [entities[i][0], entities[2][0]].sort());
+        assert.deepEqual([...segment.evidenceAnchorIds].sort(), anchors[i]);
+        assert.ok(segment.segmentId && segment.pairId);
+      }
+      const assertRetained = (reply, origin) => {
+        assert.deepEqual([reply.ok, reply.analyticsScheduler.mode, reply.analyticsScheduler.jobId,
+          reply.analyticsScheduler.sourceRevision, reply.atlasTemporalLayout],
+        [true, 'retained', origin.analyticsScheduler.jobId, origin.analyticsScheduler.sourceRevision, origin.atlasTemporalLayout]);
+      };
+      assertRetained(await query(), warm);
+      const generation = host.editor.generation + 1;
+      const content = documentEnvelope.composeObservablePayload({ doc: documentEnvelope.buildParagraphDocumentFromText(editedText) });
+      host.editor = { ...host.editor, generation, plainText: editedText, content };
+      assert.equal((await host.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation })).ok, true);
+      assertRetained(await query(), warm);
+
+      const acks = [];
+      const send = host.window.webContents.send.bind(host.window.webContents);
+      host.window.webContents.send = (channel, payload) => {
+        if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') acks.push(payload.ack.savedGeneration);
+        return send(channel, payload);
+      };
+      const readFile = fs.readFile;
+      const roles = new Map([[manifestPath, 'manifest'], [paths[0], a], [paths[1], b]]);
+      st.mock.method(fs, 'readFile', async (file, options) => {
+        const role = roles.get(file);
+        const observe = byRequest.getStore()?.old && role && /readAtlasAnalyticsSourceRecord/u.test(new Error().stack);
+        const bytes = await readFile(file, options);
+        if (observe) {
+          seen.inputs.push({ role, sha: sha(bytes) });
+          if (file === paths[1] && !seen.scheduled) {
+            seen.hits++;
+            entered.resolve();
+            await release.promise;
+          }
+        }
+        return bytes;
+      });
+
+      let freshBeforeRelease, retainedBeforeRelease, after, afterManifest, afterStamp, clockHits = 0;
+      const pending = byRequest.run({ old: true }, query);
+      try {
+        await Promise.race([entered.promise,
+          pending.then(reply => assert.fail('BOOK Timeline returned before source input: ' + JSON.stringify(reply.error)))]);
+        assert.equal(seen.hits, 1);
+        assert.equal(seen.scheduled, undefined);
+        const manifestReads = seen.inputs.filter(read => read.role === 'manifest');
+        assert.ok(manifestReads.length > 0);
+        assert.ok(manifestReads.every(read => read.sha === sha(manifestBefore)));
+        assert.deepEqual(seen.inputs.slice(manifestReads.length), nodes.map((role, i) => ({ role, sha: prior[i].digest })));
+
+        if (mode === 'unchanged manifest') {
+          const invalidation = JSON.parse(manifestBefore).proDataInvalidation;
+          assert.ok(invalidation.changedSceneIds.includes(path.relative(path.dirname(manifestPath), paths[0])));
+          const toISOString = Date.prototype.toISOString;
+          const clock = st.mock.method(Date.prototype, 'toISOString', function () {
+            if (byRequest.getStore()?.save && /applyFreeEditProDataInvalidation.+proRoundtripPreservation\.mjs:/u.test(new Error().stack)) {
+              clockHits++;
+              return invalidation.updatedAtUtc;
+            }
+            return toISOString.call(this);
+          });
+          try {
+            assert.equal((await byRequest.run({ save: true }, () => command('cmd.project.save'))).ok, true);
+          } finally { clock.mock.restore(); }
+          assert.equal(clockHits, 1);
+        } else {
+          assert.equal((await command('cmd.project.save')).ok, true);
+        }
+        assert.deepEqual(acks, [generation]);
+        assert.deepEqual([host.editor.documentId, host.editor.generation], [a, generation]);
+        assert.deepEqual(nodes.map(scenePath), paths);
+        after = await Promise.all(paths.map(physical));
+        assert.deepEqual(after[1], prior[1]);
+        assert.equal(after[0].text, editedText);
+        assert.equal(after[0].wp201.revision, generation);
+        for (const key of ['digest', 'marker']) assert.notEqual(after[0][key], prior[0][key]);
+        assert.notEqual(after[0].wp201.transactionId, prior[0].wp201.transactionId);
+        afterManifest = readFileSync(manifestPath);
+        afterStamp = stamp(manifestPath);
+        if (mode === 'unchanged manifest') {
+          assert.deepEqual([afterManifest, afterStamp], [manifestBefore, stampBefore]);
+        } else {
+          assert.notDeepEqual(afterManifest, manifestBefore);
+        }
+        if (mode === 'new result first') {
+          freshBeforeRelease = await query();
+          assert.deepEqual(projection(freshBeforeRelease, [0, 1]).map(segmentEvidence), [segmentEvidence(boris)]);
+        }
+        retainedBeforeRelease = scheduler.inspect();
+      } finally { release.resolve(); }
+      const obsolete = await pending;
+      const afterOld = scheduler.inspect();
+      const fresh = freshBeforeRelease || await query();
+      const repeat = await query();
+      const oldLayout = obsolete.atlasTemporalLayout;
+      st.diagnostic('REGISTERED_TIMELINE_BOOK_SAVE ' + JSON.stringify({
+        mode, seen, acks, clockHits, before: prior, after,
+        manifest: { before: sha(manifestBefore), after: sha(afterManifest), stampBefore, stampAfter: afterStamp },
+        warm: warm.analyticsScheduler, expectedAnchors: anchors, initial: initial.map(segmentEvidence),
+        old: { ok: obsolete.ok, error: obsolete.error, scheduler: obsolete.analyticsScheduler,
+          rows: oldLayout && sceneRows(oldLayout.listParity.rows) },
+        fresh: fresh.analyticsScheduler, freshRows: sceneRows(fresh.atlasTemporalLayout.listParity.rows),
+        freshSegments: fresh.atlasTemporalLayout.layoutPacket.segments.map(segmentEvidence), repeat: repeat.analyticsScheduler,
+        cacheBeforeRelease: retainedBeforeRelease.retainedJobs, cacheAfterOld: afterOld.retainedJobs,
+        invalidationsBeforeRelease: retainedBeforeRelease.counters.invalidations, invalidationsAfterOld: afterOld.counters.invalidations,
+      }));
+      assert.equal(obsolete.ok, false, 'The previous saved Timeline cannot be delivered after SAVED');
+      assert.equal(obsolete.error?.code, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED');
+      assert.equal(oldLayout, undefined);
+      assert.deepEqual(afterOld.retainedJobs, retainedBeforeRelease.retainedJobs);
+      assert.equal(afterOld.counters.invalidations, retainedBeforeRelease.counters.invalidations);
+      assert.equal(seen.scheduled, undefined);
+      assert.equal(fresh.analyticsScheduler.mode, 'completed');
+      assert.notEqual(fresh.analyticsScheduler.jobId, warm.analyticsScheduler.jobId);
+      assert.notEqual(fresh.analyticsScheduler.sourceRevision, warm.analyticsScheduler.sourceRevision);
+      assert.deepEqual(projection(fresh, [0, 1]).map(segmentEvidence), [segmentEvidence(boris)]);
+      assertRetained(repeat, fresh);
+      assert.deepEqual(await Promise.all(paths.map(physical)), after);
+    });
+  }
+});
+
 test('registered BOOK Matrices rejects an old saved revision after Save', async t => {
   const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const stamp = file => {
@@ -1931,6 +2141,20 @@ test('the registered Timeline query binds selected scene time to raw revisions',
   const closed = await read({ ...request, explicitOpen: false });
   assert.equal(closed.atlasTemporalLayout.unavailableReason, 'ATLAS_TEMPORAL_LAYOUT_EXPLICIT_OPEN_REQUIRED');
   assert.equal(Object.hasOwn(closed.atlasTemporalLayout, 'selectedSceneTime'), false);
+  const detached = { detached: true };
+  const detachedBook = { projectId, explicitOpen: true, sceneLimit: 48, segmentLimit: 32, sliderValue: null };
+  const queryId = queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_TEMPORAL_LAYOUT;
+  const refusedBook = await fixture.invoke(queryId, detachedBook, detached);
+  assert.deepEqual(refusedBook, { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } });
+  const selectedOutsideBook = await fixture.invoke(queryId, { ...detachedBook, sceneTimeSelection: selector(a) }, detached);
+  assert.equal(selectedOutsideBook.atlasTemporalLayout.selectedSceneTime.date, dates[0]);
+  checkUnknown(await fixture.invoke(queryId, { ...detachedBook, sceneTimeSelection: null }, detached));
+  const unfamiliar = await fixture.invoke(queryId, { ...detachedBook, extra: true }, detached);
+  assert.equal(unfamiliar.ok, true);
+  assert.equal(Object.hasOwn(unfamiliar.atlasTemporalLayout, 'selectedSceneTime'), false);
+  const closedBook = await fixture.invoke(queryId, { ...detachedBook, explicitOpen: false }, detached);
+  assert.equal(closedBook.atlasTemporalLayout.unavailableReason, 'ATLAS_TEMPORAL_LAYOUT_EXPLICIT_OPEN_REQUIRED');
+
   const denied = deriveAtlasTemporalLayout({ ...fixture.snapshot(), params: { projectId, ...request },
     capabilitySnapshot: { capabilities: { atlasTemporalLayout: false } } });
   assert.equal(denied.error.code, 'E_CAPABILITY_DISABLED_FOR_COMMAND');
@@ -2132,9 +2356,9 @@ function timelineRenderer(fixture, sceneId) {
       host.listeners.input({ target: slider });
       return pendingRefresh;
     },
-    book() {
+    book(projectRow = row => row.dataset.atlasTemporalSceneId) {
       return walk(host).filter(node => node.dataset.atlasTemporalSceneId && !node.dataset.atlasTemporalEvent)
-        .map(row => row.dataset.atlasTemporalSceneId);
+        .map(projectRow);
     },
   };
 }
@@ -2336,6 +2560,52 @@ test('Atlas Timeline renders only the current saved scene date', async t => {
   assert.equal(hasScope(recorded()), false);
   assert.deepEqual(ui.book(), bookOnly);
   assert.equal(hashCoreState(state), before, 'all query and UI observations leave authored state unchanged');
+});
+
+test('mounted BOOK Timeline keeps the fresh relation row after an old reply', async t => {
+  const ids = ['a', 'b'].map(hex => 'tree-node-' + hex.repeat(32));
+  const [a, b] = ids;
+  const state = authoredState([calendarDate(dates[0]), calendarDate(dates[1])], undefined, ids);
+  state.data.projects[projectId].atlas.entities = Object.fromEntries(['Anna', 'Boris', 'Mira'].map(name => {
+    const entityId = name.toLowerCase();
+    return [entityId, { entityId, name, aliases: {} }];
+  }));
+  const fixture = timelineWireFixture(state, ids);
+  fixture.bytes.set(a, Buffer.from('Anna met Mira.'));
+  fixture.bytes.set(b, Buffer.from('Boris met Mira.'));
+  const ui = timelineRenderer(fixture, a);
+  ui.select('manuscript-view', 'manuscript');
+  const relationRows = () => ui.book(row => {
+    const [meta, ...extra] = row.children.filter(node =>
+      node.tag === 'span' && node.className === 'right-rail-atlas-matrix-list-row__meta');
+    assert.ok(meta);
+    assert.deepEqual(extra, []);
+    const count = / · (\d+) segments$/u.exec(meta.textContent);
+    assert.ok(count, meta.textContent);
+    return [row.dataset.atlasTemporalSceneId, Number(count[1])];
+  });
+  const oldRows = [[a, 1], [b, 1]], newRows = [[a, 0], [b, 1]];
+  await ui.refresh();
+  assert.deepEqual(relationRows(), oldRows);
+  const gate = ui.hold(queryRegistry.WORKSPACE_QUERY_IDS.ATLAS_TEMPORAL_LAYOUT);
+  const pending = ui.refresh();
+  let afterSecond;
+  try {
+    const reply = await Promise.race([gate.entered, pending.then(() => assert.fail('Old BOOK reply did not reach the Renderer gate'))]);
+    assert.deepEqual(reply.atlasTemporalLayout.listParity.rows.map(row => [row.sceneId, row.relationSegmentCount]), oldRows);
+    fixture.bytes.set(a, Buffer.from('Anxa met Mira.'));
+    await ui.refresh();
+    afterSecond = relationRows();
+    assert.deepEqual(afterSecond, newRows);
+  } finally { gate.release(); }
+  await pending;
+  assert.deepEqual(relationRows(), newRows);
+  const requests = ui.calls.map(call => call.request);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(request => request.explicitOpen === true && request.sliderValue === null
+    && !Object.hasOwn(request, 'sceneTimeSelection')));
+  assert.ok(requests.every(request => JSON.stringify(request) === JSON.stringify(requests[0])));
+  t.diagnostic('MOUNTED_TIMELINE_BOOK_SAVE_ORDER ' + JSON.stringify({ oldRows, afterSecond, afterRelease: relationRows(), requests }));
 });
 
 test('registered Overview bounds both manifest fences before publication', async t => {
