@@ -1735,6 +1735,357 @@ async function acceptedCapture(f) {
   return notesReply('accepted', [note]);
 }
 
+async function twoCaptures(f, key) {
+  f.submitCapture(key);
+  f.typeCapture(...nextCapture);
+  f.submitCapture(key ? undefined : 'ctrlKey');
+  const notes = [captured, nextCapture].map(([title, body], i) => {
+    const { id, payload } = f.commands[i];
+    assert.equal(id, 'cmd.project.notes.create');
+    assert.deepEqual(payload, { projectId: 'book', scope: 'inbox', title: title.trim(), body: body.trim() });
+    return { ...noteCard('created-' + i, payload.body, false), title: payload.title };
+  });
+  const confirm = async i => {
+    f.commands[i].resolve({ value: { result: { ok: true, note: notes[i] } } });
+    await f.tick();
+  };
+  return { confirm, notes };
+}
+
+test('Quick capture settles the latest confirmed submission in either reply order', async () => {
+  for (const first of [1, 0]) {
+    const f = await readyCapture();
+    const { confirm, notes } = await twoCaptures(f, first ? 'metaKey' : undefined);
+    await confirm(first);
+    assert.deepEqual(f.capture(), nextCapture);
+    assert.equal(f.unload(), true);
+    await confirm(1 - first);
+    assert.deepEqual(f.capture(), nextCapture);
+    assert.equal(f.unload(), true);
+    assert.equal(f.queries.length, 2);
+    await f.answer(1, notesReply('confirmed', notes));
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+    assert.deepEqual(f.capture(), ['', '']);
+    assert.equal(f.unload(), false);
+    assert.deepEqual(f.selected(), [notes[1].id]);
+    f.project('other'); f.project('book', true);
+    assert.deepEqual(f.capture(), ['', '']);
+    assert.equal(f.commands.length, 2);
+  }
+});
+
+test('Quick capture keeps later edits and retyping across overlapping acknowledgements and readback', async () => {
+  const third = [' Три ', ' запись 🌿 '];
+  for (const first of [0, 1]) {
+    for (const retype of [false, true]) {
+      const f = await readyCapture();
+      const { confirm, notes } = await twoCaptures(f);
+      await confirm(first);
+      f.typeCapture(...third);
+      await confirm(1 - first);
+      if (retype) f.typeCapture(...nextCapture);
+      await f.answer(1, notesReply('both', notes));
+      assert.deepEqual(f.capture(), retype ? nextCapture : third);
+      assert.equal(f.commands.length, 2);
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+      assert.equal(f.unload(), true);
+    }
+  }
+});
+
+test('Quick capture never treats a different or inconclusive result as confirmation', async () => {
+  for (const rejected of [0, 1]) {
+    for (const failure of [null, { value: { ok: false } }, { value: { ok: true } }]) {
+      const f = await readyCapture();
+      const { confirm } = await twoCaptures(f, 'ctrlKey');
+      f.commands[rejected].resolve(failure);
+      await f.tick();
+      await confirm(1 - rejected);
+      if (rejected === 0) await f.answer(1, { ok: false });
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+      assert.deepEqual(f.capture(), rejected ? nextCapture : ['', '']);
+      assert.equal(f.unload(), true); // The rejected revision still belongs to this book.
+      assert.equal(f.queries.length, rejected ? 1 : 2);
+      assert.equal(f.commands.length, 2);
+    }
+  }
+});
+
+test('Quick capture acknowledges its own fields without replacing a chosen ordinary card or another book', async () => {
+  const f = await readyCapture();
+  const ordinary = noteCard('neighbor', 'existing', false);
+  f.published();
+  await f.answer(1, notesReply('cards', [noteCard('first', 'other', false), ordinary]));
+  const { confirm } = await twoCaptures(f);
+  f.pick(ordinary.id);
+  f.edit('', ' unsaved ');
+  await confirm(0);
+  await confirm(1);
+  assert.deepEqual(f.capture(), ['', '']);
+  assert.deepEqual(f.selected(), [ordinary.id]);
+  assert.deepEqual(f.fields(), ['', ' unsaved ']);
+  assert.equal(f.state().documentHash, 'cards');
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.commands.length, 2);
+  const g = await readyCapture();
+  const pending = await twoCaptures(g);
+  g.project('other');
+  g.typeCapture('Q', ' text ');
+  await pending.confirm(0);
+  assert.deepEqual(g.capture(), ['Q', ' text ']);
+  g.project('book', true);
+  await pending.confirm(1);
+  assert.deepEqual(g.capture(), nextCapture);
+  g.project('other');
+  assert.deepEqual(g.capture(), ['Q', ' text ']);
+  assert.equal(g.unload(), true);
+  assert.equal(g.queries.length, 1);
+  assert.equal(g.commands.length, 2);
+});
+
+function captureChoice(f, count, match) {
+  const button = f.notesCaptureForm.children.find(el => el.type === 'button');
+  assert.equal(button.hidden, false);
+  button.emit('click');
+  const [dialog] = f.document.body.children;
+  const select = dialog.children.find(el => el.tag === 'select');
+  const [cancel, discard, restore] = dialog.children.at(-1).children;
+  assert.equal(f.document.activeElement, cancel);
+  assert.ok(restore.disabled && discard.disabled);
+  const labels = select.children.slice(1).map(option => option.textContent);
+  assert.equal(labels.length, count);
+  assert.equal(new Set(labels).size, count);
+  assert.ok(labels.every(label => !/Встреча|Набросок|рассвета|чужая/.test(label)));
+  const index = labels.findIndex(label => match.test(label));
+  assert.notEqual(index, -1, labels.join(', '));
+  select.selectedIndex = index + 1;
+  select.emit('change');
+  assert.equal(discard.disabled, false);
+  return { cancel, discard, restore };
+}
+
+async function captureCommandOutcome(send, reason) {
+  const [{ createCommandRegistry }, { createCommandRunner }, { registerProjectCommands }] = await Promise.all(
+    ['registry', 'runCommand', 'projectCommands'].map(name =>
+      import(require('node:url').pathToFileURL(path.join(__dirname, '../src/renderer/commands', name + '.mjs')).href)),
+  );
+  const registry = createCommandRegistry();
+  const calls = [];
+  registerProjectCommands(registry, {
+    electronAPI: {
+      async invokeUiCommandBridge({ commandId }) {
+        calls.push(commandId);
+        if (reason === 'COMMAND_BRIDGE_FAILED') throw new Error('answer lost');
+        if (reason === 'COMMAND_FAILED') return null;
+        return { ok: false, value: { ok: false, code: 'E_' + reason, reason } };
+      },
+    },
+  });
+  const run = createCommandRunner(registry, {
+    capability: { defaultPlatformId: 'node', defaultEntitlementTier: 'free' },
+  });
+  const result = await run(send.id, send.payload);
+  assert.deepEqual(calls, ['cmd.project.notes.create']);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.op, send.id);
+  assert.equal(result.error.reason, reason);
+  assert.equal(result.error.code, reason.startsWith('COMMAND_') ? 'E_COMMAND_FAILED' : 'E_' + reason);
+  return result;
+}
+
+test('Quick capture sends a pending revision only once through both submit and shortcut', async () => {
+  for (const key of [undefined, 'metaKey', 'ctrlKey']) {
+    const f = await readyCapture();
+    const again = key ? undefined : 'ctrlKey';
+    f.submitCapture(key);
+    f.submitCapture(again);
+    assert.equal(f.commands.length, 1);
+    f.typeCapture('', '');
+    const [send] = f.commands;
+    send.resolve(await captureCommandOutcome(send, 'COMMAND_BRIDGE_FAILED'));
+    await f.tick();
+    assert.equal(f.unload(), true);
+    captureChoice(f, 1, /сверьте/i).restore.emit('click');
+    assert.deepEqual(f.capture(), captured);
+    f.submitCapture(again);
+    assert.equal(f.commands.length, 1);
+    const review = captureChoice(f, 1, /сверьте/i);
+    assert.match(review.restore.textContent, /проверен/i);
+    assert.equal(review.restore.disabled, false);
+    review.restore.emit('click');
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), true);
+    f.submitCapture(key);
+    assert.equal(f.commands.length, 2);
+    assert.deepEqual(f.commands[1].payload, send.payload);
+    f.commands[1].resolve(await captureCommandOutcome(send, 'NOTES_PROJECT_BINDING_INVALID'));
+    await f.tick();
+    assert.deepEqual(f.capture(), captured);
+    assert.equal(f.commands.length, 2);
+    f.submitCapture(again);
+    assert.equal(f.commands.length, 3);
+    const note = noteCard('accepted', send.payload.body, false);
+    f.commands[2].resolve({ value: { ok: true, note } });
+    await f.tick();
+    f.submitCapture(key);
+    assert.equal(f.commands.length, 3);
+    await f.answer(1, notesReply('confirmed', [note]));
+    assert.equal(f.unload(), false);
+    assert.deepEqual(f.capture(), ['', '']);
+  }
+});
+
+test('Quick capture keeps equal retyped sends distinct and binds retry consent to one visit', async () => {
+  for (const first of [1, 0]) {
+    const f = await readyCapture();
+    f.submitCapture();
+    f.typeCapture(...nextCapture);
+    f.typeCapture(...captured);
+    f.submitCapture('metaKey');
+    assert.equal(f.commands.length, 2);
+    assert.deepEqual(f.commands[0].payload, f.commands[1].payload);
+    for (const i of [first, 1 - first]) {
+      const send = f.commands[i];
+      send.resolve(await captureCommandOutcome(send, i ? 'COMMAND_BRIDGE_FAILED' : 'NOTES_PROJECT_BINDING_INVALID'));
+      await f.tick();
+    }
+    const stale = captureChoice(f, 2, /сверьте/i);
+    f.close(); f.list();
+    await f.answer(1, notesReply('reopened', []));
+    stale.restore.emit('click');
+    f.submitCapture('ctrlKey');
+    assert.equal(f.commands.length, 2);
+    captureChoice(f, 2, /сверьте/i).discard.emit('click');
+    assert.equal(f.unload(), true);
+    captureChoice(f, 1, /не сохранено/i).restore.emit('click');
+    assert.deepEqual(f.capture(), captured);
+    captureChoice(f, 1, /не сохранено/i).discard.emit('click');
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 2);
+  }
+});
+
+test('Quick capture keeps unconfirmed bridge and storage outcomes even after emptying the form', async () => {
+  for (const reason of ['COMMAND_BRIDGE_FAILED', 'COMMAND_FAILED', 'NOTES_STORAGE_WRITE_FAILED', 'unspecified']) {
+    const f = await readyCapture();
+    f.submitCapture();
+    f.typeCapture('', '');
+    const [send] = f.commands;
+    send.resolve(reason === 'unspecified' ? { ok: false } : await captureCommandOutcome(send, reason));
+    await f.tick();
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+    assert.deepEqual(f.capture(), ['', '']);
+    assert.equal(f.unload(), true, reason);
+    captureChoice(f, 1, /сверьте/i).restore.emit('click');
+    assert.deepEqual(f.capture(), captured);
+    captureChoice(f, 1, /сверьте/i).discard.emit('click');
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.queries.length, 1);
+  }
+});
+
+test('Quick capture recovers a refused first pair before or after a confirmed second read', async () => {
+  for (const late of [true, false]) {
+    const f = await readyCapture();
+    const { confirm, notes } = await twoCaptures(f);
+    async function refuseFirst() {
+      f.commands[0].resolve(await captureCommandOutcome(f.commands[0], 'NOTES_PROJECT_BINDING_INVALID'));
+      await f.tick();
+    }
+    if (!late) await refuseFirst();
+    await confirm(1);
+    await f.answer(1, notesReply('only second', [notes[1]]));
+    const card = f.state();
+    if (late) await refuseFirst();
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+    assert.deepEqual(f.capture(), ['', '']);
+    assert.equal(f.unload(), true);
+    const choice = captureChoice(f, 1, /не сохранено/i);
+    assert.equal(choice.restore.disabled, false);
+    choice.restore.emit('click');
+    assert.deepEqual(f.capture(), captured);
+    assert.equal(f.state(), card);
+    assert.deepEqual(f.selected(), [notes[1].id]);
+    const shown = captureChoice(f, 1, /не сохранено/i);
+    assert.equal(shown.restore.disabled, true);
+    shown.discard.emit('click');
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 2);
+    assert.equal(f.queries.length, 2);
+  }
+});
+
+test('Quick capture keeps an uncertain submission separate from new typing and a later book', async () => {
+  for (const failed of ['unknown', 'rejected']) {
+    const f = await readyCapture();
+    const { confirm, notes } = await twoCaptures(f);
+    await confirm(1);
+    await f.answer(1, notesReply('only second', [notes[1]]));
+    const third = [' C ', ' ещё '];
+    f.typeCapture(...third);
+    f.project('other');
+    f.typeCapture('Q', ' чужая ');
+    if (failed === 'unknown') f.commands[0].resolve(null);
+    else f.commands[0].reject(new Error('delivery uncertain'));
+    await f.tick();
+    assert.deepEqual(f.capture(), ['Q', ' чужая ']);
+    const away = captureChoice(f, 3, /book/);
+    assert.equal(away.restore.disabled, true);
+    away.restore.emit('click');
+    assert.deepEqual(f.capture(), ['Q', ' чужая ']);
+    if (f.document.body.children.length) away.cancel.emit('click');
+    f.project('book', true);
+    assert.deepEqual(f.capture(), third);
+    const warning = /сверьте/i;
+    const occupied = captureChoice(f, 3, warning);
+    assert.equal(occupied.restore.disabled, true);
+    occupied.cancel.emit('click');
+    assert.deepEqual(f.capture(), third);
+    f.typeCapture('', '');
+    const stale = captureChoice(f, 2, warning);
+    assert.equal(stale.restore.disabled, false);
+    f.typeCapture(...third);
+    stale.restore.emit('click');
+    assert.deepEqual(f.capture(), third);
+    f.typeCapture('', '');
+    captureChoice(f, 2, warning).restore.emit('click');
+    assert.deepEqual(f.capture(), captured);
+    assert.equal(f.unload(), true);
+    captureChoice(f, 2, warning).discard.emit('click');
+    assert.equal(f.unload(), true);
+    f.project('other');
+    assert.deepEqual(f.capture(), ['Q', ' чужая ']);
+    f.typeCapture('', '');
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 2);
+  }
+});
+
+test('Quick capture discards only one failed revision and never duplicates the active pair', async () => {
+  for (const first of [1, 0]) {
+    const f = await readyCapture();
+    await twoCaptures(f, 'metaKey');
+    for (const i of [first, 1 - first]) {
+      f.commands[i].resolve(i ? await captureCommandOutcome(f.commands[i], 'NOTES_PROJECT_BINDING_INVALID') : { value: { ok: true } });
+      await f.tick();
+    }
+    assert.equal(f.unload(), true);
+    assert.deepEqual(f.capture(), nextCapture);
+    captureChoice(f, 2, /не сохранено/i).discard.emit('click');
+    assert.deepEqual(f.capture(), ['', '']);
+    assert.equal(f.unload(), true);
+    const previousVisit = captureChoice(f, 1, /сверьте/i);
+    f.close(); f.list();
+    previousVisit.discard.emit('click');
+    await f.answer(1, notesReply('reopened', []));
+    assert.equal(f.unload(), true);
+    captureChoice(f, 1, /сверьте/i).discard.emit('click');
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 2);
+  }
+});
+
 test('Quick capture clears only the submitted pair and leaves further sends explicit', async () => {
   for (const key of [undefined, 'metaKey', 'ctrlKey']) {
     const f = await readyCapture();
@@ -1890,7 +2241,7 @@ test('Quick capture vetoes unload for a hidden book and preserves other authorin
   f.submitCapture();
   f.typeCapture('', '');
   assert.equal(f.unload(), true);
-  f.commands[0].resolve({ ok: false });
+  f.commands[0].resolve(await captureCommandOutcome(f.commands[0], 'NOTES_PROJECT_BINDING_INVALID'));
   await f.tick();
   assert.equal(f.unload(), false);
   assert.equal(f.commands.length, 1);
