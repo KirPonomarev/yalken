@@ -1459,6 +1459,7 @@ function noteCard(id, body, manuscript = true) {
 
 function notesReply(revision, notes, projectId = 'book') {
   return { ok: true, projectId, state: 'ready', notes, documentHash: revision,
+    notesSourceSha256: require('node:crypto').createHash('sha256').update('raw-' + revision).digest('hex'),
     manuscriptAuthoring: { projectId, available: true, subjectId: 'scene:session', sceneId: 'scene',
       sourceTextSha256: noteSceneHash, expectedSceneSha256: noteSceneHash } };
 }
@@ -1498,7 +1499,8 @@ test('Notes opens only the addressed reference and leaves a missing target unsel
   f.save();
   assert.equal(f.commands.length, 1);
   assert.equal(f.commands[0].id, 'cmd.project.notes.update');
-  assert.deepEqual(f.commands[0].payload, { projectId: 'book', noteId: b.id, title: '', body: 'chosen' });
+  assert.deepEqual(f.commands[0].payload, { projectId: 'book', noteId: b.id, title: '', body: 'chosen',
+    expectedNotesSourceSha256: notesReply('latest', []).notesSourceSha256 });
 });
 
 test('Notes rejects superseded openings, including failures, without reverting the active card', async () => {
@@ -1620,6 +1622,597 @@ test('Notes never falls through to another record on a missing target or a rejec
   assert.equal(f.commands.length, 0);
 });
 
+test('Ordinary Notes protects a manual return during Update after selecting a neighbor', async () => {
+  const b = noteCard('B', 'B0', false), s = noteCard('S', 'S0', false);
+  for (const outcome of ['accepted', 'refused', 'unknown']) {
+    const f = notesWorkspaceFixture();
+    f.list();
+    await f.answer(0, notesReply('initial', [b, s]));
+    f.edit(b.title, 'B1'); f.save();
+    assert.equal(f.commands.length, 1);
+    f.edit(b.title, b.body);
+    f.pick(s.id);
+    assert.ok(f.unload());
+    const saved = { ...b, body: 'B1' };
+    f.commands[0].resolve(outcome === 'accepted' ? { value: { ok: true, note: saved } }
+      : outcome === 'refused' ? { ok: false, error: { code: 'E_NOTES_PROJECT_BINDING_INVALID',
+        reason: 'NOTES_PROJECT_BINDING_INVALID', op: 'cmd.project.notes.update' } } : null);
+    await f.tick();
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+    assert.deepEqual(f.selected(), ['S']);
+    assert.deepEqual(f.fields(), [s.title, s.body]);
+    assert.equal(f.queries.length, 1);
+    assert.equal(f.unload(), outcome !== 'refused', outcome);
+    f.published();
+    await f.answer(1, notesReply('checked', [outcome === 'accepted' ? saved : b, s]));
+    assert.equal(f.unload(), outcome === 'accepted');
+    f.pick(b.id);
+    assert.deepEqual(f.fields(), [b.title, b.body]);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes leaves a clean card free to close without writing', async () => {
+  const f = notesWorkspaceFixture(), b = noteCard('B', 'B0', false);
+  f.list();
+  await f.answer(0, notesReply('initial', [b]));
+  f.edit(b.title, 'B1'); f.edit(b.title, b.body);
+  assert.equal(f.unload(), false);
+  assert.equal(f.commands.length, 0);
+});
+
+
+async function ordinaryList() {
+  const b = noteCard('B', 'B0', false), s = noteCard('S', 'S0', false);
+  const f = notesWorkspaceFixture();
+  f.list();
+  await f.answer(0, notesReply('initial', [b, s]));
+  return { f, b, s };
+}
+
+function ordinaryDecision(f, id, owner = 'Текущая книга') {
+  const button = f.notesCaptureForm.children.find(el => el.type === 'button');
+  assert.ok(button && !button.hidden);
+  button.emit('click');
+  const [dialog] = f.document.body.children;
+  const select = dialog.children.find(el => el.tag === 'select');
+  const [cancel, discard, restore] = dialog.children.at(-1).children;
+  assert.equal(f.document.activeElement, cancel);
+  assert.ok(select.children[0].disabled && select.children[0].selected && discard.disabled);
+  const options = select.children.slice(1);
+  assert.ok(options.every(el => !/Title |B0|B1|B2|S1|Встреча|Набросок/.test(el.textContent)));
+  select.selectedIndex = select.children.findIndex(el =>
+    el.textContent.includes(owner) && el.textContent.includes('заметка ' + id));
+  assert.ok(select.selectedIndex > 0);
+  select.emit('change');
+  assert.equal(restore.disabled, true);
+  return { cancel, discard, dialog };
+}
+
+async function hiddenOrdinaryUpdate({ reread = false, changeTitle = false, unknown = false } = {}) {
+  const { f, b, s } = await ordinaryList();
+  const saved = { ...b, title: changeTitle ? 'T1' : b.title, body: 'B1' };
+  const draft = [changeTitle ? '' : b.title, 'B2'];
+  f.edit(saved.title, saved.body);
+  f.save();
+  f.edit(...draft);
+  f.pick('S');
+  f.commands[0].resolve(unknown ? null : { value: { ok: true, note: saved } });
+  await f.tick();
+  assert.deepEqual(f.fields(), [s.title, s.body]);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.queries.length, 1);
+  const read = async (row = saved) => {
+    f.published();
+    await f.answer(1, notesReply('settled', [row, s]));
+  };
+  if (reread) await read();
+  f.pick('B');
+  assert.deepEqual(f.fields(), draft);
+  return { f, b, s, saved, read };
+}
+
+test('Ordinary Notes retains a manual return after the hidden acknowledgement was read back', async () => {
+  const { f, b } = await hiddenOrdinaryUpdate({ reread: true });
+  f.edit(b.title, b.body);
+  assert.ok(f.unload());
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.queries.length, 2);
+});
+
+test('Ordinary Notes protects a manual return before the hidden acknowledgement was read back', async () => {
+  const { f, b, saved, s } = await hiddenOrdinaryUpdate();
+  f.edit(b.title, b.body);
+  assert.ok(f.unload());
+  assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 1);
+  f.close(); f.list();
+  await f.answer(1, notesReply('settled', [saved, s]));
+  assert.deepEqual(f.fields(), [b.title, b.body]);
+  assert.ok(f.unload());
+  assert.equal(f.notesSaveButton.disabled, false);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.queries.length, 2);
+});
+
+test('Ordinary Notes shows the exact acknowledged pair on reselection and releases a clean draft', async () => {
+  const { f, s, saved, read } = await hiddenOrdinaryUpdate({ changeTitle: true });
+  f.edit(saved.title, saved.body);
+  f.pick('S');
+  assert.deepEqual(f.fields(), [s.title, s.body]);
+  f.pick('B');
+  assert.deepEqual(f.fields(), [saved.title, saved.body]);
+  await read();
+  assert.deepEqual(f.fields(), [saved.title, saved.body]);
+  assert.equal(f.unload(), false);
+  assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 0);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.queries.length, 2);
+});
+
+
+test('Ordinary Notes retires an acknowledgement only on a later source-bound read of that row', async () => {
+  for (const kind of ['older', 'unbound', 'missing', 'deleted', 'fresh']) {
+    const { f, b, s } = await ordinaryList();
+    const saved = { ...b, title: 'T1', body: 'B1' };
+    const external = { ...b, title: 'T3', body: 'B3' };
+    f.edit(saved.title, saved.body); f.save();
+    f.edit('', 'B2'); f.pick('S');
+    if (kind === 'older') f.published();
+    f.commands[0].resolve({ value: { ok: true, note: saved } });
+    await f.tick();
+    if (kind !== 'older') f.published();
+    const rows = kind === 'missing' ? [s] : [{ ...external, deleted: kind === 'deleted' }, s];
+    const reply = notesReply('changed', rows);
+    if (kind === 'unbound') delete reply.notesSourceSha256;
+    await f.answer(1, reply);
+    if (kind === 'deleted' || kind === 'missing') {
+      assert.deepEqual(f.fields(), [s.title, s.body]);
+      assert.ok(f.unload());
+      f.published();
+      await f.answer(2, notesReply('back', [external, s]));
+    }
+    f.pick('B');
+    assert.deepEqual(f.fields(), ['', 'B2']);
+    const stale = kind === 'older' || kind === 'unbound';
+    f.edit(external.title, external.body);
+    assert.equal(f.unload(), stale, kind);
+    if (stale) {
+      f.save();
+      f.published();
+      await f.answer(2, notesReply('checked', [external, s]));
+    }
+    f.edit('', 'B2');
+    assert.ok(f.unload(), kind);
+    f.edit(external.title, external.body);
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes keeps the competing title and body protected until both match the new source', async () => {
+  for (const [title, body] of [['T1', 'B1'], ['T3', 'B1'], ['T1', 'B3'], ['T3', 'B3']]) {
+    const { f, b, s, read } = await hiddenOrdinaryUpdate({ changeTitle: true });
+    const external = { ...b, title: 'T3', body: 'B3' };
+    await read(external);
+    f.edit(title, body);
+    const dirty = title !== external.title || body !== external.body;
+    assert.equal(f.unload(), dirty);
+    assert.equal(f.notesSaveButton.disabled, dirty);
+    if (dirty) f.save();
+    f.close(); f.list();
+    await f.answer(2, notesReply('seen-again', [external, s]));
+    assert.deepEqual(f.fields(), [title, body]);
+    assert.equal(f.unload(), dirty);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes keeps the hidden baseline through retyping, a separate draft and a targeted discard', async () => {
+  for (const unknown of [false, true]) {
+    const { f, b, s, saved, read } = await hiddenOrdinaryUpdate({ changeTitle: true, unknown });
+    f.edit(saved.title, saved.body);
+    assert.equal(f.unload(), unknown);
+    f.save();
+    f.edit(b.title, b.body);
+    assert.ok(f.unload());
+    const stale = ordinaryDecision(f, 'B');
+    f.edit('', 'B2');
+    f.edit(b.title, b.body);
+    stale.discard.emit('click');
+    assert.ok(f.unload());
+    f.pick('S'); f.edit(s.title, 'S1'); f.pick('B');
+    assert.deepEqual(f.fields(), [b.title, b.body]);
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 2);
+    ordinaryDecision(f, 'B').discard.emit('click');
+    assert.deepEqual(f.fields(), unknown ? [b.title, b.body] : [saved.title, saved.body]);
+    assert.ok(f.unload());
+    await read();
+    f.pick('S');
+    assert.deepEqual(f.fields(), [s.title, 'S1']);
+    f.edit(s.title, s.body);
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes keeps the confirmed fields out of another book with the same note ID', async () => {
+  const { f, b, saved } = await hiddenOrdinaryUpdate({ changeTitle: true });
+  f.edit(saved.title, saved.body);
+  f.project('other'); f.list();
+  const other = { ...b, title: 'Other', body: 'Other body' };
+  await f.answer(1, notesReply('other', [other], 'other'));
+  assert.deepEqual(f.fields(), [other.title, other.body]);
+  f.edit('', 'Other draft');
+  f.project('book', true); f.list();
+  await f.answer(2, notesReply('home', [saved]));
+  assert.deepEqual(f.fields(), [saved.title, saved.body]);
+  assert.ok(f.unload());
+  f.project('other'); f.list();
+  await f.answer(3, notesReply('other', [other], 'other'));
+  assert.deepEqual(f.fields(), ['', 'Other draft']);
+  f.edit(other.title, other.body);
+  assert.equal(f.unload(), false);
+  assert.equal(f.commands.length, 1);
+});
+
+test('Ordinary Notes distinguishes the displayed edit from an earlier confirmed pair', async () => {
+  const { f, b, s, saved, read } = await hiddenOrdinaryUpdate({ changeTitle: true });
+  const checkDraft = () => {
+    assert.match(f.notesStatusElement.textContent, /не сохранена/i);
+    assert.doesNotMatch(f.notesStatusElement.textContent, /заметка сохранена/i);
+    assert.ok(f.unload());
+    assert.ok(f.notesSaveButton.disabled);
+  };
+  checkDraft();
+  f.edit(b.title, b.body);
+  checkDraft();
+  f.pick('S');
+  assert.deepEqual(f.fields(), [s.title, s.body]);
+  assert.doesNotMatch(f.notesStatusElement.textContent, /сохранена/i);
+  f.pick('B');
+  checkDraft();
+  f.edit(saved.title, saved.body);
+  assert.match(f.notesStatusElement.textContent, /заметка сохранена/i);
+  assert.equal(f.unload(), false);
+  f.edit(saved.title, b.body);
+  checkDraft();
+  await read();
+  assert.deepEqual(f.fields(), [saved.title, b.body]);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.queries.length, 2);
+});
+
+test('Ordinary Notes compares a continuing hidden composition with each fresh row after acknowledgement', async () => {
+  for (const sequence of [['B3'], ['B2', 'B3'], ['B2', 'B3', 'B2']]) {
+    const { f, b, s } = await hiddenOrdinaryUpdate();
+    const field = f.notesDetailBody;
+    const type = value => {
+      field.value = value;
+      field.emit('input', { target: field, isComposing: true });
+    };
+    field.emit('compositionstart');
+    type('B2x');
+    for (const body of sequence) {
+      f.published();
+      await f.answer(f.queries.length - 1, notesReply('fresh-' + f.queries.length, [{ ...b, body }, s]));
+    }
+    f.pick('S');
+    type('B2');
+    const changed = sequence.at(-1) !== 'B2';
+    assert.deepEqual(f.fields(), [s.title, s.body]);
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), Number(changed), sequence.join(' then '));
+    field.emit('compositionend');
+    assert.equal(f.unload(), changed);
+    assert.deepEqual(f.fields(), [s.title, s.body]);
+    f.pick('B');
+    assert.deepEqual(f.fields(), [b.title, 'B2']);
+    assert.equal(f.unload(), changed);
+    if (changed) {
+      assert.ok(f.notesSaveButton.disabled);
+      f.save();
+    }
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.queries.length, sequence.length + 1);
+  }
+});
+
+test('Ordinary Notes waits for a new read after an uncertain Update and preserves a manual return', async () => {
+  for (const changed of [false, true]) {
+    const { f, b, s } = await ordinaryList();
+    f.edit(b.title, 'B1'); f.save(); f.edit(b.title, b.body);
+    f.published();
+    assert.equal(f.evaluate('notesMutationPending'), 1);
+    f.commands[0].resolve({ ok: false, error: {
+      code: 'E_COMMAND_FAILED', op: 'cmd.project.notes.update', reason: 'COMMAND_BRIDGE_FAILED',
+    } });
+    await f.tick();
+    await f.answer(1, notesReply('older', [b, s]));
+    f.save();
+    assert.equal(f.commands.length, 1);
+    assert.ok(f.unload() && f.notesSaveButton.disabled);
+    f.published();
+    await f.answer(2, notesReply('checked', [changed ? { ...b, body: 'B1' } : b, s]));
+    assert.equal(f.unload(), changed);
+    assert.equal(f.notesSaveButton.disabled, changed);
+    assert.deepEqual(f.fields(), [b.title, b.body]);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes requires the actual list source after Create and after Update readback', async () => {
+  const f = await readyCapture();
+  f.submitCapture();
+  const created = await acceptedCapture(f);
+  await f.answer(1, created);
+  f.edit('', 'B1'); f.save();
+  assert.equal(f.commands[1].payload.expectedNotesSourceSha256, created.notesSourceSha256);
+  const saved = { ...created.notes[0], title: '', body: 'B1' };
+  f.commands[1].resolve({ value: { ok: true, note: saved, receipt: { documentHash: 'a'.repeat(64) } } });
+  await f.tick();
+  f.edit('', 'B2'); f.save();
+  assert.equal(f.commands.length, 2);
+  assert.equal(f.state().state, 'loading');
+  assert.ok(f.unload());
+  const current = notesReply('accepted-again', [saved]);
+  await f.answer(2, current);
+  assert.deepEqual(f.fields(), ['', 'B2']);
+  f.save();
+  assert.deepEqual(f.commands[2].payload, { projectId: 'book', noteId: saved.id, title: '', body: 'B2',
+    expectedNotesSourceSha256: current.notesSourceSha256 });
+});
+
+test('Ordinary Notes keeps input but refuses Update without a valid source fingerprint', async () => {
+  const { f, b } = await ordinaryList();
+  f.edit('', 'unsaved');
+  for (const source of [undefined, 'a'.repeat(63), 'x'.repeat(64), ['a'.repeat(64)]]) {
+    f.published();
+    const response = notesReply('old', [b]);
+    if (source === undefined) delete response.notesSourceSha256;
+    else response.notesSourceSha256 = source;
+    await f.answer(f.queries.length - 1, response);
+    f.save();
+    assert.deepEqual(f.fields(), ['', 'unsaved']);
+    assert.ok(f.notesSaveButton.disabled && f.unload());
+    assert.equal(f.commands.length, 0);
+  }
+});
+
+test('Ordinary Notes checks both acknowledged fields and preserves the exact body', async () => {
+  const body = '  Строка 🦊\nследующая  ';
+  for (const variant of ['empty', 'exact', 'title', 'body', 'over']) {
+    const { f, b, s } = await ordinaryList();
+    const title = variant === 'empty' ? '' : ' ' + 'а'.repeat(variant === 'over' ? 511 : 510) + '🦊 ';
+    f.edit(title, body);
+    f.save();
+    if (variant === 'over') {
+      assert.equal(f.commands.length, 0);
+      assert.match(f.notesStatusElement.textContent, /512/);
+      assert.deepEqual(f.fields(), [title, body]);
+      assert.ok(f.unload());
+      continue;
+    }
+    assert.equal(f.commands.length, 1);
+    const saved = { ...b, title: variant === 'title' ? 'Other' : title.trim(), body: variant === 'body' ? body.trim() : body };
+    f.commands[0].resolve({ value: { ok: true, note: saved } });
+    await f.tick();
+    if (variant === 'title' || variant === 'body') {
+      assert.equal(f.queries.length, 1);
+      assert.deepEqual(f.fields(), [title, body]);
+      assert.ok(f.unload());
+      f.save();
+      assert.equal(f.commands.length, 1);
+    } else {
+      await f.answer(1, notesReply('saved', [saved, s]));
+      assert.deepEqual(f.fields(), [title.trim(), body]);
+      assert.equal(f.unload(), false);
+    }
+  }
+});
+
+test('Ordinary Notes distinguishes a clean manual return during Quick Capture from an unsaved edit', async () => {
+  for (const dirty of [false, true]) {
+    const { f, b, s } = await ordinaryList();
+    f.typeCapture(...captured); f.submitCapture();
+    f.edit(b.title, 'B1'); f.edit(b.title, dirty ? 'B2' : 'B0');
+    const readback = await acceptedCapture(f);
+    const newer = { ...b, body: 'B3' };
+    await f.answer(1, { ...readback, notes: [newer, s, ...readback.notes] });
+    f.pick(b.id);
+    assert.deepEqual(f.fields(), [b.title, dirty ? 'B2' : 'B3']);
+    assert.equal(f.notesSaveButton.disabled, dirty);
+    assert.equal(f.unload(), dirty);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes keeps hidden and deleted rows addressable without changing another card', async () => {
+  for (const mode of ['missing', 'deleted', 'return']) {
+    const { f, b, s } = await ordinaryList();
+    f.pick(b.id); f.edit(b.title, 'B1');
+    f.published();
+    await f.answer(1, notesReply('hidden', mode === 'deleted' ? [{ ...b, deleted: true }, s] : [s]));
+    assert.ok(f.unload());
+    if (mode === 'return') {
+      f.published();
+      await f.answer(2, notesReply('back', [b, s]));
+      assert.deepEqual(f.fields(), [b.title, 'B1']);
+    }
+    f.pick(s.id); f.edit(s.title, 'S1');
+    ordinaryDecision(f, 'B').cancel.emit('click');
+    ordinaryDecision(f, 'B').dialog.emit('cancel', { preventDefault() {} });
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 2);
+    ordinaryDecision(f, 'B').discard.emit('click');
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 1);
+    assert.deepEqual(f.selected(), ['S']);
+    assert.deepEqual(f.fields(), [s.title, 'S1']);
+    assert.ok(f.unload());
+    ordinaryDecision(f, 'S').discard.emit('click');
+    assert.equal(f.unload(), false);
+    assert.deepEqual(f.fields(), [s.title, 'S0']);
+    assert.equal(f.commands.length, 0);
+  }
+});
+
+test('Ordinary Notes discards only one revision across books with identical note IDs', async () => {
+  const { f, b } = await ordinaryList();
+  f.edit(b.title, 'B1');
+  const stale = ordinaryDecision(f, 'B');
+  f.project('other'); f.list();
+  await f.answer(1, notesReply('other', [b], 'other'));
+  f.edit(b.title, 'B2');
+  stale.discard.emit('click');
+  assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 2);
+  f.typeCapture(...captured);
+  ordinaryDecision(f, 'B', 'Книга book').discard.emit('click');
+  assert.deepEqual(f.fields(), [b.title, 'B2']);
+  assert.deepEqual(f.capture(), captured);
+  ordinaryDecision(f, 'B').discard.emit('click');
+  assert.ok(f.unload());
+  assert.deepEqual(f.capture(), captured);
+  f.typeCapture('', '');
+  assert.equal(f.unload(), false);
+  f.project('book', true); f.list();
+  await f.answer(2, notesReply('back', [b]));
+  assert.deepEqual(f.fields(), [b.title, b.body]);
+  assert.equal(f.commands.length, 0);
+});
+
+test('Ordinary Notes rejects a stale dialog after retyping, reselection or automatic card changes', async () => {
+  for (const mode of ['retype', 'pick', 'automatic', 'same', 'reopen']) {
+    const { f, b, s } = await ordinaryList();
+    f.edit(b.title, 'B1');
+    const action = ordinaryDecision(f, 'B');
+    if (mode === 'retype') { f.edit(b.title, 'B2'); f.edit(b.title, 'B1'); }
+    if (mode === 'pick') f.pick('B');
+    if (mode === 'reopen') { f.close(); f.list(); await f.answer(1, notesReply('initial', [b, s])); }
+    if (mode === 'automatic' || mode === 'same') {
+      for (const rows of mode === 'automatic' ? [[s], [b], [b, s]] : [[b, s], [b, s], [b, s]]) {
+        f.published();
+        await f.answer(f.queries.length - 1, notesReply('initial', rows));
+      }
+    }
+    assert.deepEqual(f.selected(), ['B']);
+    action.discard.emit('click');
+    assert.equal(f.unload(), mode !== 'same', mode);
+    assert.deepEqual(f.fields(), [b.title, mode === 'same' ? 'B0' : 'B1']);
+    assert.equal(f.commands.length, 0);
+  }
+});
+
+test('Ordinary Notes binds a continuing composition to its original card and book', async () => {
+  for (const move of ['same', 'automatic', 'book']) {
+    const { f, b, s } = await ordinaryList();
+    const field = f.notesDetailBody;
+    const type = value => {
+      field.value = value;
+      field.emit('input', { target: field, isComposing: true });
+    };
+    field.emit('compositionstart');
+    type('B1');
+    const other = move === 'book';
+    const row = other ? { ...b, title: 'Other', body: 'Other body' } : s;
+    if (other) { f.project('other'); f.list(); }
+    else f.published();
+    await f.answer(1, notesReply('changed', move === 'same' ? [b, s] : [row], other ? 'other' : 'book'));
+    type('B2');
+    const expected = move === 'same' ? [b.title, 'B2'] : [row.title, row.body];
+    assert.deepEqual(f.fields(), expected, move);
+    field.emit('compositionend');
+    assert.deepEqual(f.fields(), expected);
+    assert.ok(f.unload());
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 1);
+    if (move !== 'same') {
+      f.edit(row.title, 'Next');
+      assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 2);
+      if (other) { f.project('book', true); f.list(); }
+      else f.published();
+      await f.answer(2, notesReply('returned', [b]));
+      assert.deepEqual(f.fields(), [b.title, 'B2']);
+      ordinaryDecision(f, 'B').discard.emit('click');
+      assert.ok(f.unload());
+      if (other) { f.project('other'); f.list(); }
+      else f.published();
+      await f.answer(3, notesReply('next', [row], other ? 'other' : 'book'));
+      assert.deepEqual(f.fields(), [row.title, 'Next']);
+      f.edit(row.title, row.body);
+    } else {
+      f.edit(b.title, b.body);
+    }
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 0);
+  }
+});
+
+test('Ordinary Notes compares a hidden composition with its own acknowledged title in both orders', async () => {
+  for (const early of [false, true]) {
+    const f = notesWorkspaceFixture();
+    const s = noteCard('S', 'S0', false), b = noteCard('B', 'B0', false);
+    const saved = { ...b, title: 'T1' };
+    f.list();
+    await f.answer(0, notesReply('initial', [s, b]));
+    f.edit(s.title, 'S1');
+    f.published();
+    await f.answer(1, notesReply('editing', [b]));
+    f.edit(saved.title, b.body);
+    f.save();
+    assert.equal(f.commands.length, 1);
+    const field = f.notesDetailTitle;
+    const type = value => {
+      field.value = value;
+      field.emit('input', { target: field, isComposing: true });
+    };
+    const settle = async () => {
+      f.commands[0].resolve({ value: { ok: true, note: saved } });
+      await f.tick();
+    };
+    field.emit('compositionstart');
+    type('T2');
+    f.published();
+    await f.answer(2, notesReply('switched', [s]));
+    if (early) await settle();
+    type(b.title);
+    field.emit('compositionend');
+    if (!early) await settle();
+    assert.deepEqual(f.fields(), [s.title, 'S1']);
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 2, early ? 'ack first' : 'composition first');
+    f.published();
+    await f.answer(3, notesReply('settled', [saved, s]));
+    f.pick('B');
+    assert.deepEqual(f.fields(), [b.title, b.body]);
+    assert.equal(f.notesSaveButton.disabled, false);
+    f.edit(saved.title, saved.body);
+    assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 1);
+    assert.ok(f.unload());
+    f.pick('S');
+    assert.deepEqual(f.fields(), [s.title, 'S1']);
+    f.edit(s.title, s.body);
+    assert.equal(f.unload(), false);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Ordinary Notes refuses a draft decision while its update or text composition is pending', async () => {
+  const { f, b, s } = await ordinaryList();
+  f.notesDetailBody.emit('compositionstart');
+  assert.ok(f.unload());
+  f.edit(b.title, 'B1'); f.save();
+  assert.equal(f.commands.length, 0);
+  f.notesDetailBody.emit('compositionend');
+  const stale = ordinaryDecision(f, 'B');
+  f.save();
+  stale.discard.emit('click');
+  f.edit('', 'B2');
+  const busy = ordinaryDecision(f, 'B');
+  assert.equal(busy.discard.disabled, true);
+  f.commands[0].resolve({ value: { ok: true, note: { ...b, body: 'B1' } } });
+  await f.tick();
+  await f.answer(1, notesReply('accepted', [{ ...b, body: 'B1' }, s]));
+  busy.discard.emit('click');
+  assert.deepEqual(f.fields(), ['', 'B2']);
+  assert.ok(f.unload());
+  assert.equal(f.commands.length, 1);
+});
+
 test('Notes keeps edits made after an ordinary update was submitted', async () => {
   const n = noteCard('ordinary', 'saved', false), a = noteCard('anchor', 'A');
   for (const editAgain of [true, false]) {
@@ -1674,7 +2267,8 @@ test('Notes compares edits during readback with the acknowledged update and reje
     assert.equal(f.notesSaveButton.disabled, foreign);
     if (!foreign) {
       assert.equal(f.commands[1].id, 'cmd.project.notes.update');
-      assert.deepEqual(f.commands[1].payload, { projectId: 'book', noteId: n.id, title: '', body: 'B2' });
+      assert.deepEqual(f.commands[1].payload, { projectId: 'book', noteId: n.id, title: '', body: 'B2',
+        expectedNotesSourceSha256: notesReply('readback', []).notesSourceSha256 });
     }
   }
   for (const switchOwner of [false, true]) {
@@ -2015,11 +2609,11 @@ test('Quick capture ignores stale discard across book visits and preserves the c
   f.pick(ordinary.id);
   f.edit('', ' unsaved ');
   f.typeCapture(...nextCapture);
-  const stale = captureChoice(f, 2, /в форме/);
+  const stale = captureChoice(f, 3, /в форме/);
   f.typeCapture(...captured);
   stale.discard.emit('click');
   assert.deepEqual(f.capture(), captured);
-  captureChoice(f, 2, /в форме/).discard.emit('click');
+  captureChoice(f, 3, /в форме/).discard.emit('click');
   assert.deepEqual(f.selected(), [ordinary.id]);
   assert.deepEqual(f.fields(), ['', ' unsaved ']);
   f.project('other');
@@ -2027,13 +2621,13 @@ test('Quick capture ignores stale discard across book visits and preserves the c
   const [send] = f.commands;
   send.resolve(await captureCommandOutcome(send, 'NOTES_PROJECT_BINDING_INVALID'));
   await f.tick();
-  const away = captureChoice(f, 2, /book/);
+  const away = captureChoice(f, 3, /book/);
   assert.equal(away.restore.disabled, true);
   away.cancel.emit('click');
   assert.deepEqual(f.capture(), ['Q', ' чужая ']);
   f.project('book', true);
   assert.deepEqual(f.capture(), ['', '']);
-  captureChoice(f, 2, /не сохранено/i).restore.emit('click');
+  captureChoice(f, 3, /не сохранено/i).restore.emit('click');
   assert.deepEqual(f.capture(), captured);
   f.project('other');
   assert.deepEqual(f.capture(), ['Q', ' чужая ']);
@@ -2057,7 +2651,9 @@ async function storedCapture(send) {
     return { ok: result.ok, value: result.ok ? { ok: true, note: result.note } : result };
   });
   assert.equal(response.ok, result.ok);
-  const read = storage.buildNotesReadModel(result.ok ? result.document : neighbor.document, options);
+  const document = result.ok ? result.document : neighbor.document;
+  const read = storage.buildNotesReadModel(document, options);
+  read.notesSourceSha256 = require('node:crypto').createHash('sha256').update(JSON.stringify(document)).digest('hex');
   assert.deepEqual(read.notes.find(note => note.id === neighbor.note.id), neighbor.note);
   assert.equal(read.notes.length, result.ok ? 2 : 1);
   const created = read.notes.find(note => note.id === result.noteId);
@@ -2618,8 +3214,9 @@ test('Quick capture discards only the confirmed version of the chosen book and k
     assert.equal(discard.disabled, true);
     assert.ok(select.children[0].disabled && select.children[0].selected);
     const labels = select.children.slice(1).map(option => option.textContent);
-    assert.equal(labels.length, count);
-    assert.equal(new Set(labels).size, count);
+    assert.equal(labels.length, count + 1);
+    assert.match(labels.at(-1), /заметка inbox/);
+    assert.equal(new Set(labels).size, count + 1);
     assert.ok(labels.every(text => !text.includes('Встреча') && !text.includes('Набросок')));
     function choose(index) {
       select.selectedIndex = index + 1;
@@ -2661,7 +3258,7 @@ test('Quick capture discards only the confirmed version of the chosen book and k
   assert.deepEqual(f.capture(), ['', '']);
   assert.equal(f.unload(), true);
   f.evaluate('atlasReaderDisclosureDraft = null');
-  assert.equal(f.unload(), false);
+  assert.equal(f.unload(), true);
   assert.deepEqual(f.fields(), ['', 'local draft']);
   assert.equal(f.evaluate('ordinaryNoteDrafts.size'), 1);
   f.project('book', true);

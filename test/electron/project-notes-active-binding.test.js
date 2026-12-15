@@ -204,3 +204,77 @@ test('An edit between the two final preimage reads is not overwritten', async t 
   assert.equal(update.value?.code,'E_NOTES_REVISION_STALE',JSON.stringify(update));
   assert.deepEqual(onDisk,newerBytes);
 });
+
+test('Ordinary Notes Update binds the displayed source before any recovery or publication', async t => {
+  const f = await fixture(t);
+  const { projectId } = f.active;
+  const { note } = await f.ok('cmd.project.notes.create', { projectId, title: 'A', body: 'B0' });
+  const first = await f.query(projectId);
+  const raw = fs.readFileSync(f.activeFile);
+  assert.equal(first.notesSourceSha256, sha(raw));
+  const request = { projectId, noteId: note.id, title: 'A', body: 'B1', editorMode: 'tiptap' };
+  const id = 'cmd.project.notes.update';
+  const before = recoveryBytes(f.activeFile);
+  let stages = 0;
+  observePrimaryStaging(t, f.activeFile, () => { stages++; });
+  async function rejected(payload, expected) {
+    const reply = await f.call(id, payload);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.value?.code, 'E_NOTES_REVISION_STALE');
+    assert.equal(stages, 0);
+    assert.deepEqual(fs.readFileSync(f.activeFile), expected);
+    assert.deepEqual(recoveryBytes(f.activeFile), before);
+  }
+  await rejected(request, raw);
+  for (const invalid of [null, '', '0'.repeat(63), 'z'.repeat(64), [first.notesSourceSha256]]) {
+    await rejected({ ...request, expectedNotesSourceSha256: invalid }, raw);
+  }
+  const changed = JSON.parse(raw);
+  changed.notes.find(row => row.id === note.id).title = 'C';
+  const other = Buffer.from(JSON.stringify(changed) + '\n');
+  fs.writeFileSync(f.activeFile, other);
+  const newer = await f.query(projectId);
+  assert.equal(newer.notesSourceSha256, sha(other));
+  assert.equal(first.notes[0].contentHash, newer.notes[0].contentHash);
+  await rejected({ ...request, expectedNotesSourceSha256: first.notesSourceSha256 }, other);
+  // A legacy source can acquire a different default timestamp on the next read.
+  delete changed.notes[0].createdAtUtc;
+  const legacy = Buffer.from(JSON.stringify(changed));
+  fs.writeFileSync(f.activeFile, legacy);
+  const displayed = await f.query(projectId);
+  assert.equal(displayed.notesSourceSha256, sha(legacy));
+  const saved = await f.ok(id, { ...request, title: 'C', expectedNotesSourceSha256: displayed.notesSourceSha256 });
+  assert.equal(saved.note.title, 'C');
+  assert.equal(saved.note.body, 'B1');
+  const current = await f.query(projectId);
+  assert.equal(current.notesSourceSha256, sha(fs.readFileSync(f.activeFile)));
+  assert.notEqual(current.notesSourceSha256, displayed.notesSourceSha256);
+  assert.equal(current.notes[0].body, 'B1');
+  assert.deepEqual(fs.readFileSync(f.oldFile), f.oldBytes);
+});
+
+test('Ordinary Notes Update rechecks the pinned version under the writer lease', async t => {
+  const f = await fixture(t);
+  const { projectId } = f.active;
+  const { note } = await f.ok('cmd.project.notes.create', { projectId, title: 'A', body: 'B0' });
+  const displayed = await f.query(projectId);
+  const raw = fs.readFileSync(f.activeFile);
+  const before = recoveryBytes(f.activeFile);
+  // Even a semantically equivalent reserialization is a distinct physical source.
+  const newer = Buffer.concat([raw, Buffer.from('\n')]);
+  const read = fs.promises.readFile;
+  let reads = 0;
+  t.mock.method(fs.promises, 'readFile', async function (file, ...args) {
+    const bytes = await read.call(this, file, ...args);
+    if (file === f.activeFile && ++reads === 1) fs.writeFileSync(file, newer);
+    return bytes;
+  });
+  const result = await f.call('cmd.project.notes.update', {
+    projectId, noteId: note.id, title: 'A', body: 'B1', expectedNotesSourceSha256: displayed.notesSourceSha256,
+  });
+  assert.ok(reads >= 2);
+  assert.equal(result.ok, false);
+  assert.equal(result.value?.code, 'E_NOTES_REVISION_STALE');
+  assert.deepEqual(fs.readFileSync(f.activeFile), newer);
+  assert.deepEqual(recoveryBytes(f.activeFile), before);
+});
