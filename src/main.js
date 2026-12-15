@@ -29991,7 +29991,9 @@ async function planArchiveCopyOwnedMixedMove(archive, projectId, mixedMovePaths)
   const source = decodeArchiveCopyLocalJson(manifest.buffer);
   const scenes = Object.entries(source.treeIdentity.nodes).filter(([, node]) => node.present === true
     && ['scene', 'chapter-file'].includes(node.kind));
-  if (scenes.length !== 2 || scenes.some(([, node]) => node.kind !== 'scene')) return null;
+  const threeScenes = scenes.length === 3;
+  if ((!threeScenes && scenes.length !== 2) || scenes.some(([, node]) => node.kind !== 'scene'
+    || typeof node.bindingKey !== 'string' || !node.bindingKey.startsWith('file:roman/'))) return null;
 
   const treePath = treeCommitPathFor(PROJECT_MANIFEST_FILENAME);
   const treeReceipt = byPath.get(treePath);
@@ -30002,18 +30004,38 @@ async function planArchiveCopyOwnedMixedMove(archive, projectId, mixedMovePaths)
   const reserved = [journalPathFor(PROJECT_MANIFEST_FILENAME), locationPathFor(PROJECT_MANIFEST_FILENAME),
     'notes.craftsman.json', ARCHIVE_COPY_NATIVE_COMMENT_PATH, ...relativePaths.map(buildTransactionIntentPath)].map(key);
   if (new Set(names).size !== names.length || names.some(name => reserved.includes(name) || name.endsWith('.tx.intent.json'))
-    || names.filter(name => name.endsWith('.wp201-commit.json')).length !== 2
+    || new Set(relativePaths.map(key)).size !== scenes.length
+    || names.filter(name => name.endsWith('.wp201-commit.json')).length !== scenes.length
     || !STAGE10_COPY_HISTORY_FILES.every(name => byPath.has(name))
     || archive.entries.filter(row => key(row.relativePath).startsWith(STAGE10_LOCAL_STATE_DIRNAME + '/')).length !== 3) return null;
   const registry = await inspectArchiveCopyLibrary(fileManager.getDocumentsPath(), projectId);
   if (!registry.owner || registry.owner.manifestDigest !== manifest.sha256) return null;
   const { projectRoot: donorRoot, manifestPath } = registry.owner;
   const markers = relativePaths.map(relative => byPath.get(commitPathFor(relative)));
-  if (markers.some(marker => !marker || !mixedMovePaths.has(marker.relativePath))) return null;
+  if (markers.some(marker => !marker)) return null;
   const records = markers.map(marker => decodeArchiveCopyLocalJson(marker.buffer));
   const movedIndex = records.findIndex(record => record.schemaVersion === 'yalken.project-transaction.commit.v7');
-  if (movedIndex === -1) return null;
-  const savedIndex = 1 - movedIndex;
+  const savedIndex = records.findIndex(record => record.schemaVersion === COMMIT_SCHEMA_VERSION
+    && record.manifestDigest === manifest.sha256);
+  if (movedIndex < 0 || savedIndex < 0 || !mixedMovePaths.has(markers[movedIndex].relativePath)
+    || !mixedMovePaths.has(markers[savedIndex].relativePath)) return null;
+  const earlierIndex = threeScenes ? records.findIndex((_, index) => index !== movedIndex && index !== savedIndex) : -1;
+  if (threeScenes) {
+    // The trigger identifies the current Save and moved scene. In this fixed
+    // three-scene shape the remaining active marker must be an earlier Save.
+    const earlier = records[earlierIndex];
+    if (earlier.schemaVersion !== COMMIT_SCHEMA_VERSION || earlier.manifestDigest === manifest.sha256
+      || earlier.manifestDigest === records[movedIndex].manifestDigest
+      || new Set(records.map(record => record.transactionId)).size !== records.length) return null;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
+    for (const index of [savedIndex, earlierIndex]) {
+      const body = byPath.get(relativePaths[index]);
+      if (!body) return null;
+      const parsed = parseObservablePayload(decoder.decode(body.buffer));
+      if (parsed.version !== 1 || parsed.issue || parsed.hasMetaBlock || parsed.hasCardsBlock) return null;
+    }
+  }
   let packetEntry;
   const witness = await verifyArchiveCopyLocalSnapshot(archive, projectId, registry, async () => {
     const tree = await readVerifiedProjectTreeMutation({ manifestPath, projectId });
@@ -30031,32 +30053,40 @@ async function planArchiveCopyOwnedMixedMove(archive, projectId, mixedMovePaths)
     const after = packet.entries.find(row => row.role === 'scene' && row.relativePath === to);
     const afterCommit = packet.entries.find(row => row.role === 'sceneCommit' && row.relativePath === markers[movedIndex].relativePath);
     const moveManifest = decodeArchiveCopyLocalJson(Buffer.from(packet.plan.manifestText));
-    const savedNode = moveManifest.treeIdentity?.nodes?.[scenes[savedIndex][0]];
     if (!packetEntry || names.filter(name => name.startsWith(key(packetDirectory))).length !== 1
       || binding.copy !== false || binding.nodeId !== scenes[movedIndex][0] || binding.newNodeId !== binding.nodeId
       || binding.toRelativePath !== to || names.includes(key(from)) || names.includes(key(commitPathFor(from)))
       || before?.beforeBase64 !== movedBody.buffer.toString('base64') || before.afterBase64 !== null
       || after?.afterBase64 !== before.beforeBase64 || afterCommit?.afterBase64 !== markers[movedIndex].buffer.toString('base64')
       || !isArchiveCopyCrossChapterMove(packet.plan, binding.nodeId, from, to, before.beforeBase64,
-        byPath.get(relativePaths[savedIndex])?.buffer)
-      || savedNode?.present !== true || savedNode.kind !== 'scene' || savedNode.bindingKey !== 'file:' + relativePaths[savedIndex]) {
+        threeScenes ? undefined : byPath.get(relativePaths[savedIndex])?.buffer)) {
       throw Error('LOCAL_COPY_MOVE_BINDING');
     }
 
     const authority = await getMainProjectManifestAuthority();
-    let continuation;
+    const continuations = [];
     for (const [index, record] of records.entries()) {
+      if (index !== movedIndex) {
+        const node = moveManifest.treeIdentity?.nodes?.[scenes[index][0]];
+        if (node?.present !== true || node.kind !== 'scene' || node.bindingKey !== 'file:' + relativePaths[index]) {
+          throw Error('LOCAL_COPY_MOVE_BINDING');
+        }
+      }
+      let continuation;
       const scenePath = path.join(donorRoot, relativePaths[index]);
       const verified = await readVerifiedProjectTransaction({ manifestPath, scenePath, verifyManifestContinuation: async request => {
-        if (index !== movedIndex) throw Error('LOCAL_COPY_MOVE_SAVE_CONTINUATION');
+        if (index === savedIndex) throw Error('LOCAL_COPY_MOVE_SAVE_CONTINUATION');
         continuation = await authority.verifyManifestContinuation({ ...request, projectId, captureCurrent: true });
         return continuation;
       } });
       if (stableRtkReviewTransportJson(verified) !== stableRtkReviewTransportJson(record)) throw Error('LOCAL_COPY_MOVE_MARKER');
+      if (index !== savedIndex) {
+        if (typeof continuation?.isCurrent !== 'function' || continuation.fromDigest !== record.manifestDigest
+          || continuation.toDigest !== manifest.sha256) throw Error('LOCAL_COPY_MOVE_CONTINUATION');
+        continuations.push(continuation.isCurrent);
+      }
     }
-    if (!continuation?.isCurrent || continuation.fromDigest !== records[movedIndex].manifestDigest
-      || continuation.toDigest !== manifest.sha256) throw Error('LOCAL_COPY_MOVE_CONTINUATION');
-    return continuation.isCurrent;
+    return () => continuations.every(isCurrent => isCurrent());
   });
   return { ...witness, payload: retireArchiveCopyReceipts(archive, [treeReceipt, packetEntry, ...markers]) };
 }
