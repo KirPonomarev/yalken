@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
@@ -5874,24 +5875,61 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
   }
 }
 
-function mac16PreparedNoteIntent(projection, { projectId, leaf, content, text, offset, body, documentHash }) {
+function mac16PreparedNoteEqual(trace, fields, actual, expected, message) {
+  try {
+    assert.deepEqual(actual, expected, message);
+  } catch (error) {
+    trace?.at(fields.find((_, index) => !Object.is(actual[index], expected[index])) ?? 'prepared-note-fields');
+    throw error;
+  }
+}
+
+function mac16PreparedNoteIntent(projection, { projectId, leaf, content, text, offset, body, documentHash }, trace) {
   const author = projection?.manuscriptAuthoring;
-  assert.deepEqual([projection?.ok, projection?.state, projection?.scope, projection?.projectId, projection?.documentHash],
+  mac16PreparedNoteEqual(trace,
+    ['prepared-note-projection-ok', 'prepared-note-projection-state', 'prepared-note-projection-scope',
+      'prepared-note-projection-project', 'prepared-note-projection-notes-hash'],
+    [projection?.ok, projection?.state, projection?.scope, projection?.projectId, projection?.documentHash],
     [true, 'ready', 'manuscript', projectId, documentHash], 'MAC-16 fresh Notes projection');
-  assert.deepEqual([author?.available, author?.projectId, author?.sceneId, author?.expectedSceneSha256, author?.sourceTextSha256],
+  mac16PreparedNoteEqual(trace,
+    ['prepared-note-source-available', 'prepared-note-source-project', 'prepared-note-source-scene',
+      'prepared-note-source-scene-sha', 'prepared-note-source-text-sha'],
+    [author?.available, author?.projectId, author?.sceneId, author?.expectedSceneSha256, author?.sourceTextSha256],
     [true, projectId, leaf, sha256(content), sha256(text)], 'MAC-16 saved note source');
+  trace?.at('prepared-note-authoring-subject');
   assert.ok(typeof author.subjectId === 'string' && author.subjectId.length > 0, 'MAC-16 current authoring subject');
+  trace?.at('prepared-note-body-build');
   const document = documentCodec.buildParagraphDocumentFromText(body);
+  trace?.at('prepared-note-bind');
   const manuscript = manuscriptNotes.bindManuscriptPayload({
     kind: 'footnote', body: document, sceneId: leaf, offsetUtf16: offset, sceneContent: content,
   });
-  assert.equal(manuscriptNotes.validateNoteBody(document).text, body);
+  trace?.at('prepared-note-body-validate');
+  const validated = manuscriptNotes.validateNoteBody(document);
+  trace?.at('prepared-note-body-text');
+  assert.equal(validated.text, body);
+  trace?.at('prepared-note-payload');
   const payload = {
     projectId, subjectId: author.subjectId, expectedSceneSha256: author.expectedSceneSha256,
     expectedDocumentHash: documentHash,
     manuscript: { kind: 'footnote', offsetUtf16: offset, bodyJson: JSON.stringify(document) },
   };
   return { payload, manuscript };
+}
+
+function mac16AssertPreparedNoteEditor(current, before, trace) {
+  trace.at('editor-equal-after-query');
+  try {
+    assert.deepEqual(current, before, 'MAC-16 note source changed after query');
+  } catch (error) {
+    const count = current?.wire?.ackCount;
+    const previous = before?.wire?.ackCount;
+    if (Number.isSafeInteger(count) && count >= 0 && Number.isSafeInteger(previous) && previous >= 0 && count !== previous &&
+        isDeepStrictEqual({ ...current, wire: { ...current.wire, ackCount: previous } }, before)) {
+      trace.at('editor-ack-count-after-query');
+    }
+    throw error;
+  }
 }
 
 async function mac16PreparedAuthority({ scenePath, manifestPath, proof }, documents, archived, trace, stage) {
@@ -6249,12 +6287,15 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
       const before = await visible(id, text);
       assert.equal(before.pending, false);
       await sameFrame();
-      trace.at('prepared-note-intent');
-      const { payload, manuscript } = mac16PreparedNoteIntent(await queryNotes(), {
+      trace.at('prepared-note-query');
+      const priorProjection = await queryNotes();
+      trace.at('prepared-note-local-hash');
+      const { payload, manuscript } = mac16PreparedNoteIntent(priorProjection, {
         projectId, leaf: scene.leaf, content, text, offset: at, body, documentHash: computeNotesHash(prior),
-      });
+      }, trace);
+      trace.at('prepared-note-editor-read');
       const currentEditor = await editor();
-      assert.deepEqual(currentEditor, before, 'MAC-16 note source changed after query');
+      mac16AssertPreparedNoteEditor(currentEditor, before, trace);
       await sameFrame();
       trace.at('prepared-note-create');
       const result = await command('mac16-prepared-note-created', 'cmd.project.notes.create', payload);
@@ -7140,23 +7181,46 @@ async function testMac16History() {
     const manuscriptAuthoring = { available: true, projectId, sceneId: leaf, subjectId: 'live-authoring-subject',
       expectedSceneSha256: sha256(content), sourceTextSha256: sha256(text) };
     const projection = { ok: true, state: 'ready', scope: 'manuscript', projectId, documentHash, manuscriptAuthoring };
-    const { payload, manuscript } = mac16PreparedNoteIntent(projection, input);
+    let operand;
+    const trace = { at: value => { operand = value; } };
+    const { payload, manuscript } = mac16PreparedNoteIntent(projection, input, trace);
+    assert.equal(operand, 'prepared-note-payload');
     assert.deepEqual(payload, { projectId, subjectId: manuscriptAuthoring.subjectId, expectedSceneSha256: sha256(content),
       expectedDocumentHash: documentHash,
       manuscript: { kind: 'footnote', offsetUtf16: 49, bodyJson: JSON.stringify(documentCodec.buildParagraphDocumentFromText(body)) } });
     assert.deepEqual(manuscript.reference, { sceneId: leaf, sourceTextSha256: sha256(text), affinity: 'after', offsetUtf16: 49 });
-    for (const change of [{ projectId: 'foreign' }, { documentHash: sha256('stale') }, { scope: 'inbox' }, { state: 'corrupt' }]) {
-      assert.throws(() => mac16PreparedNoteIntent({ ...projection, ...change }, input), /fresh Notes projection/);
+    for (const [change, field] of [
+      [{ ok: false, state: 'corrupt' }, 'ok'], [{ state: 'corrupt' }, 'state'], [{ scope: 'inbox' }, 'scope'],
+      [{ projectId: 'foreign' }, 'project'], [{ documentHash: sha256('stale') }, 'notes-hash'],
+    ]) {
+      assert.throws(() => mac16PreparedNoteIntent({ ...projection, ...change }, input, trace), /fresh Notes projection/);
+      assert.equal(operand, 'prepared-note-projection-' + field);
     }
-    for (const change of [{ projectId: 'foreign' }, { sceneId: 'foreign' }, { available: false },
-      { expectedSceneSha256: sha256('stale source') }, { sourceTextSha256: sha256('stale text') }]) {
-      assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, ...change } }, input),
+    for (const [change, field] of [
+      [{ available: false }, 'available'], [{ projectId: 'foreign' }, 'project'], [{ sceneId: 'foreign' }, 'scene'],
+      [{ expectedSceneSha256: sha256('stale source') }, 'scene-sha'], [{ sourceTextSha256: sha256('stale text') }, 'text-sha'],
+    ]) {
+      assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, ...change } }, input, trace),
         /saved note source/);
+      assert.equal(operand, 'prepared-note-source-' + field);
     }
-    assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, subjectId: '' } }, input),
+    assert.throws(() => mac16PreparedNoteIntent({ ...projection, manuscriptAuthoring: { ...manuscriptAuthoring, subjectId: '' } }, input, trace),
       /current authoring subject/);
-    assert.throws(() => mac16PreparedNoteIntent(projection, { ...input, offset: text.indexOf('🧭') + 1 }),
+    assert.equal(operand, 'prepared-note-authoring-subject');
+    assert.throws(() => mac16PreparedNoteIntent(projection, { ...input, offset: text.indexOf('🧭') + 1 }, trace),
       { code: 'NOTE_REFERENCE_BOUNDARY' });
+    assert.equal(operand, 'prepared-note-bind');
+
+    const before = { sceneId: leaf, doc: mac16Document(text), epoch: 5, pending: false, from: 49, to: 49, wire: {
+      serial: 3, ackCount: 1, ack: { dirty: false, saved: 2, latest: 2 },
+    } };
+    mac16AssertPreparedNoteEditor(structuredClone(before), before, trace);
+    const repeatedAck = { ...before, wire: { ...before.wire, ackCount: 2 } };
+    for (const [editor, check] of [[repeatedAck, 'editor-ack-count-after-query'], [null, 'editor-equal-after-query'],
+      [{ ...repeatedAck, from: 48 }, 'editor-equal-after-query']]) {
+      assert.throws(() => mac16AssertPreparedNoteEditor(editor, before, trace), /note source changed after query/);
+      assert.equal(operand, check);
+    }
   });
 
   await test('MAC-16 qualifies stock preparation before effects and binds the live selection through both readouts', async () => {
