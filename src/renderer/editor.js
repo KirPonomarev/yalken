@@ -792,6 +792,9 @@ let currentMode = 'write';
 let currentLeftTab = 'project';
 let notesWorkspaceState = {
   state: 'idle',
+  projectId: '',
+  targetId: '',
+  selection: {},
   notes: [],
   counts: { total: 0, deleted: 0, inbox: 0 },
   selectedId: '',
@@ -805,6 +808,7 @@ let manuscriptInsertionPoint = 0;
 let manuscriptProjectionRequest = 0;
 let pendingManuscriptSaveQuery = null;
 const manuscriptDrafts = new Map();
+const ordinaryNoteDrafts = new Map();
 const storyDrafts = new Map();
 let storyMutationPending = false;
 let pendingStoryRequestId = null;
@@ -11690,6 +11694,7 @@ async function loadTreeForPresentation(isCurrentPresentation = () => true, ownsS
         invalidateDocxImportAttempt(nextProjectId);
         clearPeriodicBackupStatus();
         currentProjectId = nextProjectId;
+        if (typeof notesWorkspace !== 'undefined' && notesWorkspace) resetNotesForProject();
         invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
         expandedNodesByTab = new Map();
@@ -13092,9 +13097,51 @@ function normalizeNotesWorkspaceReadModel(result = {}) {
   };
 }
 
-function getSelectedNotesWorkspaceNote() {
-  return notesWorkspaceState.notes.find((note) => note.id === notesWorkspaceState.selectedId) || null;
+function resetNotesForProject() {
+  notesWorkspaceState = {
+    projectId: currentProjectId, state: 'idle', selection: {}, targetId: '', selectedId: '',
+    notes: [], counts: { total: 0, deleted: 0, inbox: 0 }, includeDeleted: true,
+  };
+  renderNotesWorkspace();
 }
+
+function displayedNote() {
+  if (notesWorkspaceState.projectId !== currentProjectId || notesWorkspace?.hidden) return null;
+  return notesWorkspaceState.notes.find(note => note.id === notesWorkspaceState.selectedId) || null;
+}
+
+function getSelectedNotesWorkspaceNote() {
+  return notesWorkspaceState.state === 'ready' ? displayedNote() : null;
+}
+
+function ordinaryNoteKey(note) {
+  return JSON.stringify([currentProjectId, note.id]);
+}
+
+function ordinaryNoteConflict(note, draft) {
+  return draft && (draft.baseTitle !== note.title || draft.baseBody !== note.body);
+}
+
+function rememberOrdinaryNoteInput() {
+  const note = displayedNote();
+  if (!note || note.deleted || note.manuscript) return;
+  const key = ordinaryNoteKey(note);
+  const previous = ordinaryNoteDrafts.get(key);
+  const confirmed = notesWorkspaceState.selection.confirmed;
+  const base = confirmed?.id === note.id ? confirmed : note;
+  const title = notesDetailTitle?.value ?? note.title, body = notesDetailBody?.value ?? note.body;
+  if (!notesMutationPending && title === base.title && body === base.body) {
+    ordinaryNoteDrafts.delete(key);
+  } else {
+    ordinaryNoteDrafts.set(key, { title, body, baseTitle: previous?.baseTitle ?? base.title,
+      baseBody: previous?.baseBody ?? base.body });
+  }
+  if (notesSaveButton) notesSaveButton.disabled = notesWorkspaceState.state !== 'ready'
+    || Boolean(ordinaryNoteConflict(note, ordinaryNoteDrafts.get(key)));
+}
+
+notesDetailTitle?.addEventListener('input', rememberOrdinaryNoteInput);
+notesDetailBody?.addEventListener('input', rememberOrdinaryNoteInput);
 
 function setNotesWorkspaceStatus(text) {
   if (notesStatusElement) {
@@ -13190,6 +13237,12 @@ function renderNotesWorkspaceList() {
 }
 
 function renderNotesWorkspaceDetail() {
+  // A background read keeps the current fields mounted. An addressed opening
+  // has no selected row until its own response proves the target exists.
+  if (notesWorkspaceState.state === 'loading' && displayedNote()) {
+    if (notesSaveButton) notesSaveButton.disabled = true;
+    return;
+  }
   const note = getSelectedNotesWorkspaceNote();
   const hasNote = Boolean(note);
   if (notesDetailEmpty) notesDetailEmpty.hidden = hasNote;
@@ -13206,12 +13259,16 @@ function renderNotesWorkspaceDetail() {
       : '';
     notesDetailMeta.textContent = `${presentNoteScope(note.scope)}${attached}`;
   }
-  if (notesDetailTitle && notesDetailTitle.value !== note.title) notesDetailTitle.value = note.title;
-  if (notesDetailBody && notesDetailBody.value !== note.body) notesDetailBody.value = note.body;
+  const draft = !note.manuscript && ordinaryNoteDrafts.get(ordinaryNoteKey(note));
+  const title = draft?.title ?? note.title, body = draft?.body ?? note.body;
+  if (notesDetailTitle && notesDetailTitle.value !== title) notesDetailTitle.value = title;
+  if (notesDetailBody && notesDetailBody.value !== body) notesDetailBody.value = body;
+  if (notesDetailTitle) notesDetailTitle.readOnly = note.deleted;
+  if (notesDetailBody) notesDetailBody.readOnly = note.deleted;
   if (notesDetailBody) notesDetailBody.hidden = Boolean(note.manuscript);
   if (notesDetailTitle) notesDetailTitle.hidden = Boolean(note.manuscript);
   renderManuscriptNoteBody(note);
-  if (notesSaveButton) notesSaveButton.disabled = note.deleted;
+  if (notesSaveButton) notesSaveButton.disabled = note.deleted || Boolean(ordinaryNoteConflict(note, draft));
   if (notesAttachSceneButton) {
     notesAttachSceneButton.disabled = note.deleted || !currentDocumentId || currentDocumentKind !== 'scene';
     notesAttachSceneButton.textContent = note.manuscript ? 'К текущей позиции' : 'К сцене';
@@ -13238,10 +13295,12 @@ function renderManuscriptNoteBody(note) {
     label.append(manuscriptKindSelect); manuscriptBodyHost.append(label);
     notesDetailBody?.before(manuscriptBodyHost);
     const changed = body => {
-      if (!manuscriptBodyIdentity) return;
+      // The visible revision still owns input while a refresh blocks commands.
+      const shown = displayedNote();
+      if (!shown?.manuscript || shown.deleted || manuscriptBodyIdentity !== `${currentProjectId}:${shown.id}`) return;
       const previous = manuscriptDrafts.get(manuscriptBodyIdentity);
       manuscriptDrafts.set(manuscriptBodyIdentity, { body, kind: manuscriptKindSelect.value,
-        baselineHash: previous?.baselineHash || getSelectedNotesWorkspaceNote()?.contentHash });
+        baselineHash: previous?.baselineHash ?? shown.contentHash });
       setNotesWorkspaceStatus('Сноска изменена — сохраните её');
     };
     manuscriptBodyEditor = createManuscriptBodyEditor(manuscriptBodyHost, {
@@ -13496,8 +13555,7 @@ async function createManuscriptNote() {
   if (!saved?.ok || projectId !== currentProjectId || documentId !== currentDocumentId) {
     setNotesWorkspaceStatus('Сохраните сцену перед добавлением сноски'); return;
   }
-  await refreshNotesWorkspace();
-  if (projectId !== currentProjectId || documentId !== currentDocumentId) return;
+  if (!await refreshNotesWorkspace() || projectId !== currentProjectId || documentId !== currentDocumentId) return;
   const binding = manuscriptMutationBinding(); if (!binding) return;
   const created = await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_CREATE, { ...binding,
     manuscript: { kind: 'footnote', offsetUtf16: manuscriptInsertionPoint, bodyJson: JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] }) },
@@ -13509,12 +13567,13 @@ async function saveManuscriptNote(note, reanchor = false) {
   if (!manuscriptBodyEditor || notesMutationPending) return;
   const projectId = currentProjectId, documentId = currentDocumentId;
   const identity = `${projectId}:${note.id}`, body = manuscriptBodyEditor.getJSON(), kind = manuscriptKindSelect.value;
-  const expectedDocumentHash = notesWorkspaceState.documentHash;
+  const workspace = notesWorkspaceState;
+  const expectedDocumentHash = workspace.documentHash;
   const baselineHash = manuscriptDrafts.get(identity)?.baselineHash || note.contentHash;
   const insertionPoint = manuscriptInsertionPoint;
   const fresh = await invokeWorkspaceQueryBridge(NOTES_WORKSPACE_QUERY_ID, { projectId });
   if (projectId !== currentProjectId || documentId !== currentDocumentId || identity !== manuscriptBodyIdentity
-    || notesWorkspaceState.selectedId !== note.id || notesMutationPending) return;
+    || workspace !== notesWorkspaceState || notesWorkspaceState.selectedId !== note.id || notesMutationPending) return;
   const current = fresh?.notes?.find(item => item.id === note.id);
   if (!fresh?.ok || fresh.projectId !== projectId || fresh.documentHash !== expectedDocumentHash
     || !current || current.deleted || current.contentHash !== baselineHash) {
@@ -13540,7 +13599,14 @@ function renderNotesWorkspace() {
   renderNotesWorkspaceList();
   renderNotesWorkspaceDetail();
   const countText = `${notesWorkspaceState.counts.inbox || 0} входящих`;
-  setNotesWorkspaceStatus(notesWorkspaceState.state === 'ready' ? countText : notesWorkspaceState.state);
+  const note = getSelectedNotesWorkspaceNote();
+  if (notesWorkspaceState.state === 'ready' && notesWorkspaceState.targetId && !note) {
+    setNotesWorkspaceStatus('Заметка недоступна. Выберите другую заметку из списка.');
+  } else if (note && !note.manuscript && ordinaryNoteConflict(note, ordinaryNoteDrafts.get(ordinaryNoteKey(note)))) {
+    setNotesWorkspaceStatus('Заметка изменилась в проекте. Скопируйте свой текст перед закрытием.');
+  } else {
+    setNotesWorkspaceStatus(notesWorkspaceState.state === 'ready' ? countText : notesWorkspaceState.state);
+  }
 }
 
 function getNotesCommandResult(dispatchResult) {
@@ -13553,45 +13619,50 @@ function getNotesCommandResult(dispatchResult) {
 
 async function refreshNotesWorkspace(options = {}) {
   if (!notesWorkspace) return;
-  const requestedProjectId = currentProjectId;
-  notesWorkspaceState = {
-    ...notesWorkspaceState,
-    state: 'loading',
+  if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
+  // Each selection, open, close or new read replaces this publication.
+  const loading = {
+    ...notesWorkspaceState, state: 'loading',
     includeDeleted: options.includeDeleted === true || notesWorkspaceState.includeDeleted === true,
   };
+  notesWorkspaceState = loading;
   renderNotesWorkspace();
-  const result = await invokeWorkspaceQueryBridge(NOTES_WORKSPACE_QUERY_ID, {
-    projectId: currentProjectId,
-    scope: '',
-    includeDeleted: notesWorkspaceState.includeDeleted,
-  });
-  if (requestedProjectId !== currentProjectId) return;
-  if (!result || result.ok === false) {
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(NOTES_WORKSPACE_QUERY_ID, {
+      projectId: loading.projectId, scope: '', includeDeleted: loading.includeDeleted,
+    });
+  } catch {
+    result = null;
+  }
+  if (loading !== notesWorkspaceState || loading.projectId !== currentProjectId) return false;
+  delete loading.selection.confirmed;
+  if (!result?.ok || result.projectId !== loading.projectId || result.state !== 'ready') {
     notesWorkspaceState = {
-      ...notesWorkspaceState,
-      state: 'unavailable',
-      notes: [],
+      ...loading, state: 'unavailable', notes: [], selectedId: '', documentHash: '', manuscriptAuthoring: null,
       counts: { total: 0, deleted: 0, inbox: 0 },
-      selectedId: '',
     };
     renderNotesWorkspace();
-    return;
+    return false;
   }
   const readModel = normalizeNotesWorkspaceReadModel(result);
-  const selectedStillExists = readModel.notes.some((note) => note.id === notesWorkspaceState.selectedId);
+  const wanted = loading.targetId || loading.selectedId;
+  const selected = readModel.notes.find(note => note.id === wanted);
   notesWorkspaceState = {
-    ...notesWorkspaceState,
-    state: readModel.state === 'ready' ? 'ready' : readModel.state,
-    notes: readModel.notes,
-    counts: readModel.counts,
-    documentHash: readModel.documentHash,
-    manuscriptAuthoring: readModel.manuscriptAuthoring,
-    selectedId: selectedStillExists ? notesWorkspaceState.selectedId : (readModel.notes[0]?.id || ''),
+    ...loading, ...readModel,
+    selectedId: selected?.id ?? (loading.targetId ? '' : readModel.notes[0]?.id || ''),
   };
   renderNotesWorkspace();
+  return true;
 }
 
-function showNotesWorkspace() {
+function showNotesWorkspace(targetId = '') {
+  if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
+  const target = targetId || (!notesWorkspace?.hidden && notesWorkspaceState.targetId) || '';
+  notesWorkspaceState = {
+    ...notesWorkspaceState, selection: {}, targetId: target,
+    selectedId: target ? '' : notesWorkspaceState.selectedId,
+  };
   if (isTiptapMode) manuscriptInsertionPoint = getTiptapSelectionOffsets().end;
   hideManualMapPlanWorkspace();
   hideWriterHomeSurface();
@@ -13610,6 +13681,9 @@ function showNotesWorkspace() {
 }
 
 function hideNotesWorkspace() {
+  if (notesWorkspace) {
+    notesWorkspaceState = { ...notesWorkspaceState, state: 'idle', selection: {}, targetId: '' };
+  }
   notesWorkspace?.setAttribute('hidden', '');
   notesWorkspace?.classList.remove('is-active');
   mainContent?.classList.remove('main-content--notes');
@@ -13705,20 +13779,24 @@ function hideManualMapPlanWorkspace() {
   mainContent?.classList.remove('main-content--manual-map');
 }
 
-async function runNotesMutation(commandId, payload, successStatus, onFailure) {
+async function runNotesMutation(commandId, payload, successStatus, onFailure, onAccepted) {
   notesMutationPending++;
   try {
-  const requestProjectId = currentProjectId, requestSelectedId = notesWorkspaceState.selectedId;
+  const requestProjectId = currentProjectId, selection = notesWorkspaceState.selection;
   const result = await dispatchUiCommand(commandId, payload);
-  if (requestProjectId !== currentProjectId) return null;
+  if (requestProjectId !== currentProjectId || selection !== notesWorkspaceState.selection) return null;
   const notesResult = getNotesCommandResult(result);
   if (!notesResult) {
     setNotesWorkspaceStatus('Не сохранено');
     onFailure?.(result?.error);
     return null;
   }
-  if (notesResult.note && typeof notesResult.note.id === 'string' && requestSelectedId === notesWorkspaceState.selectedId) {
-    notesWorkspaceState.selectedId = notesResult.note.id;
+  if (notesResult.note && typeof notesResult.note.id === 'string') {
+    if (payload.noteId && payload.noteId !== notesResult.note.id) return null;
+    onAccepted?.(notesResult.note);
+    if (!payload.noteId) {
+      notesWorkspaceState = { ...notesWorkspaceState, selection: {}, targetId: notesResult.note.id, selectedId: '' };
+    }
   }
   setNotesWorkspaceStatus(successStatus || 'Сохранено');
   await refreshNotesWorkspace();
@@ -13751,12 +13829,27 @@ async function saveSelectedNote() {
   const note = getSelectedNotesWorkspaceNote();
   if (!note || note.deleted) return;
   if (note.manuscript) { await saveManuscriptNote(note); return; }
+  const key = ordinaryNoteKey(note);
+  const sent = ordinaryNoteDrafts.get(key);
+  if (notesMutationPending || ordinaryNoteConflict(note, sent)) return;
   await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_UPDATE, {
     projectId: currentProjectId,
     noteId: note.id,
     title: notesDetailTitle?.value || '',
     body: notesDetailBody?.value || '',
-  }, 'Заметка обновлена');
+  }, 'Заметка обновлена', null, saved => {
+    if (saved.id !== note.id || saved.manuscript || saved.deleted
+      || typeof saved.title !== 'string' || typeof saved.body !== 'string') return;
+    // During readback the displayed row still predates this acknowledged edit.
+    notesWorkspaceState.selection.confirmed = { id: saved.id, title: saved.title, body: saved.body };
+    const latest = ordinaryNoteDrafts.get(key);
+    if (latest === sent) ordinaryNoteDrafts.delete(key);
+    else if (latest) {
+      // The response confirms only what was sent. Keep subsequent typing.
+      latest.baseTitle = saved.title;
+      latest.baseBody = saved.body;
+    }
+  });
 }
 
 async function attachSelectedNoteToActiveScene() {
@@ -14211,11 +14304,7 @@ async function activateProjectSearchResult(resultId) {
     ? result.source
     : {};
   if (source.type === 'note' && source.noteId) {
-    notesWorkspaceState = {
-      ...notesWorkspaceState,
-      selectedId: source.noteId,
-    };
-    applyLeftTab('notes');
+    applyLeftTab('notes', { noteId: source.noteId });
     updateStatusText('Заметка открыта');
     return;
   }
@@ -14824,7 +14913,7 @@ function confirmProjectSearchMassPreview(plan, replacementText, excerpts, restor
   });
 }
 
-function applyLeftTab(tab, { preserveEditorContext = false } = {}) {
+function applyLeftTab(tab, { preserveEditorContext = false, noteId = '' } = {}) {
   const environmentChanged = currentLeftTab !== tab;
   const wasNotesWorkspaceVisible = notesWorkspace instanceof HTMLElement && notesWorkspace.hidden !== true;
   const wasSearchWorkspaceVisible = projectSearchWorkspace instanceof HTMLElement && projectSearchWorkspace.hidden !== true;
@@ -14851,7 +14940,7 @@ function applyLeftTab(tab, { preserveEditorContext = false } = {}) {
   }
   if (tab === 'notes') {
     hideProjectSearchWorkspace();
-    showNotesWorkspace();
+    showNotesWorkspace(noteId);
   } else if (tab === 'search') {
     hideNotesWorkspace();
     showProjectSearchWorkspace();
@@ -32622,8 +32711,9 @@ if (notesListElement) {
       : null;
     if (!(button instanceof HTMLElement)) return;
     const noteId = button.dataset.noteId || '';
-    if (!noteId) return;
-    notesWorkspaceState = { ...notesWorkspaceState, selectedId: noteId };
+    if (!noteId || notesWorkspaceState.state !== 'ready' || notesWorkspaceState.projectId !== currentProjectId
+      || !notesWorkspaceState.notes.some(note => note.id === noteId)) return;
+    notesWorkspaceState = { ...notesWorkspaceState, selection: {}, selectedId: noteId, targetId: noteId };
     renderNotesWorkspace();
   });
 }
@@ -32666,8 +32756,7 @@ notesRestoreButton?.addEventListener('click', () => {
 
 window.addEventListener('yalken:manuscript-note-open', event => {
   if (event.detail?.projectId !== currentProjectId || typeof event.detail.noteId !== 'string') return;
-  notesWorkspaceState.selectedId = event.detail.noteId;
-  showNotesWorkspace();
+  if (event.detail.noteId) showNotesWorkspace(event.detail.noteId);
 });
 
 projectLibraryCloseButtons.forEach((button) => {
@@ -33728,6 +33817,7 @@ if (window.electronAPI) {
       if (nextProjectId !== currentProjectId) {
         invalidateDocxImportAttempt(nextProjectId);
         currentProjectId = nextProjectId;
+        if (typeof notesWorkspace !== 'undefined' && notesWorkspace) resetNotesForProject();
         invalidateAtlasSemanticDiffForProjectChange();
         fullEnvironmentReadyProject = ''; fullEnvironmentHydratedProject = ''; fullEnvironmentToolbarProjection = null;
         expandedNodesByTab = new Map();

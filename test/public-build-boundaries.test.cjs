@@ -1261,6 +1261,422 @@ test('MAC-16 starts the original widget read before physical diagnostics and pre
   assert.equal(samples[1][1].query.state, 'NO_ACCEPT');
 });
 
+// Exercise the real Notes listeners and publication code. Keep only the DOM,
+// transport and rich-text host synthetic, with independently settled requests.
+function notesWorkspaceFixture() {
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../src/renderer/editor.js'), 'utf8');
+  function section(start, end) {
+    const from = source.indexOf(start), to = source.indexOf(end, from);
+    assert.ok(from >= 0 && to > from, start);
+    return source.slice(from, to);
+  }
+  class Element {
+    dataset = {};
+    children = [];
+    attributes = {};
+    listeners = {};
+    classList = { add() {}, remove() {}, toggle() {} };
+    hidden = false;
+    addEventListener(name, callback) { this.listeners[name] = callback; }
+    emit(name, event = {}) { this.listeners[name]?.(event); }
+    closest(selector) { return selector === '[data-note-id]' && this.dataset.noteId ? this : null; }
+    setAttribute(key, value) { this.attributes[key] = value; if (key === 'hidden') this.hidden = true; }
+    removeAttribute(key) { delete this.attributes[key]; if (key === 'hidden') this.hidden = false; }
+    set innerHTML(value) { assert.equal(value, ''); this.children = []; }
+    appendChild(child) { this.children.push(child); }
+    append(...children) { this.children.push(...children); }
+    before() {}
+    focus() {}
+  }
+  const document = { createElement: () => new Element() };
+  const window = new Element();
+  const ui = Object.fromEntries([
+    'notesWorkspace', 'notesListElement', 'notesLeftListElement', 'notesStatusElement', 'notesDetailEmpty',
+    'notesDetailContent', 'notesDetailMeta', 'notesDetailBody', 'notesDetailTitle', 'notesSaveButton',
+    'notesAttachSceneButton', 'notesConvertSceneButton', 'notesDeleteButton', 'notesRestoreButton',
+    'notesCaptureBody', 'editorPanel', 'mainContent', 'emptyState', 'metaPanel', 'projectSearchWorkspace',
+  ].map(name => [name, new Element()]));
+  ui.notesWorkspace.hidden = true;
+  const queries = [], commands = [];
+  const queryId = 'query.projectNotes';
+  const actions = { NOTES_DELETE: 'cmd.project.notes.delete', NOTES_UPDATE: 'cmd.project.notes.update' };
+  let status, body, editable, change;
+  window.electronAPI = {
+    onStatusUpdate(listener) { status = listener; },
+    invokeWorkspaceQueryBridge(request) {
+      assert.equal(request.queryId, queryId);
+      const pending = Promise.withResolvers();
+      queries.push({ ...pending, payload: request.payload });
+      return pending.promise;
+    },
+  };
+  const context = vm.createContext({
+    ...ui, window, document, Element, HTMLElement: Element, currentProjectId: 'book', currentDocumentId: 'scene',
+    currentDocumentKind: 'scene', isTiptapMode: true, getTiptapSelectionOffsets: () => ({ end: 82 }),
+    hideManualMapPlanWorkspace() {}, hideWriterHomeSurface() {}, hideAuthoringSurfacesSurface() {},
+    requestAnimationFrame: callback => callback(), currentLeftTab: 'project', leftTabButtons: [],
+    treeContainer: null, outlineListElement: null, searchResultsElement: null, leftSearchPanel: null,
+    leftRailProjectControls: null, leftRailSummary: null, projectSearchFocusFrame: null,
+    noteFullEnvironmentFormChanged() {}, syncVisibleAuthoringSurfacesSurface() {}, updateStatusText() {},
+    createManuscriptBodyEditor(host, options) {
+      change = options.onChange;
+      return { getJSON: () => body, setDocument(value) { body = value; }, setEditable(value) { editable = value; } };
+    },
+    NOTES_WORKSPACE_QUERY_ID: queryId, WORKSPACE_QUERY_ID_SET: new Set([queryId]),
+    EXTRA_COMMAND_IDS: actions, refreshManuscriptNoteReferences() {},
+    dispatchUiCommand(id, payload) {
+      const pending = Promise.withResolvers();
+      commands.push({ ...pending, id, payload: structuredClone(payload) });
+      return pending.promise;
+    },
+  });
+  vm.runInContext([
+    section('let notesWorkspaceState =', 'const storyDrafts ='), 'let notesMutationPending = 0;',
+    section('async function invokeWorkspaceQueryBridge(', 'async function invokeSaveLifecycleSignalBridge('),
+    section('function normalizeNotesWorkspaceReadModel(', 'function openDocumentStories('),
+    section('function manuscriptMutationBinding(', 'function captureManuscriptSaveOwner('),
+    section('async function saveManuscriptNote(', 'function showProjectSearchWorkspace('),
+    section('function hideProjectSearchWorkspace()', 'function dismissProjectSearchOnEscape('),
+    section('async function runNotesMutation(', 'async function attachSelectedNoteToActiveScene('),
+    section('function applyLeftTab(', 'function ensureCommandsOpenerInRightInspectorSurface('),
+    section('if (notesListElement) {', 'projectLibraryCloseButtons.forEach('),
+    section('window.electronAPI.onStatusUpdate((status)', 'window.electronAPI.onSetDirty('),
+  ].join('\n'), context);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    ...ui, commands, queries, tick,
+    state: () => vm.runInContext('notesWorkspaceState', context),
+    open(noteId) { window.emit('yalken:manuscript-note-open', { detail: { noteId, projectId: context.currentProjectId } }); },
+    list() { context.applyLeftTab('notes'); },
+    close() { context.hideNotesWorkspace(); },
+    published() { status({ type: 'manuscript-notes-published', projectId: context.currentProjectId }); },
+    project(id, fromEditor = false) {
+      // Both tree and text publication can change the active book.
+      const assignments = [...source.matchAll(/currentProjectId = nextProjectId;[\s\S]*?(?=\s+invalidateAtlasSemanticDiffForProjectChange\(\);)/g)];
+      assert.equal(assignments.length, 2);
+      context.nextProjectId = id;
+      vm.runInContext(assignments[Number(fromEditor)][0], context);
+    },
+    async answer(index, result) { queries[index].resolve(result); await tick(); },
+    pick(id) {
+      const target = ui.notesListElement.children.find(item => item.dataset.noteId === id);
+      assert.ok(target);
+      ui.notesListElement.emit('click', { target });
+    },
+    selected: () => ui.notesListElement.children.filter(item => item.attributes['aria-pressed'] === 'true').map(item => item.dataset.noteId),
+    manuscript: () => ({ body, editable }),
+    draftHash: () => vm.runInContext('manuscriptDrafts.get(manuscriptBodyIdentity)?.baselineHash', context),
+    writeManuscript(value) { body = value; change(value); },
+    fields: () => [ui.notesDetailTitle.value, ui.notesDetailBody.value],
+    edit(title, text) {
+      ui.notesDetailTitle.value = title;
+      ui.notesDetailTitle.emit('input');
+      ui.notesDetailBody.value = text;
+      ui.notesDetailBody.emit('input');
+    },
+    save() { ui.notesSaveButton.emit('click'); },
+  };
+}
+
+const noteScene = 'x'.repeat(90);
+const noteSceneHash = require('node:crypto').createHash('sha256').update(noteScene).digest('hex');
+
+function noteCard(id, body, manuscript = true) {
+  const note = { id, title: 'Title ' + id, body, scope: manuscript ? 'manuscript' : 'inbox', contentHash: 'hash-' + body };
+  if (manuscript) {
+    note.manuscript = require('../src/core/word-manuscript-notes-v1.cjs').bindManuscriptPayload({
+      sceneId: 'scene', offsetUtf16: 82, sceneContent: noteScene, kind: 'footnote',
+      body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: body }] }] },
+    });
+  }
+  return note;
+}
+
+function notesReply(revision, notes, projectId = 'book') {
+  return { ok: true, projectId, state: 'ready', notes, documentHash: revision,
+    manuscriptAuthoring: { projectId, available: true, subjectId: 'scene:session', sceneId: 'scene',
+      sourceTextSha256: noteSceneHash, expectedSceneSha256: noteSceneHash } };
+}
+
+test('Notes opens only the addressed reference and leaves a missing target unselected', async () => {
+  const a = noteCard('anchor', 'A'), b = noteCard('inbox', 'B', false);
+  for (const notes of [[b, a], [a, b], [b, { ...a, deleted: true }]]) {
+    const f = notesWorkspaceFixture();
+    f.open(a.id);
+    await f.answer(0, notesReply('revision', notes));
+    assert.deepEqual(f.selected(), [a.id]);
+    assert.deepEqual(f.manuscript(), { body: a.manuscript.body, editable: !notes.find(n => n.id === a.id).deleted });
+    assert.equal(f.notesSaveButton.disabled, Boolean(notes.find(n => n.id === a.id).deleted));
+  }
+  const f = notesWorkspaceFixture();
+  f.list();
+  await f.answer(0, notesReply('initial', [b, a]));
+  assert.deepEqual(f.selected(), [b.id]);
+  f.open(a.id);
+  assert.equal(f.notesDetailContent.hidden, true);
+  f.notesDeleteButton.emit('click');
+  assert.equal(f.commands.length, 0);
+  f.published();
+  await f.answer(2, notesReply('latest', [b]));
+  assert.deepEqual(f.selected(), []);
+  assert.equal(f.state().selectedId, '');
+  assert.equal(f.notesDetailContent.hidden, true);
+  assert.match(f.notesStatusElement.textContent, /недоступн/i);
+  f.save();
+  f.notesDeleteButton.emit('click');
+  assert.equal(f.commands.length, 0);
+  await f.answer(1, notesReply('previous', [a, b]));
+  assert.deepEqual(f.selected(), []);
+  f.pick(b.id);
+  assert.deepEqual(f.fields(), [b.title, b.body]);
+  f.edit('', 'chosen');
+  f.save();
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.commands[0].id, 'cmd.project.notes.update');
+  assert.deepEqual(f.commands[0].payload, { projectId: 'book', noteId: b.id, title: '', body: 'chosen' });
+});
+
+test('Notes rejects superseded openings, including failures, without reverting the active card', async () => {
+  const a = noteCard('one', 'A'), b = noteCard('two', 'B2'), old = noteCard('two', 'B1');
+  for (const early of [false, true]) {
+    const f = notesWorkspaceFixture();
+    f.open(a.id);
+    f.close();
+    f.open(b.id);
+    if (early) {
+      await f.answer(0, notesReply('old', [a, old]));
+      assert.equal(f.notesDetailContent.hidden, true);
+    }
+    await f.answer(1, notesReply('new', [a, b]));
+    assert.deepEqual(f.manuscript().body, b.manuscript.body);
+    const draft = { text: 'unsaved' };
+    f.writeManuscript(draft);
+    if (!early) await f.answer(0, notesReply('old', [a, old]));
+    assert.deepEqual(f.selected(), [b.id]);
+    assert.equal(f.state().documentHash, 'new');
+    assert.equal(f.state().notes[1].contentHash, b.contentHash);
+    assert.deepEqual(f.manuscript().body, draft);
+  }
+  const n = noteCard('ordinary', 'B', false);
+  const failed = { ok: false, code: 'E_NOTES_PROJECT_BINDING_INVALID' };
+  const f = notesWorkspaceFixture();
+  f.open(a.id); f.close(); f.open(a.id);
+  await f.answer(1, notesReply('new', [a, n]));
+  f.pick(n.id); f.edit('local', 'local body');
+  await f.answer(0, failed);
+  assert.equal(f.state().state, 'ready');
+  assert.deepEqual(f.selected(), [n.id]);
+  assert.deepEqual(f.fields(), ['local', 'local body']);
+  f.published();
+  await f.answer(2, failed);
+  assert.equal(f.state().state, 'unavailable');
+  assert.equal(f.notesDetailContent.hidden, true);
+  f.save();
+  assert.equal(f.commands.length, 0);
+  f.list();
+  await f.answer(3, notesReply('fresh', [n]));
+  assert.deepEqual(f.fields(), ['local', 'local body']);
+});
+
+test('Notes keeps ordinary fields through publication, project changes and a conflicting revision', async () => {
+  const a = noteCard('anchor', 'A'), n = noteCard('ordinary', 'saved', false);
+  const f = notesWorkspaceFixture();
+  f.open(a.id);
+  f.published();
+  await f.answer(1, notesReply('current', [a, n]));
+  f.pick(n.id); f.edit('', 'working');
+  f.published();
+  assert.deepEqual(f.fields(), ['', 'working']);
+  await f.answer(2, notesReply('next', [a, n]));
+  await f.answer(0, notesReply('older', [a, n]));
+  assert.deepEqual(f.fields(), ['', 'working']);
+  assert.deepEqual(f.selected(), [n.id]);
+  assert.equal(f.state().documentHash, 'next');
+  f.published();
+  f.project('other'); f.list();
+  await f.answer(4, notesReply('other-doc', [noteCard(n.id, 'other book', false)], 'other'));
+  await f.answer(3, notesReply('delayed', [a, n]));
+  assert.deepEqual(f.fields(), [n.title, 'other book']);
+  f.project('book', true); f.open(a.id);
+  await f.answer(5, notesReply('returned', [a, { ...n, title: 'changed elsewhere' }]));
+  f.pick(n.id);
+  assert.deepEqual(f.fields(), ['', 'working']);
+  f.save();
+  assert.equal(f.commands.length, 0);
+});
+
+test('Notes invalidates the first opening across a round trip to a different project', async () => {
+  const f = notesWorkspaceFixture();
+  const a = noteCard('target', 'A');
+  f.open(a.id);
+  f.project('different');
+  f.project('book', true);
+  await f.answer(0, notesReply('superseded', [a]));
+  assert.equal(f.notesDetailContent.hidden, true);
+  assert.deepEqual(f.selected(), []);
+  f.open(a.id);
+  await f.answer(1, notesReply('foreign', [a], 'different'));
+  assert.equal(f.notesDetailContent.hidden, true);
+  f.notesDeleteButton.emit('click');
+  assert.equal(f.commands.length, 0);
+  f.close();
+  f.list();
+  await f.answer(2, notesReply('current', [noteCard('first', 'ordinary', false), a]));
+  assert.deepEqual(f.selected(), ['first']);
+});
+
+test('Notes never falls through to another record on a missing target or a rejected refresh', async () => {
+  const b = noteCard('neighbor', 'B', false);
+  const f = notesWorkspaceFixture();
+  f.open('missing');
+  await f.answer(0, notesReply('initial', [b]));
+  assert.deepEqual(f.selected(), []);
+  f.published();
+  await f.answer(1, notesReply('updated', [b]));
+  assert.deepEqual(f.selected(), []);
+  f.save();
+  f.notesDeleteButton.emit('click');
+  assert.equal(f.commands.length, 0);
+  f.pick(b.id);
+  f.edit('local', 'mine');
+  f.published();
+  f.published();
+  await f.answer(3, notesReply('newest', [b]));
+  f.queries[2].reject(new Error('superseded'));
+  await f.tick();
+  assert.equal(f.state().state, 'ready');
+  assert.deepEqual(f.fields(), ['local', 'mine']);
+  f.published();
+  f.queries[4].reject(new Error('unavailable'));
+  await f.tick();
+  assert.equal(f.state().state, 'unavailable');
+  assert.equal(f.notesDetailContent.hidden, true);
+  f.save();
+  assert.equal(f.commands.length, 0);
+});
+
+test('Notes keeps edits made after an ordinary update was submitted', async () => {
+  const n = noteCard('ordinary', 'saved', false), a = noteCard('anchor', 'A');
+  for (const editAgain of [true, false]) {
+    const f = notesWorkspaceFixture();
+    f.open(a.id);
+    await f.answer(0, notesReply('original', [a, n]));
+    f.pick(n.id);
+    f.edit('First', 'B1'); f.save();
+    assert.equal(f.commands.length, 1);
+    const sent = f.commands[0];
+    assert.equal(sent.id, 'cmd.project.notes.update');
+    assert.equal(sent.payload.noteId, n.id);
+    if (editAgain) f.edit('', 'B2');
+    const expected = editAgain ? ['', 'B2'] : ['First', 'B1'];
+    const saved = { ...noteCard(n.id, 'B1', false), title: 'First' };
+    sent.resolve({ value: { ok: true, note: saved } });
+    await f.tick();
+    assert.equal(f.state().state, 'loading');
+    assert.deepEqual(f.fields(), expected);
+    await f.answer(1, notesReply('saved', [a, saved]));
+    assert.deepEqual(f.selected(), [n.id]);
+    assert.deepEqual(f.fields(), expected);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.queries.length, 2);
+    assert.equal(f.notesSaveButton.disabled, false);
+  }
+});
+
+test('Notes compares edits during readback with the acknowledged update and rejects a different revision', async () => {
+  for (const foreign of [false, true]) {
+    const f = notesWorkspaceFixture();
+    const a = noteCard('target', 'A'), n = noteCard('ordinary', 'B0', false);
+    f.open(a.id);
+    await f.answer(0, notesReply('initial', [a, n]));
+    f.pick(n.id);
+    f.edit('First', 'B1');
+    f.save();
+    const saved = { ...noteCard(n.id, 'B1', false), title: 'First' };
+    f.commands[0].resolve({ value: { ok: true, note: saved } });
+    await f.tick();
+    assert.equal(f.state().state, 'loading');
+    assert.equal(f.queries.length, 2);
+    f.edit('', 'B2');
+    assert.deepEqual(f.fields(), ['', 'B2']);
+    const returned = foreign ? { ...saved, body: 'B3', contentHash: 'hash-B3' } : saved;
+    await f.answer(1, notesReply('readback', [a, returned]));
+    assert.deepEqual(f.fields(), ['', 'B2']);
+    assert.deepEqual(f.selected(), [n.id]);
+    assert.equal(f.commands.length, 1);
+    f.save();
+    assert.equal(f.commands.length, foreign ? 1 : 2);
+    assert.equal(f.notesSaveButton.disabled, foreign);
+    if (!foreign) {
+      assert.equal(f.commands[1].id, 'cmd.project.notes.update');
+      assert.deepEqual(f.commands[1].payload, { projectId: 'book', noteId: n.id, title: '', body: 'B2' });
+    }
+  }
+  for (const switchOwner of [false, true]) {
+    const f = notesWorkspaceFixture();
+    const n = noteCard('ordinary', 'B0', false);
+    f.list();
+    await f.answer(0, notesReply('initial', [n]));
+    f.edit('First', 'B1'); f.save();
+    if (switchOwner) { f.close(); f.list(); }
+    const saved = { ...noteCard(n.id, 'B1', false), title: 'First' };
+    f.commands[0].resolve({ value: { ok: switchOwner, note: saved } });
+    await f.tick();
+    if (!switchOwner) f.published();
+    assert.equal(f.queries.length, 2);
+    await f.answer(1, notesReply('different', [saved]));
+    f.edit('', 'B2'); f.save();
+    assert.equal(f.commands.length, 1);
+    assert.deepEqual(f.fields(), ['', 'B2']);
+  }
+});
+
+test('Notes anchors the first manuscript edit during refresh to the displayed revision', async () => {
+  const { buildNotesReadModel } = await import(require('node:url').pathToFileURL(
+    path.join(__dirname, '../src/core/notesStorage.mjs')).href);
+  const projection = text => ({
+    ...notesReply('', []),
+    ...buildNotesReadModel({ schemaVersion: 1, projectId: 'book', notes: [noteCard('source', text)] },
+      { projectId: 'book', includeDeleted: true, now: () => '2025-01-01T00:00:00.000Z' }),
+  });
+  const initial = projection('A0'), edited = noteCard('source', 'A2').manuscript.body;
+  for (const changed of [true, false]) {
+    const f = notesWorkspaceFixture();
+    f.open('source');
+    await f.answer(0, initial);
+    assert.deepEqual(f.manuscript(), { body: initial.notes[0].manuscript.body, editable: true });
+    f.published();
+    assert.equal(f.state().state, 'loading');
+    f.writeManuscript(edited);
+    f.save();
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.queries.length, 2);
+    const refreshed = changed ? projection('A1') : initial;
+    await f.answer(1, refreshed);
+    assert.deepEqual(f.manuscript().body, edited);
+    assert.equal(f.state().documentHash, refreshed.documentHash);
+    f.save();
+    assert.equal(f.queries.length, 3);
+    assert.deepEqual(structuredClone(f.queries[2].payload), { projectId: 'book' });
+    await f.answer(2, refreshed);
+    assert.equal(f.commands.length, changed ? 0 : 1);
+    assert.equal(f.draftHash(), initial.notes[0].contentHash);
+    assert.deepEqual(f.manuscript().body, edited);
+    if (changed) {
+      assert.notEqual(initial.notes[0].contentHash, refreshed.notes[0].contentHash);
+      assert.match(f.notesStatusElement.textContent, /изменилась/);
+    } else {
+      assert.equal(f.commands[0].id, 'cmd.project.notes.update');
+      assert.deepEqual(f.commands[0].payload, {
+        projectId: 'book', subjectId: 'scene:session', expectedSceneSha256: noteSceneHash,
+        expectedDocumentHash: initial.documentHash, noteId: 'source',
+        manuscript: { kind: 'footnote', bodyJson: JSON.stringify(edited), offsetUtf16: 82 },
+      });
+    }
+  }
+});
+
 test('MAC-16 reads the installed Notes DecorationSet only on the pre-Save owned view', async () => {
   const { runInNewContext } = require('node:vm');
   const [{ Schema }, { EditorState }, { Editor }, { ManuscriptNoteReferences, applyManuscriptNoteProjection },
