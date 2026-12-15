@@ -1743,7 +1743,8 @@ function markdownVisibleScene() {
     documentEpoch: document.querySelector('#status')?.ordinarySaveDocumentEpoch || 0 };
 }
 
-function markdownEditFocused(document, owner, expected, observeRefusal) {
+function markdownEditFocused(document, owner, expected, observeRefusal, retainView) {
+  let checkedView;
   const view = document.querySelector('#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror[contenteditable="true"]');
   const rows = [...document.querySelectorAll('.tree__row[data-active-document="true"][aria-current="true"]')]
     .filter(row => row.getClientRects().length);
@@ -1755,7 +1756,7 @@ function markdownEditFocused(document, owner, expected, observeRefusal) {
   };
   if (refused(!owner, 'owner-missing') || refused(!view?.isConnected, 'view-disconnected')
     || refused(!view.getClientRects().length, 'view-hidden') || refused(view.editor?.isDestroyed !== false, 'editor-liveness')
-    || refused(view.editor.view.dom !== view, 'editor-view') || refused(rows.length !== 1, 'row-cardinality')
+    || refused((checkedView = view.editor.view).dom !== view, 'editor-view') || refused(rows.length !== 1, 'row-cardinality')
     || refused(rows[0].dataset.documentId !== expected.documentId, 'row-document')
     || refused(epoch !== expected.documentEpoch, 'save-epoch')
     || refused(owner.view && (owner.view !== view || owner.editor !== view.editor), 'retained-owner')) {
@@ -1771,6 +1772,7 @@ function markdownEditFocused(document, owner, expected, observeRefusal) {
       owner.documentId = expected.documentId;
       owner.documentEpoch = expected.documentEpoch;
     }
+    retainView?.(checkedView);
     // On Chromium Tiptap may defer the actual DOM focus to the next frame.
     view.editor.commands.focus('end');
   }
@@ -4437,7 +4439,18 @@ const mac16RecoveryDirectory = '.yalken/recovery';
 function mac16FocusEvaluation(focus, document, owner, expected, pinMatches) {
   let ownedRefusal;
   try {
-    const ready = focus(document, owner, expected, pinMatches ? error => { ownedRefusal = error; } : undefined);
+    // Capture the View that passed the stock guard, before commands.focus
+    // can synchronously replace it. The guard calls this only on first focus.
+    const retainView = view => {
+      const { view: dom, editor } = owner;
+      const wire = window.__mac16Authoring, publication = wire?.last;
+      owner.sameFocus = sample => sample?.epoch === expected.documentEpoch && window.__mac16FocusOwner === owner &&
+        window.__mac16FocusDocument === document && owner.view === dom && owner.editor === editor &&
+        dom.editor === editor && editor.view === view && view.dom === dom && wire === window.__mac16Authoring &&
+        publication && wire.last === publication && publication.documentId === expected.documentId;
+    };
+    const ready = focus(document, owner, expected, pinMatches ? error => { ownedRefusal = error; } : undefined,
+      pinMatches ? retainView : undefined);
     // An unbound document cannot supply a readiness value, even if the stock focus call returned one.
     return pinMatches ? ready : undefined;
   } catch (error) {
@@ -4533,6 +4546,15 @@ function mac16ReadOwnedDecoration(sample, expected = null) {
   } catch {
     return { state: 'UNAVAILABLE' };
   }
+}
+
+// Only the extra evidence is enriched. The History snapshot must keep its exact
+// original shape so that both cancel checks still compare the entire editor.
+function mac16WithOwnedDecoration(read, expected, history = false) {
+  return '(() => { const sample = ' + read +
+    '; const decoration = (' + mac16ReadOwnedDecoration + ')(sample, ' + JSON.stringify(expected) +
+    '); try { decoration.sameFocus = window.__mac16FocusOwner?.sameFocus?.(sample) === true; } catch { decoration.sameFocus = false; }' +
+    (history ? 'return { editor: sample, decoration };' : 'if (sample) sample.ownedDecoration = decoration; return sample;') + ' })()';
 }
 
 function mac16MatchOwnedDecoration(snapshot, observedNoteHash, savedNoteHash) {
@@ -6049,6 +6071,35 @@ function mac16SaveSample(phase, value, observed, previous, saved) {
   return sample;
 }
 
+// Compare endpoints only. No inference about the interval or the source of a
+// callback. The link covers the already emitted FINAL row, not any note hash.
+function mac16LateDecorationProof(final, before, first, late, baseline, previous, saved, frameCurrent) {
+  const valid = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+  const state = late.editor, sample = late.decoration;
+  const p = final?.physical;
+  if (!frameCurrent || !p?.authority || !p.v5 || !p.peerExact || !p.notesExact || p.readFailed ||
+      !valid(previous) || !valid(saved) || previous === saved || final.keyProof?.refs !== 'VERIFIED_DISTINCT' ||
+      baseline.transactionId !== p.transaction || baseline.revision !== p.revision || p.revision !== final.ack ||
+      baseline.sceneDigest !== p.scene || baseline.manifestDigest !== p.manifest ||
+      baseline.marker !== p.marker || baseline.notes !== p.notes || p.notes !== p.afterDigest ||
+      before?.ownedDecoration?.state !== 'OWNED' || first?.ownedDecoration?.state !== 'OBSERVED' ||
+      final.ownedDecoration?.state !== 'OBSERVED' || sample?.state !== 'OBSERVED' ||
+      ![before.ownedDecoration, first.ownedDecoration, sample].every(item => item.sameFocus === true) ||
+      !Number.isSafeInteger(before.wire?.serial) || before.wire.serial < 1 ||
+      !Number.isSafeInteger(before.wire.ackCount) || before.wire.ackCount < 0 || ![1, 2].includes(final.ackCount) ||
+      !Number.isSafeInteger(first.wire?.ackCount) || first.wire.ackCount !== before.wire.ackCount + final.ackCount ||
+      state?.wire?.ackCount !== first.wire.ackCount || ![before, first, state].every(item =>
+        item?.sameView === true && item.sceneId === final.scene && item.epoch === final.epoch &&
+        item.wire?.serial === before.wire.serial && item.wire.last?.projectId === final.project &&
+        item.wire.last.documentId === final.scene && isDeepStrictEqual(item.doc, before.doc)) ||
+      ![first, state].every(item => item.pending === false && item.save === 'Save: saved' &&
+        item.wire.ack?.dirty === false && item.wire.ack.saved === final.ack && item.wire.ack.latest === final.ack)) return;
+  const value = sample.noteHash;
+  if (value !== null && (!valid(value) || !sample.count)) return;
+  const key = value === null ? 'NO_KEY' : value === previous ? 'OLD' : value === saved ? 'NEW' : 'OTHER';
+  return { key, link: sha256(JSON.stringify([final, key])) };
+}
+
 // The original Save and widget failure own the verdict. The two bounded child
 // samples become one collector receipt even if only the pre-verdict sample arrives.
 async function mac16ObserveSaveWindow(observed, observer, { save, widget, physical, firstFailure, emit, firstRenderer }) {
@@ -6673,6 +6724,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   trace.at('checkpoint-created-role');
   const chosen = mac16AddedSnapshot(snapshots, selected.file, archived);
   mark('current-setup');
+  const initialFrame = focusFrame.focusToken(frame);
   await focusEnd(first);
   const caretSource = await mac16ReadPreparedBook(root, prepared, trace);
   assert.deepEqual(caretSource.transaction, readback.transaction, 'MAC-16 verified insertion source');
@@ -6721,9 +6773,8 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     },
   });
   const stockWidgetRead = '(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())';
-  const withOwnedDecoration = (read, expected) => '(() => { const sample = ' + read +
-    '; if (sample) sample.ownedDecoration = (' + mac16ReadOwnedDecoration + ')(sample, ' + JSON.stringify(expected) +
-    '); return sample; })()';
+  const withOwnedDecoration = mac16WithOwnedDecoration;
+  let firstOwned, finalSample;
   let beforeOwned, sampledDecoration = false, observedNoteHash = null, savedNoteHash = null;
   const readBeforeOwned = async () => {
     const frameCurrent = focusFrame.focusCurrent(frame, caretFrame);
@@ -6760,6 +6811,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
           if (beforeOwned?.ownedDecoration?.state === 'OWNED' && sample?.state === 'OBSERVED' && owned &&
               Number.isSafeInteger(observed.ack) && observed.ack > 0 && state.wire.ack?.latest === observed.ack &&
               state.wire.ack.dirty === false && Number.isSafeInteger(callbacks) && callbacks >= 1 && callbacks === observed.ackCount) {
+            firstOwned = state;
             observedNoteHash = sample.noteHash;
             observed.ownedDecoration = { state: 'OBSERVED', ackState: callbacks === 1 ? 'EXACT' : 'AMBIGUOUS',
               count: sample.count, frame: sha256(JSON.stringify(frame)), bundle: diagnostic.rendererSHA,
@@ -6779,7 +6831,9 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     },
     firstFailure: trace.fail,
     emit(phase, value) {
-      receipt(phase, mac16SaveSample(phase, value, observedNoteHash, previousNoteHash, savedNoteHash));
+      const sample = mac16SaveSample(phase, value, observedNoteHash, previousNoteHash, savedNoteHash);
+      receipt(phase, sample);
+      if (phase === 'mac16-post-save') finalSample = { phase, ...sample };
     },
   });
   trace.at('current-v2-read');
@@ -6801,13 +6855,18 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   trace.at('history-view-pin');
   assert.equal(await evaluate('(' + mac16BindHistoryView + ')()'), true);
   trace.at('diff-current-editor');
-  const beforeEditor = await editor();
+  const late = await evaluate(withOwnedDecoration('(' + mac16ReadEditor + ')()', expectedDecoration, true));
+  const beforeEditor = late.editor;
   trace.at('diff-current-editor-authority');
   assert.ok(trace.test('diff-editor-view', beforeEditor.sameView) && trace.test('diff-editor-pending', !beforeEditor.pending)
     && trace.test('diff-editor-ack', beforeEditor.wire.ack.saved === baseline.revision));
   mark('diff-and-cancel');
   trace.at('diff-frame');
   await sameFrame();
+  const lateProof = mac16LateDecorationProof(finalSample, beforeOwned, firstOwned, late, { ...baseline,
+    marker: before.proof[relative(documents, projectTransaction.commitPathFor(selected.file))]?.sha256,
+    notes: before.proof[relative(documents, join(book, 'notes.craftsman.json'))]?.sha256,
+  }, previousNoteHash, savedNoteHash, focusFrame.focusCurrent(frame, initialFrame));
   trace.at('diff-select-input');
   await click(mac16History + ' [data-scene-history-snapshot="' + chosen.id + '"]');
   await until(async () => {
@@ -6834,7 +6893,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   await unchanged();
   trace.at('cancel-diff-oracle');
   assert.deepEqual(await history(), expectedDiff);
-  receipt('mac16-history-cancel', { sceneId: first, snapshotId: chosen.id, transactionId: baseline.transactionId });
+  receipt('mac16-history-cancel', { sceneId: first, snapshotId: chosen.id, transactionId: baseline.transactionId, lateProof });
 
   const related = [selected.file, selected.file + '.wp201-commit.json', selected.manifestPath, join(book, 'notes.craftsman.json')];
   const checkVersion = async (text, bytes, anchor, oldTx, oldProof, oldSnapshots, backupContent, previousEditor, undo) => {
@@ -8170,6 +8229,7 @@ async function testMac16History() {
 }
 
 export { mac16NotesObserver, mac16ObserveSaveWindow, mac16SaveSample, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration,
+  mac16FocusEvaluation, mac16WithOwnedDecoration, mac16LateDecorationProof,
   mac16FirstNotesBinding, mac16FirstRendererCallObserver, mac16FirstRendererCallReadback };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

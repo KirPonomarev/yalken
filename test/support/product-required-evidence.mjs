@@ -707,6 +707,36 @@ function mac16DecorationKeyReceipt(prefix, row, decoration, durable) {
   return proof.oldMatch ? 'OLD' : decoration.matchesExpected ? 'NEW' : 'OTHER';
 }
 
+// The sample is taken before selecting History and transported by the existing
+// cancel record. A missing or mismatched link changes only this late category.
+function mac16LateDecorationKey(rows, row, prefix, firstKey, firstCall, normalEof) {
+  const cancels = rows.filter(r => r.phase === 'mac16-history-cancel');
+  const [cancel] = cancels;
+  const index = phase => rows.findIndex(r => r.phase === phase);
+  const end = rows.findIndex(r => r.phase === 'mac16-history-eof' && r.phaseName === 'warm');
+  const proof = closedFields(cancel?.lateProof, { key: oneOf('OLD', 'NEW', 'OTHER', 'NO_KEY'), link: hash });
+  if (firstKey === 'UNKNOWN' || !normalEof || !prefix || !proof || Object.keys(cancel.lateProof).length !== 2 ||
+      cancels.length !== 1 || rows.some(r => r !== cancel && Object.hasOwn(r, 'lateProof')) ||
+      !(index('mac16-history-package') < index('mac16-history-prepared') &&
+        index('mac16-history-prepared') < rows.indexOf(prefix) && rows.indexOf(row) < rows.indexOf(cancel) &&
+        rows.indexOf(cancel) < end) || !identifier(cancel.snapshotId) || cancel.sceneId !== row.scene ||
+      cancel.transactionId !== row.physical.transaction || ![1, 2].includes(row.ackCount) ||
+      firstCall?.callbacks !== row.ackCount || !['OBSERVED', 'AMBIGUOUS_ACK'].includes(firstCall.state) ||
+      !firstCall.request || !firstCall.ackOrdinal || row.query?.detachUnconfirmed) return 'UNKNOWN';
+  // A later failure can omit Restore or Undo. Any present steps must still
+  // follow the cancel of this snapshot, in order, within the warm process.
+  const after = rows.filter(r => ['mac16-history-restored', 'mac16-history-undone'].includes(r.phase));
+  const [restored, undone] = after;
+  if (after.length > 2 || (restored && (restored.phase !== 'mac16-history-restored' ||
+      rows.indexOf(restored) <= rows.indexOf(cancel) || rows.indexOf(restored) >= end ||
+      restored.sceneId !== cancel.sceneId || restored.snapshotId !== cancel.snapshotId ||
+      !hash(restored.transactionId) || restored.transactionId === cancel.transactionId)) ||
+      (undone && (undone.phase !== 'mac16-history-undone' || rows.indexOf(undone) >= end ||
+        undone.sceneId !== cancel.sceneId || !hash(undone.transactionId) ||
+        [cancel.transactionId, restored.transactionId].includes(undone.transactionId)))) return 'UNKNOWN';
+  return proof.link === digest(json([row, proof.key])) ? proof.key : 'UNKNOWN';
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -716,7 +746,7 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   const packaged = rows.filter(r => r.phase === 'mac16-history-package');
   const base = prepared[0], app = packaged[0];
   const capture = row.phase === beforeWidgetPhase ? 'BEFORE_WIDGET' : 'FINAL';
-  const provenance = { phase, capture, normalEof, awaitSiteShape: 'UNKNOWN', decorationKey: 'UNKNOWN',
+  const provenance = { phase, capture, normalEof, awaitSiteShape: 'UNKNOWN', decorationKey: 'UNKNOWN', lateDecorationKey: 'UNKNOWN',
     collector: child.modules?.collector, observer: child.modules?.observer,
     seal: digest(json(sealed)), head: sealed.head, tree: sealed.tree, run: sealed.run, attempt: sealed.attempt, asar: sealed.bundle.asar };
   if (!hash(provenance.collector) || !hash(provenance.observer) || !base || !app) return { ...provenance, grade: 'UNBOUND' };
@@ -770,12 +800,13 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   }) : undefined;
   const evidence = mac16AwaitEvidence(row, firstRendererCall, durable);
   const prefix = capture === 'FINAL' ? prefixes[0] : undefined;
+  const decorationKey = mac16DecorationKeyReceipt(prefix, row, ownedDecoration, durable);
   return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
     ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
     grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}),
     ...(firstRendererCall ? { firstRendererCall } : {}),
     ...evidence, awaitSiteShape: mac16AwaitSiteReceipt(prefix, row, firstRendererCall, evidence),
-    decorationKey: mac16DecorationKeyReceipt(prefix, row, ownedDecoration, durable) };
+    decorationKey, lateDecorationKey: mac16LateDecorationKey(rows, row, prefix, decorationKey, firstRendererCall, normalEof) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {
