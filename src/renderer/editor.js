@@ -809,6 +809,14 @@ let manuscriptProjectionRequest = 0;
 let pendingManuscriptSaveQuery = null;
 const manuscriptDrafts = new Map();
 const ordinaryNoteDrafts = new Map();
+const captureDrafts = new Map();
+// Key by the actual input revision, including when two sends have identical text.
+const captureSubmissions = new Map();
+let captureVisit = 0;
+let captureDiscardButton = null;
+const NOTES_CAPTURE_TITLE_LIMIT = 512;
+const rejectedCaptureTitles = new WeakSet();
+let captureTitleHint = null;
 const storyDrafts = new Map();
 let storyMutationPending = false;
 let pendingStoryRequestId = null;
@@ -817,9 +825,16 @@ let storyEditorPanel = null;
 let destroyStoryEditor = null;
 let notesMutationPending = 0;
 function guardManuscriptNoteDraftUnload(event) {
-  if (!manuscriptDrafts.size && !notesMutationPending && !storyDrafts.size && !storyMutationPending) return;
+  const authoring = manuscriptDrafts.size || notesMutationPending || storyDrafts.size || storyMutationPending;
+  if (!authoring && !captureDrafts.size && !captureSubmissions.size) return;
   event.preventDefault(); event.returnValue = false; event.stopImmediatePropagation();
-  setNotesWorkspaceStatus(notesMutationPending ? 'Дождитесь сохранения сноски.' : 'Закрытие отменено: сохраните текст сноски или колонтитула либо отмените изменения.');
+  if (authoring) {
+    setNotesWorkspaceStatus(notesMutationPending ? 'Дождитесь сохранения сноски.' : 'Закрытие отменено: сохраните текст сноски или колонтитула либо отмените изменения.');
+    return;
+  }
+  const message = 'Закрытие отменено. В «Заметках» сохраните или отмените черновик в разделе «Быстрый захват».';
+  setNotesWorkspaceStatus(message);
+  updateStatusText(message, { visible: true });
 }
 window.addEventListener('beforeunload', guardManuscriptNoteDraftUnload, { capture: true });
 let currentRightTab = 'inspector';
@@ -13097,7 +13112,180 @@ function normalizeNotesWorkspaceReadModel(result = {}) {
   };
 }
 
+// The fields belong to the book, independently of the selected note and its refreshes.
+function updateCaptureChoices() {
+  if (!captureDiscardButton) return;
+  captureDiscardButton.hidden = !captureDrafts.size && !captureSubmissions.size;
+  const uncertain = [...captureSubmissions.values()].some(entry => entry.unknown);
+  captureDiscardButton.textContent = uncertain ? 'Сверьте список заметок. Есть неподтверждённые отправки…'
+    : captureSubmissions.size ? 'Черновики и отправки быстрого захвата…' : 'Отменить черновик быстрого захвата…';
+}
+
+// The workspace status belongs to list reads and commands, including earlier sends.
+function showCaptureTitleError(draft) {
+  if (!captureTitleHint || !notesCaptureTitle) return;
+  const rejected = rejectedCaptureTitles.has(draft);
+  captureTitleHint.hidden = !rejected;
+  if (rejected) {
+    notesCaptureTitle.setAttribute('aria-invalid', 'true');
+    notesCaptureTitle.setAttribute('aria-describedby', captureTitleHint.id);
+  } else {
+    notesCaptureTitle.removeAttribute('aria-invalid');
+    notesCaptureTitle.removeAttribute('aria-describedby');
+  }
+}
+
+function restoreCaptureFields() {
+  const draft = captureDrafts.get(currentProjectId);
+  if (notesCaptureTitle) {
+    notesCaptureTitle.disabled = !currentProjectId;
+    notesCaptureTitle.value = draft?.title ?? '';
+  }
+  if (notesCaptureBody) {
+    notesCaptureBody.disabled = !currentProjectId;
+    notesCaptureBody.value = draft?.body ?? '';
+  }
+  const submit = notesCaptureForm?.querySelector('[data-notes-create]');
+  if (submit) submit.disabled = !currentProjectId;
+  showCaptureTitleError(draft);
+  updateCaptureChoices();
+}
+
+function rememberCaptureInput() {
+  if (!currentProjectId || notesWorkspaceState.projectId !== currentProjectId || notesWorkspace?.hidden) return;
+  const title = notesCaptureTitle?.value ?? '', body = notesCaptureBody?.value ?? '';
+  // Replace the pair even when the user types the original text again.
+  const previous = captureDrafts.get(currentProjectId);
+  const draft = title || body ? { title, body } : null;
+  // Clearing both fields may take two input events. Follow only direct erasures
+  // of the submitted pair, never a later edit or a discard from the dialog.
+  if (previous && (!draft || (previous.title && !title && previous.body === body)
+      || (previous.body && !body && previous.title === title))) {
+    for (const send of captureSubmissions.values()) {
+      if (send.pending && send.owner === currentProjectId && send.visit === captureVisit
+          && (send.draft === previous || send.clearingDraft === previous)) {
+        send.clearingDraft = draft;
+      }
+    }
+  }
+  if (draft && rejectedCaptureTitles.has(previous) && title.trim().length > NOTES_CAPTURE_TITLE_LIMIT) {
+    rejectedCaptureTitles.add(draft);
+  }
+  showCaptureTitleError(draft);
+  if (draft) captureDrafts.set(currentProjectId, draft);
+  else captureDrafts.delete(currentProjectId);
+  updateCaptureChoices();
+}
+
+function forgetCaptureDraft(owner, draft) {
+  if (captureSubmissions.get(draft)?.owner === owner) captureSubmissions.delete(draft);
+  if (draft && captureDrafts.get(owner) === draft) {
+    captureDrafts.delete(owner);
+    if (owner === currentProjectId) restoreCaptureFields();
+  }
+  updateCaptureChoices();
+}
+
+function chooseCaptureDraftToDiscard() {
+  if ((!captureDrafts.size && !captureSubmissions.size) || notesWorkspace?.hidden) return;
+  const visit = captureVisit;
+  const choices = new Map();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal__content';
+  dialog.setAttribute('aria-labelledby', 'notes-discard-title');
+  const title = document.createElement('h2');
+  title.className = 'modal__title';
+  title.id = 'notes-discard-title';
+  title.textContent = 'Черновики быстрого захвата';
+  const select = document.createElement('select');
+  select.className = 'notes-button';
+  select.setAttribute('aria-label', 'Книга с несохранённым черновиком');
+  const placeholder = document.createElement('option');
+  placeholder.textContent = 'Выберите черновик';
+  placeholder.disabled = placeholder.selected = true;
+  select.append(placeholder);
+  function addChoice(owner, draft, active) {
+    const option = document.createElement('option');
+    const name = projectLibraryState.entries.find(entry => entry.projectId === owner)?.projectName;
+    const book = owner === currentProjectId ? 'Текущая книга' : (name ? name + ' · ' : 'Книга ') + owner;
+    const send = captureSubmissions.get(draft);
+    const state = send?.pending ? 'отправляется' : send?.unknown ? 'сверьте список перед повторной отправкой' : 'не сохранено';
+    option.textContent = book + (active ? ' · в форме' : '') + (send ? ' · №' + send.visit + ' · ' + state : '');
+    choices.set(option, { owner, draft, active, send });
+    select.append(option);
+  }
+  for (const [owner, draft] of captureDrafts) addChoice(owner, draft, true);
+  for (const [draft, send] of captureSubmissions) {
+    if (captureDrafts.get(send.owner) !== draft) addChoice(send.owner, draft, false);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'modal__actions';
+  const cancel = document.createElement('button'), discard = document.createElement('button');
+  const restore = document.createElement('button');
+  cancel.type = discard.type = restore.type = 'button';
+  cancel.className = discard.className = restore.className = 'modal__button';
+  cancel.textContent = 'Оставить черновик';
+  discard.textContent = 'Удалить черновик';
+  restore.textContent = 'Вернуть в пустую форму';
+  discard.disabled = restore.disabled = true;
+  const selection = () => choices.get(select.children[select.selectedIndex]);
+  const canReview = item => item?.active && item.send?.unknown && item.owner === currentProjectId
+    && item.owner === notesWorkspaceState.projectId && item.send.reviewedVisit !== captureVisit
+    && notesCaptureTitle.value === item.draft.title && notesCaptureBody.value === item.draft.body;
+  const canRestore = item => item && !item.active && !item.send?.pending
+    && item.owner === currentProjectId && item.owner === notesWorkspaceState.projectId
+    && !captureDrafts.has(item.owner) && !notesCaptureTitle.value && !notesCaptureBody.value;
+  select.addEventListener('change', () => {
+    const item = selection();
+    discard.disabled = !item || item.send?.pending === true;
+    restore.textContent = canReview(item) ? 'Список проверен. Разрешить повтор' : 'Вернуть в пустую форму';
+    restore.disabled = !canRestore(item) && !canReview(item);
+  });
+  let finished = false;
+  function finish(action) {
+    if (finished) return;
+    finished = true;
+    const item = selection();
+    if (dialog.open) dialog.close();
+    dialog.remove();
+    if (visit !== captureVisit || notesWorkspace?.hidden) return;
+    if (item && captureSubmissions.get(item.draft) === item.send
+        && (captureDrafts.get(item.owner) === item.draft) === item.active && !item.send?.pending) {
+      if (action === 'discard' && !discard.disabled) forgetCaptureDraft(item.owner, item.draft);
+      if (action === 'restore' && !restore.disabled && canReview(item)) {
+        captureSubmissions.set(item.draft, { ...item.send, reviewedVisit: visit });
+        setNotesWorkspaceStatus('Для повторной отправки нажмите «Сохранить».');
+      }
+      if (action === 'restore' && !restore.disabled && canRestore(item)) {
+        captureDrafts.set(item.owner, item.draft);
+        restoreCaptureFields();
+        notesCaptureBody.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (!captureDiscardButton.hidden) captureDiscardButton.focus({ preventScroll: true });
+    else notesCaptureBody?.focus({ preventScroll: true });
+  }
+  cancel.addEventListener('click', () => finish(false));
+  discard.addEventListener('click', () => finish('discard'));
+  restore.addEventListener('click', () => finish('restore'));
+  dialog.addEventListener('keydown', event => event.stopPropagation());
+  dialog.addEventListener('cancel', event => { event.preventDefault(); finish(false); });
+  dialog.addEventListener('close', () => finish(false));
+  actions.append(cancel, discard, restore);
+  dialog.append(title, select, actions);
+  document.body.append(dialog);
+  try {
+    dialog.showModal();
+    cancel.focus({ preventScroll: true });
+  } catch {
+    finish(false);
+  }
+}
+
 function resetNotesForProject() {
+  captureVisit++;
+  restoreCaptureFields();
   notesWorkspaceState = {
     projectId: currentProjectId, state: 'idle', selection: {}, targetId: '', selectedId: '',
     notes: [], counts: { total: 0, deleted: 0, inbox: 0 }, includeDeleted: true,
@@ -13657,6 +13845,7 @@ async function refreshNotesWorkspace(options = {}) {
 }
 
 function showNotesWorkspace(targetId = '') {
+  captureVisit++;
   if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
   const target = targetId || (!notesWorkspace?.hidden && notesWorkspaceState.targetId) || '';
   notesWorkspaceState = {
@@ -13682,6 +13871,7 @@ function showNotesWorkspace(targetId = '') {
 
 function hideNotesWorkspace() {
   if (notesWorkspace) {
+    captureVisit++;
     notesWorkspaceState = { ...notesWorkspaceState, state: 'idle', selection: {}, targetId: '' };
   }
   notesWorkspace?.setAttribute('hidden', '');
@@ -13779,13 +13969,48 @@ function hideManualMapPlanWorkspace() {
   mainContent?.classList.remove('main-content--manual-map');
 }
 
-async function runNotesMutation(commandId, payload, successStatus, onFailure, onAccepted) {
+async function runNotesMutation(commandId, payload, successStatus, onFailure, onAccepted, captureSubmission) {
   notesMutationPending++;
   try {
   const requestProjectId = currentProjectId, selection = notesWorkspaceState.selection;
-  const result = await dispatchUiCommand(commandId, payload);
-  if (requestProjectId !== currentProjectId || selection !== notesWorkspaceState.selection) return null;
+  const ownsSubmission = () => requestProjectId === currentProjectId
+    && (!captureSubmission || (captureSubmission.visit === captureVisit && requestProjectId === notesWorkspaceState.projectId));
+  let result;
+  try {
+    result = await dispatchUiCommand(commandId, payload, captureSubmission ? {
+      isCurrentPresentation: () => ownsSubmission() && selection === notesWorkspaceState.selection,
+    } : undefined);
+  } catch (error) {
+    if (!captureSubmission) throw error;
+    result = null;
+  }
   const notesResult = getNotesCommandResult(result);
+  if (captureSubmission) {
+    // Settle the dispatched pair even if a newer send now owns the list and the card.
+    const { draft, owner } = captureSubmission;
+    if (captureSubmissions.get(draft) !== captureSubmission) return null;
+    // Only these project checks are known to stop Create before a write.
+    // A bridge or storage error can also mean the acknowledgement was lost.
+    const failure = result?.error;
+    const refused = result?.ok === false && failure?.op === commandId
+      && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(failure.reason)
+      && failure.code === 'E_' + failure.reason;
+    const accepted = result?.ok !== false && result?.value?.ok !== false
+      && typeof notesResult?.note?.id === 'string' && notesResult.note.id.trim() !== ''
+      && notesResult.note.title === payload.title && notesResult.note.body === payload.body;
+    // Explicitly clearing both fields of the latest refused send cancels that input.
+    if (!accepted) {
+      if (refused && ownsSubmission() && captureSubmission.clearingDraft === null) captureSubmissions.delete(draft);
+      else captureSubmissions.set(draft, { owner, visit: captureSubmission.visit, unknown: !refused });
+      updateCaptureChoices();
+      if (ownsSubmission() && selection === notesWorkspaceState.selection) {
+        setNotesWorkspaceStatus(refused ? 'Не сохранено' : 'Сохранение не подтверждено. Сверьте список заметок.');
+      }
+      return null;
+    }
+  }
+  if (!ownsSubmission()) return null;
+  if (selection !== notesWorkspaceState.selection) return captureSubmission ? notesResult : null;
   if (!notesResult) {
     setNotesWorkspaceStatus('Не сохранено');
     onFailure?.(result?.error);
@@ -13802,26 +14027,51 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   await refreshNotesWorkspace();
   void refreshManuscriptNoteReferences();
   return notesResult;
-  } finally { notesMutationPending--; }
+  } finally {
+    notesMutationPending--;
+    // Keep an acknowledged revision busy until its list read also finishes.
+    if (captureSubmission && captureSubmissions.get(captureSubmission.draft) === captureSubmission) {
+      captureSubmissions.delete(captureSubmission.draft);
+      updateCaptureChoices();
+    }
+  }
 }
 
 async function createInboxNoteFromCapture() {
-  const body = notesCaptureBody?.value.trim() || '';
-  const title = notesCaptureTitle?.value.trim() || '';
+  const projectId = currentProjectId;
+  if (!projectId || projectId !== notesWorkspaceState.projectId || notesWorkspace?.hidden) return;
+  const draft = captureDrafts.get(projectId);
+  const title = draft?.title.trim() || '';
+  const body = draft?.body.trim() || '';
   if (!body && !title) {
     setNotesWorkspaceStatus('Пустая заметка');
     notesCaptureBody?.focus();
     return;
   }
+  if (draft.title !== notesCaptureTitle?.value || draft.body !== notesCaptureBody?.value) return;
+  // Notes storage slices a normalized title at 512 UTF-16 code units.
+  if (title.length > NOTES_CAPTURE_TITLE_LIMIT) {
+    rejectedCaptureTitles.add(draft);
+    showCaptureTitleError(draft);
+    notesCaptureTitle.focus({ preventScroll: true });
+    return;
+  }
+  const previous = captureSubmissions.get(draft);
+  if (previous?.pending) return;
+  if (previous?.unknown && previous.reviewedVisit !== captureVisit) {
+    setNotesWorkspaceStatus('Сначала сверьте список заметок и разрешите повтор в черновиках быстрого захвата.');
+    return;
+  }
+  const visit = ++captureVisit;
+  const submission = { owner: projectId, visit, draft, pending: true };
+  captureSubmissions.set(draft, submission);
+  updateCaptureChoices();
   const created = await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_CREATE, {
-    projectId: currentProjectId,
-    scope: 'inbox',
-    title,
-    body,
-  }, 'Заметка сохранена');
-  if (created) {
-    if (notesCaptureTitle) notesCaptureTitle.value = '';
-    if (notesCaptureBody) notesCaptureBody.value = '';
+    projectId, scope: 'inbox', title, body,
+  }, 'Заметка сохранена', null, null, submission);
+  if (typeof created?.note?.id === 'string' && created.note.id && visit === captureVisit && projectId === currentProjectId
+      && draft.title === notesCaptureTitle.value && draft.body === notesCaptureBody.value) {
+    forgetCaptureDraft(projectId, draft);
   }
 }
 
@@ -32681,6 +32931,20 @@ if (leftTabsHost) {
 }
 
 if (notesCaptureForm) {
+  captureTitleHint = document.createElement('small');
+  captureTitleHint.id = 'notes-capture-title-error';
+  captureTitleHint.hidden = true;
+  captureTitleHint.setAttribute('role', 'alert');
+  captureTitleHint.textContent = `Сократите заголовок до ${NOTES_CAPTURE_TITLE_LIMIT} знаков. Эмодзи могут занимать два знака.`;
+  notesCaptureForm.append(captureTitleHint);
+  captureDiscardButton = document.createElement('button');
+  captureDiscardButton.type = 'button';
+  captureDiscardButton.className = 'notes-button';
+  captureDiscardButton.addEventListener('click', chooseCaptureDraftToDiscard);
+  notesCaptureForm.append(captureDiscardButton);
+  notesCaptureTitle?.addEventListener('input', rememberCaptureInput);
+  notesCaptureBody?.addEventListener('input', rememberCaptureInput);
+  restoreCaptureFields();
   const storiesButton = document.createElement('button'); storiesButton.type = 'button';
   storiesButton.className = 'notes-button'; storiesButton.textContent = 'Колонтитулы сцены'; storiesButton.dataset.documentStoriesOpen = '';
   storiesButton.addEventListener('click', openDocumentStories);
@@ -32696,10 +32960,14 @@ if (notesCaptureForm) {
 }
 
 if (notesCaptureBody) {
+  let composing = false;
+  notesCaptureBody.addEventListener('compositionstart', () => { composing = true; });
+  notesCaptureBody.addEventListener('compositionend', () => { composing = false; });
   notesCaptureBody.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
-      void createInboxNoteFromCapture();
+      if (!event.repeat) void createInboxNoteFromCapture();
     }
   });
 }
