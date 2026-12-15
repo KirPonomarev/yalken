@@ -506,7 +506,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   const vm = require('node:vm');
   const { mac16FirstNotesBinding, mac16FirstRendererCallObserver } = await import('./support/packaged-scene-review-docx.mjs');
   async function observe(sequence, { wrongScript = false, wrongBreakpoint = false, foreign = false, incomplete = false, endAfterCutoff = true,
-    staleOwner = false, endCounter, wrongAwaitSite = false, wrongAwaitContext = false, unprovedWindow = false,
+    staleOwner = false, endCounter, wrongAwaitSite = false, locations, wrongAwaitContext = false, unprovedWindow = false,
     shifted = false, duringClose, shortOwners = false, inspect, pairing, autoFirst, wrongResult, changeView, preexisting, sameSnapshot, markerOwner, changedOwner } = {}) {
     const sites = mac16FirstNotesBinding(Buffer.from(pairing ? saveSitesSource : firstNotesSource));
     let time = 0;
@@ -555,6 +555,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
         }
         const awaitLocation = params.start.lineNumber === sites.fulfilled.location.lineNumber &&
           params.start.columnNumber === sites.fulfilled.location.columnNumber;
+        if (awaitLocation && locations) return { locations: locations(params.start) };
         if (awaitLocation) return { locations: wrongAwaitSite
           ? [{ ...params.start, columnNumber: params.start.columnNumber - 'request!=='.length }] : [params.start] };
         return { locations: wrongBreakpoint ? [] : [{ ...params.start, type: 'call' }] };
@@ -682,6 +683,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
       editor.view.state = state(preexisting);
     }
     await witness.arm({ driver: frame, ownerFrame: frame, owner, sites, sendBound, isCurrent: () => true });
+    const beforeSave = witness.awaitSiteShape;
     if (!wrongScript && !wrongBreakpoint) {
       assert.equal(points.length, pairing ? 7 : wrongAwaitSite ? 2 : 3);
       const release = pairing && await runPair();
@@ -713,7 +715,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     const sample = await witness.finish({ epoch: 5, ack: 2, ackCount: wire.ackCount });
     assert.equal(commands.at(-1), 'Debugger.disable');
     if (pairing) sample.saveSequence = sample.saveSequence?.(physical, noteHash);
-    inspect?.({ removed, points, sites });
+    inspect?.({ removed, points, sites, beforeSave });
     return sample;
   }
   const compare = ({ state, request, ackOrdinal, callbacks }) => [state, request, ackOrdinal, callbacks];
@@ -789,6 +791,18 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   assert.equal(shifted.notesAwait.state, 'UNOBSERVED');
   assert.equal(shifted.awaitSetup, 'MOVED');
   assert.equal((await observe([ack, send], { wrongAwaitSite: true })).awaitSetup, 'NO_SITE');
+  const other = start => ({ ...start, columnNumber: start.columnNumber + 1 });
+  for (const [locations, shape] of [
+    [() => [], 'EMPTY'], [s => [s], 'EXACT'], [s => [{ ...s, type: 'call' }], 'EXACT_TYPED'],
+    [s => [other(s)], 'SINGLE_OTHER'], [s => [other(s), s], 'EXACT_PLUS_OTHER'],
+    [s => [s, s], 'OTHER_OR_INVALID'], [s => [{ ...s, extra: 'private' }], 'OTHER_OR_INVALID'],
+    [() => undefined, 'UNKNOWN'],
+  ]) {
+    const sample = await observe([ack, send], { locations, wrongAwaitSite: shape !== 'EXACT', inspect: ({ beforeSave }) => assert.equal(beforeSave, shape) });
+    assert.deepEqual(compare(sample), ['OBSERVED', 7, 1, 1]);
+    assert.deepEqual([sample.awaitSetup, sample.awaitCheck],
+      shape === 'EXACT' ? ['BOUND', 'NO_EVENT'] : ['NO_SITE', 'NOT_ARMED']);
+  }
   const silent = await observe([ack, send]);
   assert.equal(silent.awaitSetup, 'BOUND');
   assert.equal(silent.awaitCheck, 'NO_EVENT');
@@ -1303,4 +1317,128 @@ test('Notes read hashes the complete normalized document once and keeps hidden r
   assert.equal(JSON.stringify(counted(source, options)), json);
   assert.equal(JSON.stringify(source), original);
   assert.deepEqual(calls, { full: 1, body: 1, manuscript: 1 });
+});
+
+test('MAC-16 separates the pre-Save await site from the first owned key across both captures', async () => {
+  const { mac16ObserveSaveWindow, mac16ReadOwnedDecoration, mac16SaveSample } =
+    await import('./support/packaged-scene-review-docx.mjs');
+  const { runProductConsumer } = await productEvidence();
+  const sha = n => String(n).repeat(64);
+  const old = sha(1), current = sha(2), frame = sha(3), bundle = sha(4);
+  const modules = { collector: sha(5), observer: sha(6) };
+  const seal = { ...sealed, run: '17', attempt: '1', roles: { 'src/renderer/editor.bundle.js': { sha256: bundle } } };
+  const base = { head, tree, asar, driverPid: 123, appPid: 456, run: '17', attempt: '1', observer: modules.observer,
+    project: 'p', scene: 's', peer: 't', note: 'n', peerNote: 'm', epoch: 5, ack: 2, ackCount: 2 };
+  const physical = { revision: 2, transaction: sha(7), marker: sha(8), scene: sha(5), manifest: sha(6), notes: sha(7),
+    afterDigest: sha(7), v5: true, authority: true, noteOffset: 82, peerOffset: 25, notesExact: true, peerExact: true };
+  const first = { state: 'AMBIGUOUS_ACK', callbacks: 2, frame, bundle, request: 7, ackOrdinal: 1 };
+  const candidate = (from, hash, id = base.note) => ({ from, to: from, spec: { key: id + ':' + hash + ':1' } });
+  const held = [candidate(82, old)];
+  async function captures(items = held, { previous = old, saved = current, exact = false } = {}) {
+    const set = { find: () => items }, key = 'manuscriptNoteReferences$';
+    const plugin = { key, spec: { key: { key } }, getState: () => set, props: { decorations: () => set } };
+    const state = { plugins: [plugin], doc: { content: { size: 96 }, textBetween: (_, to) => 'x'.repeat(to) } };
+    const dom = { isConnected: true }, document = { querySelector: () => dom };
+    dom.ownerDocument = document;
+    dom.editor = { view: { dom, state }, isDestroyed: false };
+    const window = { __mac16FocusDocument: document, __mac16FocusOwner: { editor: dom.editor, view: dom } };
+    const read = require('node:vm').runInNewContext('(' + mac16ReadOwnedDecoration + ')', { document, window });
+    const sample = read({}, { noteId: base.note, offset: 82 });
+    assert.equal(sample.state, 'OBSERVED');
+    const observed = { ...base, physical: {}, widget: 'UNOBSERVED' };
+    const snapshots = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    await mac16ObserveSaveWindow(observed, {
+      snapshot: () => ({ frame, state: 'NO_REPLY' }), finish: () => ({ frame, state: 'FOREIGN' }),
+    }, {
+      firstRenderer: { awaitSiteShape: exact ? 'EXACT' : 'EXACT_TYPED', finish: () => ({ ...first,
+        awaitSetup: exact ? 'BOUND' : 'NO_SITE', awaitCheck: exact ? 'CHECKED' : 'NOT_ARMED',
+        notesAwait: exact ? { state: 'RESOLVED_FRESH', request: first.request, ackOrdinal: 1 } : { state: 'UNOBSERVED' },
+      }) },
+      async save() { assert.equal(observed.awaitSiteShape, exact ? 'EXACT' : 'EXACT_TYPED'); },
+      async widget() {
+        await pending;
+        observed.widget = 'EXPECTED';
+        observed.onScreen = true;
+        observed.ownedDecoration = { state: 'OBSERVED', ackState: 'AMBIGUOUS', frame, bundle, count: sample.count,
+          buttons: 1, expectedButton: true, onScreen: true };
+      },
+      async physical() { await pending; Object.assign(observed.physical, physical); },
+      firstFailure: assert.fail,
+      emit(phase, value) {
+        const payload = mac16SaveSample(phase, value, sample.noteHash, previous, saved);
+        snapshots.push(JSON.parse(JSON.stringify({ phase, ...payload })));
+        release();
+      },
+    });
+    assert.deepEqual(snapshots.map(v => v.phase), ['mac16-post-save-capture', 'mac16-post-save']);
+    assert.deepEqual(snapshots[0].physical, {});
+    for (const field of ['keyProof', 'firstRendererCall', 'notesAwait', 'awaitSetup']) assert.ok(!(field in snapshots[0]));
+    assert.ok(!JSON.stringify(snapshots).includes(old) && !JSON.stringify(snapshots).includes(current));
+    return snapshots;
+  }
+  async function collect(samples) {
+    const rows = [{ phase: 'mac16-history-package', head, tree, asarSha256: asar },
+      { phase: 'mac16-history-prepared', projectId: base.project, sceneId: base.scene, siblingId: base.peer,
+        noteId: base.note, siblingNoteId: base.peerNote, transactionId: sha(8) },
+      ...Array(47).fill({ phase: 'mac16-history-caret' }), ...samples,
+      { phase: 'mac16-history-first-failure', phaseName: 'warm', checkpoint: 'current-setup', operand: 'eof-outcome' },
+      { phase: 'mac16-history-eof', phaseName: 'warm', pid: base.appPid, outcome: null, alreadyExited: false }];
+    const result = await runProductConsumer('mac16', seal, async () => seal, async () => ({ ...processResult(rows, 1), modules }));
+    assert.deepEqual([result.status, result.exit, result.receipts.length], ['FAIL', 1, 40]);
+    assert.ok(result.receipts.some(r => r.operand === 'eof-outcome'));
+    assert.doesNotMatch(JSON.stringify(result), /secret|keyProof|scriptId|lineNumber|columnNumber/);
+    return result.receipts.find(r => r.phase === 'mac16-post-save');
+  }
+  const [prefix, final] = await captures();
+  async function check(pair, shape, key, count = 1, matches = false) {
+    const r = await collect(pair);
+    assert.deepEqual([r.awaitSiteShape, r.decorationKey, r.ownedDecoration.count, r.ownedDecoration.matchesExpected],
+      [shape, key, count, matches]);
+    assert.deepEqual([r.grade, r.ackCount, r.widget, r.onScreen, r.firstRendererCall, r.physical],
+      ['PARTIAL', 2, 'EXPECTED', true, first, { ...physical, readFailed: false }]);
+    return r;
+  }
+  const typed = 'EXACT_TYPED';
+  await check([prefix, final], typed, 'OLD');
+  for (const items of [[candidate(49, old)], [candidate(82, current, 'other')]]) {
+    await check(await captures(items), typed, 'NO_KEY');
+  }
+  await check(await captures([candidate(82, sha(9))]), typed, 'OTHER');
+  await check(await captures([candidate(49, old), candidate(82, current)]), typed, 'NEW', 2, true);
+  await check(await captures(held, { previous: null }), typed, 'UNKNOWN');
+  await check(await captures(held, { previous: current }), typed, 'UNKNOWN');
+  const without = (row, field) => { const copy = { ...row }; delete copy[field]; return copy; };
+  for (const bad of [without(prefix, 'awaitSiteShape'), { ...prefix, awaitSiteShape: 'EMPTY' }]) {
+    await check([bad, final], 'UNKNOWN', 'OLD');
+  }
+  await check([prefix, without(final, 'awaitSiteShape')], 'UNKNOWN', 'OLD');
+  await check([without(prefix, 'awaitSiteShape'), without(without(final, 'awaitSiteShape'), 'keyProof')], 'UNKNOWN', 'UNKNOWN');
+  await check([{ ...prefix, keyProof: final.keyProof }, final], typed, 'UNKNOWN');
+  for (const keyProof of [without(final.keyProof, 'refs'), { ...final.keyProof, refs: 'EQUAL' },
+    { ...final.keyProof, extra: 'secret' }, { ...final.keyProof, hasKey: false }]) {
+    await check([prefix, { ...final, keyProof }], typed, 'UNKNOWN');
+  }
+  await check([prefix, { ...final, ownedDecoration: { ...final.ownedDecoration, matchesExpected: true } }],
+    typed, 'UNKNOWN', 1, true);
+  const bound = await captures(held, { exact: true });
+  assert.equal((await check(bound, 'EXACT', 'OLD')).notesAwait.state, 'RESOLVED_FRESH');
+  await check([prefix, { ...final, awaitSiteShape: 'EXACT' }], 'UNKNOWN', 'OLD');
+  await check([prefix, { ...final, awaitSetup: 'BOUND', awaitCheck: 'NO_EVENT' }], 'UNKNOWN', 'OLD');
+  for (const change of [{ saveSequence: {} }, { notesAwait: { state: 'UNOBSERVED', extra: 'secret' } }]) {
+    await check([prefix, { ...final, ...change }], 'UNKNOWN', 'OLD');
+  }
+  const noFrame = await collect([{ ...prefix, query: without(prefix.query, 'frame') }, final]);
+  assert.deepEqual([noFrame.awaitSiteShape, noFrame.decorationKey, noFrame.grade, noFrame.ackCount,
+    noFrame.physical.authority, noFrame.widget, noFrame.onScreen, noFrame.query.state],
+    ['UNKNOWN', 'UNKNOWN', 'PARTIAL', 2, true, 'EXPECTED', true, 'FOREIGN']);
+  const foreign = await collect([prefix, { ...final, ownedDecoration: { ...final.ownedDecoration, frame: sha(9) } }]);
+  assert.deepEqual([foreign.awaitSiteShape, foreign.decorationKey], [typed, 'UNKNOWN']);
+  const noAuthority = await collect([prefix, { ...final, physical: { ...physical, authority: false } }]);
+  assert.deepEqual([noAuthority.awaitSiteShape, noAuthority.decorationKey], [typed, 'UNKNOWN']);
+  for (const pair of [[final, prefix], [prefix, prefix, final], [prefix, final, final], [prefix], [final]]) {
+    const r = await collect(pair);
+    assert.deepEqual([r.awaitSiteShape, r.decorationKey], ['UNKNOWN', 'UNKNOWN']);
+  }
 });
