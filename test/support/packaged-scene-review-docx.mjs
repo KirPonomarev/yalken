@@ -5353,11 +5353,15 @@ function mac16FirstNotesBinding(bytes) {
     return { lineNumber: lines.length - 1, columnNumber: lines.at(-1).length };
   }
   try {
-    const chain = one(source, pattern('async function ' + id + '\\(\\)\\{if\\(!' + identifier + '\\|\\|!' + id + '\\|\\|!' + id +
-      '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\2,' + id + '=\\3,' + id + '=await ' + id +
-      '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + id +
-      '\\(\\8!=null&&\\8\\.ok&&\\8\\.projectId===\\6\\?\\8:null\\)\\}'), 'chain');
-    const [, refresh, project, scene, request, latest, queryProject, queryScene, response, bridge, query] = chain;
+    const chain = one(source, pattern('async function ' + id + '\\(' + id + ',' + id +
+      '\\)\\{if\\(!' + identifier + '\\|\\|!' + id + '\\|\\|!' + id +
+      '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\4,' + id + '=\\5,' +
+      id + '=' + id + ',' + id + '=' + id + ',' + id + '=' + identifier + '\\(\\2\\),' + id + '=await ' + id +
+      '\\(' + id + ',\\{projectId:\\8\\}\\);\\6!==\\7\\|\\|\\8!==\\4\\|\\|\\9!==\\5\\|\\|' +
+      '\\10!==\\11\\|\\|\\12!==\\13\\|\\|' + identifier + '\\(\\14,\\3,\\15\\)&&' + id +
+      '\\(\\15!=null&&\\15\\.ok&&\\15\\.projectId===\\8\\?\\15:null\\)\\}'), 'chain');
+    const [, refresh, , , project, scene, request, latest, queryProject, queryScene,
+      queryGeneration, generation, queryPublication, publication, , response, bridge, query] = chain;
     const bridgeSignature = one(source, pattern('async function ' + literal(bridge) + '\\(' + id + ',' + id + '=\\{\\}\\)\\{'), 'bridge');
     const bridgeStart = bridgeSignature.index + bridgeSignature[0].length;
     const bridgeCall = one(body(bridgeStart, 'bridge'),
@@ -5375,10 +5379,19 @@ function mac16FirstNotesBinding(bytes) {
     const callback = one(source, pattern('window\\.electronAPI\\.onSetDirty\\(' + id + '=>\\{'), 'ack-handler');
     const callbackStart = callback.index + callback[0].length;
     const callbackBody = body(callbackStart, 'ack-handler');
-    const call = one(callbackBody, pattern(id + '\\|\\|' + literal(refresh) + '\\(\\)'), 'ack-call');
+    const call = one(callbackBody, pattern(id + '\\|\\|' + literal(refresh) + '\\(' + literal(callback[1]) + '\\)'), 'ack-call');
     const dirty = call[1], message = callback[1];
     const guard = one(callbackBody, pattern('let ' + id + '=' + literal(message) +
       '\\.ack;if\\(\\1&&\\1\\.kind==="SAVED"\\)\\{[^{}]{0,150}\\1\\.savedGeneration===' + id + '\\)\\{'), 'saved-ack');
+    if (generation !== guard[2] || new Set([project, scene, latest, generation, publication,
+      request, queryProject, queryScene, queryGeneration, queryPublication, response]).size !== 11) {
+      throw new BindingError('version-owner');
+    }
+    // Bind the publication counter to the editor's incoming text and selection guard.
+    one(source, pattern('let ' + id + '=\\+\\+' + literal(publication) + ';if\\(' + identifier +
+      '\\)\\{let ' + id + '=' + literal(project) + ',' + id + '=' + literal(scene) + ',' + id + '=' + literal(generation) +
+      ';requestAnimationFrame\\(\\(\\)=>\\{\\1!==' + literal(publication) + '\\|\\|\\2!==' + literal(project) +
+      '\\|\\|\\3!==' + literal(scene) + '\\|\\|\\4!==' + literal(generation) + '\\|\\|'), 'text-publication');
     const savedBody = body(callbackStart + guard.index + guard[0].length, 'saved-generation');
     if (guard.index + guard[0].length + savedBody.length >= call.index ||
         !pattern('(?:[;,])' + literal(dirty) + '=!1(?=[,;])').test(savedBody)) throw new BindingError('missing-clean-ack');
@@ -5414,7 +5427,7 @@ function mac16FirstNotesBinding(bytes) {
         '\\)\\)\\.setMeta\\("addToHistory",!1\\)\\)$'), 'dispatch');
       one(source, pattern(literal(dispatch[1]) + '=new ' + identifier + '\\("manuscriptNoteReferences"\\)'), 'plugin-key');
       const snap = one(source, /window\.electronAPI\.onEditorSnapshotRequest\(([\w$]+)=>\{([\w$]+)\(\1\),window\.electronAPI\.sendEditorSnapshotResponse\(\1\.requestId,[\w$]+\(\1\)\)\}\)/gu, 'snapshot');
-      const lifecycle = one(source, /let ([\w$]+)=await window\.electronAPI\.invokeSaveLifecycleSignalBridge\(\{signalId:([\w$]+),payload:[\w$]+\}\);return \2==="signal\.autoSave\.request"&&[\w$]+\(\),\1\}/gu, 'autosave');
+      const lifecycle = one(source, /let ([\w$]+)=([\w$]+)==="signal\.autoSave\.request"\?[\w$]+\(\):null,([\w$]+)=await window\.electronAPI\.invokeSaveLifecycleSignalBridge\(\{signalId:\2,payload:[\w$]+\}\);return \2==="signal\.autoSave\.request"&&\([\w$]+\(\),[\w$]+\(\1,\3\)\),\3\}/gu, 'autosave');
       const current = one(source, pattern('function ' + identifier + '\\(' + id + '\\)\\{return ' + id +
         '&&' + id + '==="scene"&&\\1\\.projectId===' + literal(project) + '&&\\1\\.documentId===' + literal(scene) +
         '&&\\1\\.generation===' + literal(guard[2]) + '&&\\1\\.documentEpoch===\\(\\2\\.ordinarySaveDocumentEpoch\\|\\|0\\)\\}'), 'save-view');
@@ -5422,10 +5435,10 @@ function mac16FirstNotesBinding(bytes) {
         status: current[2], documentKind: current[3],
         snapshot: point(snap.index + snap[0].indexOf('sendEditorSnapshotResponse')), snapshotArg: snap[1],
         begin: point(lifecycle.index + lifecycle[0].indexOf('invokeSaveLifecycleSignalBridge')),
-        done: point(lifecycle.index + lifecycle[0].indexOf('return ')), signal: lifecycle[2], outcome: lifecycle[1],
+        done: point(lifecycle.index + lifecycle[0].indexOf('return ')), signal: lifecycle[2], outcome: lifecycle[3],
         installed: point(start + projection.length), editor: apply[1], projection: apply[2],
         caller: point(wrapper.index + wrapper[0].indexOf('{') + 1),
-        setter: point(chain.index + chain[0].lastIndexOf('||') + 2),
+        setter: point(chain.index + chain[0].lastIndexOf('&&' + setter + '(') + 2),
       };
     } catch (error) {
       if (!(error instanceof BindingError)) throw error;
@@ -5433,7 +5446,7 @@ function mac16FirstNotesBinding(bytes) {
     return {
       hash: sha256(bytes), detail, project, scene, latest, dirty, message, generation: guard[2],
       bridgeQuery: bridgeSignature[1], bridgePayload: bridgeSignature[2],
-      fulfilled: { location: fulfilled, request, queryProject, queryScene, response },
+      fulfilled: { location: fulfilled, request, queryProject, queryScene, queryGeneration, queryPublication, publication, response },
       sites: {
         ack: point(callbackStart + call.index + dirty.length + 2),
         request: point(chain.index + callsite.index),
@@ -5770,13 +5783,14 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
       active = current() && !fault;
       if (!active || !binding.fulfilled) return;
       try {
-        const { location, request, queryProject, queryScene, response } = binding.fulfilled;
+        const { location, request, queryProject, queryScene, queryGeneration, queryPublication, publication, response } = binding.fulfilled;
         const start = { scriptId: script, ...location };
         const { locations } = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
         awaitSiteShape = mac16AwaitSiteShape(locations, start);
         if (!isDeepStrictEqual(locations, [start])) { awaitSetup = 'NO_SITE'; return; }
         const originalOwner = queryProject + '===' + literal(pin.project) + '&&' + queryScene + '===' + literal(pin.scene);
-        const fresh = request + '===' + latest + '&&' + queryProject + '===' + project + '&&' + queryScene + '===' + scene;
+        const fresh = request + '===' + latest + '&&' + queryProject + '===' + project + '&&' + queryScene + '===' + scene +
+          '&&' + queryGeneration + '===' + generation + '&&' + queryPublication + '===' + publication;
         const valid = response + '!=null&&' + response + '.ok&&' + response + '.projectId===' + queryProject;
         const details = pin.selectedNote ? ',dirty:!!' + dirty +
           ',...((v)=>{const a=v?.manuscriptAuthoring,hex=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x)?x:null;' +

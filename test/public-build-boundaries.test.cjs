@@ -463,14 +463,15 @@ async function observeMac16Query(change = {}) {
   return observation;
 }
 
-const firstNotesRefresh = 'async function Refresh(){if(!ready||!project||!scene)return;let request=++latest,t=project,n=scene,r=await Bridge(Notes,{projectId:t});request!==latest||t!==project||n!==scene||Adopt(r!=null&&r.ok&&r.projectId===t?r:null)}';
+const firstNotesRefresh = 'async function Refresh(msg,back){if(!ready||!project||!scene)return;let request=++latest,t=project,n=scene,g=generation,pub=publication,q=Begin(msg),r=await Bridge(Notes,{projectId:t});request!==latest||t!==project||n!==scene||g!==generation||pub!==publication||Accept(q,back,r)&&Adopt(r!=null&&r.ok&&r.projectId===t?r:null)}';
 const firstNotesSource = [
   'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
   'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
   'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
   'var spare=0,latest=0;',
+  'function Publish(){let i=++publication;if(range){let a=project,b=scene,c=generation;requestAnimationFrame(()=>{i!==publication||a!==project||b!==scene||c!==generation||select()})}}',
   firstNotesRefresh,
-  'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
+  'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(message),done()});',
 ].join('\n');
 
 const saveSitesSource = [
@@ -480,7 +481,7 @@ const saveSitesSource = [
   'function Apply(ed,projection,pos){ed.view.dispatch(ed.state.tr.setMeta(plugin,Set.create(ed.state.doc,widgets)).setMeta("addToHistory",!1))}',
   'var plugin=new Key("manuscriptNoteReferences");',
   'window.electronAPI.onEditorSnapshotRequest(req=>{remember(req),window.electronAPI.sendEditorSnapshotResponse(req.requestId,compose(req))});',
-  'async function Signal(signal,payload){let outcome=await window.electronAPI.invokeSaveLifecycleSignalBridge({signalId:signal,payload:payload});return signal==="signal.autoSave.request"&&refreshComments(),outcome}',
+  'async function Signal(signal,payload){let owner=signal==="signal.autoSave.request"?Capture():null,outcome=await window.electronAPI.invokeSaveLifecycleSignalBridge({signalId:signal,payload:payload});return signal==="signal.autoSave.request"&&(refreshComments(),Complete(owner,outcome)),outcome}',
 ].join('\n');
 
 test('MAC-16 computes the first renderer Notes call from emitted source and refuses a different producer', async () => {
@@ -488,7 +489,7 @@ test('MAC-16 computes the first renderer Notes call from emitted source and refu
   const bind = text => mac16FirstNotesBinding(Buffer.from(text));
   const result = bind(firstNotesSource);
   const lines = firstNotesSource.split('\n');
-  for (const [site, expected] of [['ack', 'Refresh()'], ['request', 'Bridge(Notes'], ['bridge', 'invokeWorkspaceQueryBridge']]) {
+  for (const [site, expected] of [['ack', 'Refresh(message)'], ['request', 'Bridge(Notes'], ['bridge', 'invokeWorkspaceQueryBridge']]) {
     const point = result.sites[site];
     assert.ok(lines[point.lineNumber].startsWith(expected, point.columnNumber));
   }
@@ -496,9 +497,17 @@ test('MAC-16 computes the first renderer Notes call from emitted source and refu
   assert.ok(lines[location.lineNumber].startsWith('latest||t!==project||n!==scene', location.columnNumber));
   assert.deepEqual([request, queryProject, queryScene, response], ['request', 't', 'n', 'r']);
   assert.notEqual(bind(firstNotesSource.replaceAll('Bridge', 'Query')).hash, result.hash);
+  assert.equal(bind(firstNotesSource.replace('g!==generation||', '')).failure, 'notes-binding-missing-chain');
+  assert.equal(bind(firstNotesSource.replace('Accept(q,back,r)', 'Accept(q,back,old)')).failure, 'notes-binding-missing-chain');
+  assert.equal(bind(firstNotesSource.replace('Refresh(message)', 'Refresh(other)')).failure, 'notes-binding-missing-ack-call');
+  assert.equal(bind(saveSitesSource.replace('Complete(owner,outcome)', 'Complete(owner,other)')).detail, undefined);
+  assert.equal(bind(firstNotesSource.replace('pub!==publication||', '')).failure, 'notes-binding-missing-chain');
+  assert.equal(bind(firstNotesSource.replace('savedGeneration===generation', 'savedGeneration===other')).failure,
+    'notes-binding-version-owner');
+  assert.equal(bind(firstNotesSource.replace('++publication', '++other')).failure, 'notes-binding-missing-text-publication');
   assert.equal(bind(firstNotesSource.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
-  assert.equal(bind(firstNotesSource.replace('dirty||Refresh()', 'dirty||Foreign()')).failure, 'notes-binding-missing-ack-call');
-  assert.equal(bind(firstNotesSource + '\n' + firstNotesRefresh.replace('Refresh()', 'Other()')).failure, 'notes-binding-ambiguous-chain');
+  assert.equal(bind(firstNotesSource.replace('dirty||Refresh(message)', 'dirty||Foreign(message)')).failure, 'notes-binding-missing-ack-call');
+  assert.equal(bind(firstNotesSource + '\n' + firstNotesRefresh.replace('Refresh(msg,back)', 'Other(msg,back)')).failure, 'notes-binding-ambiguous-chain');
   assert.equal(bind(firstNotesSource + ';latest=0').failure, 'notes-binding-counter-writes');
 });
 
@@ -533,7 +542,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     const event = (method, params) => witness.event({ sessionId: frame.sessionId, method, params });
     let stack = [], executionContextId = 7;
     const context = vm.createContext({ window: browser, document, project: 'p', scene: 's', generation: 2, dirty: false,
-      latest: 0, key: 'query.projectNotes', args: { projectId: 'p' }, request: 0, t: 'p', n: 's', r: null,
+      publication: 9, latest: 0, key: 'query.projectNotes', args: { projectId: 'p' }, request: 0, t: 'p', n: 's', r: null,
       message: { state: false, ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
       console: { debug: (...args) => event('Runtime.consoleAPICalled', {
         type: 'debug', executionContextId, stackTrace: { callFrames: stack }, args: args.map(remote),
@@ -580,6 +589,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     function finishReply(latest, continuation = {}) {
       stack = [source(sites.fulfilled.location)];
       Object.assign(context, { request: latest, latest: continuation.counter ?? latest,
+        g: continuation.generation ?? context.generation, pub: continuation.publication ?? context.publication,
         r: continuation.result ?? { ok: continuation.valid !== false, projectId: 'p' } });
       const previous = browser.__mac16FocusOwner;
       if (continuation.foreign) browser.__mac16FocusOwner = { editor, view: physicalView };
@@ -743,6 +753,8 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     [[ack, send, response], {}, 'RESOLVED_FRESH'],
     [[ack, send, ['fulfilled', 7, 4, { valid: false }]], {}, 'RESOLVED_FRESH_INVALID'],
     [[ack, send, ['fulfilled', 7, 4, { counter: 8 }]], {}, 'RESOLVED_STALE'],
+    [[ack, send, ['fulfilled', 7, 4, { generation: 1 }]], {}, 'RESOLVED_STALE'],
+    [[ack, send, ['fulfilled', 7, 4, { publication: 8 }]], {}, 'RESOLVED_STALE'],
     [[ack, send, ['fulfilled', 7, 4, { foreign: true }]], {}, 'FOREIGN'],
     [[ack, send, ['fulfilled', 7, 21]], {}, 'LATE'],
     [[ack, send, response, ['fulfilled', 7, 5]], {}, 'AMBIGUOUS'],
@@ -857,10 +869,9 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
 });
 
 test('MAC-16 models a single refresh after a held autosave for the same publication only', async () => {
-  // The completion policy is hypothetical and local to this test. Exercise
-  // the actual renderer freshness gate against controlled, reversed replies.
+  // Keep the original policy model as an independent control alongside the actual signal path.
   const source = fs.readFileSync(path.join(__dirname, '../src/renderer/editor.js'), 'utf8');
-  const begin = source.indexOf('async function refreshManuscriptNoteReferences()');
+  const begin = source.indexOf('function captureManuscriptSaveOwner()');
   const end = source.indexOf('async function createManuscriptNote()', begin);
   assert.ok(begin > 0 && end > begin);
   async function scenario(change = {}) {
@@ -869,6 +880,7 @@ test('MAC-16 models a single refresh after a held autosave for the same publicat
     const pending = [], installed = [];
     const scope = {
       currentProjectId: current.project, currentDocumentId: current.scene, isTiptapMode: true,
+      localEditGeneration: current.generation, editorTextPublicationSequence: 1, pendingManuscriptSaveQuery: null,
       manuscriptProjectionRequest: 6, NOTES_WORKSPACE_QUERY_ID: 'query.projectNotes',
       invokeWorkspaceQueryBridge() {
         const deferred = Promise.withResolvers();
@@ -881,6 +893,21 @@ test('MAC-16 models a single refresh after a held autosave for the same publicat
     const available = { available: true, sourceTextSha256: current.textHash };
     const unavailable = { available: false, reason: 'COMMENT_SAVE_SCENE_FIRST' };
     const reply = manuscriptAuthoring => ({ ok: true, projectId: current.project, manuscriptAuthoring });
+    if (change.reopen) {
+      const old = refresh();
+      const request = scope.manuscriptProjectionRequest;
+      for (const id of ['other', current.scene]) {
+        scope.currentDocumentId = id;
+        scope.editorTextPublicationSequence++;
+      }
+      // A reopened A can already have an installed projection at the same edit generation.
+      scope.setTiptapManuscriptNoteProjection(reply(available));
+      pending[0].resolve(reply(unavailable));
+      await old;
+      assert.equal(scope.manuscriptProjectionRequest, request);
+      assert.deepEqual(installed, [available]);
+      return pending.length - 1;
+    }
     const first = refresh(), latest = refresh();
     const pin = { ...current, request: scope.manuscriptProjectionRequest };
     pending[1].resolve(reply(change.accepted ? available : unavailable));
@@ -907,9 +934,134 @@ test('MAC-16 models a single refresh after a held autosave for the same publicat
     return pending.length - 2;
   }
   assert.equal(await scenario(), 1);
+  assert.equal(await scenario({ reopen: true }), 0);
   for (const change of [{ accepted: true }, { generation: 24 }, { publication: {} }, { epoch: 6 },
     { scene: 'other' }, { project: 'other' }, { dirty: true }, { sceneHash: 'other' }, { noteHash: 'other' }]) {
     assert.equal(await scenario(change), 0);
+  }
+});
+
+test('MAC-16 joins one current blocked SAVED query to the renderer AutoSave completion', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/renderer/editor.js'), 'utf8');
+  function section(start, end) {
+    const at = source.indexOf(start), to = source.indexOf(end, at);
+    assert.ok(at >= 0 && to > at);
+    return source.slice(at, to);
+  }
+  const renderer = [
+    section('async function invokeSaveLifecycleSignalBridge(', 'function resolveSceneFromImportResult('),
+    section('function captureManuscriptSaveOwner(', 'async function createManuscriptNote()'),
+    section('async function runNotesMutation(', 'async function createInboxNoteFromCapture('),
+  ].join('\n');
+  const ack = { kind: 'SAVED', savedGeneration: 3, latestEditGeneration: 3 };
+  const saved = { state: false, ack };
+  const blocked = { ok: true, projectId: 'p', manuscriptAuthoring: { available: false, reason: 'COMMENT_SAVE_SCENE_FIRST' } };
+  const fresh = { ok: true, projectId: 'p', manuscriptAuthoring: { available: true, projectId: 'p' } };
+  const changeOwner = {
+    dirty: s => { s.localDirty = true; },
+    edit: s => { s.localEditGeneration++; },
+    scene: s => { s.currentDocumentId = 'other'; },
+    project: s => { s.currentProjectId = 'other'; },
+    reopen: s => { s.currentDocumentId = 'other'; s.editorTextPublicationSequence++;
+      s.currentDocumentId = 's'; s.editorTextPublicationSequence++; },
+    epoch: s => { s.statusElement.ordinarySaveDocumentEpoch++; },
+    view: s => { s.primaryTiptapEditor.view = {}; },
+  };
+  function fixture() {
+    const requests = [], installed = [], signals = [];
+    let comments = 0;
+    const s = {
+      currentProjectId: 'p', currentDocumentId: 's', currentDocumentKind: 'scene', localDirty: false,
+      statusElement: { ordinarySaveDocumentEpoch: 5 }, primaryTiptapEditor: { view: {} }, isTiptapMode: true,
+      localEditGeneration: 3, lastAckedGeneration: 3, editorTextPublicationSequence: 4,
+      pendingManuscriptSaveQuery: null, manuscriptProjectionRequest: 0, NOTES_WORKSPACE_QUERY_ID: 'query.projectNotes',
+      window: { electronAPI: { invokeSaveLifecycleSignalBridge({ signalId }) {
+        assert.equal(signalId, 'signal.autoSave.request');
+        const signal = Promise.withResolvers(); signals.push(signal); return signal.promise;
+      } } },
+      refreshVisibleCommentProjection() { comments++; },
+      invokeWorkspaceQueryBridge(id, payload) {
+        assert.deepEqual([id, payload.projectId], ['query.projectNotes', 'p']);
+        const query = Promise.withResolvers(); requests.push(query); return query.promise;
+      },
+      setTiptapManuscriptNoteProjection(value) { installed.push(value); },
+      notesMutationPending: 0, notesWorkspaceState: {}, dispatchUiCommand: async () => ({ ok: true }),
+      getNotesCommandResult: value => value, setNotesWorkspaceStatus() {}, refreshNotesWorkspace() {},
+    };
+    require('node:vm').runInNewContext(renderer, s);
+    const start = () => s.invokeSaveLifecycleSignalBridge('signal.autoSave.request');
+    async function finish(signal, value = { ok: true, ack }) {
+      const prior = comments;
+      signals.at(-1).resolve(value);
+      assert.equal(await signal, value);
+      assert.equal(comments, prior + 1);
+    }
+    async function receive(value, push) {
+      const pending = s.refreshManuscriptNoteReferences(push);
+      requests.at(-1).resolve(value);
+      await pending;
+    }
+    return { s, requests, installed, start, finish, receive };
+  }
+  for (const [label, change] of Object.entries(changeOwner)) {
+    for (const during of [false, true]) {
+      const { s, start, finish, receive, requests, installed } = fixture();
+      const signal = start();
+      await receive(blocked, saved);
+      if (!during) change(s);
+      await finish(signal);
+      assert.equal(requests.length, during ? 2 : 1, label);
+      if (during) {
+        change(s);
+        requests[1].resolve(fresh);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(installed.includes(fresh), false, label);
+    }
+  }
+  for (const [push, reply, completion] of [
+    [undefined, blocked], [{ state: true, ack }, blocked], [saved, fresh],
+    [saved, { ...blocked, projectId: 'other' }], [saved, { ok: false }],
+    [saved, blocked, { ok: false, ack }], [saved, blocked, { ok: true }],
+    [saved, blocked, { ok: true, ack: { ...ack, latestEditGeneration: 4 } }],
+    [saved, blocked, { ok: true, ack: { ...ack, kind: 'PROTECTED' } }],
+    [{ state: false, ack: { ...ack, savedGeneration: 2 } }, blocked],
+  ]) {
+    const { start, receive, finish, requests } = fixture();
+    const signal = start();
+    await receive(reply, push);
+    await finish(signal, completion);
+    assert.equal(requests.length, 1);
+  }
+  for (const inFlight of [false, true]) {
+    const { start, receive, finish, requests, installed, s } = fixture();
+    const signal = start();
+    await receive(blocked, saved);
+    await s.runNotesMutation('cmd.project.notes.update', {}, 'Updated');
+    const changed = { ...fresh, documentHash: 'changed-body' };
+    if (!inFlight) { requests[1].resolve(changed); await new Promise(resolve => setImmediate(resolve)); }
+    await finish(signal);
+    assert.equal(s.manuscriptProjectionRequest, 2);
+    assert.equal(requests.length, 2);
+    if (inFlight) { requests[1].resolve(changed); await new Promise(resolve => setImmediate(resolve)); }
+    assert.equal(installed.filter(value => value === changed).length, 1);
+    assert.equal(installed.at(-1), changed);
+  }
+  for (const result of [fresh, blocked, { ...fresh, projectId: 'foreign' }, { ok: false }]) {
+    const { start, receive, finish, requests, installed } = fixture();
+    // Two pushes can precede the renderer's own timer. A clean completion
+    // names neither an independent Main interval nor a physical transaction.
+    await receive(blocked, saved);
+    await receive(blocked, saved);
+    await finish(start());
+    assert.equal(requests.length, 3);
+    const before = installed.length;
+    await finish(start());
+    requests[2].resolve(result);
+    await new Promise(resolve => setImmediate(resolve));
+    await finish(start());
+    assert.equal(requests.length, 3);
+    assert.deepEqual(installed.slice(before), result === fresh ? [fresh] : []);
   }
 });
 

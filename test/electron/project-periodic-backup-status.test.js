@@ -533,6 +533,20 @@ async function openMainWithPeriodicBackup(t, options) {
       }
       if (filename === mainPath) {
         assert.ok(script.endsWith(source));
+        if (options?.observeSave) {
+          // Observe the actual receipt before it goes out of scope, and the
+          // authoring guard after asynchronous Notes I/O. Neither can be set.
+          script += '\nconst observedMain = module.exports;\n';
+          for (const [needle, probe] of [
+            ["contents.send('set-dirty', { state, ack });",
+              'observedMain.observeSaveReceipt?.(contents, ack, receipt);'],
+            ["if (isDirty || autoSaveInProgress) throw new Error('COMMENT_SAVE_SCENE_FIRST');",
+              'observedMain.observeNotesGate?.(isDirty, autoSaveInProgress);'],
+          ]) {
+            assert.equal(script.split(needle).length, 2);
+            script = script.replace(needle, probe + '\n' + needle);
+          }
+        }
         const finalOpenRead = '    const finalNode = await resolveProjectTreeNodeIdentity(resolvedNode.nodeId, safePayload.projectId);\n    guardSource();';
         assert.equal(script.split(finalOpenRead).length, 2);
         // All of Open's I/O is complete. Its real final guard still runs after the test barrier.
@@ -757,8 +771,8 @@ test('periodic backup failure is visible after a durable Save and preserves the 
   });
 });
 
-async function openRegisteredSaveDocument(t, { relative, kind, withSibling = false, periodicBackup = false, fileManagerPlatform }) {
-  const options = { completeStartup: true, fileManagerPlatform };
+async function openRegisteredSaveDocument(t, { relative, kind, withSibling = false, periodicBackup = false, fileManagerPlatform, observeSave = false }) {
+  const options = { completeStartup: true, fileManagerPlatform, observeSave };
   const host = periodicBackup ? await openMainWithPeriodicBackup(t, options) : await openMain(t, options);
   if (!periodicBackup) t.after(() => fs.rmSync(host.root, { recursive: true, force: true }));
   await host.startup.ready;
@@ -1849,5 +1863,608 @@ test('registered scene Save discards an unknown position only for verified uncha
       else assert.equal(fs.existsSync(journalPath), false);
       assert.equal(substitutions, control === 'late byte-equal scene substitution' ? 1 : 0);
     });
+  }
+});
+
+// The fixture uses a real project, IPC handlers, ProseMirror transactions and
+// the renderer's own refresh. Only the transport and view are headless.
+const noteText = 'Chapter '.padEnd(49, 'a') + ' selected.';
+const insertBeforeNote = 'Inserted '.padEnd(33, 'b');
+const peerText = 'Neighbor '.padEnd(25, 'c') + ' unchanged.';
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { composeObservablePayload } = require('../../src/core/document-content-envelope-v1.cjs');
+const { commitPathFor, journalPathFor } = require('../../src/core/project-transaction-v1.cjs');
+const { createEnvelope, validateIpcEnvelope, withTimeoutBudget } = require('../../src/core/ipc-envelope-v1.cjs');
+
+async function registeredNotePair(t) {
+  const fixture = await openRegisteredSaveDocument(t, { kind: 'scene', periodicBackup: true, observeSave: true });
+  const { host, projectId, documentId, manifestPath, command } = fixture;
+  const query = (id, payload) => host.invoke('ui:workspace-query-bridge', id, { projectId, ...payload });
+  const tree = await query('query.projectTree', { tab: 'roman' });
+  const chapter = tree.root.children.find(n => n.kind === 'roman-root').children
+    .find(n => n.kind === 'chapter-folder' && n.children.some(child => child.nodeId === documentId));
+  const { nodeId: sibling } = await command('cmd.project.tree.createNode', {
+    projectId, parentNodeId: chapter.nodeId, kind: 'scene', name: 'Neighbor with a footnote',
+  });
+  const book = path.dirname(manifestPath), notesPath = path.join(book, 'notes.craftsman.json');
+  const manifest = JSON.parse(readPhysical(manifestPath).bytes);
+  const sceneFor = id => path.join(book, manifest.treeIdentity.nodes[id].bindingKey.slice('file:'.length));
+  const leaf = file => path.relative(book, file).split(path.sep).join('/');
+  // Adding a sibling can renumber the physical files. Bind both by their registered IDs.
+  const peer = sceneFor(sibling), scenePath = sceneFor(documentId);
+  assert.notEqual(peer, scenePath);
+  for (const id of [sibling, documentId]) {
+    const node = manifest.treeIdentity.nodes[id];
+    assert.deepEqual([node.present, node.kind, node.bindingKey], [true, 'scene', 'file:' + leaf(sceneFor(id))]);
+    readPhysical(sceneFor(id));
+  }
+  const asDoc = text => ({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] });
+  async function prepare(nodeId, text, offsetUtf16) {
+    await command('cmd.project.document.open', { projectId, nodeId });
+    assert.equal(host.editor.documentId, nodeId);
+    const content = composeObservablePayload({ doc: asDoc(text) });
+    const generation = await fixture.edit(content);
+    host.editor.plainText = text;
+    await command('cmd.project.save', {});
+    const file = sceneFor(nodeId);
+    const marker = await readVerifiedProjectTransaction({ manifestPath, scenePath: file });
+    assert.deepEqual([marker.revision, marker.sceneDigest], [generation, sha256(content)]);
+    const projection = await query('query.projectNotes');
+    const source = projection.manuscriptAuthoring;
+    assert.equal(source.available, true, source.reason);
+    assert.deepEqual([source.sceneId, source.expectedSceneSha256], [leaf(file), marker.sceneDigest]);
+    const created = await command('cmd.project.notes.create', {
+      projectId, subjectId: source.subjectId, expectedSceneSha256: source.expectedSceneSha256,
+      expectedDocumentHash: projection.documentHash,
+      manuscript: { kind: 'footnote', offsetUtf16, bodyJson: JSON.stringify(asDoc('Footnote ' + offsetUtf16)) },
+    });
+    assert.equal(created.receipt.noteId, created.note.id);
+    return created.note.id;
+  }
+  const peerId = await prepare(sibling, peerText, 25);
+  const selected = await prepare(documentId, noteText, 49);
+  const neighbor = [peer, commitPathFor(peer)], kept = neighbor.map(readPhysical);
+  const readNotes = () => JSON.parse(readPhysical(notesPath).bytes);
+  const prior = readNotes();
+  assert.equal(prior.notes.length, 2);
+  assert.notEqual(selected, peerId);
+  const files = [manifestPath, scenePath, commitPathFor(scenePath), notesPath, ...neighbor];
+  const physical = () => files.map(readPhysical);
+  const { toPublicNote, computeNotesHash } = await import('../../src/core/notesStorage.mjs');
+  function notesAt(text, offset) {
+    const expected = structuredClone(prior);
+    const ref = expected.notes.find(n => n.id === selected).manuscript.reference;
+    assert.deepEqual([ref.sceneId, ref.offsetUtf16, ref.sourceTextSha256], [leaf(scenePath), 49, sha256(noteText)]);
+    const other = expected.notes.find(n => n.id === peerId).manuscript.reference;
+    assert.deepEqual([other.sceneId, other.offsetUtf16, other.sourceTextSha256], [leaf(peer), 25, sha256(peerText)]);
+    ref.offsetUtf16 = offset;
+    ref.sourceTextSha256 = sha256(text);
+    assert.deepEqual(readNotes(), expected);
+    assert.deepEqual(neighbor.map(readPhysical), kept);
+    return { selected: toPublicNote(expected.notes.find(n => n.id === selected)), hash: computeNotesHash(expected) };
+  }
+  async function verify(image, offset) {
+    assert.equal(fs.existsSync(journalPathFor(manifestPath)), false);
+    const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
+    const marker = JSON.parse(readPhysical(commitPathFor(scenePath)).bytes);
+    assert.deepEqual(readPhysical(scenePath).bytes, Buffer.from(image.content));
+    assert.deepEqual([marker.scenePath, marker.manifestPath, receipt.revision, receipt.transactionId, receipt.sceneDigest, receipt.manifestDigest],
+      [scenePath, manifestPath, image.generation, marker.transactionId, sha256(image.content), sha256(readPhysical(manifestPath).bytes)]);
+    if (offset === 82) {
+      assert.equal(marker.schemaVersion, 'yalken.project-transaction.commit.v5');
+      assert.equal(marker.noteState.mode, 'MANUSCRIPT_POINT_REBASE_V1');
+      assert.equal(marker.noteState.afterDigest, sha256(readPhysical(notesPath).bytes));
+    }
+    const note = notesAt(image.plainText, offset);
+    return { ...note, receipt, disk: physical() };
+  }
+  const before = await verify(host.editor, 49);
+  return { ...fixture, scenePath, before, verify, physical, peer, sibling, notesPath, leaf: leaf(scenePath), asDoc };
+}
+
+async function noteSubscriber(pair, actor) {
+  const { host, projectId, documentId } = pair;
+  const [{ Editor }, { default: StarterKit }, { ManuscriptNoteReferences, applyManuscriptNoteProjection },
+    { positionForTextOffset }, { checkpointCommentEditIntents }] = await Promise.all([
+    import('@tiptap/core'), import('@tiptap/starter-kit'), import('../../src/renderer/tiptap/manuscriptNotes.mjs'),
+    import('../../src/renderer/tiptap/textCoordinates.mjs'), import('../../src/renderer/tiptap/documentCommentEditIntents.mjs'),
+  ]);
+  const editorSource = fs.readFileSync('src/renderer/editor.js', 'utf8');
+  const tiptap = fs.readFileSync('src/renderer/tiptap/index.js', 'utf8');
+  const preload = fs.readFileSync('src/preload.js', 'utf8');
+  const registry = require('../../src/shared/workspaceQueryRegistry.cjs');
+  const call = (src, prefix) => extract(src, prefix, '\n}') + '\n}';
+  const plugin = ManuscriptNoteReferences.config.addProseMirrorPlugins().at(0);
+  const transactions = [], queries = [], dirty = [], ids = new Set();
+  const owner = host.window.webContents, frame = owner.mainFrame;
+  const noop = () => {};
+  let onDirty, timer;
+  const context = vm.createContext({
+    ...registry, createEnvelope, withTimeoutBudget, positionForTextOffset, checkpointCommentEditIntents,
+    currentProjectId: projectId, currentDocumentId: documentId, isTiptapMode: true, manuscriptProjectionRequest: 0,
+    editorTextPublicationSequence: 1, currentDocumentKind: 'scene', pendingManuscriptSaveQuery: null,
+    localEditGeneration: host.editor.generation, lastAckedGeneration: host.editor.generation,
+    currentPeriodicBackupPublicationId: host.editor.periodicBackupPublicationId, localDirty: false, statusElement: null,
+    autoSaveTimerId: null, currentRightTab: 'inspector', flowModeState: { active: false },
+    centralSheetStripPendingStructuralInput: false, centralSheetStripLargePayloadFastPathActive: false,
+    currentIpcSession: null, notifyFormattingStateChange: noop, notesWorkspace: null, mainContent: null,
+    loadTree: noop, updateSaveStateText: noop, refreshVisibleCommentProjection: noop, updateInspectorSnapshot: noop,
+    updateStatusText: noop, scheduleIncrementalInputDomSync: noop, scheduleDeferredHotpathRender: noop,
+    scheduleDeferredPaginationRefresh: noop, scheduleCentralSheetStripProofRefresh: noop, nowMs: Date.now,
+    updatePerfHintText: noop, syncVisibleAuthoringSurfacesSurface: noop, scheduleWordCountRefresh: noop,
+    recordWriterRuntimeBudget: noop, getTiptapPlainText: () => editor.getText({ blockSeparator: '\n' }),
+    window: { setTimeout(callback) { timer = callback; return callback; } },
+    clearTimeout(callback) { if (callback === timer) timer = null; },
+    ipcRenderer: {
+      on(channel, callback) { assert.equal(channel, 'set-dirty'); onDirty = callback; },
+      invoke(channel, envelope) {
+        assert.equal(host.window.webContents, owner);
+        assert.equal(owner.mainFrame, frame);
+        assert.ok(!frame.detached && !ids.has(envelope.correlationId));
+        ids.add(envelope.correlationId);
+        const wire = structuredClone(envelope);
+        assert.ok(validateIpcEnvelope(wire, channel).ok);
+        const invoke = () => host.handlers.get(channel)(host.event(), wire);
+        if (channel === 'ui:save-lifecycle-signal-bridge') {
+          if (wire.signalId === 'signal.localDirty.set') {
+            const result = invoke();
+            dirty.push({ payload: wire.payload, result });
+            return result;
+          }
+          assert.equal(wire.signalId, 'signal.autoSave.request');
+          return invoke();
+        }
+        assert.equal(channel, 'ui:workspace-query-bridge');
+        assert.equal(wire.queryId, 'query.projectNotes');
+        assert.deepEqual(wire.payload, { projectId });
+        const row = actor.getStore();
+        assert.equal(row.correlationId, undefined);
+        row.correlationId = wire.correlationId;
+        queries.push(row);
+        row.ready.resolve(invoke());
+        return row.answer.promise;
+      },
+    },
+    applyManuscriptNoteProjection(instance, value, position) {
+      const row = actor.getStore();
+      assert.equal(instance, editor);
+      assert.equal(instance.view, row.view);
+      assert.equal(value, row.result);
+      row.applied++;
+      return applyManuscriptNoteProjection(instance, value, position);
+    },
+  });
+  vm.runInContext([
+    extract(preload, 'const WORKSPACE_QUERY_BRIDGE_CHANNEL =', 'const EDITOR_PASTE_FOCUS_STATE_CHANNEL ='),
+    extract(preload, 'const QUERY_BRIDGE_TIMEOUT_MS =', '\n'),
+    'window.electronAPI = ({', extract(preload, '  invokeWorkspaceQueryBridge: (request)', '  setTheme:'),
+    extract(preload, '  onSetDirty: (callback)', '\n});'), '});',
+    extract(editorSource, 'const AUTO_SAVE_DELAY =', '\n'),
+    extract(editorSource, 'const NOTES_WORKSPACE_QUERY_ID =', '\n'),
+    extract(editorSource, 'async function invokeWorkspaceQueryBridge(', 'function resolveSceneFromImportResult('),
+    extract(editorSource, 'function captureManuscriptSaveOwner(', 'async function createManuscriptNote('),
+    ...['handleTiptapDocumentUpdate', 'markAsModified', 'scheduleAutoSave', 'syncPlainTextBufferFromEditorDom',
+      'hideNotesWorkspace', 'clearPeriodicBackupStatus', 'clearAcknowledgedSaveStatuses', 'clearProjectSearchSaveFailureStatus',
+      'clearOrdinarySaveFailureStatus', 'resetOrdinarySavePresentation'].map(name => call(editorSource, 'function ' + name + '(')),
+    ...['getDocumentPositionForTextOffset', 'checkpointTiptapCommentEditIntents', 'setTiptapManuscriptNoteProjection']
+      .map(name => call(tiptap, 'function ' + name + '(')),
+    'const options = { onDocumentUpdate: handleTiptapDocumentUpdate };',
+    'this.update = ({' + extract(tiptap, '    onUpdate: () => {', '    onSelectionUpdate:') + '}).onUpdate;',
+    extract(editorSource, '  window.electronAPI.onSetDirty((message) => {', '\n}\n\nsetCurrentFontSize'),
+  ].join('\n'), context);
+  const editor = new Editor({ element: null, content: pair.asDoc(noteText), extensions: [StarterKit], onUpdate: context.update });
+  // Supply only view storage. Tiptap still dispatches transactions, emits
+  // onUpdate and runs the normal Bold command. Nothing is mounted.
+  const view = { state: editor.state, dispatch: editor.view.dispatch, isDestroyed: false,
+    updateState(next) { this.state = next; } };
+  editor.editorView = view;
+  editor.registerPlugin(plugin);
+  context.primaryTiptapEditor = context.currentEditorInstance = editor;
+  editor.on('transaction', ({ transaction, appendedTransactions }) => {
+    for (const tr of [transaction, ...appendedTransactions]) {
+      const meta = tr.getMeta(plugin);
+      if (meta === undefined) continue;
+      assert.equal(plugin.getState(editor.state), meta);
+      assert.equal(tr.getMeta('addToHistory'), false);
+      transactions.push({ row: actor.getStore(), meta, state: editor.state });
+    }
+  });
+  const image = () => ({ ...host.editor, content: composeObservablePayload({ doc: editor.getJSON() }),
+    plainText: context.getTiptapPlainText(), generation: context.localEditGeneration });
+  assert.equal(image().content, host.editor.content);
+  host.main.observeNotesGate = (dirty, busy) => {
+    const row = actor.getStore();
+    if (row?.answer) {
+      assert.equal(row.gate, undefined);
+      row.gate = { dirty, busy };
+    }
+  };
+  const refresh = context.refreshManuscriptNoteReferences;
+  const followUps = [];
+  const sample = push => ({ view, generation: context.localEditGeneration, document: context.currentDocumentId,
+    push, ready: Promise.withResolvers(), answer: Promise.withResolvers(), applied: 0 });
+  context.refreshManuscriptNoteReferences = new Proxy(refresh, { apply(fn, receiver, args) {
+    // Observe an independently initiated follow-up without invoking it from the test.
+    const row = args[1] ? sample(null) : actor.getStore();
+    if (args[1]) followUps.push(row);
+    assert.equal(row.done, undefined);
+    row.done = actor.run(row, () => Reflect.apply(fn, receiver, args));
+    row.request = context.manuscriptProjectionRequest;
+    return row.done;
+  } });
+  function widgets() {
+    return plugin.getState(editor.state).find().map(item => [item.from, item.spec.key]);
+  }
+  function checkKey(note, offset) {
+    assert.deepEqual(widgets(), [[positionForTextOffset(editor.state.doc, offset), note.id + ':' + note.contentHash + ':1']]);
+  }
+  async function begin(push) {
+    const row = sample(push);
+    const count = queries.length, serial = context.manuscriptProjectionRequest;
+    actor.run(row, () => push ? onDirty({}, structuredClone(push)) : context.hideNotesWorkspace());
+    assert.equal(row.request, serial + 1);
+    row.result = await Promise.race([row.ready.promise, row.done]);
+    assert.ok(row.result, 'refresh ended without Notes');
+    assert.equal(queries.length, count + 1);
+    assert.ok(row.result.ok && row.result.projectId === projectId);
+    return row;
+  }
+  async function release(row) {
+    const prior = transactions.length, previous = editor.state;
+    assert.equal(row.released, undefined);
+    row.released = true;
+    row.answer.resolve(row.result);
+    await row.done;
+    const added = transactions.slice(prior);
+    assert.equal(added.length, row.applied);
+    for (const item of added) {
+      assert.equal(item.row, row);
+      assert.notEqual(item.state, previous);
+      assert.equal(item.state, editor.state);
+    }
+    return added.length;
+  }
+  async function edit(kind) {
+    const old = image(), serial = context.manuscriptProjectionRequest, count = dirty.length;
+    const applied = transactions.length;
+    if (kind === 'bold') {
+      assert.ok(editor.commands.setTextSelection({ from: 2, to: 5 }));
+      assert.ok(editor.commands.toggleBold());
+      assert.ok(editor.isActive('bold'));
+    } else {
+      view.dispatch(editor.state.tr.insertText(insertBeforeNote, 1));
+    }
+    assert.equal(transactions.length, applied);
+    assert.equal(context.manuscriptProjectionRequest, serial);
+    assert.equal(dirty.length, count + 1);
+    assert.equal((await dirty.at(-1).result).ok, true);
+    const next = image();
+    assert.equal(next.generation, old.generation + 1);
+    assert.deepEqual(dirty.at(-1).payload, { state: true, generation: next.generation });
+    assert.ok(context.localDirty && timer);
+    assert.notEqual(next.content, old.content);
+    assert.equal(next.plainText, kind === 'bold' ? old.plainText : insertBeforeNote + old.plainText);
+    host.editor = next;
+    return next;
+  }
+  // Deliver the renderer's scheduled callback, not Main's independent 15 s interval.
+  let completion;
+  context.invokeSaveLifecycleSignalBridge = new Proxy(context.invokeSaveLifecycleSignalBridge, {
+    apply(fn, receiver, args) {
+      const result = Reflect.apply(fn, receiver, args);
+      if (args[0] === 'signal.autoSave.request') {
+        assert.equal(completion, undefined);
+        completion = result;
+      }
+      return result;
+    },
+  });
+  async function auto() {
+    assert.equal(typeof timer, 'function');
+    assert.equal(context.autoSaveTimerId, timer);
+    timer();
+    assert.ok(completion);
+    const result = await completion;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(context.autoSaveTimerId, null);
+    return result;
+  }
+  return { context, image, edit, checkKey, widgets, begin, release, queries, transactions, auto, followUps };
+}
+
+function expectNoteReply(row, pair, image, verified) {
+  const { result, gate } = row;
+  assert.equal(row.document, pair.documentId);
+  assert.equal(row.generation, image.generation);
+  assert.equal(result.documentHash, verified.hash);
+  assert.equal(result.notes.length, 2);
+  assert.deepEqual(result.notes.find(n => n.id === verified.selected.id), verified.selected);
+  assert.ok(gate);
+  const source = result.manuscriptAuthoring;
+  if (gate.dirty || gate.busy) {
+    assert.equal(source.available, false);
+    assert.equal(source.reason, 'COMMENT_SAVE_SCENE_FIRST');
+  } else {
+    assert.deepEqual([source.available, source.projectId, source.sceneId, source.expectedSceneSha256, source.sourceTextSha256],
+      [true, pair.projectId, pair.leaf, sha256(image.content), sha256(image.plainText)]);
+  }
+}
+
+async function currentSave(pair, client, position) {
+  const { events, command, host } = pair;
+  const from = events.length;
+  await command('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+  const image = client.image();
+  const after = await pair.verify(image, position);
+  const pushes = events.slice(from).filter(r => r.channel === 'set-dirty');
+  assert.equal(pushes.length, 1);
+  const push = pushes[0].payload;
+  assert.deepEqual([push.state, push.ack.kind, push.ack.savedGeneration], [false, 'SAVED', image.generation]);
+  const row = await client.begin(push);
+  expectNoteReply(row, pair, image, after);
+  assert.deepEqual(row.gate, { dirty: false, busy: false });
+  assert.equal(await client.release(row), 1);
+  client.checkKey(after.selected, position);
+  assert.equal(host.editor.generation, image.generation);
+  assert.deepEqual(pair.physical(), after.disk);
+  return after;
+}
+
+test('registered Save rejects an already resolved Notes answer after a new edit', { timeout: 30000 }, async t => {
+  for (const kind of ['bold', 'insert', 'superseded', 'other scene']) {
+    await t.test(kind, async st => {
+      const pair = await registeredNotePair(st);
+      const client = await noteSubscriber(pair, new AsyncLocalStorage());
+      const { host, events, command, projectId, sibling, before } = pair;
+      const initial = await client.begin();
+      assert.equal(await client.release(initial), 1);
+      client.checkKey(before.selected, 49);
+      const from = events.length;
+      await command('cmd.project.save', { ordinarySavePresentationId: randomUUID() });
+      const pushes = events.slice(from).filter(e => e.channel === 'set-dirty');
+      assert.equal(pushes.length, 1);
+      const saved = client.image();
+      const held = await client.begin(pushes[0].payload);
+      expectNoteReply(held, pair, saved, before);
+      assert.deepEqual(held.gate, { dirty: false, busy: false });
+      assert.deepEqual(pair.physical(), before.disk);
+      if (kind === 'other scene') {
+        await command('cmd.project.document.open', { projectId, nodeId: sibling });
+        assert.equal(host.editor.documentId, sibling);
+        client.context.currentDocumentId = host.editor.documentId;
+        assert.equal(await client.release(held), 0);
+        return;
+      }
+      const edited = await client.edit(kind === 'insert' ? 'insert' : 'bold');
+      const position = kind === 'insert' ? 82 : 49;
+      client.checkKey(before.selected, position);
+      const mapped = client.widgets();
+      assert.equal(client.context.manuscriptProjectionRequest, held.request);
+      assert.equal(edited.generation, held.generation + 1);
+      const newer = kind === 'superseded' ? await client.begin() : null;
+      const count = await client.release(held);
+      st.diagnostic(JSON.stringify({ kind, priorGeneration: held.generation, generation: edited.generation,
+        sameText: saved.plainText === edited.plainText, request: held.request, latest: client.context.manuscriptProjectionRequest,
+        mapped: mapped.length, dispatched: count, remaining: client.widgets().length }));
+      assert.equal(count, 0, 'obsolete Notes reply dispatched a reference transaction');
+      assert.deepEqual(client.widgets(), mapped);
+      assert.deepEqual(pair.physical(), before.disk);
+      if (newer) {
+        assert.deepEqual(newer.gate, { dirty: true, busy: false });
+        assert.equal(newer.result.manuscriptAuthoring.reason, 'COMMENT_SAVE_SCENE_FIRST');
+        assert.equal(await client.release(newer), 1);
+        assert.deepEqual(client.widgets(), []);
+      }
+      await currentSave(pair, client, position);
+    });
+  }
+});
+
+async function concurrentNoteSaves(t, capture, order, finishAt) {
+  const pair = await registeredNotePair(t);
+  const { host, scenePath, manifestPath, events, documentId, projectId, notesPath } = pair;
+  const actor = new AsyncLocalStorage(), client = await noteSubscriber(pair, actor);
+  const initial = await client.begin();
+  assert.equal(await client.release(initial), 1);
+  client.checkKey(pair.before.selected, 49);
+  const image = await client.edit('insert');
+  client.checkKey(pair.before.selected, 82);
+  const priorQueries = client.queries.length;
+  const contents = host.window.webContents, send = contents.send;
+  const settings = path.join(host.root, 'userData', 'settings.json');
+  const marker = commitPathFor(scenePath), wal = journalPathFor(manifestPath);
+  const tracks = new Map(), pending = new Map(), writes = [], pushes = [], queue = [];
+  const first = backupBarrier(), outstanding = host.main.runOnDiskQueueForTest(first.pause);
+  await first.arrived;
+  const rename = fs.promises.rename;
+  const hook = t.mock.method(fs.promises, 'rename', async function (from, to, ...args) {
+    const record = actor.getStore();
+    if (to === settings && record?.settings) await record.settings.pause();
+    const result = await rename.call(this, from, to, ...args);
+    if ([scenePath, notesPath, marker, wal].includes(to)) writes.push({ to, record, ...readPhysical(to) });
+    return result;
+  });
+  contents.send = function (channel, payload) {
+    if (channel === 'editor:snapshot-request') {
+      const row = actor.getStore();
+      assert.equal(row.request, undefined);
+      assert.ok(payload.requestId && !pending.has(payload.requestId));
+      assert.equal(Object.hasOwn(payload, 'ordinarySaveAttempt'), row.kind === 'ordinary');
+      row.request = structuredClone(payload);
+      row.image = structuredClone(client.image());
+      pending.set(payload.requestId, row);
+      row.captured.resolve();
+      return;
+    }
+    if (channel === 'set-dirty' && payload?.ack) {
+      pushes.push({ record: actor.getStore(), value: structuredClone(payload), ack: payload.ack });
+    }
+    return send.call(this, channel, payload);
+  };
+  host.main.observeSaveReceipt = (receiver, ack, receipt) => {
+    const row = actor.getStore();
+    if (row?.captured && ack) row.receipts.push({ receiver, ack, receipt });
+  };
+  const names = { O: 'ordinary', A: 'auto' };
+  const launch = async key => {
+    const record = { kind: names[key], captured: Promise.withResolvers(), receipts: [], settings: backupBarrier() };
+    tracks.set(key, record);
+    record.done = actor.run(record, () => key === 'A' ? client.auto()
+      : pair.invoke('cmd.project.save', { ordinarySavePresentationId: randomUUID() }));
+    await Promise.race([record.captured.promise, record.done.then(() => assert.fail('missing dirty snapshot'))]);
+    assert.deepEqual(record.image, image);
+  };
+  function deliver(requestId) {
+    const record = pending.get(requestId);
+    assert.ok(record, 'unbound or repeated response');
+    pending.delete(requestId);
+    host.listeners.get('editor:snapshot-response')(host.event(), { requestId, snapshot: record.image });
+  }
+  async function enqueue(record) {
+    const before = host.main.diskQueueForTest();
+    deliver(record.request.requestId);
+    const deadline = Date.now() + 2000;
+    while (host.main.diskQueueForTest() === before) {
+      assert.ok(Date.now() < deadline, 'snapshot not queued');
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    queue.push(record);
+  }
+  const start = events.length;
+  try {
+    for (const key of capture) await launch(key);
+    const [one, two] = [...order].map(k => tracks.get(k));
+    assert.equal(pending.size, 2);
+    assert.throws(() => deliver('unbound'), /unbound/);
+    await enqueue(one);
+    assert.throws(() => deliver(one.request.requestId), /repeated/);
+    assert.equal(writes.length, 0);
+    first.release();
+    await Promise.race([one.settings.arrived, one.done.then(() => assert.fail('first settings not queued'))]);
+    // Ordinary settings precede its push. Auto settings follow it.
+    assert.equal(pushes.length, one.kind === 'auto' ? 1 : 0);
+    const firstDisk = pair.physical();
+    await enqueue(two);
+    assert.equal(pending.size, 0);
+    assert.deepEqual(queue, [one, two]);
+    one.settings.release();
+    assert.ok((await one.done).ok);
+    await Promise.race([two.settings.arrived, two.done.then(() => assert.fail('second settings not queued'))]);
+    assert.equal(pushes.length, two.kind === 'auto' ? 2 : 1);
+    const finish = async () => {
+      two.settings.release();
+      assert.ok((await two.done).ok);
+      await host.main.diskQueueForTest();
+    };
+    if (finishAt === 'before query') await finish();
+    const verified = await pair.verify(image, 82);
+    assert.deepEqual(verified.disk, firstDisk);
+    for (const target of [wal, scenePath, notesPath, marker]) {
+      const selected = writes.filter(w => w.to === target);
+      assert.equal(selected.length, 1);
+      assert.equal(selected[0].record, one);
+      if (target !== wal) assert.deepEqual(selected[0].bytes, readPhysical(target).bytes);
+    }
+    assert.equal(pushes.length, 2);
+    for (const [i, record] of queue.entries()) {
+      const push = pushes[i];
+      assert.equal(record.receipts.length, 1);
+      const [{ receiver, ack, receipt }] = record.receipts;
+      assert.equal(receiver, contents);
+      assert.equal(push.record, record);
+      assert.equal(push.ack, ack);
+      assert.deepEqual([push.value.state, ack.kind, ack.savedGeneration, ack.latestEditGeneration],
+        [false, 'SAVED', image.generation, image.generation]);
+      assert.deepEqual([receipt.success, receipt.projectTransaction, receipt.transactionId, receipt.revision,
+        receipt.sceneDigest, receipt.manifestDigest, receipt.idempotent], [true, true, verified.receipt.transactionId,
+        image.generation, sha256(image.content), verified.receipt.manifestDigest, i === 1]);
+    }
+    assert.notEqual(pair.before.selected.contentHash, verified.selected.contentHash);
+    const busyFirst = finishAt === 'between queries, busy first';
+    const mixed = busyFirst || finishAt === 'between queries, ready first';
+    const earlier = await client.begin(pushes[0].value);
+    expectNoteReply(earlier, pair, image, verified);
+    assert.deepEqual(earlier.gate, { dirty: false, busy: finishAt !== 'before query' });
+    client.checkKey(pair.before.selected, 82);
+    if (busyFirst) {
+      await client.release(earlier);
+      // A mapped position alone cannot authenticate the key after a text rebase.
+      t.diagnostic(JSON.stringify({ mappedKeyChanged: true, firstDispatch: earlier.applied,
+        afterFirst: client.widgets().length, queriesBeforeCompletion: client.queries.length - priorQueries }));
+      assert.equal(client.queries.length - priorQueries, 1);
+      if (client.widgets().length) client.checkKey(verified.selected, 82);
+    }
+    if (mixed) await finish();
+    const latest = await client.begin(pushes[1].value);
+    expectNoteReply(latest, pair, image, verified);
+    assert.deepEqual(latest.gate, { dirty: false, busy: !mixed && finishAt !== 'before query' });
+    const rows = [earlier, latest];
+    assert.equal(latest.request, earlier.request + (busyFirst ? 2 : 1));
+    assert.notEqual(latest.correlationId, earlier.correlationId);
+    assert.equal(client.queries.length - priorQueries, busyFirst ? 3 : 2);
+    if (finishAt === 'before reply') await finish();
+    if (!busyFirst) client.checkKey(pair.before.selected, 82);
+    assert.equal(await client.release(latest), finishAt === 'before reply' ? 0 : 1);
+    if (mixed) client.checkKey(verified.selected, 82);
+    if (!busyFirst) assert.equal(await client.release(earlier), 0);
+    if (mixed) client.checkKey(verified.selected, 82);
+    const atReply = client.widgets().length;
+    if (finishAt === 'after reply') await finish();
+    const auto = await tracks.get('A').done;
+    assert.deepEqual(auto.ack, pushes.find(p => p.record === tracks.get('A')).value.ack);
+    const expectedFollowUps = mixed ? Number(busyFirst) : Number(finishAt !== 'before query');
+    assert.equal(client.followUps.length, expectedFollowUps);
+    for (const row of client.followUps) {
+      assert.equal(row.request, (busyFirst ? earlier : latest).request + 1);
+      row.result = await Promise.race([row.ready.promise, row.done]);
+      expectNoteReply(row, pair, image, verified);
+      assert.deepEqual(row.gate, { dirty: false, busy: false });
+      assert.equal(await client.release(row), busyFirst ? 0 : 1);
+      client.checkKey(verified.selected, 82);
+      rows.push(row);
+    }
+    assert.equal(client.queries.length - priorQueries, 2 + expectedFollowUps);
+    const statuses = events.slice(start).filter(row => row.payload?.type === 'ordinary-scene-save');
+    assert.equal(statuses.length, 1);
+    const outcome = statuses[0].payload;
+    assert.deepEqual([outcome.attempt, outcome.outcome, outcome.projectId, outcome.documentId, outcome.generation],
+      [tracks.get('O').request.ordinarySaveAttempt, 'saved', projectId, documentId, image.generation]);
+    assert.deepEqual(await pair.verify(image, 82), verified);
+    assert.equal(client.context.localDirty, false);
+    assert.equal(client.context.localEditGeneration, image.generation);
+    t.diagnostic(JSON.stringify({ capture, order, finishAt, pushes: pushes.length, reused: two.receipts[0].receipt.idempotent,
+      generation: image.generation, markerWrites: writes.filter(x => x.to === marker).length,
+      queries: rows.map(r => [r.request, r.gate, r.result.manuscriptAuthoring.reason ?? 'available', r.applied]),
+      atReply, afterSignal: client.widgets().length }));
+    client.checkKey(verified.selected, 82);
+  } finally {
+    first.release();
+    for (const record of tracks.values()) record.settings.release();
+    await Promise.allSettled([outstanding, ...Array.from(tracks.values(), r => r.done)]);
+    hook.mock.restore();
+    contents.send = send;
+  }
+}
+
+test('registered Notes distinguish Save and AutoSave publication from their acknowledgements', { timeout: 45000 }, async t => {
+  await t.test('clean AutoSave returns a receipt without another push', async st => {
+    const pair = await registeredNotePair(st);
+    const client = await noteSubscriber(pair, new AsyncLocalStorage());
+    const next = await client.edit('insert');
+    const written = await currentSave(pair, client, 82);
+    const from = pair.events.length;
+    const auto = await client.auto();
+    assert.deepEqual([auto.ok, auto.ack.kind, auto.ack.savedGeneration], [true, 'SAVED', next.generation]);
+    assert.equal(pair.events.slice(from).filter(r => ['editor:snapshot-request', 'set-dirty'].includes(r.channel)).length, 0);
+    assert.equal(client.queries.length, 1);
+    assert.deepEqual(pair.physical(), written.disk);
+  });
+  for (const [capture, order, finishAt = 'before query'] of [
+    ['OA', 'OA'], ['OA', 'AO'], ['AO', 'OA'], ['AO', 'AO'],
+    ['OA', 'OA', 'after reply'], ['OA', 'OA', 'before reply'],
+    ['OA', 'OA', 'between queries, busy first'], ['OA', 'OA', 'between queries, ready first'],
+  ]) {
+    await t.test('capture ' + capture + ', queue ' + order + ', finish AutoSave ' + finishAt,
+      st => concurrentNoteSaves(st, capture, order, finishAt));
   }
 });

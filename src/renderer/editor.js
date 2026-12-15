@@ -803,6 +803,7 @@ let manuscriptKindSelect = null;
 let manuscriptBodyIdentity = '';
 let manuscriptInsertionPoint = 0;
 let manuscriptProjectionRequest = 0;
+let pendingManuscriptSaveQuery = null;
 const manuscriptDrafts = new Map();
 const storyDrafts = new Map();
 let storyMutationPending = false;
@@ -8303,10 +8304,14 @@ async function invokeSaveLifecycleSignalBridge(signalId, payload = {}) {
   if (!window.electronAPI || typeof window.electronAPI.invokeSaveLifecycleSignalBridge !== 'function') {
     return { ok: false, error: 'SAVE_LIFECYCLE_SIGNAL_BRIDGE_UNAVAILABLE' };
   }
+  const notesOwner = signalId === 'signal.autoSave.request' ? captureManuscriptSaveOwner() : null;
   const result = await window.electronAPI.invokeSaveLifecycleSignalBridge({ signalId, payload });
   // The SAVED push can precede main's autosave-finally cleanup. Refresh again
   // only at this completed lifecycle boundary, never by retrying a timer.
-  if (signalId === 'signal.autoSave.request') void refreshVisibleCommentProjection();
+  if (signalId === 'signal.autoSave.request') {
+    void refreshVisibleCommentProjection();
+    completeManuscriptAutoSave(notesOwner, result);
+  }
   return result;
 }
 
@@ -13418,11 +13423,70 @@ function manuscriptMutationBinding() {
     expectedSceneSha256: source.expectedSceneSha256, expectedDocumentHash: notesWorkspaceState.documentHash };
 }
 
-async function refreshManuscriptNoteReferences() {
+function captureManuscriptSaveOwner() {
+  if (!isTiptapMode || !currentProjectId || !currentDocumentId || currentDocumentKind !== 'scene'
+      || !primaryTiptapEditor || primaryTiptapEditor.isDestroyed) return null;
+  return { project: currentProjectId, scene: currentDocumentId, generation: localEditGeneration,
+    publication: editorTextPublicationSequence, epoch: statusElement?.ordinarySaveDocumentEpoch, view: primaryTiptapEditor.view };
+}
+
+function ownsCleanManuscriptSave(owner) {
+  return owner && !localDirty && lastAckedGeneration === owner.generation && localEditGeneration === owner.generation
+    && currentProjectId === owner.project && currentDocumentId === owner.scene && currentDocumentKind === 'scene'
+    && editorTextPublicationSequence === owner.publication && statusElement?.ordinarySaveDocumentEpoch === owner.epoch
+    && !primaryTiptapEditor.isDestroyed
+    && primaryTiptapEditor.view === owner.view;
+}
+
+function savedCurrentManuscript(ack) {
+  return ack?.kind === 'SAVED' && ack.savedGeneration === localEditGeneration && ack.latestEditGeneration === localEditGeneration;
+}
+
+function beginManuscriptSaveQuery(message) {
+  // Any newer projection, including a change to the note body alone, supersedes this one.
+  pendingManuscriptSaveQuery = null;
+  if (message?.state !== false || !savedCurrentManuscript(message.ack)) return null;
+  const owner = captureManuscriptSaveOwner();
+  if (!ownsCleanManuscriptSave(owner)) return null;
+  pendingManuscriptSaveQuery = owner;
+  return owner;
+}
+
+function completeManuscriptAutoSave(owner, result) {
+  const query = pendingManuscriptSaveQuery;
+  if (!ownsCleanManuscriptSave(owner) || !ownsCleanManuscriptSave(query)
+      || result?.ok !== true || !savedCurrentManuscript(result.ack)) return;
+  query.completed = true;
+  if (query.blocked) void refreshManuscriptNoteReferences(null, query);
+}
+
+function acceptManuscriptReply(query, recovery, result) {
+  const source = result?.ok === true && result.projectId === currentProjectId ? result.manuscriptAuthoring : null;
+  if (recovery) return ownsCleanManuscriptSave(recovery) && source?.available === true && source.projectId === recovery.project;
+  if (!query) return true;
+  if (pendingManuscriptSaveQuery !== query || !ownsCleanManuscriptSave(query)) return false;
+  // Either the query or the AutoSave signal may settle first. The follow-up
+  // consumes this slot synchronously and never registers another SAVED query.
+  if (source?.available === false && source.reason === 'COMMENT_SAVE_SCENE_FIRST') {
+    query.blocked = true;
+    if (query.completed) {
+      void refreshManuscriptNoteReferences(null, query);
+      return false;
+    }
+  } else pendingManuscriptSaveQuery = null;
+  return true;
+}
+
+async function refreshManuscriptNoteReferences(message, recovery) {
   if (!isTiptapMode || !currentProjectId || !currentDocumentId) return;
   const request = ++manuscriptProjectionRequest, projectId = currentProjectId, documentId = currentDocumentId;
+  const generation = localEditGeneration, publication = editorTextPublicationSequence;
+  const query = beginManuscriptSaveQuery(message);
   const result = await invokeWorkspaceQueryBridge(NOTES_WORKSPACE_QUERY_ID, { projectId });
-  if (request !== manuscriptProjectionRequest || projectId !== currentProjectId || documentId !== currentDocumentId) return;
+  // An edit may already have mapped the references, or Open may have republished the same scene.
+  if (request !== manuscriptProjectionRequest || projectId !== currentProjectId || documentId !== currentDocumentId
+      || generation !== localEditGeneration || publication !== editorTextPublicationSequence) return;
+  if (!acceptManuscriptReply(query, recovery, result)) return;
   setTiptapManuscriptNoteProjection(result?.ok && result.projectId === projectId ? result : null);
 }
 
@@ -34323,7 +34387,7 @@ if (window.electronAPI) {
     const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
     if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
     updateSaveStateText(localDirty ? 'unsaved' : 'saved');
-    if (!localDirty) void refreshManuscriptNoteReferences();
+    if (!localDirty) void refreshManuscriptNoteReferences(message);
     void refreshVisibleCommentProjection();
     updateInspectorSnapshot();
     if (typeof atlasMatricesState !== 'undefined' && (atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
