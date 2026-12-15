@@ -1218,3 +1218,89 @@ test('MAC-16 keeps the first bound DecorationSet sample when a later poll finds 
   await stale.reader(700);
   assert.deepEqual(plain(stale.observed.ownedDecoration), { state: 'UNAVAILABLE', ackState: 'UNKNOWN' });
 });
+
+test('Notes read hashes the complete normalized document once and keeps hidden revisions authoritative', async () => {
+  const { createHash } = require('node:crypto');
+  const { buildNotesReadModel, normalizeNotesDocument, computeNotesHash, applyNotesMutation } = await import('../src/core/notesStorage.mjs');
+  const { sha256Hex } = await import('../src/core/browser-safe-hash.mjs');
+  const now = '2026-12-15T00:00:00.000Z';
+  const options = { projectId: 'p', scope: 'manuscript', now: () => now };
+  const body = 'Сноска 🧭';
+  const visible = { id: 'note-selected', body, scope: 'manuscript', attachment: {}, manuscript: {
+    schemaVersion: 1, kind: 'footnote',
+    body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: body }] }] },
+    reference: { sceneId: 'published-scene', sourceTextSha256: sha256Hex('🧭 A.\nB.'), offsetUtf16: 3, affinity: 'after' },
+  } };
+  const hidden = { ...structuredClone(visible), id: 'a', deleted: true };
+  const source = { schemaVersion: 1, projectId: 'p', notes: [visible, hidden] };
+  const original = JSON.stringify(source);
+  const normalized = normalizeNotesDocument(source, options);
+  assert.equal(normalized.changed, true);
+  assert.equal(normalizeNotesDocument(normalized.value, options).changed, false);
+  const model = buildNotesReadModel(source, options);
+  const json = JSON.stringify(model);
+  assert.equal(Buffer.byteLength(json), 860);
+  assert.equal(createHash('sha256').update(json).digest('hex'),
+    'a0760ff40e669098c4488e16351427c6df76bffceb8c25de2b4ce1549b89f62f');
+  assert.equal(Object.keys(model)[2], 'documentHash');
+  assert.equal(model.documentHash, normalized.hash);
+  assert.equal(model.notes[0].body, body);
+  const all = buildNotesReadModel(source, { ...options, includeDeleted: true });
+  const deleted = { ...model.notes[0], id: hidden.id, deleted: true, deletedAtUtc: now,
+    contentHash: computeNotesHash({ deleted: true, manuscript: hidden.manuscript }) };
+  assert.equal(JSON.stringify(all), JSON.stringify({ ...model, notes: [model.notes[0], deleted] }));
+  assert.equal(JSON.stringify(buildNotesReadModel(source, { ...options, scope: 'inbox' })),
+    JSON.stringify({ ...model, scope: 'inbox', notes: [] }));
+  const invalid = structuredClone(source);
+  invalid.notes[1].manuscript.reference.offsetUtf16 = -1;
+  assert.throws(() => buildNotesReadModel(invalid, options), { code: 'NOTE_REFERENCE_INVALID' });
+
+  const other = structuredClone(normalized.value);
+  other.notes[1].manuscript.reference.offsetUtf16 = 4;
+  const before = JSON.stringify(other);
+  const current = buildNotesReadModel(other, options);
+  assert.notEqual(current.documentHash, model.documentHash);
+  assert.equal(JSON.stringify({ ...current, documentHash: model.documentHash }), json);
+  const remove = expectedDocumentHash => applyNotesMutation(other, {
+    op: 'delete', noteId: visible.id, expectedDocumentHash,
+  }, options);
+  assert.deepEqual(remove(model.documentHash), {
+    ok: false, code: 'E_NOTES_REVISION_STALE', reason: 'NOTES_REVISION_STALE',
+  });
+  assert.equal(JSON.stringify(other), before);
+  const result = remove(current.documentHash);
+  assert.equal(result.ok, true);
+  assert.equal(result.changed, true);
+  assert.equal(result.noteId, visible.id);
+  assert.equal(result.note.deleted, true);
+  assert.equal(JSON.stringify(result.document.notes[1]), JSON.stringify(other.notes[1]));
+  assert.equal(buildNotesReadModel(result.document, options).documentHash, result.hash);
+  assert.equal(JSON.stringify(other), before);
+
+  // Count inputs at the hash boundary in an isolated copy of the same module body.
+  // Normalization's two canonical comparisons never call sha256Hex.
+  const code = fs.readFileSync(require.resolve('../src/core/notesStorage.mjs'), 'utf8');
+  const imports = "import { sha256Hex } from './browser-safe-hash.mjs';\n" +
+    "import manuscriptNotes from './word-manuscript-notes-v1.cjs';\n";
+  assert.ok(code.startsWith(imports));
+  const read = new Function('sha256Hex', 'manuscriptNotes',
+    '"use strict";\n' + code.slice(imports.length).replace(/^export /gm, '') + '\nreturn buildNotesReadModel;');
+  const calls = { full: 0, body: 0, manuscript: 0 };
+  const counted = read(input => {
+    const value = JSON.parse(input);
+    if (Array.isArray(value.notes)) {
+      assert.deepEqual(value, normalized.value);
+      calls.full++;
+    } else if (Object.hasOwn(value, 'body')) {
+      assert.deepEqual(value, { body });
+      calls.body++;
+    } else {
+      assert.deepEqual(value, { deleted: false, manuscript: visible.manuscript });
+      calls.manuscript++;
+    }
+    return sha256Hex(input);
+  }, require('../src/core/word-manuscript-notes-v1.cjs'));
+  assert.equal(JSON.stringify(counted(source, options)), json);
+  assert.equal(JSON.stringify(source), original);
+  assert.deepEqual(calls, { full: 1, body: 1, manuscript: 1 });
+});
