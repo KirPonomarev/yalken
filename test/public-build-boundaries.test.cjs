@@ -1536,11 +1536,12 @@ test('MAC-16 separates the pre-Save await site from the first owned key across b
         noteId: base.note, siblingNoteId: base.peerNote, transactionId: sha(8) },
       ...Array(47).fill({ phase: 'mac16-history-caret' }), ...samples,
       { phase: 'mac16-history-first-failure', phaseName: 'warm', checkpoint: 'current-setup', operand: 'eof-outcome' },
-      { phase: 'mac16-history-eof', phaseName: 'warm', pid: base.appPid, outcome: null, alreadyExited: false }];
+      { phase: 'mac16-history-eof', phaseName: 'warm', pid: base.appPid,
+        ...(samples.some(r => r.phase === 'mac16-history-cancel') ? eof : { outcome: null, alreadyExited: false }) }];
     const result = await runProductConsumer('mac16', seal, async () => seal, async () => ({ ...processResult(rows, 1), modules }));
     assert.deepEqual([result.status, result.exit, result.receipts.length], ['FAIL', 1, 40]);
     assert.ok(result.receipts.some(r => r.operand === 'eof-outcome'));
-    assert.doesNotMatch(JSON.stringify(result), /secret|keyProof|scriptId|lineNumber|columnNumber/);
+    assert.doesNotMatch(JSON.stringify(result), /secret|keyProof|lateProof|scriptId|lineNumber|columnNumber/);
     return result.receipts.find(r => r.phase === 'mac16-post-save');
   }
   const [prefix, final] = await captures();
@@ -1554,6 +1555,127 @@ test('MAC-16 separates the pre-Save await site from the first owned key across b
   }
   const typed = 'EXACT_TYPED';
   await check([prefix, final], typed, 'OLD');
+  // A later sample belongs to the same Save, independently of the first key.
+  const link = (row, key) => require('node:crypto').createHash('sha256').update(JSON.stringify([row, key])).digest('hex');
+  const cancel = (row, key) => ({ phase: 'mac16-history-cancel', sceneId: base.scene, snapshotId: 'snapshot',
+    transactionId: physical.transaction, lateProof: { key, link: link(row, key) } });
+  for (const key of ['NEW', 'OLD']) {
+    const row = await check([prefix, final, cancel(final, key)], typed, 'OLD');
+    assert.equal(row.lateDecorationKey, key);
+  }
+  // Exercise the real focus pin, expression, late producer and consumer. Retry
+  // focus after swapping only the View: it must never rebind the original pin.
+  const { mac16FocusEvaluation, mac16WithOwnedDecoration, mac16LateDecorationProof } =
+    await import('./support/packaged-scene-review-docx.mjs');
+  const source = fs.readFileSync(path.join(__dirname, 'support/packaged-scene-review-docx.mjs'), 'utf8');
+  const start = source.indexOf('function markdownEditFocused(');
+  const focus = source.slice(start, source.indexOf('\n}', start) + 2);
+  function endpoints(items, change = () => {}, row = final, swap = null) {
+    const key = 'manuscriptNoteReferences$';
+    const set = { find: () => list };
+    const plugin = { key, spec: { key: { key } }, getState: () => set, props: { decorations: () => set } };
+    const state = { plugins: [plugin], doc: { content: { size: 96 }, textBetween: (_, to) => 'x'.repeat(to) } };
+    const document = {
+      querySelector: selector => selector === '#status' ? { ordinarySaveDocumentEpoch: row.epoch } : dom,
+      querySelectorAll: () => [{ getClientRects: () => [{}], dataset: { documentId: row.scene } }],
+    };
+    const dom = { isConnected: true, ownerDocument: document, getClientRects: () => [{}] };
+    const editor = { view: { dom, state }, isDestroyed: false };
+    let calls = 0;
+    editor.commands = { focus(where) {
+      assert.equal(where, 'end');
+      calls++;
+      if (swap === 'inside') editor.view = { ...editor.view };
+    } };
+    dom.editor = editor;
+    const owner = {};
+    const wire = { serial: 3, last: { projectId: row.project, documentId: row.scene }, ackCount: 1 };
+    const window = { __mac16FocusOwner: owner, __mac16FocusDocument: document, __mac16Authoring: wire };
+    const snapshot = { sceneId: row.scene, sameView: true, epoch: row.epoch, pending: false, doc: { value: 1 }, wire };
+    const context = require('node:vm').createContext({ document, window, snapshot });
+    const run = script => require('node:vm').runInContext(script, context);
+    const pin = () => run('(' + mac16FocusEvaluation + ')(' + focus +
+      ', document, window.__mac16FocusOwner, { documentId: snapshot.sceneId, documentEpoch: snapshot.epoch }, true)');
+    const sample = (expected, history = false) => JSON.parse(JSON.stringify(run(
+      mac16WithOwnedDecoration('({ ...snapshot })', expected, history))));
+    const expected = { noteId: row.note, offset: 82 };
+    let list = held;
+    assert.equal(pin(), false);
+    if (swap === 'between') editor.view = { ...editor.view };
+    document.activeElement = dom;
+    assert.equal(pin(), true);
+    assert.equal(calls, 1);
+    const before = sample(null);
+    wire.ackCount += row.ackCount;
+    wire.ack = { saved: row.ack, latest: row.ack, dirty: false };
+    snapshot.save = 'Save: saved';
+    const early = sample(expected);
+    assert.equal(early.ownedDecoration.noteHash, old);
+    list = items;
+    const baseline = { transactionId: physical.transaction, sceneDigest: physical.scene, manifestDigest: physical.manifest,
+      revision: physical.revision, marker: physical.marker, notes: physical.notes };
+    const inputs = { before, early, editor, window, snapshot, wire, baseline, previous: old, saved: current, frameCurrent: true };
+    change(inputs);
+    const late = sample(expected, true);
+    assert.deepEqual(late.editor, snapshot);
+    return mac16LateDecorationProof(row, before, early, late, baseline, inputs.previous, inputs.saved, inputs.frameCurrent);
+  }
+  const fresh = [candidate(82, current)];
+  for (const [items, key] of [[held, 'OLD'], [fresh, 'NEW'], [[candidate(82, sha(9))], 'OTHER'], [[], 'NO_KEY']]) {
+    const lateProof = endpoints(items);
+    assert.deepEqual(lateProof, cancel(final, key).lateProof);
+    assert.equal((await check([prefix, final, { ...cancel(final, key), lateProof }], typed, 'OLD')).lateDecorationKey, key);
+  }
+  for (const swap of ['between', 'inside']) {
+    const lateProof = endpoints(fresh, undefined, final, swap);
+    assert.equal((await check([prefix, final, { ...cancel(final, 'NEW'), lateProof }], typed, 'OLD')).lateDecorationKey, 'UNKNOWN');
+  }
+  const single = { ...final, ackCount: 1, firstRendererCall: { ...first, state: 'OBSERVED', callbacks: 1 },
+    ownedDecoration: { ...final.ownedDecoration, ackState: 'EXACT' } };
+  const once = [{ ...prefix, ackCount: 1 }, single];
+  const received = await collect([...once, { ...cancel(single, 'NEW'), lateProof: endpoints(fresh, undefined, single) }]);
+  assert.deepEqual([received.ackCount, received.decorationKey, received.lateDecorationKey], [1, 'OLD', 'NEW']);
+  for (const [capture, row] of [[prefix, final], once]) {
+    const empty = { ...row, awaitSiteShape: 'EMPTY' };
+    const seen = await collect([{ ...capture, awaitSiteShape: 'EMPTY' }, empty,
+      { ...cancel(empty, 'NEW'), lateProof: endpoints(fresh, undefined, empty) }]);
+    assert.deepEqual([seen.query.state, seen.firstRendererCall.state, seen.grade, seen.awaitSiteShape, seen.awaitSetup,
+      seen.decorationKey, seen.lateDecorationKey], ['FOREIGN', row.firstRendererCall.state, 'PARTIAL', 'EMPTY', 'NO_SITE', 'OLD', 'NEW']);
+  }
+  const extraAck = ({ wire }) => { wire.ackCount++; };
+  assert.equal(endpoints(fresh, extraAck, single), undefined); // 1 → 2 → 3, same serial and generations
+  assert.equal(endpoints([...fresh, ...held]), undefined);
+  for (const change of [extraAck, o => { o.early.wire.ackCount--; }, o => { o.before.wire.ackCount++; },
+    o => { o.editor.view = { ...o.editor.view }; }, o => { o.window.__mac16FocusOwner = { ...o.window.__mac16FocusOwner }; },
+    o => { o.wire.last = { ...o.wire.last }; }, o => { o.snapshot.epoch++; }, o => { o.wire.serial++; },
+    o => { o.wire.last.projectId = 'other'; }, o => { o.snapshot.sceneId = 'other'; }, o => { o.wire.ack.dirty = true; },
+    o => { o.wire.ack.latest++; }, o => { o.snapshot.pending = true; }, o => { o.snapshot.doc.value++; },
+    o => { o.baseline.transactionId = sha(8); }, o => { o.baseline.notes = sha(9); }, o => { o.frameCurrent = false; },
+    o => { o.saved = o.previous; }, o => { o.previous = null; }]) assert.equal(endpoints(fresh, change), undefined);
+  const event = cancel(final, 'NEW');
+  const restored = { phase: 'mac16-history-restored', sceneId: event.sceneId, snapshotId: event.snapshotId,
+    revision: 3, transactionId: sha(9), noteOffsetUtf16: 49 };
+  assert.equal((await check([prefix, final, event, restored], typed, 'OLD')).lateDecorationKey, 'NEW');
+  assert.equal((await check([prefix, final, restored, event], typed, 'OLD')).lateDecorationKey, 'UNKNOWN');
+  const undone = { phase: 'mac16-history-undone', sceneId: event.sceneId, revision: 4, transactionId: sha(5), noteOffsetUtf16: 82 };
+  assert.equal((await check([prefix, final, event, restored, undone], typed, 'OLD')).lateDecorationKey, 'NEW');
+  for (const tail of [[undone], [undone, restored], [restored, restored], [restored, undone, undone],
+    [{ ...restored, snapshotId: 'other' }], [restored, { ...undone, transactionId: physical.transaction }]]) {
+    assert.equal((await check([prefix, final, event, ...tail], typed, 'OLD')).lateDecorationKey, 'UNKNOWN');
+  }
+  for (const rows of [[prefix, final], [prefix, event, final], [prefix, final, event, event],
+    [{ ...prefix, lateProof: event.lateProof }, final, event],
+    ...[{ transactionId: sha(8) }, { sceneId: 'other' }, { lateProof: cancel(single, 'NEW').lateProof },
+      { lateProof: { ...event.lateProof, key: 'OLD' } }, { lateProof: { ...event.lateProof, extra: 'secret' } }]
+      .map(change => [prefix, final, { ...event, ...change }])]) {
+    assert.equal((await check(rows, typed, 'OLD')).lateDecorationKey, 'UNKNOWN');
+  }
+  const changedFrame = { ...final, firstRendererCall: { ...first, frame: sha(9) } };
+  assert.equal((await collect([prefix, changedFrame, cancel(changedFrame, 'NEW')])).lateDecorationKey, 'UNKNOWN');
+  const reordered = await collect([event, prefix, final]);
+  assert.deepEqual([reordered.decorationKey, reordered.lateDecorationKey], ['OLD', 'UNKNOWN']);
+  const noPrefixFrame = await collect([{ ...prefix, query: {} }, final, event]);
+  assert.deepEqual([noPrefixFrame.decorationKey, noPrefixFrame.lateDecorationKey], ['UNKNOWN', 'UNKNOWN']);
   for (const items of [[candidate(49, old)], [candidate(82, current, 'other')]]) {
     await check(await captures(items), typed, 'NO_KEY');
   }
