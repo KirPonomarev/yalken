@@ -9,6 +9,7 @@ const path = require('node:path');
 const Module = require('node:module');
 const test = require('node:test');
 const openMain = require('../support/atlas-reader-main.cjs');
+const { readSessionContinuityV1 } = require('../../src/core/session-continuity-v1.cjs');
 const {
   commitProjectTransaction, readVerifiedProjectTreeMutation, readVerifiedProjectTransaction, recoveryPacketPathFor,
   treeCommitPathFor, verifyArchivedPlainProjectSave,
@@ -840,6 +841,125 @@ async function copyOwnedMixedMove(root, h, donor) {
   const book = projectById(h.library, projectId);
   await assertOwnedMixedMoveRecipient(book, projectId, donor, input);
   fs.writeFileSync(path.join(root, 'owned-mixed-copy.json'), JSON.stringify({ root: h.root, book, projectId, pid: process.pid }), { flag: 'wx' });
+}
+
+async function openOwnedMixedMoveImmediately(root, h, donor, { failRead }) {
+  const input = ownedMixedMoveInput(root, h, donor), unchanged = inputGuard(donor, input.file);
+  const [first, other] = input.scenes;
+  assert.equal(first.id, donor.mixedHistory.movedId);
+  assert.equal(other.id, donor.mixedHistory.savedId);
+  // The archived bindings and fixture chapter order independently identify the stock fallback.
+  assert.equal(path.dirname(first.relative), 'roman/02_Другой берег');
+  assert.equal(path.dirname(other.relative), 'roman/03_Соседняя глава');
+  assert.notDeepEqual(first.body, other.body);
+
+  const profile = path.join(h.root, 'userData');
+  const registrations = () => json(path.join(profile, 'project-library-index.v1.json')).entries;
+  const continueTarget = (projectId, book) => {
+    const continuity = readSessionContinuityV1(json(path.join(profile, 'settings.json')));
+    assert.deepEqual([continuity.ok, continuity.source, continuity.projectId], [true, 'v1', projectId]);
+    const relative = continuity.record.documentRelativePath;
+    const nodes = json(manifestAt(book)).treeIdentity.nodes;
+    const bindings = Object.entries(nodes).filter(([, node]) => node.present && node.bindingKey === 'file:' + relative);
+    assert.equal(bindings.length, 1);
+    return { projectId: continuity.projectId, documentId: bindings[0][0], relative };
+  };
+  const editorIdentity = ({ projectId, documentId, content }) => [projectId, documentId, Buffer.from(content)];
+  const assertEditor = (projectId, scene, snapshot = h.host.editor) => {
+    assert.deepEqual(editorIdentity(snapshot), [projectId, scene.id, scene.body]);
+  };
+
+  let previousBook, priorContinue, priorEditor;
+  if (failRead) {
+    const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: 'Synthetic Previous Book' });
+    assert.notEqual(projectId, donor.projectId);
+    previousBook = projectById(h.library, projectId);
+    priorContinue = continueTarget(projectId, previousBook);
+    assert.equal(priorContinue.documentId, documentId);
+    assertEditor(projectId, { id: documentId, body: fs.readFileSync(path.join(previousBook, priorContinue.relative)) });
+    priorEditor = structuredClone(h.host.editor);
+    unchanged();
+  }
+  const projectName = copyName + ' Immediate Open';
+  const book = path.join(h.library, projectName), destination = path.join(book, first.relative);
+  const originalIds = registrations().map(row => row.projectId).sort();
+  assert.ok(originalIds.includes(donor.projectId));
+  assert.equal(fs.existsSync(book), false);
+  const readCopyRegistration = () => {
+    const entries = registrations();
+    const added = entries.filter(row => !originalIds.includes(row.projectId));
+    assert.equal(added.length, 1);
+    const [copy] = added;
+    assert.ok(copy.projectId);
+    assert.deepEqual(entries.map(row => row.projectId).sort(), [...originalIds, copy.projectId].sort());
+    assert.deepEqual([copy.projectRoot, copy.manifestPath], [book, manifestAt(book)]);
+    assert.equal(projectById(h.library, copy.projectId), book);
+    return copy.projectId;
+  };
+
+  const request = { requestId: 'owned-mixed-move-immediate-open', mode: 'copy' };
+  h.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [input.file] });
+  const preview = await h.command('cmd.project.importFullArchiveV1', request);
+  assert.deepEqual([preview.copyAvailable, preview.collision, preview.archiveManifest.archiveSha256],
+    [true, true, input.archive.archiveSha256]);
+  const contents = h.host.window.webContents, send = contents.send, publications = [];
+  const reader = require('../../src/utils/fileManager.js'), read = reader.readFile;
+  let failedProjectId, failedOpenCode = null, failedOpenPublications = null, failedReads = 0;
+  try {
+    contents.send = function(channel, payload) {
+      if (channel === 'editor:set-text') publications.push(structuredClone(payload));
+      return send.call(this, channel, payload);
+    };
+    if (failRead) {
+      reader.readFile = async function(file, ...args) {
+        if (file !== destination) return read.call(this, file, ...args);
+        assert.deepEqual(fs.readFileSync(file), first.body);
+        failedProjectId = readCopyRegistration();
+        failedReads += 1;
+        return { success: false, error: 'Synthetic read failure at the registered destination scene' };
+      };
+    }
+
+    const wire = await h.call('cmd.project.importFullArchiveV1', { ...request, projectName, confirmed: true, openAfterImport: true });
+    const projectId = readCopyRegistration();
+    if (failRead) {
+      assert.equal(wire.ok, false, JSON.stringify(wire));
+      const { code, details } = wire.value.error;
+      assert.equal(code, 'E_PROJECT_OPEN_READ_FAILED');
+      failedOpenCode = code;
+      assert.deepEqual([details.publication.publicationOutcome, details.publication.readbackVerified], ['PUBLISHED', true]);
+      assert.equal(details.continuityRollbackUnconfirmed, undefined);
+      failedOpenPublications = publications.length;
+      assert.deepEqual([failedReads, failedProjectId, failedOpenPublications], [1, projectId, 0]);
+      assert.deepEqual(continueTarget(priorContinue.projectId, previousBook), priorContinue);
+      assert.deepEqual(fs.readFileSync(path.join(previousBook, priorContinue.relative)), Buffer.from(priorEditor.content));
+      assert.deepEqual(h.host.editor, priorEditor);
+      await assertOwnedMixedMoveRecipient(book, projectId, donor, input);
+      unchanged();
+
+      reader.readFile = read;
+      const opened = await h.command('cmd.project.lifecycle.open', { projectId });
+      assert.deepEqual([opened.opened, opened.projectId, opened.documentId], [true, projectId, first.id]);
+      assert.equal(readCopyRegistration(), projectId);
+    } else {
+      assert.equal(wire.ok, true, JSON.stringify(wire));
+      assert.deepEqual([wire.value.imported, wire.value.opened, wire.value.projectId, wire.value.sourceProjectId, wire.value.documentId],
+        [true, true, projectId, donor.projectId, first.id]);
+      assert.deepEqual([wire.value.publication.publicationOutcome, wire.value.publication.readbackVerified], ['PUBLISHED', true]);
+    }
+    assert.equal(publications.length, 1);
+    assertEditor(projectId, first, publications[0]);
+    assertEditor(projectId, first);
+    await assertOwnedMixedMoveRecipient(book, projectId, donor, input);
+    unchanged();
+    console.log(JSON.stringify({ immediateOpen: failRead ? 'READ_FAILED_THEN_LIBRARY_OPEN' : 'IMPORTED_AND_OPENED',
+      projectId, sourceProjectId: donor.projectId, documentId: first.id, bodySha256: sha(first.body),
+      failedReadCode: failedOpenCode, failedReads, failedOpenPublications,
+      continueProjectId: priorContinue?.projectId ?? null, continueDocumentId: priorContinue?.documentId ?? null }));
+  } finally {
+    reader.readFile = read;
+    contents.send = send;
+  }
 }
 
 async function assertOwnedMixedMoveRecipient(book, projectId, donor, input, savedSceneId = null) {
@@ -4096,6 +4216,11 @@ if (process.argv[2] === '--archive-copy-phase') {
       const copy = json(path.join(root, 'native-move-copy.json'));
       return reopenNativeMoveCopy(root, await openHost(copy.root), donor, copy);
     }
+    if (phase === 'move-owned-mixed-open' || phase === 'move-owned-mixed-open-read-failed') {
+      const donor = json(path.join(root, 'donor.json'));
+      const failRead = phase === 'move-owned-mixed-open-read-failed';
+      return openOwnedMixedMoveImmediately(root, await openHost(donor.root, failRead), donor, { failRead });
+    }
     if (['move-owned-mixed', 'move-owned-mixed-cold', 'move-owned-mixed-packet-swap'].includes(phase)) {
       const donor = json(path.join(root, 'donor.json'));
       if (phase === 'move-owned-mixed-cold') {
@@ -4159,6 +4284,9 @@ if (process.argv[2] === '--archive-copy-phase') {
       if (child.error) throw child.error;
       assert.equal(child.status, portableCrashExits.get(phase.slice('same-host-'.length)) ?? 0, phase + '\n' + child.stderr);
       if (phase === 'native-move-reopen') assertNativeMoveReopenReceipt(root, child.pid);
+      if (phase.startsWith('move-owned-mixed-open')) {
+        assert.match(child.stdout, /^\{"immediateOpen":/m, phase + ' exited without reaching the final Open assertions');
+      }
       if (phase.startsWith('same-host-')) assert.equal(json(sameHostEvidence(root, phase.slice('same-host-'.length))).pid, child.pid);
       if (child.stdout.trim()) t.diagnostic(child.stdout.trim());
     }
@@ -4221,6 +4349,10 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['move-v2-neighbor-mixed-donor', 'move-v2-neighbor-mixed']);
   archiveTest('Full V3 Archive Copy admits an owned Move and Save in a different scene',
     ['move-owned-mixed-donor', 'move-owned-mixed', 'move-owned-mixed-cold']);
+  archiveTest('Full V3 owned mixed Archive Copy immediately opens its independently identified first scene',
+    ['move-owned-mixed-donor', 'move-owned-mixed-open']);
+  archiveTest('Full V3 owned mixed Archive Copy retains publication and Continue after immediate Open read failure',
+    ['move-owned-mixed-donor', 'move-owned-mixed-open-read-failed']);
   archiveTest('Full V3 Archive Copy rejects an equal-byte owned Move packet inode change before writing the journal',
     ['move-owned-mixed-donor', 'move-owned-mixed-packet-swap']);
   archiveTest('Full Archive Copy opens and saves after a verified terminal Save following the first Rename',
