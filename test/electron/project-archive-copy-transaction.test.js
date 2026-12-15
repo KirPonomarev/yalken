@@ -30,6 +30,13 @@ const richMoveDocument = {
     { type: 'text', text: beforeText.slice('Лена'.length) },
   ] }],
 };
+const richCompanionDocument = marks => ({
+  type: 'doc',
+  content: [{ type: 'paragraph', content: marks.length
+    ? [{ type: 'text', text: 'Лена', marks: marks.map(type => ({ type })) },
+      { type: 'text', text: afterText.slice('Лена'.length) }]
+    : [{ type: 'text', text: afterText }] }],
+});
 const manifestName = 'project.craftsman.json';
 const pendingName = manifestName + '.wp201-transaction.json';
 const suffix = '.wp201-commit.json';
@@ -403,7 +410,7 @@ async function createRenameArchives(root, h, renameCount, { savesBetween = 0, te
 
 async function createMoveArchive(root, h, {
   multiple = false, splitAfterRichSave = false, saveAfterMove = false, saveNeighborAfterMove = false,
-  archiveSchemaVersion = ARCHIVE_SCHEMA_VERSION_V2, movedSceneEncoding = 'plain',
+  archiveSchemaVersion = ARCHIVE_SCHEMA_VERSION_V2, movedSceneEncoding = 'plain', savedSceneEncoding = 'plain',
 } = {}) {
   const { projectId, documentId } = await h.command('cmd.project.lifecycle.create', { projectName: donorName });
   const book = path.join(h.library, donorName), manifest = manifestAt(book);
@@ -447,7 +454,8 @@ async function createMoveArchive(root, h, {
       projectId, parentNodeId: neighbor.nodeId, kind: 'scene', name: 'Соседняя сцена',
     });
     await h.command('cmd.project.document.open', { projectId, nodeId: scene.nodeId });
-    await h.save('Соседняя рукопись 🪶.');
+    if (savedSceneEncoding === 'plain') await h.save('Соседняя рукопись 🪶.');
+    else await h.save(composeObservablePayload({ doc: richCompanionDocument([]) }), afterText);
     savedNeighbor = scene.nodeId;
     await h.command('cmd.project.document.open', { projectId, nodeId: documentId });
   }
@@ -505,10 +513,25 @@ async function createMoveArchive(root, h, {
       assert.equal(opened.documentId, savedId);
     }
     assert.equal(h.host.editor.documentId, savedId);
-    await h.save(afterText);
+    let savedContent = afterText;
+    if (savedSceneEncoding !== 'plain') {
+      assert.equal(savedId, savedNeighbor);
+      const previous = fs.readFileSync(savedFile, 'utf8');
+      assert.equal(h.host.editor.content, previous);
+      const baseline = parseObservablePayload(previous);
+      assert.deepEqual([baseline.issue, baseline.payloadVersion, baseline.doc, baseline.text],
+        [null, 2, richCompanionDocument([]), afterText]);
+      assert.equal(neighborMarker.sceneDigest, sha(previous));
+      savedContent = composeObservablePayload({ doc: richCompanionDocument(['bold']) });
+      if (savedSceneEncoding === 'noncanonical-doc-v2') savedContent += '\n';
+      assert.notEqual(sha(savedContent), neighborMarker.sceneDigest);
+      assert.equal(parseObservablePayload(savedContent).text, baseline.text);
+      await saveWithAcknowledgment(h, savedContent, baseline.text);
+      assert.deepEqual(fs.readFileSync(savedFile), Buffer.from(savedContent));
+    } else await h.save(afterText);
     const currentMarker = await readVerifiedProjectTransaction({ manifestPath: manifest, scenePath: savedFile });
     assert.equal(currentMarker.schemaVersion, 'yalken.project-transaction.commit.v1');
-    assert.equal(currentMarker.sceneDigest, sha(afterText));
+    assert.equal(currentMarker.sceneDigest, sha(savedContent));
     assert.ok(currentMarker.revision > movedMarker.revision);
     assert.deepEqual(fs.readFileSync(retainedFile), retainedBytes);
     assert.deepEqual(fs.readFileSync(retainedFile + suffix), retainedCommitBytes);
@@ -569,7 +592,8 @@ async function createMoveArchive(root, h, {
     }
   }
   fs.writeFileSync(path.join(root, 'donor.json'), JSON.stringify({
-    projectId, documentId, book, scene, sceneText, records, archiveName, archiveSchemaVersion, variants, mixedHistory, movedSceneEncoding,
+    projectId, documentId, book, scene, sceneText, records, archiveName, archiveSchemaVersion, variants, mixedHistory,
+    movedSceneEncoding, savedSceneEncoding,
     archiveSha: exported.archiveSha256, root: h.root, pid: process.pid,
     ownerDirectories: [h.root, path.join(h.root, 'userData'), h.library, book].map(directory => {
       const { dev, ino } = fs.lstatSync(directory);
@@ -724,7 +748,8 @@ async function checkUnsupportedMoveCopy(root, h, donor) {
     assertRefusal(await h.call('cmd.project.importFullArchiveV1', { ...confirm, requestId: 'move-mixed-direct' }));
     assert.equal(dialogs, 2);
     console.log(JSON.stringify({ archiveSchemaVersion: donor.archiveSchemaVersion, movedId: donor.mixedHistory.movedId,
-      savedId: donor.mixedHistory.savedId, copyAvailable: preview.copyAvailable, journalWrites }));
+      savedId: donor.mixedHistory.savedId, savedSceneEncoding: donor.savedSceneEncoding,
+      copyAvailable: preview.copyAvailable, journalWrites }));
   } finally { fileManager.writeFileAtomic = writeFileAtomic; }
 }
 
@@ -836,7 +861,18 @@ function ownedMixedMoveInput(root, h, donor) {
     const canonical = composeObservablePayload({ doc: richMoveDocument });
     const suffix = donor.movedSceneEncoding === 'noncanonical-doc-v2' ? '\n' : '';
     assert.deepEqual(moved.body, Buffer.from(canonical + suffix));
-    assert.deepEqual([parseObservablePayload(saved.body.toString('utf8')).version, saved.body.toString('utf8')], [1, afterText]);
+  }
+  const saved = scenes[1], savedDocument = parseObservablePayload(saved.body.toString('utf8'));
+  if (donor.savedSceneEncoding !== 'plain') {
+    const doc = richCompanionDocument(['bold']);
+    const canonical = composeObservablePayload({ doc });
+    const ending = donor.savedSceneEncoding === 'noncanonical-doc-v2' ? '\n' : '';
+    assert.deepEqual([savedDocument.issue, savedDocument.payloadVersion, savedDocument.doc, savedDocument.text],
+      [null, 2, doc, afterText]);
+    assert.deepEqual(saved.body, Buffer.from(canonical + ending));
+    assert.notEqual(saved.record.manifestDigest, scenes[0].record.manifestDigest);
+  } else {
+    assert.deepEqual([savedDocument.version, saved.body.toString('utf8')], [1, afterText]);
   }
   const history = [sessionName, authorityName, 'recovery/project-truth.latest.v1.json'].map(name => {
     const relative = stateDir + '/' + name, row = byPath.get(relative);
@@ -873,6 +909,7 @@ async function copyOwnedMixedMove(root, h, donor) {
   assert.deepEqual([preview.copyAvailable, wire.ok], [true, true], JSON.stringify({
     ownerVerified: true, archive: preview.archiveManifest.schemaVersion, copyAvailable: preview.copyAvailable,
     movedPayloadVersion: parseObservablePayload(input.scenes[0].body.toString('utf8')).payloadVersion,
+    savedPayloadVersion: parseObservablePayload(input.scenes[1].body.toString('utf8')).payloadVersion,
     confirmedError: wire.value?.error?.code, journalWrites,
   }));
   assert.equal(preview.collision, true);
@@ -923,6 +960,16 @@ async function assertOwnedMixedMoveRecipient(book, projectId, donor, input, save
   assert.equal(fs.existsSync(path.join(book, pendingName)), false);
 }
 
+async function saveWithAcknowledgment(h, content, plainText = content) {
+  const contents = h.host.window.webContents, send = contents.send, acknowledgments = [];
+  contents.send = function(channel, payload) {
+    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') acknowledgments.push(payload.ack.savedGeneration);
+    return send.call(this, channel, payload);
+  };
+  try { assert.deepEqual(await h.save(content, plainText), { ok: true }); } finally { contents.send = send; }
+  assert.deepEqual(acknowledgments, [h.host.editor.generation]);
+}
+
 async function coldSaveOwnedMixedMove(root, h, donor, copy) {
   const input = ownedMixedMoveInput(root, h, donor), unchanged = inputGuard(donor, input.file);
   assert.notEqual(process.pid, copy.pid);
@@ -937,15 +984,28 @@ async function coldSaveOwnedMixedMove(root, h, donor, copy) {
     assert.deepEqual(Buffer.from(h.host.editor.content), scene.body);
   }
   await assertOwnedMixedMoveRecipient(copy.book, copy.projectId, donor, input);
-  const [, saved] = input.scenes, changed = afterText + ' Первый Save получателя.';
-  const contents = h.host.window.webContents, send = contents.send, acknowledgments = [];
-  contents.send = function(channel, payload) {
-    if (channel === 'set-dirty' && payload?.ack?.kind === 'SAVED') acknowledgments.push(payload.ack.savedGeneration);
-    return send.call(this, channel, payload);
-  };
-  try { assert.deepEqual(await h.save(changed), { ok: true }); } finally { contents.send = send; }
-  assert.deepEqual(acknowledgments, [h.host.editor.generation]);
+  const [, saved] = input.scenes;
+  const richSave = donor.savedSceneEncoding === 'doc-v2';
+  let changed = afterText + ' Первый Save получателя.';
+  let visibleText = changed;
+  if (richSave) {
+    const parsed = parseObservablePayload(h.host.editor.content);
+    assert.deepEqual(parsed.doc, richCompanionDocument(['bold']));
+    const first = parsed.doc.content[0].content[0];
+    first.marks.push({ type: 'italic' });
+    changed = composeObservablePayload({ doc: parsed.doc });
+    visibleText = parsed.text;
+    assert.notEqual(sha(changed), saved.record.sceneDigest);
+  }
+  await saveWithAcknowledgment(h, changed, visibleText);
   const manifestPath = manifestAt(copy.book), scenePath = path.join(copy.book, saved.relative);
+  const savedBytes = fs.readFileSync(scenePath);
+  assert.deepEqual(savedBytes, Buffer.from(changed));
+  if (richSave) {
+    const parsed = parseObservablePayload(savedBytes.toString('utf8'));
+    assert.deepEqual([parsed.issue, parsed.payloadVersion, parsed.doc, parsed.text],
+      [null, 2, richCompanionDocument(['bold', 'italic']), afterText]);
+  }
   const receipt = await readVerifiedProjectTransaction({ manifestPath, scenePath });
   assert.deepEqual([receipt.schemaVersion, receipt.scenePath, receipt.manifestPath, receipt.revision, receipt.sceneDigest, receipt.manifestDigest],
     ['yalken.project-transaction.commit.v1', scenePath, manifestPath, h.host.editor.generation, sha(changed), sha(fs.readFileSync(manifestPath))]);
@@ -955,6 +1015,8 @@ async function coldSaveOwnedMixedMove(root, h, donor, copy) {
   console.log(JSON.stringify({ copyPid: copy.pid, coldPid: process.pid, movedId: input.scenes[0].id, savedId: saved.id,
     sourceProjectId: donor.projectId, projectId: copy.projectId, firstSave: receipt.transactionId,
     movedPayloadVersion: parseObservablePayload(input.scenes[0].body.toString('utf8')).payloadVersion,
+    savedPayloadVersion: parseObservablePayload(savedBytes.toString('utf8')).payloadVersion,
+    firstSaveDigest: receipt.sceneDigest, donorSavedDigest: saved.record.sceneDigest, formatOnlyFirstSave: richSave,
     movedSha256: sha(input.scenes[0].body), historicalMoveRoles: input.receipts.length, historicalStage10: input.history.length }));
 }
 
@@ -4141,7 +4203,7 @@ if (process.argv[2] === '--archive-copy-phase') {
       const copy = json(path.join(root, 'native-move-copy.json'));
       return reopenNativeMoveCopy(root, await openHost(copy.root), donor, copy);
     }
-    if (phase === 'move-owned-rich-foreign' || phase === 'move-owned-rich-noncanonical') {
+    if (['move-owned-rich-foreign', 'move-owned-rich-noncanonical', 'move-owned-rich-companion-noncanonical'].includes(phase)) {
       const donor = json(path.join(root, 'donor.json'));
       const foreign = phase === 'move-owned-rich-foreign';
       const h = await openHost(foreign ? '' : donor.root);
@@ -4160,7 +4222,13 @@ if (process.argv[2] === '--archive-copy-phase') {
     }
     const coldTreeHistory = ['rename-cold', 'move-cold', 'terminal-cold'].includes(phase);
     const copy = phase === 'cold-save' || coldTreeHistory ? json(path.join(root, 'copy.json')) : null;
-    const ownedMoveDonor = ['move-owned-mixed-donor', 'move-owned-rich-donor', 'move-owned-rich-noncanonical-donor'].includes(phase);
+    const companionDonors = {
+      'move-owned-rich-companion-donor': { movedSceneEncoding: 'doc-v2', savedSceneEncoding: 'doc-v2' },
+      'move-owned-rich-companion-noncanonical-donor': { movedSceneEncoding: 'doc-v2', savedSceneEncoding: 'noncanonical-doc-v2' },
+      'move-owned-plain-with-rich-companion-donor': { savedSceneEncoding: 'doc-v2' },
+    };
+    const ownedMoveDonor = ['move-owned-mixed-donor', 'move-owned-rich-donor', 'move-owned-rich-noncanonical-donor'].includes(phase)
+      || Object.hasOwn(companionDonors, phase);
     const mixedMoveDonor = ownedMoveDonor || ['move-mixed-donor', 'move-v2-mixed-donor', 'move-v2-neighbor-mixed-donor'].includes(phase);
     const h = await openHost(copy?.root, coldTreeHistory || phase === 'split-donor' || mixedMoveDonor);
     if (phase === 'native-archive-copy-registered') return checkRegisteredNativeArchiveCopy(root, h);
@@ -4178,7 +4246,7 @@ if (process.argv[2] === '--archive-copy-phase') {
         archiveSchemaVersion: phase === 'move-mixed-donor' || ownedMoveDonor
           ? 'yalken-project-archive.v3' : ARCHIVE_SCHEMA_VERSION_V2,
         movedSceneEncoding: phase === 'move-owned-rich-noncanonical-donor' ? 'noncanonical-doc-v2'
-          : phase === 'move-owned-rich-donor' ? 'doc-v2' : 'plain' });
+          : phase === 'move-owned-rich-donor' ? 'doc-v2' : 'plain', ...companionDonors[phase] });
     }
     if (['move-donor', 'move-multi-donor', 'split-donor'].includes(phase)) {
       return createMoveArchive(root, h, { multiple: phase === 'move-multi-donor',
@@ -4279,6 +4347,12 @@ if (process.argv[2] === '--archive-copy-phase') {
     ['move-owned-mixed-donor', 'move-owned-mixed', 'move-owned-mixed-cold']);
   archiveTest('Full V3 Archive Copy preserves an owned canonical doc-v2 Move and first Save of the plain neighbor',
     ['move-owned-rich-donor', 'move-owned-mixed', 'move-owned-mixed-cold']);
+  archiveTest('Full V3 Archive Copy preserves two canonical doc-v2 scenes through a format-only first Save',
+    ['move-owned-rich-companion-donor', 'move-owned-mixed', 'move-owned-mixed-cold']);
+  archiveTest('Full V3 Archive Copy preserves a plain Move with a canonical doc-v2 companion',
+    ['move-owned-plain-with-rich-companion-donor', 'move-owned-mixed', 'move-owned-mixed-cold']);
+  archiveTest('Full V3 Archive Copy refuses a noncanonical doc-v2 companion before the journal',
+    ['move-owned-rich-companion-noncanonical-donor', 'move-owned-rich-companion-noncanonical']);
   archiveTest('Full V3 Archive Copy refuses the rich Move without its registered owner or with a stale packet',
     ['move-owned-rich-donor', 'move-owned-rich-foreign', 'move-owned-mixed-packet-swap']);
   archiveTest('Full V3 Archive Copy refuses an owned noncanonical doc-v2 Move before the journal',

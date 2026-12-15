@@ -28473,7 +28473,7 @@ async function readArchiveOrderedCreateHistory({ entries, directories, byPath, p
   return { entries: owns.map(name => byPath.get(name)), directory: history.directory, treeMarkers: history.treeMarkers };
 }
 
-function isArchiveCopyCrossChapterMove(plan, nodeId, from, to, sceneBase64, plainCompanionBytes = null) {
+function isArchiveCopyCrossChapterMove(plan, nodeId, from, to, sceneBase64, companionBytes = null) {
   const before = JSON.parse(plan.beforeManifestText).treeIdentity?.nodes || {};
   const after = JSON.parse(plan.manifestText).treeIdentity?.nodes || {};
   const binds = (node, kind, relativePath) => node?.kind === kind && node.present !== false
@@ -28487,16 +28487,17 @@ function isArchiveCopyCrossChapterMove(plan, nodeId, from, to, sceneBase64, plai
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const { parseObservablePayload, composeObservablePayload } = require('./core/document-content-envelope-v1.cjs');
   const hasAdditionalState = payload => payload.issue || payload.hasMetaBlock || payload.hasCardsBlock;
+  const isCanonicalDocV2 = (bytes, payload) => payload.payloadVersion === 2
+    && bytes.equals(Buffer.from(composeObservablePayload({ doc: payload.doc })));
   const sceneBytes = Buffer.from(sceneBase64, 'base64');
   const parsed = parseObservablePayload(decoder.decode(sceneBytes));
   if (hasAdditionalState(parsed)) return false;
   if (parsed.version === 1) return true;
   // Only the verified two-scene owner supplies the other scene. The encoder
   // checks canonical bytes here; the Copy still carries the original bytes.
-  if (!plainCompanionBytes || parsed.payloadVersion !== 2
-    || !sceneBytes.equals(Buffer.from(composeObservablePayload({ doc: parsed.doc })))) return false;
-  const companion = parseObservablePayload(decoder.decode(plainCompanionBytes));
-  return companion.version === 1 && !hasAdditionalState(companion);
+  if (!companionBytes || !isCanonicalDocV2(sceneBytes, parsed)) return false;
+  const companion = parseObservablePayload(decoder.decode(companionBytes));
+  return !hasAdditionalState(companion) && (companion.version === 1 || isCanonicalDocV2(companionBytes, companion));
 }
 
 async function verifyArchiveCopyTerminalSave({ current, verified, byPath, directories, manifestPath, projectId, decode }) {
