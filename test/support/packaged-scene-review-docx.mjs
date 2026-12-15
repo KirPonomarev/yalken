@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { Script } from 'node:vm';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
@@ -5424,9 +5425,41 @@ function mac16FirstNotesBinding(bytes) {
     const uses = [...source.matchAll(pattern('(?<![\\w$])' + literal(latest) + '(?![\\w$])'))];
     const initial = one(source, pattern('[,;]\\s*' + literal(latest) + '=0(?=[,;])'), 'counter-initial');
     const chainUses = uses.filter(use => use.index >= chain.index && use.index < chain.index + chain[0].length);
-    if (uses.length !== 3 || chainUses.length !== 2 || initial.index >= chain.index ||
-        !uses.some(use => use.index > initial.index && use.index < initial.index + initial[0].length)) {
+    const initializer = uses.find(use => use.index > initial.index && use.index < initial.index + initial[0].length);
+    if (!initializer || chainUses.length !== 2 || initial.index >= chain.index) {
       throw new BindingError('counter-writes');
+    }
+    if (uses.length !== 3) {
+      // A minified name can also occur in literal text. U+0001 cannot be part
+      // of a JS identifier. Parse only, never run the source or use probe offsets.
+      const required = new Set([initializer.index, ...chainUses.map(use => use.index)]);
+      const refuse = () => { throw new BindingError('counter-writes'); };
+      if (required.size !== 3 || bytes.length > 8 * 1024 * 1024) refuse();
+      const mask = '\u0001'.repeat(latest.length);
+      const extras = uses.filter(use => !required.has(use.index));
+      const parts = [];
+      let cursor = 0;
+      for (const use of extras) {
+        parts.push(source.slice(cursor, use.index), mask);
+        cursor = use.index + latest.length;
+      }
+      parts.push(source.slice(cursor));
+      try {
+        new Script(source);
+        new Script(parts.join(''));
+      } catch {
+        refuse();
+      }
+      // A quoted imitation of the initializer or refresh must not be used
+      // as one of the three mandatory code occurrences.
+      for (const index of required) {
+        try {
+          new Script(source.slice(0, index) + mask + source.slice(index + latest.length));
+        } catch (error) {
+          if (error instanceof SyntaxError) continue;
+        }
+        refuse();
+      }
     }
     const callsite = one(chain[0], pattern(literal(bridge + '(' + query + ',{projectId:' + queryProject + '})')), 'position');
     const freshness = one(chain[0], pattern(literal(';' + request + '!==' + latest + '||' +

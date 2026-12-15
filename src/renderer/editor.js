@@ -814,6 +814,9 @@ const captureDrafts = new Map();
 const captureSubmissions = new Map();
 let captureVisit = 0;
 let captureDiscardButton = null;
+const NOTES_CAPTURE_TITLE_LIMIT = 512;
+const rejectedCaptureTitles = new WeakSet();
+let captureTitleHint = null;
 const storyDrafts = new Map();
 let storyMutationPending = false;
 let pendingStoryRequestId = null;
@@ -13118,6 +13121,20 @@ function updateCaptureChoices() {
     : captureSubmissions.size ? 'Черновики и отправки быстрого захвата…' : 'Отменить черновик быстрого захвата…';
 }
 
+// The workspace status belongs to list reads and commands, including earlier sends.
+function showCaptureTitleError(draft) {
+  if (!captureTitleHint || !notesCaptureTitle) return;
+  const rejected = rejectedCaptureTitles.has(draft);
+  captureTitleHint.hidden = !rejected;
+  if (rejected) {
+    notesCaptureTitle.setAttribute('aria-invalid', 'true');
+    notesCaptureTitle.setAttribute('aria-describedby', captureTitleHint.id);
+  } else {
+    notesCaptureTitle.removeAttribute('aria-invalid');
+    notesCaptureTitle.removeAttribute('aria-describedby');
+  }
+}
+
 function restoreCaptureFields() {
   const draft = captureDrafts.get(currentProjectId);
   if (notesCaptureTitle) {
@@ -13130,6 +13147,7 @@ function restoreCaptureFields() {
   }
   const submit = notesCaptureForm?.querySelector('[data-notes-create]');
   if (submit) submit.disabled = !currentProjectId;
+  showCaptureTitleError(draft);
   updateCaptureChoices();
 }
 
@@ -13137,7 +13155,24 @@ function rememberCaptureInput() {
   if (!currentProjectId || notesWorkspaceState.projectId !== currentProjectId || notesWorkspace?.hidden) return;
   const title = notesCaptureTitle?.value ?? '', body = notesCaptureBody?.value ?? '';
   // Replace the pair even when the user types the original text again.
-  if (title || body) captureDrafts.set(currentProjectId, { title, body });
+  const previous = captureDrafts.get(currentProjectId);
+  const draft = title || body ? { title, body } : null;
+  // Clearing both fields may take two input events. Follow only direct erasures
+  // of the submitted pair, never a later edit or a discard from the dialog.
+  if (previous && (!draft || (previous.title && !title && previous.body === body)
+      || (previous.body && !body && previous.title === title))) {
+    for (const send of captureSubmissions.values()) {
+      if (send.pending && send.owner === currentProjectId && send.visit === captureVisit
+          && (send.draft === previous || send.clearingDraft === previous)) {
+        send.clearingDraft = draft;
+      }
+    }
+  }
+  if (draft && rejectedCaptureTitles.has(previous) && title.trim().length > NOTES_CAPTURE_TITLE_LIMIT) {
+    rejectedCaptureTitles.add(draft);
+  }
+  showCaptureTitleError(draft);
+  if (draft) captureDrafts.set(currentProjectId, draft);
   else captureDrafts.delete(currentProjectId);
   updateCaptureChoices();
 }
@@ -13961,10 +13996,11 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
       && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(failure.reason)
       && failure.code === 'E_' + failure.reason;
     const accepted = result?.ok !== false && result?.value?.ok !== false
-      && typeof notesResult?.note?.id === 'string' && notesResult.note.id.trim() !== '';
+      && typeof notesResult?.note?.id === 'string' && notesResult.note.id.trim() !== ''
+      && notesResult.note.title === payload.title && notesResult.note.body === payload.body;
     // Explicitly clearing both fields of the latest refused send cancels that input.
     if (!accepted) {
-      if (refused && ownsSubmission() && !captureDrafts.has(owner)) captureSubmissions.delete(draft);
+      if (refused && ownsSubmission() && captureSubmission.clearingDraft === null) captureSubmissions.delete(draft);
       else captureSubmissions.set(draft, { owner, visit: captureSubmission.visit, unknown: !refused });
       updateCaptureChoices();
       if (ownsSubmission() && selection === notesWorkspaceState.selection) {
@@ -14013,6 +14049,13 @@ async function createInboxNoteFromCapture() {
     return;
   }
   if (draft.title !== notesCaptureTitle?.value || draft.body !== notesCaptureBody?.value) return;
+  // Notes storage slices a normalized title at 512 UTF-16 code units.
+  if (title.length > NOTES_CAPTURE_TITLE_LIMIT) {
+    rejectedCaptureTitles.add(draft);
+    showCaptureTitleError(draft);
+    notesCaptureTitle.focus({ preventScroll: true });
+    return;
+  }
   const previous = captureSubmissions.get(draft);
   if (previous?.pending) return;
   if (previous?.unknown && previous.reviewedVisit !== captureVisit) {
@@ -32888,6 +32931,12 @@ if (leftTabsHost) {
 }
 
 if (notesCaptureForm) {
+  captureTitleHint = document.createElement('small');
+  captureTitleHint.id = 'notes-capture-title-error';
+  captureTitleHint.hidden = true;
+  captureTitleHint.setAttribute('role', 'alert');
+  captureTitleHint.textContent = `Сократите заголовок до ${NOTES_CAPTURE_TITLE_LIMIT} знаков. Эмодзи могут занимать два знака.`;
+  notesCaptureForm.append(captureTitleHint);
   captureDiscardButton = document.createElement('button');
   captureDiscardButton.type = 'button';
   captureDiscardButton.className = 'notes-button';
