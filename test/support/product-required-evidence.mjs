@@ -608,6 +608,25 @@ function mac16DecorationReceipt(sample, { capture, identity, callbacks, durable,
     expectedButton: sample.expectedButton, onScreen: sample.onScreen };
 }
 
+function mac16FirstRendererCallReceipt(sample, { capture, identity, callbacks, prefixFrame, frame, renderer }) {
+  const unavailable = { state: 'UNAVAILABLE' };
+  if (!sample || typeof sample !== 'object' || Array.isArray(sample) || capture !== 'FINAL') return unavailable;
+  if (sample.state === 'FOREIGN') return { state: 'FOREIGN' };
+  if (!identity || !count(callbacks) || !hash(prefixFrame) || !hash(frame) || !hash(renderer) ||
+      !hash(sample.frame) || !hash(sample.bundle)) return unavailable;
+  if (sample.frame !== frame || sample.frame !== prefixFrame || sample.bundle !== renderer) return { state: 'FOREIGN' };
+  if (!['OBSERVED', 'NO_SEND', 'AMBIGUOUS_ACK', 'AMBIGUOUS_SEND', 'LATE'].includes(sample.state) ||
+      !count(sample.callbacks) || sample.callbacks > 24 || sample.callbacks < callbacks ||
+      (sample.state === 'AMBIGUOUS_ACK' ? sample.callbacks < 2 : sample.callbacks !== 1)) return unavailable;
+  const attributed = Object.hasOwn(sample, 'request') || Object.hasOwn(sample, 'ackOrdinal');
+  if (Object.keys(sample).sort().join(',') !== (attributed ? 'ackOrdinal,bundle,callbacks,frame,request,state' : 'bundle,callbacks,frame,state') ||
+      (attributed && (!count(sample.request) || !count(sample.ackOrdinal) || sample.ackOrdinal > sample.callbacks)) ||
+      (['OBSERVED', 'AMBIGUOUS_SEND'].includes(sample.state) && !attributed) ||
+      (['NO_SEND', 'LATE'].includes(sample.state) && attributed)) return unavailable;
+  return { state: sample.state, frame, bundle: renderer, callbacks: sample.callbacks,
+    ...(attributed ? { request: sample.request, ackOrdinal: sample.ackOrdinal } : {}) };
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -664,9 +683,14 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     capture, identity, callbacks: row.ackCount, durable, prefixFrame, frame: query.frame,
     renderer: sealed.roles?.['src/renderer/editor.bundle.js']?.sha256,
   }) : undefined;
+  const firstRendererCall = Object.hasOwn(row, 'firstRendererCall') ? mac16FirstRendererCallReceipt(row.firstRendererCall, {
+    capture, identity, callbacks: row.ackCount, prefixFrame, frame: query.frame,
+    renderer: sealed.roles?.['src/renderer/editor.bundle.js']?.sha256,
+  }) : undefined;
   return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
     ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
-    grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}) };
+    grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}),
+    ...(firstRendererCall ? { firstRendererCall } : {}) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {

@@ -463,6 +463,128 @@ async function observeMac16Query(change = {}) {
   return observation;
 }
 
+const firstNotesRefresh = 'async function Refresh(){if(!ready||!project||!scene)return;let request=++latest,t=project,n=scene,r=await Bridge(Notes,{projectId:t});request!==latest||t!==project||n!==scene||Adopt(r!=null&&r.ok&&r.projectId===t?r:null)}';
+const firstNotesSource = [
+  'var Module=CommonJS((entry,exports)=>{var Table=Object.freeze({PROJECT_NOTES:"query.projectNotes"});exports.exports=Object.freeze({WORKSPACE_QUERY_IDS:Table})});',
+  'var Import=Wrap(Module());var{WORKSPACE_QUERY_IDS:Catalog,OTHER:extra}=Import.default,Notes=Catalog.PROJECT_NOTES,other=extra;',
+  'async function Bridge(key,args={}){return window.electronAPI.invokeWorkspaceQueryBridge({queryId:key,payload:args})}',
+  'var spare=0,latest=0;',
+  firstNotesRefresh,
+  'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
+].join('\n');
+
+test('MAC-16 computes the first renderer Notes call from emitted source and refuses a different producer', async () => {
+  const { mac16FirstNotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
+  const bind = text => mac16FirstNotesBinding(Buffer.from(text));
+  const result = bind(firstNotesSource);
+  const lines = firstNotesSource.split('\n');
+  for (const [site, expected] of [['ack', 'Refresh()'], ['request', 'Bridge(Notes'], ['bridge', 'invokeWorkspaceQueryBridge']]) {
+    const point = result.sites[site];
+    assert.ok(lines[point.lineNumber].startsWith(expected, point.columnNumber));
+  }
+  assert.notEqual(bind(firstNotesSource.replaceAll('Bridge', 'Query')).hash, result.hash);
+  assert.equal(bind(firstNotesSource.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
+  assert.equal(bind(firstNotesSource.replace('dirty||Refresh()', 'dirty||Foreign()')).failure, 'notes-binding-missing-ack-call');
+  assert.equal(bind(firstNotesSource + '\n' + firstNotesRefresh.replace('Refresh()', 'Other()')).failure, 'notes-binding-ambiguous-chain');
+  assert.equal(bind(firstNotesSource + ';latest=0').failure, 'notes-binding-counter-writes');
+});
+
+test('MAC-16 attributes the first renderer Notes call to its own SAVED callback', async () => {
+  const vm = require('node:vm');
+  const { mac16FirstNotesBinding, mac16FirstRendererCallObserver } = await import('./support/packaged-scene-review-docx.mjs');
+  const sites = mac16FirstNotesBinding(Buffer.from(firstNotesSource));
+  async function observe(sequence, { wrongScript = false, wrongBreakpoint = false, foreign = false, incomplete = false, endAfterCutoff = true,
+    staleOwner = false } = {}) {
+    let time = 0;
+    const witness = mac16FirstRendererCallObserver(() => time);
+    const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
+    const owner = { project: 'p', scene: 's', url: 'file:///synthetic/editor.bundle.js' };
+    const physicalView = { isConnected: true };
+    const editor = { view: { dom: physicalView } };
+    physicalView.editor = editor;
+    const row = { isConnected: true, dataset: { documentId: owner.scene } };
+    const document = { querySelector: () => ({ ordinarySaveDocumentEpoch: 5 }),
+      querySelectorAll: selector => selector.includes('data-active-document') ? [row] : [physicalView] };
+    const wire = { serial: 3, ackCount: 0, last: { projectId: 'p', documentId: 's' } };
+    const browser = { __mac16FocusOwner: { editor, view: physicalView }, __mac16FocusDocument: document, __mac16Authoring: wire };
+    const points = [], objects = new Map(), commands = [];
+    const remote = value => {
+      const type = typeof value;
+      if (value === null || !['object', 'function'].includes(type)) return { type, value };
+      const objectId = String(objects.size + 1);
+      objects.set(objectId, value);
+      return { type, objectId };
+    };
+    const source = point => ({ ...point, scriptId: 'script', url: owner.url });
+    const event = (method, params) => witness.event({ sessionId: frame.sessionId, method, params });
+    let stack = [];
+    const context = vm.createContext({ window: browser, document, project: 'p', scene: 's', generation: 2, dirty: false,
+      latest: 0, key: 'query.projectNotes', args: { projectId: 'p' },
+      message: { state: false, ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
+      console: { debug: (...args) => event('Runtime.consoleAPICalled', {
+        type: 'debug', executionContextId: 7, stackTrace: { callFrames: stack }, args: args.map(remote),
+      }) } });
+    async function sendBound(method, params) {
+      commands.push(method);
+      if (method === 'Runtime.enable') event('Runtime.executionContextCreated', {
+        context: { id: 7, uniqueId: 'unique', auxData: { isDefault: true, frameId: frame.frameId } },
+      });
+      if (method === 'Debugger.enable') event('Debugger.scriptParsed', {
+        url: owner.url, executionContextId: 7, scriptId: 'script', hash: wrongScript ? '0'.repeat(64) : sites.hash,
+      });
+      if (method === 'Runtime.evaluate') return { result: remote(vm.runInContext(params.expression, context)) };
+      if (method === 'Debugger.getPossibleBreakpoints') return { locations: wrongBreakpoint ? [] : [{ ...params.start, type: 'call' }] };
+      if (method === 'Debugger.setBreakpoint') {
+        points.push(params);
+        return { actualLocation: params.location };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        if (incomplete) return { exceptionDetails: {} };
+        const reader = objects.get(params.objectId);
+        const args = params.arguments.map(arg => objects.get(arg.objectId));
+        return { result: { value: reader(...args) } };
+      }
+    }
+    await witness.arm({ driver: frame, ownerFrame: frame, owner, sites, sendBound, isCurrent: () => true });
+    if (!wrongScript && !wrongBreakpoint) {
+      assert.equal(points.length, 2);
+      for (const [kind, latest, stamp] of sequence) {
+        time = stamp;
+        if (kind === 'reply' || kind === 'apply') {
+          event('Runtime.consoleAPICalled', { args: [remote(kind)] });
+          continue;
+        }
+        context.latest = latest;
+        const ack = kind === 'ack';
+        stack = ack ? [source(sites.sites.ack)] :
+          [source(sites.sites.bridge), source(sites.sites.request), source(foreign ? sites.sites.bridge : sites.sites.ack)];
+        assert.equal(vm.runInContext(points[ack ? 0 : 1].condition, context), false);
+        if (ack) wire.ackCount++;
+      }
+      if (staleOwner) browser.__mac16FocusOwner = { editor, view: physicalView };
+      if (endAfterCutoff) witness.deadline(20);
+    }
+    const sample = await witness.finish({ epoch: 5, ack: 2, ackCount: wire.ackCount });
+    assert.equal(commands.at(-1), 'Debugger.disable');
+    return sample;
+  }
+  const compare = ({ state, request, ackOrdinal, callbacks }) => [state, request, ackOrdinal, callbacks];
+  const ack = ['ack', 6, 1], send = ['call', 7, 2], second = ['ack', 7, 3], callB = ['call', 8, 4];
+  assert.deepEqual(compare(await observe([ack, send])), ['OBSERVED', 7, 1, 1]);
+  assert.deepEqual(compare(await observe([ack, send, second, callB, ['reply', 8, 5], ['apply', 8, 6], ['reply', 7, 7]])),
+    ['AMBIGUOUS_ACK', 7, 1, 2]);
+  assert.deepEqual(compare(await observe([ack, ['ack', 6, 3], callB.map((v, i) => i === 1 ? 7 : v)])), ['AMBIGUOUS_ACK', 7, 2, 2]);
+  assert.equal((await observe([ack])).state, 'NO_SEND');
+  assert.equal((await observe([ack], { incomplete: true })).state, 'UNAVAILABLE');
+  assert.equal((await observe([ack], { endAfterCutoff: false })).state, 'UNAVAILABLE');
+  assert.equal((await observe([ack, send], { wrongScript: true })).state, 'FOREIGN');
+  assert.equal((await observe([ack, send], { wrongBreakpoint: true })).state, 'UNAVAILABLE');
+  assert.equal((await observe([ack, send], { foreign: true })).state, 'FOREIGN');
+  assert.equal((await observe([ack, send], { staleOwner: true })).state, 'FOREIGN');
+  assert.equal((await observe([ack, ['call', 7, 21]])).state, 'LATE');
+  assert.equal((await observe([ack, send, ['call', 7, 3]])).state, 'AMBIGUOUS_SEND');
+});
+
 test('MAC-16 preserves the post-Save observation and the original failure at the diagnostic cap', async () => {
   const { runProductConsumer } = await productEvidence();
   const sha = n => String(n).repeat(64);
@@ -539,6 +661,16 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   const owned = await observe(missing);
   assert.deepEqual([owned.grade, owned.query.state, owned.widget, owned.ownedDecoration],
     ['PARTIAL', 'UNAVAILABLE', 'MISSING', decoration]);
+  const firstCall = { state: 'OBSERVED', callbacks: 1, frame: query.frame, bundle: query.bundle, request: 4, ackOrdinal: 1 };
+  const supplemental = await observe({ ...missing, firstRendererCall: firstCall }, fail, { realExit: true });
+  assert.deepEqual([supplemental.grade, supplemental.widget, supplemental.firstRendererCall], ['PARTIAL', 'MISSING', firstCall]);
+  const duplicate = { ...firstCall, state: 'AMBIGUOUS_ACK', callbacks: 2, ackOrdinal: 2 };
+  assert.deepEqual((await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate })).firstRendererCall, duplicate);
+  for (const [delta, state] of [[{ frame: sha(9) }, 'FOREIGN'], [{ rawText: 'fixture-secret' }, 'UNAVAILABLE']]) {
+    const dropped = await observe({ ...missing, firstRendererCall: { ...firstCall, ...delta } });
+    assert.deepEqual(dropped.firstRendererCall, { state });
+    assert.doesNotMatch(JSON.stringify(dropped), /rawText|fixture-secret/);
+  }
   for (const [changed, result] of [
     [{ ...decoration, count: 0, matchesExpected: false }, 'OBSERVED'],
     [{ ...decoration, frame: sha(9) }, 'FOREIGN'],
