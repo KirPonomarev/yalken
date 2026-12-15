@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
@@ -77,8 +78,9 @@ function inventory(root) {
   }));
 }
 
-async function until(read, label, timeout = 9000, onDeadline) {
+async function until(read, label, timeout = 9000, onDeadline, onStart) {
   const deadline = performance.now() + timeout;
+  onStart?.(deadline);
   for (let remaining = timeout; remaining > 0; remaining = deadline - performance.now()) {
     const found = await read(Math.ceil(remaining));
     if (found) return found;
@@ -5355,7 +5357,7 @@ function mac16FirstNotesBinding(bytes) {
       '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\2,' + id + '=\\3,' + id + '=await ' + id +
       '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + id +
       '\\(\\8!=null&&\\8\\.ok&&\\8\\.projectId===\\6\\?\\8:null\\)\\}'), 'chain');
-    const [, refresh, project, scene, , latest, queryProject, , , bridge, query] = chain;
+    const [, refresh, project, scene, request, latest, queryProject, queryScene, response, bridge, query] = chain;
     const bridgeSignature = one(source, pattern('async function ' + literal(bridge) + '\\(' + id + ',' + id + '=\\{\\}\\)\\{'), 'bridge');
     const bridgeStart = bridgeSignature.index + bridgeSignature[0].length;
     const bridgeCall = one(body(bridgeStart, 'bridge'),
@@ -5392,9 +5394,15 @@ function mac16FirstNotesBinding(bytes) {
       throw new BindingError('counter-writes');
     }
     const callsite = one(chain[0], pattern(literal(bridge + '(' + query + ',{projectId:' + queryProject + '})')), 'position');
+    const freshness = one(chain[0], pattern(literal(';' + request + '!==' + latest + '||' +
+      queryProject + '!==' + project + '||' + queryScene + '!==' + scene + '||')), 'freshness');
+    // V8 can place the sequence point on the right operand of the first comparison.
+    // The renderer still has the fulfilled local there, before the comparison branches.
+    const fulfilled = point(chain.index + freshness.index + 1 + request.length + 3);
     return {
       hash: sha256(bytes), project, scene, latest, dirty, message, generation: guard[2],
       bridgeQuery: bridgeSignature[1], bridgePayload: bridgeSignature[2],
+      fulfilled: { location: fulfilled, request, queryProject, queryScene, response },
       sites: {
         ack: point(callbackStart + call.index + dirty.length + 2),
         request: point(chain.index + callsite.index),
@@ -5452,9 +5460,32 @@ function mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, f
     ? { state: 'NO_SEND', callbacks: 1 } : unavailable;
 }
 
+function mac16NotesAwaitReadback(first, marks, fulfilled, saved, closed, cutoff) {
+  const unobserved = { state: 'UNOBSERVED' };
+  if (!Number.isFinite(cutoff) || !Number.isSafeInteger(first.request) || !Number.isSafeInteger(first.ackOrdinal) ||
+      !Array.isArray(closed?.fulfilledOwners) || closed.fulfilledOwners.length !== fulfilled.length) return unobserved;
+  const calls = marks.filter(mark => mark.kind === 'call' && mark.request === first.request);
+  const responses = fulfilled.map((mark, index) => ({ mark, owned: closed.fulfilledOwners[index] }))
+    .filter(({ mark }) => mark.request === first.request);
+  if (calls.length !== 1 || calls[0].time > cutoff || !responses.length ||
+      responses.some(({ mark }) => mark.order <= calls[0].order)) return unobserved;
+  const identity = { request: first.request, ackOrdinal: first.ackOrdinal };
+  if (responses.some(({ mark, owned }) => owned !== true || !mark.owner || !mark.requestOwner ||
+      mark.epoch !== saved.epoch || mark.generation !== saved.ack || mark.serial !== closed.serial)) {
+    return { state: 'FOREIGN', ...identity };
+  }
+  if (responses.length !== 1) return { state: 'AMBIGUOUS', ...identity };
+  const [{ mark }] = responses;
+  const state = mark.time > cutoff ? 'LATE' : !mark.fresh ? 'RESOLVED_STALE'
+    : mark.valid ? 'RESOLVED_FRESH' : 'RESOLVED_FRESH_INVALID';
+  return { state, ...identity };
+}
+
 function mac16FirstRendererCallObserver(now = () => performance.now()) {
   const token = 'mac16-renderer-call-' + randomUUID();
-  const marks = [];
+  const fulfilledToken = token + '-fulfilled';
+  const marks = [], fulfilled = [];
+  let order = 0, fulfilledActive = false, fulfilledFault = false, widgetDeadline;
   let frame, pin, binding, context, script, send, current, baseline, enabled, active, fault, cutoff, expired = false;
   const fail = (why = 'UNAVAILABLE') => { fault ??= why; };
   const atSite = (point, site) => point?.scriptId === script && point?.url === pin.url &&
@@ -5481,6 +5512,22 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         (method === 'Runtime.executionContextDestroyed' && params.executionContextId === context?.id) ||
         method === 'Runtime.executionContextsCleared') fail('FOREIGN');
     if (method === 'Debugger.paused') fail();
+    if (fulfilledActive && active && !fault && method === 'Runtime.consoleAPICalled' && params.args?.[0]?.value === fulfilledToken) {
+      try {
+        const [_, value, ...objects] = params.args;
+        const stack = params.stackTrace?.callFrames ?? [];
+        const at = stack.find(point => point.scriptId === script && point.url === pin.url);
+        assert.ok(params.type === 'debug' && params.executionContextId === context.id &&
+          atSite(at, binding.fulfilled.location) && typeof value.value === 'string' &&
+          value.value.length <= 384 && fulfilled.length < 24 && objects.length === 4);
+        const refs = objects.map(arg => object(arg));
+        const mark = JSON.parse(value.value);
+        assert.ok(refs.every(Boolean) && Number.isSafeInteger(mark.request) &&
+          [mark.owner, mark.requestOwner, mark.fresh, mark.valid].every(value => typeof value === 'boolean'));
+        fulfilled.push({ ...mark, refs, time: now(), order: ++order });
+      } catch { fulfilledFault = true; }
+      return;
+    }
     if (!active || !marked || fault) return;
     try {
       const [_, tag, value, ...objects] = params.args;
@@ -5495,7 +5542,7 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
       assert.ok(refs.every(Boolean) && (!ack || reader));
       const mark = JSON.parse(value.value);
       assert.ok(Number.isSafeInteger(mark.counter) && mark.counter >= 0);
-      marks.push({ ...mark, kind, refs, reader, time: now(), fromAck:
+      marks.push({ ...mark, kind, refs, reader, time: now(), order: ++order, fromAck:
         atSite(stack[index + 1], binding.sites.request) && atSite(stack[index + 2], binding.sites.ack) });
     } catch { fail(); }
   }
@@ -5537,10 +5584,12 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         '&&window.__mac16Authoring?.last?.projectId===' + literal(pin.project) +
         '&&window.__mac16Authoring?.last?.documentId===' + literal(pin.scene) + '&&' + live + ')';
       const fields = 'owner:' + owned + ',epoch:' + epoch + ',generation:' + generation + ',serial:' + serial + ',counter:' + latest;
-      const reader = '(baseline,...refs)=>({owned:' + owned +
-        '&&baseline.refs.every((v,i)=>v===[' + refs + '][i])&&refs.every((v,i)=>v===baseline.refs[i%4])' +
+      const reader = '(baseline,primary,...refs)=>({owned:' + owned +
+        '&&baseline.refs.every((v,i)=>v===[' + refs + '][i])&&refs.slice(0,primary).every((v,i)=>v===baseline.refs[i%4])' +
         '&&baseline.serial===' + serial + ',serial:' + serial + ',epoch:' + epoch + ',generation:' + generation + ',counter:' + latest +
-        ',callbacks:window.__mac16Authoring?.ackCount-baseline.callbacks})';
+        ',callbacks:window.__mac16Authoring?.ackCount-baseline.callbacks' +
+        ',fulfilledOwners:refs.slice(primary).filter((_,i)=>i%4===0).map((_,i)=>' +
+        'baseline.refs.every((v,j)=>v===refs[primary+i*4+j]))})';
       const saved = message + '?.ack?.kind==="SAVED"';
       const requested = bridgeQuery + '==="query.projectNotes"';
       const payload = bridgePayload + '?.projectId===' + literal(pin.project) +
@@ -5557,22 +5606,47 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         assert.deepEqual(result.actualLocation, location);
       }
       active = current() && !fault;
+      if (!active || !binding.fulfilled) return;
+      try {
+        const { location, request, queryProject, queryScene, response } = binding.fulfilled;
+        const start = { scriptId: script, ...location };
+        const { locations } = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
+        assert.deepEqual(locations, [start]);
+        const originalOwner = queryProject + '===' + literal(pin.project) + '&&' + queryScene + '===' + literal(pin.scene);
+        const fresh = request + '===' + latest + '&&' + queryProject + '===' + project + '&&' + queryScene + '===' + scene;
+        const valid = response + '!=null&&' + response + '.ok&&' + response + '.projectId===' + queryProject;
+        const condition = '(console.debug(' + literal(fulfilledToken) + ',JSON.stringify({' + fields +
+          ',request:' + request + ',requestOwner:' + originalOwner + ',fresh:!!(' + fresh + '),valid:!!(' + valid + ')}),' + refs + '),false)';
+        const result = await setup('Debugger.setBreakpoint', { location: start, condition });
+        if (!isDeepStrictEqual(result.actualLocation, start)) {
+          if (typeof result.breakpointId === 'string') await setup('Debugger.removeBreakpoint', { breakpointId: result.breakpointId });
+          return;
+        }
+        fulfilledActive = current() && !fault;
+      } catch { fulfilledFault = true; }
     } catch { fail(); }
   }
   return {
     arm, event,
+    startWindow(value) { widgetDeadline = value; },
     deadline(value) { cutoff = value; expired = true; },
     async finish(saved) {
-      cutoff ??= now();
-      let closed;
+      const closedAt = now();
+      cutoff ??= closedAt;
+      let closed, fulfilledClosed = false;
       try {
         const ack = marks.find(mark => mark.kind === 'ack');
         if (active && !fault && current() && ack) {
-          const observed = marks.length;
+          const observed = marks.length, responses = fulfilled.length;
+          const primary = marks.flatMap(mark => mark.refs);
+          const refs = [...primary, ...fulfilled.flatMap(mark => mark.refs)];
           const reply = await send('Runtime.callFunctionOn', { objectId: ack.reader, silent: true, returnByValue: true,
             functionDeclaration: 'function (...args) { return this(...args); }',
-            arguments: [baseline, ...marks.flatMap(mark => mark.refs)].map(objectId => ({ objectId })) }, 1000);
-          if (!reply.exceptionDetails && current() && marks.length === observed) closed = reply.result?.value;
+            arguments: [{ objectId: baseline }, { value: primary.length }, ...refs.map(objectId => ({ objectId }))] }, 1000);
+          if (!reply.exceptionDetails && current() && marks.length === observed) {
+            closed = reply.result?.value;
+            fulfilledClosed = fulfilled.length === responses;
+          }
         }
       } catch { fail(); }
       active = false;
@@ -5580,7 +5654,10 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         try { await send('Debugger.disable', {}, 1000); } catch { fail(); }
       }
       const sample = mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, fault);
-      return { ...sample, ...(frame && script ? { frame: sha256(JSON.stringify(frame)), bundle: binding.hash } : {}) };
+      const notesAwait = fulfilledClosed && !fulfilledFault
+        ? mac16NotesAwaitReadback(sample, marks, fulfilled, saved, closed, Math.min(widgetDeadline, closedAt))
+        : { state: 'UNOBSERVED' };
+      return { ...sample, notesAwait, ...(frame && script ? { frame: sha256(JSON.stringify(frame)), bundle: binding.hash } : {}) };
     },
   };
 }
@@ -5730,9 +5807,15 @@ async function mac16ObserveSaveWindow(observed, observer, { save, widget, physic
     throw error;
   } finally {
     if (firstRenderer) {
-      try { observed.firstRendererCall = await firstRenderer.finish(observed); }
-      catch { observed.firstRendererCall = { state: 'UNAVAILABLE' }; }
+      try {
+        const { notesAwait = { state: 'UNOBSERVED' }, ...firstRendererCall } = await firstRenderer.finish(observed);
+        observed.firstRendererCall = firstRendererCall;
+        observed.notesAwait = notesAwait;
+      } catch {
+        observed.firstRendererCall = { state: 'UNAVAILABLE' };
+      }
     }
+    observed.notesAwait ??= { state: 'UNOBSERVED' };
     try { observed.query = await observer.finish(observed.epoch, observed.ack); }
     catch { observed.query = { state: 'UNAVAILABLE' }; }
     await (reading ?? readPhysical());
@@ -6575,7 +6658,8 @@ async function mac16VisibleReference(editor, sceneId, noteText, offset, trace, f
     // During normal remapping the same existing widget can still show its old offset.
     trace?.at('widget-offset');
     return state.widgets[0].offset === offset ? state.widgets : null;
-  }, 'MAC-16 owned footnote widget at exact UTF-16 offset', undefined, (_, deadline) => firstRenderer?.deadline(deadline));
+  }, 'MAC-16 owned footnote widget at exact UTF-16 offset', undefined,
+  (_, deadline) => firstRenderer?.deadline(deadline), deadline => firstRenderer?.startWindow(deadline));
 }
 
 async function mac16CheckRebasedAuthority(protectedBook, trace) {

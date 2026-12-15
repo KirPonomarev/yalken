@@ -482,6 +482,9 @@ test('MAC-16 computes the first renderer Notes call from emitted source and refu
     const point = result.sites[site];
     assert.ok(lines[point.lineNumber].startsWith(expected, point.columnNumber));
   }
+  const { location, request, queryProject, queryScene, response } = result.fulfilled;
+  assert.ok(lines[location.lineNumber].startsWith('latest||t!==project||n!==scene', location.columnNumber));
+  assert.deepEqual([request, queryProject, queryScene, response], ['request', 't', 'n', 'r']);
   assert.notEqual(bind(firstNotesSource.replaceAll('Bridge', 'Query')).hash, result.hash);
   assert.equal(bind(firstNotesSource.replace('query.projectNotes', 'query.projectTree')).failure, 'notes-binding-missing-project-notes');
   assert.equal(bind(firstNotesSource.replace('dirty||Refresh()', 'dirty||Foreign()')).failure, 'notes-binding-missing-ack-call');
@@ -494,7 +497,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   const { mac16FirstNotesBinding, mac16FirstRendererCallObserver } = await import('./support/packaged-scene-review-docx.mjs');
   const sites = mac16FirstNotesBinding(Buffer.from(firstNotesSource));
   async function observe(sequence, { wrongScript = false, wrongBreakpoint = false, foreign = false, incomplete = false, endAfterCutoff = true,
-    staleOwner = false, endCounter } = {}) {
+    staleOwner = false, endCounter, wrongAwaitSite = false, wrongAwaitContext = false, unprovedWindow = false } = {}) {
     let time = 0;
     const witness = mac16FirstRendererCallObserver(() => time);
     const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
@@ -517,12 +520,12 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     };
     const source = point => ({ ...point, scriptId: 'script', url: owner.url });
     const event = (method, params) => witness.event({ sessionId: frame.sessionId, method, params });
-    let stack = [];
+    let stack = [], executionContextId = 7;
     const context = vm.createContext({ window: browser, document, project: 'p', scene: 's', generation: 2, dirty: false,
-      latest: 0, key: 'query.projectNotes', args: { projectId: 'p' },
+      latest: 0, key: 'query.projectNotes', args: { projectId: 'p' }, request: 0, t: 'p', n: 's', r: null,
       message: { state: false, ack: { kind: 'SAVED', savedGeneration: 2, latestEditGeneration: 2 } },
       console: { debug: (...args) => event('Runtime.consoleAPICalled', {
-        type: 'debug', executionContextId: 7, stackTrace: { callFrames: stack }, args: args.map(remote),
+        type: 'debug', executionContextId, stackTrace: { callFrames: stack }, args: args.map(remote),
       }) } });
     async function sendBound(method, params) {
       commands.push(method);
@@ -533,7 +536,13 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
         url: owner.url, executionContextId: 7, scriptId: 'script', hash: wrongScript ? '0'.repeat(64) : sites.hash,
       });
       if (method === 'Runtime.evaluate') return { result: remote(vm.runInContext(params.expression, context)) };
-      if (method === 'Debugger.getPossibleBreakpoints') return { locations: wrongBreakpoint ? [] : [{ ...params.start, type: 'call' }] };
+      if (method === 'Debugger.getPossibleBreakpoints') {
+        const awaitLocation = params.start.lineNumber === sites.fulfilled.location.lineNumber &&
+          params.start.columnNumber === sites.fulfilled.location.columnNumber;
+        if (awaitLocation) return { locations: wrongAwaitSite
+          ? [{ ...params.start, columnNumber: params.start.columnNumber - 'request!=='.length }] : [params.start] };
+        return { locations: wrongBreakpoint ? [] : [{ ...params.start, type: 'call' }] };
+      }
       if (method === 'Debugger.setBreakpoint') {
         points.push(params);
         return { actualLocation: params.location };
@@ -541,15 +550,30 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
       if (method === 'Runtime.callFunctionOn') {
         if (incomplete) return { exceptionDetails: {} };
         const reader = objects.get(params.objectId);
-        const args = params.arguments.map(arg => objects.get(arg.objectId));
+        const args = params.arguments.map(arg => arg.objectId ? objects.get(arg.objectId) : arg.value);
         return { result: { value: reader(...args) } };
       }
     }
     await witness.arm({ driver: frame, ownerFrame: frame, owner, sites, sendBound, isCurrent: () => true });
     if (!wrongScript && !wrongBreakpoint) {
-      assert.equal(points.length, 2);
-      for (const [kind, latest, stamp] of sequence) {
+      assert.equal(points.length, wrongAwaitSite ? 2 : 3);
+      if (!unprovedWindow) witness.startWindow(20);
+      for (const [kind, latest, stamp, continuation = {}] of sequence) {
         time = stamp;
+        if (kind === 'read' || kind === 'visible') continue;
+        if (kind === 'fulfilled') {
+          if (wrongAwaitSite) continue;
+          stack = [source(sites.fulfilled.location)];
+          Object.assign(context, { request: latest, latest: continuation.counter ?? latest,
+            r: { ok: continuation.valid !== false, projectId: 'p' } });
+          const previous = browser.__mac16FocusOwner;
+          if (continuation.foreign) browser.__mac16FocusOwner = { editor, view: physicalView };
+          if (wrongAwaitContext) executionContextId = 8;
+          assert.equal(vm.runInContext(points[2].condition, context), false);
+          executionContextId = 7;
+          browser.__mac16FocusOwner = previous;
+          continue;
+        }
         if (kind === 'reply' || kind === 'apply') {
           event('Runtime.consoleAPICalled', { args: [remote(kind)] });
           continue;
@@ -588,6 +612,32 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   assert.equal((await observe([ack, send], { staleOwner: true })).state, 'FOREIGN');
   assert.equal((await observe([ack, ['call', 7, 21]])).state, 'LATE');
   assert.equal((await observe([ack, send, ['call', 7, 3]])).state, 'AMBIGUOUS_SEND');
+
+  const response = ['fulfilled', 7, 4], attributed = { request: 7, ackOrdinal: 1 };
+  for (const [marks, options, expected] of [
+    [[ack, send, response], {}, 'RESOLVED_FRESH'],
+    [[ack, send, ['fulfilled', 7, 4, { valid: false }]], {}, 'RESOLVED_FRESH_INVALID'],
+    [[ack, send, ['fulfilled', 7, 4, { counter: 8 }]], {}, 'RESOLVED_STALE'],
+    [[ack, send, ['fulfilled', 7, 4, { foreign: true }]], {}, 'FOREIGN'],
+    [[ack, send, ['fulfilled', 7, 21]], {}, 'LATE'],
+    [[ack, send, response, ['fulfilled', 7, 5]], {}, 'AMBIGUOUS'],
+    [[ack, send, response], { wrongAwaitSite: true }, 'UNOBSERVED'],
+    [[ack, send, response], { wrongAwaitContext: true }, 'UNOBSERVED'],
+    [[ack, send, response], { incomplete: true }, 'UNOBSERVED'],
+    [[ack, send, response], { unprovedWindow: true }, 'UNOBSERVED'],
+    [[ack, send, ['read', 0, 19], ['fulfilled', 7, 21], ['visible', 0, 22]], { endAfterCutoff: false }, 'LATE'],
+    [[ack, send, ['read', 0, 19], ['fulfilled', 7, 19], ['visible', 0, 22]], { endAfterCutoff: false }, 'RESOLVED_FRESH'],
+    [[ack, send, ['fulfilled', 8, 4]], {}, 'UNOBSERVED'],
+    [[ack, send], {}, 'UNOBSERVED'],
+    [[ack, response, send], {}, 'UNOBSERVED'],
+    [[ack, second, callB, ['fulfilled', 8, 5]], {}, 'UNOBSERVED'],
+    [[ack, send, second, callB, ['fulfilled', 8, 5], ['fulfilled', 7, 6, { counter: 8 }]], {}, 'RESOLVED_STALE'],
+  ]) {
+    const actual = await observe(marks, options);
+    assert.deepEqual(actual.notesAwait, { state: expected, ...(expected === 'UNOBSERVED' ? {} : attributed) });
+    if (options.wrongAwaitSite || options.wrongAwaitContext) assert.equal(actual.state, 'OBSERVED');
+    if (marks.includes(second)) assert.equal(actual.state, 'AMBIGUOUS_ACK');
+  }
 });
 
 test('MAC-16 preserves the post-Save observation and the original failure at the diagnostic cap', async () => {
@@ -667,14 +717,24 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   assert.deepEqual([owned.grade, owned.query.state, owned.widget, owned.ownedDecoration],
     ['PARTIAL', 'UNAVAILABLE', 'MISSING', decoration]);
   const firstCall = { state: 'OBSERVED', callbacks: 1, frame: query.frame, bundle: query.bundle, request: 4, ackOrdinal: 1 };
-  const supplemental = await observe({ ...missing, firstRendererCall: firstCall }, fail, { realExit: true });
-  assert.deepEqual([supplemental.grade, supplemental.widget, supplemental.firstRendererCall], ['PARTIAL', 'MISSING', firstCall]);
+  const notesAwait = { state: 'RESOLVED_FRESH', request: firstCall.request, ackOrdinal: firstCall.ackOrdinal };
+  const supplemental = await observe({ ...missing, firstRendererCall: firstCall, notesAwait }, fail, { realExit: true });
+  assert.deepEqual([supplemental.grade, supplemental.widget, supplemental.firstRendererCall, supplemental.notesAwait],
+    ['PARTIAL', 'MISSING', firstCall, notesAwait]);
+  for (const change of [{ request: 9 }, { ackOrdinal: 2 }, { state: 'REJECTED' }, { rawText: 'fixture-secret' }]) {
+    const bad = await observe({ ...missing, firstRendererCall: firstCall, notesAwait: { ...notesAwait, ...change } });
+    assert.deepEqual([bad.grade, bad.widget, bad.notesAwait], ['PARTIAL', 'MISSING', { state: 'UNOBSERVED' }]);
+    assert.doesNotMatch(JSON.stringify(bad), /fixture-secret|rawText/);
+  }
   const duplicate = { ...firstCall, state: 'AMBIGUOUS_ACK', callbacks: 2, ackOrdinal: 2 };
   assert.deepEqual((await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate })).firstRendererCall, duplicate);
   const ambiguousCall = { state: 'AMBIGUOUS_ACK', callbacks: 2, frame: query.frame, bundle: query.bundle };
-  const withoutAttribution = await observe({ ...missing, ackCount: 2, firstRendererCall: ambiguousCall }, fail, { realExit: true });
-  assert.deepEqual([withoutAttribution.grade, withoutAttribution.widget, withoutAttribution.firstRendererCall],
-    ['PARTIAL', 'MISSING', ambiguousCall]);
+  const withAttributedAwait = await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate,
+    notesAwait: { ...notesAwait, state: 'RESOLVED_STALE', ackOrdinal: 2 } });
+  assert.deepEqual(withAttributedAwait.notesAwait, { ...notesAwait, state: 'RESOLVED_STALE', ackOrdinal: 2 });
+  const withoutAttribution = await observe({ ...missing, ackCount: 2, firstRendererCall: ambiguousCall, notesAwait }, fail, { realExit: true });
+  assert.deepEqual([withoutAttribution.grade, withoutAttribution.widget, withoutAttribution.firstRendererCall, withoutAttribution.notesAwait],
+    ['PARTIAL', 'MISSING', ambiguousCall, { state: 'UNOBSERVED' }]);
   for (const [delta, state] of [[{ frame: sha(9) }, 'FOREIGN'], [{ rawText: 'fixture-secret' }, 'UNAVAILABLE']]) {
     const dropped = await observe({ ...missing, firstRendererCall: { ...firstCall, ...delta } });
     assert.deepEqual(dropped.firstRendererCall, { state });
