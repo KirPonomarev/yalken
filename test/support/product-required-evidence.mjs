@@ -639,6 +639,52 @@ function mac16NotesAwaitReceipt(sample, firstRendererCall) {
   return value;
 }
 
+function mac16AwaitEvidence(row, first, durable) {
+  if (!Object.hasOwn(row, 'notesAwait')) return {};
+  const notesAwait = mac16NotesAwaitReceipt(row.notesAwait, first);
+  if (!Object.hasOwn(row, 'awaitSetup') && !Object.hasOwn(row, 'awaitCheck')) return { notesAwait };
+  const unknown = { notesAwait: { state: 'UNOBSERVED' }, awaitSetup: 'UNAVAILABLE', awaitCheck: 'INCOMPLETE' };
+  const { awaitSetup, awaitCheck, saveSequence } = row;
+  if (!first?.request || !oneOf('BOUND', 'NO_SITE', 'MOVED', 'REMOVE_FAILED', 'SETUP_ERROR', 'UNAVAILABLE')(awaitSetup) ||
+      !oneOf('CHECKED', 'NO_EVENT', 'OTHER_REQUEST', 'INVALID_EVENT', 'INCOMPLETE', 'ORDER', 'TARGET_MOVED',
+        'NO_TARGET', 'NOT_ARMED', 'CALL')(awaitCheck) ||
+      ((awaitSetup !== 'BOUND') !== (awaitCheck === 'NOT_ARMED')) ||
+      ((awaitCheck === 'CHECKED') !== (notesAwait.state !== 'UNOBSERVED'))) return unknown;
+  const evidence = { notesAwait, awaitSetup, awaitCheck };
+  if (awaitSetup !== 'BOUND' || !saveSequence || !durable ||
+      !['OBSERVED', 'AMBIGUOUS_ACK'].includes(first.state) || first.ackOrdinal !== 1 ||
+      first.callbacks > 2 || row.ackCount !== first.callbacks) return evidence;
+  const sequence = closedFields(saveSequence, {
+    snapshots: n => nonNegativeCount(n) && n <= 24, ordinary: boolean, overlap: oneOf('OBSERVED', 'UNKNOWN'),
+    auto: oneOf('SAVED', 'OTHER', 'UNKNOWN'), order: oneOf('IN_ORDER', 'REVERSE', 'UNKNOWN'),
+    rows: rows => Array.isArray(rows) && rows.length === first.callbacks,
+  });
+  if (!sequence || Object.keys(saveSequence).length !== 6 || (sequence.ordinary && !sequence.snapshots) ||
+      (sequence.overlap === 'OBSERVED' &&
+        (sequence.snapshots !== 2 || !sequence.ordinary || sequence.auto === 'UNKNOWN'))) return evidence;
+  const rows = [];
+  for (const raw of sequence.rows) {
+    const item = closedFields(raw, {
+      request: count, ackOrdinal: count, settlement: oneOf('RESOLVED_FRESH', 'RESOLVED_STALE', 'RESOLVED_FRESH_INVALID',
+        'FOREIGN', 'LATE', 'AMBIGUOUS', 'UNOBSERVED'),
+      dirty: nullable(boolean), duringAuto: nullable(boolean),
+      note: oneOf('MATCH', 'OTHER', 'UNKNOWN'),
+      source: oneOf('MATCH', 'OTHER', 'UNVERIFIED', 'COMMENT_SAVE_SCENE_FIRST', 'UNKNOWN'),
+      installed: oneOf('MATCH', 'OTHER', 'EMPTY', 'UNCHANGED', 'UNOBSERVED'),
+    });
+    if (!item || Object.keys(raw).length !== 8 || item.request !== first.request + rows.length ||
+        item.ackOrdinal !== rows.length + 1 || (!rows.length && item.settlement !== notesAwait.state) ||
+        (item.settlement !== 'RESOLVED_FRESH' && item.installed !== 'UNOBSERVED') ||
+        (!['RESOLVED_FRESH', 'RESOLVED_STALE'].includes(item.settlement) && (item.source !== 'UNKNOWN' || item.note !== 'UNKNOWN' || item.dirty !== null)) ||
+        (sequence.overlap === 'OBSERVED' && item.duringAuto === null) ||
+        (item.duringAuto !== null && sequence.auto === 'UNKNOWN')) return evidence;
+    rows.push(item);
+  }
+  if (sequence.order !== 'UNKNOWN' && (rows.length !== 2 ||
+      rows.some(item => !['RESOLVED_FRESH', 'RESOLVED_STALE'].includes(item.settlement)))) return evidence;
+  return { ...evidence, saveSequence: { ...sequence, rows } };
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -703,7 +749,7 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
     grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}),
     ...(firstRendererCall ? { firstRendererCall } : {}),
-    ...(Object.hasOwn(row, 'notesAwait') ? { notesAwait: mac16NotesAwaitReceipt(row.notesAwait, firstRendererCall) } : {}) };
+    ...mac16AwaitEvidence(row, firstRendererCall, durable) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {

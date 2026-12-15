@@ -473,6 +473,16 @@ const firstNotesSource = [
   'window.electronAPI.onSetDirty(message=>{if(message&&typeof message=="object"){let ack=message.ack;if(ack&&ack.kind==="SAVED"){if(ack.savedGeneration===generation){old=ack.savedGeneration,dirty=!1,update()}}else dirty=!!message.state}else dirty=!!message;dirty||Refresh(),done()});',
 ].join('\n');
 
+const saveSitesSource = [
+  firstNotesSource,
+  'function Current(v){return status&&kind==="scene"&&v.projectId===project&&v.documentId===scene&&v.generation===generation&&v.documentEpoch===(status.ordinarySaveDocumentEpoch||0)}',
+  'function Adopt(p){Apply(ownedEditor,p,position)}',
+  'function Apply(ed,projection,pos){ed.view.dispatch(ed.state.tr.setMeta(plugin,Set.create(ed.state.doc,widgets)).setMeta("addToHistory",!1))}',
+  'var plugin=new Key("manuscriptNoteReferences");',
+  'window.electronAPI.onEditorSnapshotRequest(req=>{remember(req),window.electronAPI.sendEditorSnapshotResponse(req.requestId,compose(req))});',
+  'async function Signal(signal,payload){let outcome=await window.electronAPI.invokeSaveLifecycleSignalBridge({signalId:signal,payload:payload});return signal==="signal.autoSave.request"&&refreshComments(),outcome}',
+].join('\n');
+
 test('MAC-16 computes the first renderer Notes call from emitted source and refuses a different producer', async () => {
   const { mac16FirstNotesBinding } = await import('./support/packaged-scene-review-docx.mjs');
   const bind = text => mac16FirstNotesBinding(Buffer.from(text));
@@ -495,9 +505,10 @@ test('MAC-16 computes the first renderer Notes call from emitted source and refu
 test('MAC-16 attributes the first renderer Notes call to its own SAVED callback', async () => {
   const vm = require('node:vm');
   const { mac16FirstNotesBinding, mac16FirstRendererCallObserver } = await import('./support/packaged-scene-review-docx.mjs');
-  const sites = mac16FirstNotesBinding(Buffer.from(firstNotesSource));
   async function observe(sequence, { wrongScript = false, wrongBreakpoint = false, foreign = false, incomplete = false, endAfterCutoff = true,
-    staleOwner = false, endCounter, wrongAwaitSite = false, wrongAwaitContext = false, unprovedWindow = false } = {}) {
+    staleOwner = false, endCounter, wrongAwaitSite = false, wrongAwaitContext = false, unprovedWindow = false,
+    shifted = false, duringClose, shortOwners = false, inspect, pairing, autoFirst, wrongResult, changeView, preexisting, sameSnapshot, markerOwner, changedOwner } = {}) {
+    const sites = mac16FirstNotesBinding(Buffer.from(pairing ? saveSitesSource : firstNotesSource));
     let time = 0;
     const witness = mac16FirstRendererCallObserver(() => time);
     const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
@@ -510,7 +521,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
       querySelectorAll: selector => selector.includes('data-active-document') ? [row] : [physicalView] };
     const wire = { serial: 3, ackCount: 0, last: { projectId: 'p', documentId: 's' } };
     const browser = { __mac16FocusOwner: { editor, view: physicalView }, __mac16FocusDocument: document, __mac16Authoring: wire };
-    const points = [], objects = new Map(), commands = [];
+    const points = [], objects = new Map(), commands = [], removed = [];
     const remote = value => {
       const type = typeof value;
       if (value === null || !['object', 'function'].includes(type)) return { type, value };
@@ -537,6 +548,11 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
       });
       if (method === 'Runtime.evaluate') return { result: remote(vm.runInContext(params.expression, context)) };
       if (method === 'Debugger.getPossibleBreakpoints') {
+        if (pairing) {
+          const here = site => site.lineNumber === params.start.lineNumber && site.columnNumber === params.start.columnNumber;
+          if (here(sites.detail.done)) return { locations: [params.start] };
+          if (here(sites.detail.installed)) return { locations: [{ ...params.start, type: 'return' }] };
+        }
         const awaitLocation = params.start.lineNumber === sites.fulfilled.location.lineNumber &&
           params.start.columnNumber === sites.fulfilled.location.columnNumber;
         if (awaitLocation) return { locations: wrongAwaitSite
@@ -545,33 +561,137 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
       }
       if (method === 'Debugger.setBreakpoint') {
         points.push(params);
+        if (shifted && points.length === 3) return { actualLocation: { ...params.location,
+          columnNumber: params.location.columnNumber + 1 }, breakpointId: 'moved-await' };
         return { actualLocation: params.location };
       }
+      if (method === 'Debugger.removeBreakpoint') removed.push(params.breakpointId);
       if (method === 'Runtime.callFunctionOn') {
         if (incomplete) return { exceptionDetails: {} };
         const reader = objects.get(params.objectId);
         const args = params.arguments.map(arg => arg.objectId ? objects.get(arg.objectId) : arg.value);
-        return { result: { value: reader(...args) } };
+        const value = reader(...args);
+        if (shortOwners) value.fulfilledOwners.pop();
+        if (duringClose) await duringClose(finishReply);
+        return { result: { value } };
       }
+    }
+    function finishReply(latest, continuation = {}) {
+      stack = [source(sites.fulfilled.location)];
+      Object.assign(context, { request: latest, latest: continuation.counter ?? latest,
+        r: continuation.result ?? { ok: continuation.valid !== false, projectId: 'p' } });
+      const previous = browser.__mac16FocusOwner;
+      if (continuation.foreign) browser.__mac16FocusOwner = { editor, view: physicalView };
+      if (wrongAwaitContext) executionContextId = 8;
+      assert.equal(vm.runInContext(points[2].condition, context), false);
+      executionContextId = 7;
+      browser.__mac16FocusOwner = previous;
+    }
+    // The test port holds the completion separately from the SAVED pushes.
+    // The renderer receives no producer ID with either push.
+    const sceneHash = 'a'.repeat(64), noteHash = 'b'.repeat(64);
+    const status = { ordinarySaveDocumentEpoch: 5 };
+    const physical = { authority: true, v5: true, notesExact: true, peerExact: true, revision: 2, scene: sceneHash };
+    const snapshot = { requestId: '1'.repeat(16), ordinarySaveAttempt: 17 };
+    function state(installed) {
+      const set = { find: () => installed ? [{ from: 83, to: 83, spec: { key: 'id:' + noteHash + ':1' } }] : [] };
+      const key = 'manuscriptNoteReferences$';
+      const plugin = { key, spec: { key: { key } }, getState: () => set, props: { decorations: () => set } };
+      return { [key]: set, plugins: [plugin], doc: { content: { size: 96 }, textBetween: () => 'x'.repeat(82) } };
+    }
+    function lifecycle(kind, fields = {}) {
+      const d = sites.detail;
+      stack = [source(d[kind])];
+      if (kind === 'installed') stack.push(source(d.caller), source(d.setter));
+      Object.assign(context, fields);
+      const bp = points.find(p => p.location.lineNumber === d[kind].lineNumber && p.location.columnNumber === d[kind].columnNumber);
+      assert.equal(vm.runInContext(bp.condition, context), false);
+    }
+    async function runPair() {
+      const d = sites.detail;
+      const auto = pairing !== 'REPEATED_NOTIFICATION';
+      const start = () => {
+        lifecycle('begin', { [d.signal]: 'signal.autoSave.request' });
+        lifecycle('snapshot', { [d.snapshotArg]: { requestId: sameSnapshot ? snapshot.requestId : '2'.repeat(16) } });
+      };
+      const manual = () => {
+        const view = { generation: 2, projectId: 'p', documentId: 's', documentEpoch: 5 };
+        status.ordinarySaveCommandOwner = { ...view, id: 'command-A' };
+        const attempt = snapshot.ordinarySaveAttempt;
+        const pending = { ...view, attempt, [markerOwner ? 'commandOwnerAtMarker' : 'id']: 'command-A' };
+        status.ordinarySavePending = pending;
+        if (changedOwner === 'missing') {
+          delete status.ordinarySaveCommandOwner;
+          delete pending.id;
+        }
+        lifecycle('snapshot', { [d.snapshotArg]: snapshot });
+        if (changedOwner === 'replaced' || changedOwner === 'new-attempt') {
+          // A's failure arrives after B took the same view. Stock keeps A's
+          // pending marker. It no longer witnesses an active ordinary Save.
+          status.ordinarySaveCommandOwner = { ...view, id: 'command-B' };
+          const source = fs.readFileSync(path.join(__dirname, '../src/renderer/editor.js'), 'utf8');
+          const body = name => {
+            const start = source.indexOf('function ' + name + '(');
+            assert.ok(start >= 0);
+            return source.slice(start, source.indexOf('\n}', start) + 2);
+          };
+          const present = new Function('statusElement', 'currentDocumentKind', 'currentProjectId', 'currentDocumentId',
+            'localEditGeneration', [body('isOrdinarySaveViewCurrent'), body('ownsOrdinarySaveAttempt'),
+              body('presentOrdinarySaveOutcome'), 'return presentOrdinarySaveOutcome;'].join('\n'))(status, 'scene', 'p', 's', 2);
+          present({ attempt, projectId: 'p', outcome: 'failed-before-write', message: 'Ошибка сохранения' });
+          assert.equal(status.ordinarySavePending, pending);
+          if (changedOwner === 'new-attempt') status.ordinarySavePending = { ...view, id: 'command-B', attempt: attempt + 1 };
+        }
+      };
+      const held = Promise.withResolvers();
+      let busy = auto;
+      const done = held.promise.then(() => {
+        busy = false;
+        lifecycle('done', { [d.signal]: 'signal.autoSave.request', [d.outcome]: { ok: true, ack: context.message.ack } });
+      });
+      if (auto && autoFirst) start();
+      manual();
+      if (auto && !autoFirst) start();
+      return async () => {
+        const release = async () => { held.resolve(); await done; };
+        const reply = async (id, latest) => {
+          const ref = { sceneId: 'leaf', sourceTextSha256: owner.textHash, offsetUtf16: 82 };
+          const r = { ok: true, projectId: 'p', notes: [{ id: 'id', contentHash: noteHash, manuscript: { reference: ref } }, {}],
+            manuscriptAuthoring: busy ? { available: false, reason: 'COMMENT_SAVE_SCENE_FIRST' }
+              : { available: true, projectId: 'p', expectedSceneSha256: sceneHash, ...ref } };
+          finishReply(id, { counter: latest, result: r });
+          if (id === latest) {
+            if (changeView) editor.view = { ...editor.view };
+            editor.view.state = preexisting ? { ...editor.view.state } : state(!busy);
+            lifecycle('installed', { [d.editor]: editor, [d.projection]: wrongResult ? structuredClone(r) : r });
+          }
+        };
+        time = 6;
+        if (pairing === 'RELEASE_FIRST') await release();
+        await reply(18, 18);
+        await reply(17, 18);
+        if (pairing === 'BUSY') await release();
+      };
+    }
+    if (pairing) {
+      Object.assign(context, { status, kind: 'scene' });
+      Object.assign(owner, { selectedNote: { id: 'id', offset: 82 }, leaf: 'leaf', textHash: 'c'.repeat(64) });
+      document.querySelector = s => s === '#status' ? status : physicalView;
+      physicalView.ownerDocument = document;
+      editor.isDestroyed = false;
+      editor.view.state = state(preexisting);
     }
     await witness.arm({ driver: frame, ownerFrame: frame, owner, sites, sendBound, isCurrent: () => true });
     if (!wrongScript && !wrongBreakpoint) {
-      assert.equal(points.length, wrongAwaitSite ? 2 : 3);
+      assert.equal(points.length, pairing ? 7 : wrongAwaitSite ? 2 : 3);
+      const release = pairing && await runPair();
       if (!unprovedWindow) witness.startWindow(20);
       for (const [kind, latest, stamp, continuation = {}] of sequence) {
         time = stamp;
         if (kind === 'read' || kind === 'visible') continue;
         if (kind === 'fulfilled') {
           if (wrongAwaitSite) continue;
-          stack = [source(sites.fulfilled.location)];
-          Object.assign(context, { request: latest, latest: continuation.counter ?? latest,
-            r: { ok: continuation.valid !== false, projectId: 'p' } });
-          const previous = browser.__mac16FocusOwner;
-          if (continuation.foreign) browser.__mac16FocusOwner = { editor, view: physicalView };
-          if (wrongAwaitContext) executionContextId = 8;
-          assert.equal(vm.runInContext(points[2].condition, context), false);
-          executionContextId = 7;
-          browser.__mac16FocusOwner = previous;
+          finishReply(latest, continuation);
           continue;
         }
         if (kind === 'reply' || kind === 'apply') {
@@ -585,12 +705,15 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
         assert.equal(vm.runInContext(points[ack ? 0 : 1].condition, context), false);
         if (ack) wire.ackCount++;
       }
+      if (release) await release();
       if (endCounter !== undefined) context.latest = endCounter;
       if (staleOwner) browser.__mac16FocusOwner = { editor, view: physicalView };
       if (endAfterCutoff) witness.deadline(20);
     }
     const sample = await witness.finish({ epoch: 5, ack: 2, ackCount: wire.ackCount });
     assert.equal(commands.at(-1), 'Debugger.disable');
+    if (pairing) sample.saveSequence = sample.saveSequence?.(physical, noteHash);
+    inspect?.({ removed, points, sites });
     return sample;
   }
   const compare = ({ state, request, ackOrdinal, callbacks }) => [state, request, ackOrdinal, callbacks];
@@ -637,6 +760,142 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
     assert.deepEqual(actual.notesAwait, { state: expected, ...(expected === 'UNOBSERVED' ? {} : attributed) });
     if (options.wrongAwaitSite || options.wrongAwaitContext) assert.equal(actual.state, 'OBSERVED');
     if (marks.includes(second)) assert.equal(actual.state, 'AMBIGUOUS_ACK');
+  }
+  // The target has already settled. Only the unrelated completion moves
+  // across the final owner read. A second target still invalidates it.
+  const reverse = [ack, send, response, ['ack', 7, 5], ['call', 8, 6]];
+  const neighbor = await observe([...reverse, ['fulfilled', 8, 7]]);
+  assert.equal(neighbor.notesAwait.state, 'RESOLVED_FRESH');
+  const held = await observe(reverse, { duringClose: async deliver => {
+    await Promise.resolve();
+    deliver(8);
+  } });
+  assert.equal(held.state, 'AMBIGUOUS_ACK');
+  assert.deepEqual(held.notesAwait, neighbor.notesAwait, 'another request must not erase the proven first settlement');
+  for (const foreign of [false, true]) {
+    const duplicate = await observe(reverse, { duringClose: deliver => deliver(7, { foreign }) });
+    assert.equal(duplicate.notesAwait.state, 'UNOBSERVED');
+  }
+  const prior = ['fulfilled', 6, 0];
+  const moved = await observe([prior, ack, send, ['fulfilled', 7, 4, { foreign: true }]]);
+  assert.equal(moved.notesAwait.state, 'FOREIGN');
+  assert.equal((await observe([prior, ack, send, response])).notesAwait.state, 'RESOLVED_FRESH');
+  assert.equal((await observe([prior, ack, send, response], { shortOwners: true })).notesAwait.state, 'UNOBSERVED');
+  const shifted = await observe([ack, send], { shifted: true, inspect: ({ removed, points, sites }) => {
+    assert.deepEqual(removed, ['moved-await']);
+    assert.equal(points[2].location.columnNumber, sites.fulfilled.location.columnNumber);
+  } });
+  assert.deepEqual(compare(shifted), ['OBSERVED', 7, 1, 1]);
+  assert.equal(shifted.notesAwait.state, 'UNOBSERVED');
+  assert.equal(shifted.awaitSetup, 'MOVED');
+  assert.equal((await observe([ack, send], { wrongAwaitSite: true })).awaitSetup, 'NO_SITE');
+  const silent = await observe([ack, send]);
+  assert.equal(silent.awaitSetup, 'BOUND');
+  assert.equal(silent.awaitCheck, 'NO_EVENT');
+  assert.equal((await observe([ack, send, response])).awaitCheck, 'CHECKED');
+  assert.equal((await observe([ack, send, response], { wrongAwaitContext: true })).awaitCheck, 'INVALID_EVENT');
+  assert.equal((await observe([ack, send, ['fulfilled', 8, 4]])).awaitCheck, 'OTHER_REQUEST');
+  const double = [['ack', 16, 1], ['call', 17, 2], ['ack', 17, 3], ['call', 18, 4]];
+  const repeated = await observe(double, { pairing: 'REPEATED_NOTIFICATION' });
+  assert.equal(repeated.saveSequence.snapshots, 1);
+  assert.equal(repeated.saveSequence.overlap, 'UNKNOWN');
+  assert.equal(repeated.saveSequence.rows[1].installed, 'MATCH');
+  for (const autoFirst of [true, false]) {
+    const held = await observe(double, { pairing: 'BUSY', autoFirst });
+    const released = await observe(double, { pairing: 'RELEASE_FIRST', autoFirst });
+    for (const sample of [held, released]) {
+      assert.equal(sample.state, 'AMBIGUOUS_ACK');
+      assert.equal(sample.saveSequence.order, 'REVERSE');
+      assert.equal(sample.saveSequence.auto, 'SAVED');
+      assert.equal(sample.saveSequence.overlap, 'OBSERVED');
+      assert.equal(sample.saveSequence.snapshots, 2);
+      assert.deepEqual(sample.saveSequence.rows.map(r => [r.request, r.ackOrdinal, r.settlement, r.dirty, r.duringAuto]),
+        [[17, 1, 'RESOLVED_STALE', false, true], [18, 2, 'RESOLVED_FRESH', false, true]]);
+      assert.equal(sample.saveSequence.rows[0].installed, 'UNOBSERVED');
+    }
+    assert.deepEqual(held.saveSequence.rows.map(r => r.source), ['COMMENT_SAVE_SCENE_FIRST', 'COMMENT_SAVE_SCENE_FIRST']);
+    assert.equal(held.saveSequence.rows[1].installed, 'EMPTY');
+    assert.equal(held.saveSequence.rows[1].note, 'MATCH');
+    assert.equal(released.saveSequence.rows[1].source, 'MATCH');
+    assert.equal(released.saveSequence.rows[1].installed, 'MATCH');
+  }
+  for (const markerOwner of [false, true]) {
+    const current = await observe(double, { pairing: 'BUSY', markerOwner });
+    assert.equal(current.saveSequence.overlap, 'OBSERVED');
+    for (const changedOwner of ['replaced', 'new-attempt', ...(!markerOwner ? ['missing'] : [])]) {
+      const stale = await observe(double, { pairing: 'BUSY', markerOwner, changedOwner });
+      assert.equal(stale.state, 'AMBIGUOUS_ACK');
+      assert.deepEqual(stale.saveSequence.rows, current.saveSequence.rows);
+      assert.equal(stale.saveSequence.overlap, 'UNKNOWN', 'overlap requires the same current command and attempt');
+      assert.doesNotMatch(JSON.stringify(stale), /command-[AB]/);
+    }
+  }
+  const repeatedSnapshot = await observe(double, { pairing: 'BUSY', sameSnapshot: true });
+  assert.equal(repeatedSnapshot.saveSequence, undefined);
+  const twin = await observe(double, { pairing: 'RELEASE_FIRST', wrongResult: true });
+  assert.equal(twin.saveSequence.rows[1].installed, 'UNOBSERVED');
+  const sameSet = await observe(double, { pairing: 'RELEASE_FIRST', preexisting: true });
+  assert.equal(sameSet.saveSequence.rows[1].installed, 'UNCHANGED');
+  const switched = await observe(double, { pairing: 'RELEASE_FIRST', changeView: true });
+  assert.equal(switched.state, 'FOREIGN');
+  assert.equal(switched.saveSequence, undefined);
+
+});
+
+test('MAC-16 models a single refresh after a held autosave for the same publication only', async () => {
+  // The completion policy is hypothetical and local to this test. Exercise
+  // the actual renderer freshness gate against controlled, reversed replies.
+  const source = fs.readFileSync(path.join(__dirname, '../src/renderer/editor.js'), 'utf8');
+  const begin = source.indexOf('async function refreshManuscriptNoteReferences()');
+  const end = source.indexOf('async function createManuscriptNote()', begin);
+  assert.ok(begin > 0 && end > begin);
+  async function scenario(change = {}) {
+    const current = { generation: 23, publication: {}, scene: 's', project: 'p', epoch: 5, dirty: false,
+      sceneHash: 'scene', noteHash: 'note', textHash: 'same' };
+    const pending = [], installed = [];
+    const scope = {
+      currentProjectId: current.project, currentDocumentId: current.scene, isTiptapMode: true,
+      manuscriptProjectionRequest: 6, NOTES_WORKSPACE_QUERY_ID: 'query.projectNotes',
+      invokeWorkspaceQueryBridge() {
+        const deferred = Promise.withResolvers();
+        pending.push(deferred);
+        return deferred.promise;
+      },
+      setTiptapManuscriptNoteProjection(value) { installed.push(value.manuscriptAuthoring); },
+    };
+    const refresh = require('node:vm').runInNewContext(source.slice(begin, end) + 'refreshManuscriptNoteReferences', scope);
+    const available = { available: true, sourceTextSha256: current.textHash };
+    const unavailable = { available: false, reason: 'COMMENT_SAVE_SCENE_FIRST' };
+    const reply = manuscriptAuthoring => ({ ok: true, projectId: current.project, manuscriptAuthoring });
+    const first = refresh(), latest = refresh();
+    const pin = { ...current, request: scope.manuscriptProjectionRequest };
+    pending[1].resolve(reply(change.accepted ? available : unavailable));
+    await latest;
+    pending[0].resolve(reply(unavailable));
+    await first;
+    assert.deepEqual(installed, [change.accepted ? available : unavailable]);
+    Object.assign(current, change);
+    let consumed = false;
+    function complete() {
+      if (consumed || current.dirty || installed.at(-1)?.reason !== 'COMMENT_SAVE_SCENE_FIRST' ||
+          scope.manuscriptProjectionRequest !== pin.request ||
+          Object.keys(pin).some(key => key !== 'request' && pin[key] !== current[key])) return;
+      consumed = true;
+      return refresh();
+    }
+    const completion = complete();
+    complete();
+    if (completion) {
+      pending[2].resolve(reply(available));
+      await completion;
+      assert.equal(installed.at(-1), available);
+    }
+    return pending.length - 2;
+  }
+  assert.equal(await scenario(), 1);
+  for (const change of [{ accepted: true }, { generation: 24 }, { publication: {} }, { epoch: 6 },
+    { scene: 'other' }, { project: 'other' }, { dirty: true }, { sceneHash: 'other' }, { noteHash: 'other' }]) {
+    assert.equal(await scenario(change), 0);
   }
 });
 
@@ -729,6 +988,45 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   const duplicate = { ...firstCall, state: 'AMBIGUOUS_ACK', callbacks: 2, ackOrdinal: 2 };
   assert.deepEqual((await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate })).firstRendererCall, duplicate);
   const ambiguousCall = { state: 'AMBIGUOUS_ACK', callbacks: 2, frame: query.frame, bundle: query.bundle };
+  const double = { ...missing, ackCount: 2, firstRendererCall: { ...duplicate, ackOrdinal: 1 },
+    awaitSetup: 'BOUND', awaitCheck: 'CHECKED', notesAwait: { ...notesAwait, state: 'RESOLVED_STALE' },
+    saveSequence: { snapshots: 2, ordinary: true, overlap: 'OBSERVED', auto: 'SAVED', order: 'REVERSE',
+      rows: [{ request: 4, ackOrdinal: 1, settlement: 'RESOLVED_STALE', dirty: false, duringAuto: true,
+        source: 'COMMENT_SAVE_SCENE_FIRST', note: 'MATCH', installed: 'UNOBSERVED' },
+      { request: 5, ackOrdinal: 2, settlement: 'RESOLVED_FRESH', dirty: false, duringAuto: true,
+        source: 'MATCH', note: 'MATCH', installed: 'MATCH' }] } };
+  const joined = await observe(double);
+  assert.deepEqual(joined.saveSequence, double.saveSequence);
+  const stale = await observe({ ...double, saveSequence: { ...double.saveSequence, ordinary: false, overlap: 'UNKNOWN' } });
+  assert.deepEqual([stale.grade, stale.widget, stale.firstRendererCall.state, stale.saveSequence.overlap],
+    ['PARTIAL', 'MISSING', 'AMBIGUOUS_ACK', 'UNKNOWN']);
+  assert.deepEqual([joined.grade, joined.widget, joined.firstRendererCall.state], ['PARTIAL', 'MISSING', 'AMBIGUOUS_ACK']);
+  // Only one ordinary and one distinct non-ordinary snapshot can prove overlap.
+  const [firstRow, secondRow] = double.saveSequence.rows;
+  for (const change of [{ snapshots: 1 }, { snapshots: 0 }, { snapshots: 3 }, { snapshots: undefined },
+    { ordinary: false }, { auto: 'UNKNOWN' }, { rows: [firstRow] }, { rows: [firstRow, firstRow] },
+    { rows: [firstRow, { ...secondRow, duringAuto: null }] }]) {
+    const refused = await observe({ ...double, saveSequence: { ...double.saveSequence, ...change } });
+    assert.equal(refused.saveSequence, undefined);
+    assert.deepEqual([refused.grade, refused.widget, refused.firstRendererCall, refused.notesAwait],
+      ['PARTIAL', 'MISSING', joined.firstRendererCall, joined.notesAwait]);
+  }
+  const single = { ...double.saveSequence, snapshots: 1, overlap: 'UNKNOWN' };
+  assert.deepEqual((await observe({ ...double, saveSequence: single })).saveSequence, single);
+  for (const delta of [{ request: 4 }, { ackOrdinal: 1 }, { settlement: 'LATE' }, { rawText: 'fixture-secret' }]) {
+    const rows = structuredClone(double.saveSequence.rows);
+    Object.assign(rows[1], delta);
+    const dropped = await observe({ ...double, saveSequence: { ...double.saveSequence, rows } });
+    assert.equal(dropped.saveSequence, undefined);
+    assert.doesNotMatch(JSON.stringify(dropped), /rawText|fixture-secret/);
+  }
+  for (const [awaitSetup, awaitCheck] of [['MOVED', 'NOT_ARMED'], ['BOUND', 'NO_EVENT'], ['BOUND', 'TARGET_MOVED']]) {
+    const refusal = await observe({ ...missing, firstRendererCall: firstCall, notesAwait: { state: 'UNOBSERVED' },
+      awaitSetup, awaitCheck });
+    assert.deepEqual([refusal.awaitSetup, refusal.awaitCheck, refusal.notesAwait.state], [awaitSetup, awaitCheck, 'UNOBSERVED']);
+  }
+  assert.equal((await observe({ ...double, physical: { ...row.physical, authority: false } })).saveSequence, undefined);
+  assert.equal((await observe({ ...double, awaitSetup: 'MOVED' })).notesAwait.state, 'UNOBSERVED');
   const withAttributedAwait = await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate,
     notesAwait: { ...notesAwait, state: 'RESOLVED_STALE', ackOrdinal: 2 } });
   assert.deepEqual(withAttributedAwait.notesAwait, { ...notesAwait, state: 'RESOLVED_STALE', ackOrdinal: 2 });

@@ -5399,8 +5399,39 @@ function mac16FirstNotesBinding(bytes) {
     // V8 can place the sequence point on the right operand of the first comparison.
     // The renderer still has the fulfilled local there, before the comparison branches.
     const fulfilled = point(chain.index + freshness.index + 1 + request.length + 3);
+    // These optional sites are resolved in the same bytes as the first call.
+    // Unknown shapes must leave the existing call and await witnesses usable.
+    let detail;
+    try {
+      const setter = chain.at(-1);
+      const wrapper = one(source, pattern('function ' + literal(setter) + '\\(' + id + '\\)\\{' + id +
+        '\\(' + identifier + ',\\1,' + identifier + '\\)\\}'), 'projection-wrapper');
+      const apply = one(source, pattern('function ' + literal(wrapper[2]) + '\\(' + id + ',' + id + ',' + id + '\\)\\{'), 'projection');
+      const start = apply.index + apply[0].length;
+      const projection = body(start, 'projection');
+      const dispatch = one(projection, pattern(literal(apply[1] + '.view.dispatch(' + apply[1] + '.state.tr.setMeta(') +
+        id + ',' + identifier + '\\.create\\(' + literal(apply[1]) + '\\.state\\.doc,' + identifier +
+        '\\)\\)\\.setMeta\\("addToHistory",!1\\)\\)$'), 'dispatch');
+      one(source, pattern(literal(dispatch[1]) + '=new ' + identifier + '\\("manuscriptNoteReferences"\\)'), 'plugin-key');
+      const snap = one(source, /window\.electronAPI\.onEditorSnapshotRequest\(([\w$]+)=>\{([\w$]+)\(\1\),window\.electronAPI\.sendEditorSnapshotResponse\(\1\.requestId,[\w$]+\(\1\)\)\}\)/gu, 'snapshot');
+      const lifecycle = one(source, /let ([\w$]+)=await window\.electronAPI\.invokeSaveLifecycleSignalBridge\(\{signalId:([\w$]+),payload:[\w$]+\}\);return \2==="signal\.autoSave\.request"&&[\w$]+\(\),\1\}/gu, 'autosave');
+      const current = one(source, pattern('function ' + identifier + '\\(' + id + '\\)\\{return ' + id +
+        '&&' + id + '==="scene"&&\\1\\.projectId===' + literal(project) + '&&\\1\\.documentId===' + literal(scene) +
+        '&&\\1\\.generation===' + literal(guard[2]) + '&&\\1\\.documentEpoch===\\(\\2\\.ordinarySaveDocumentEpoch\\|\\|0\\)\\}'), 'save-view');
+      detail = {
+        status: current[2], documentKind: current[3],
+        snapshot: point(snap.index + snap[0].indexOf('sendEditorSnapshotResponse')), snapshotArg: snap[1],
+        begin: point(lifecycle.index + lifecycle[0].indexOf('invokeSaveLifecycleSignalBridge')),
+        done: point(lifecycle.index + lifecycle[0].indexOf('return ')), signal: lifecycle[2], outcome: lifecycle[1],
+        installed: point(start + projection.length), editor: apply[1], projection: apply[2],
+        caller: point(wrapper.index + wrapper[0].indexOf('{') + 1),
+        setter: point(chain.index + chain[0].lastIndexOf('||') + 2),
+      };
+    } catch (error) {
+      if (!(error instanceof BindingError)) throw error;
+    }
     return {
-      hash: sha256(bytes), project, scene, latest, dirty, message, generation: guard[2],
+      hash: sha256(bytes), detail, project, scene, latest, dirty, message, generation: guard[2],
       bridgeQuery: bridgeSignature[1], bridgePayload: bridgeSignature[2],
       fulfilled: { location: fulfilled, request, queryProject, queryScene, response },
       sites: {
@@ -5460,32 +5491,108 @@ function mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, f
     ? { state: 'NO_SEND', callbacks: 1 } : unavailable;
 }
 
-function mac16NotesAwaitReadback(first, marks, fulfilled, saved, closed, cutoff) {
-  const unobserved = { state: 'UNOBSERVED' };
-  if (!Number.isFinite(cutoff) || !Number.isSafeInteger(first.request) || !Number.isSafeInteger(first.ackOrdinal) ||
-      !Array.isArray(closed?.fulfilledOwners) || closed.fulfilledOwners.length !== fulfilled.length) return unobserved;
-  const calls = marks.filter(mark => mark.kind === 'call' && mark.request === first.request);
-  const responses = fulfilled.map((mark, index) => ({ mark, owned: closed.fulfilledOwners[index] }))
-    .filter(({ mark }) => mark.request === first.request);
-  if (calls.length !== 1 || calls[0].time > cutoff || !responses.length ||
-      responses.some(({ mark }) => mark.order <= calls[0].order)) return unobserved;
-  const identity = { request: first.request, ackOrdinal: first.ackOrdinal };
-  if (responses.some(({ mark, owned }) => owned !== true || !mark.owner || !mark.requestOwner ||
-      mark.epoch !== saved.epoch || mark.generation !== saved.ack || mark.serial !== closed.serial)) {
-    return { state: 'FOREIGN', ...identity };
+// The owner vector is indexed by the complete arrival order, including
+// responses to earlier queries. Never zip it with a filtered response list.
+function mac16NotesAwaitReadback(first, marks, fulfilled, saved, closed, cutoff, checked) {
+  const unknown = check => ({ check, sample: { state: 'UNOBSERVED' } });
+  if (!Number.isFinite(cutoff) || !Number.isSafeInteger(first.request) || !Number.isSafeInteger(first.ackOrdinal)) {
+    return unknown('NO_TARGET');
   }
-  if (responses.length !== 1) return { state: 'AMBIGUOUS', ...identity };
+  if (!Array.isArray(closed?.fulfilledOwners) || closed.fulfilledOwners.length !== checked ||
+      !closed.fulfilledOwners.every(value => typeof value === 'boolean')) return unknown('INCOMPLETE');
+  const calls = marks.filter(mark => mark.kind === 'call' && mark.request === first.request);
+  if (calls.length !== 1 || calls[0].time > cutoff) return unknown('CALL');
+  const responses = [];
+  for (const [index, mark] of fulfilled.entries()) {
+    if (mark.request !== first.request) continue;
+    // A target arriving during the owner read has no verified reference slot.
+    if (index >= checked) return unknown('TARGET_MOVED');
+    if (mark.order <= calls[0].order) return unknown('ORDER');
+    responses.push({ mark, owned: closed.fulfilledOwners[index] });
+  }
+  if (!responses.length) return unknown(fulfilled.length ? 'OTHER_REQUEST' : 'NO_EVENT');
+  const identity = { request: first.request, ackOrdinal: first.ackOrdinal };
+  const result = state => ({ check: 'CHECKED', sample: { state, ...identity } });
+  if (responses.some(({ mark, owned }) => !owned || !mark.owner || !mark.requestOwner ||
+      mark.epoch !== saved.epoch || mark.generation !== saved.ack || mark.serial !== closed.serial)) return result('FOREIGN');
+  if (responses.length !== 1) return result('AMBIGUOUS');
   const [{ mark }] = responses;
-  const state = mark.time > cutoff ? 'LATE' : !mark.fresh ? 'RESOLVED_STALE'
-    : mark.valid ? 'RESOLVED_FRESH' : 'RESOLVED_FRESH_INVALID';
-  return { state, ...identity };
+  return result(mark.time > cutoff ? 'LATE' : !mark.fresh ? 'RESOLVED_STALE'
+    : mark.valid ? 'RESOLVED_FRESH' : 'RESOLVED_FRESH_INVALID');
+}
+
+// No Main producer identifier is present on set-dirty. Report the two
+// renderer intervals and actual snapshot requests, never infer a disk writer.
+function mac16SaveSequence({ first, marks, fulfilled, checked, extra, closed, saved, end, setup, fault }) {
+  if (fault || setup !== 'BOUND' || !Number.isFinite(end) || !first.request ||
+      !['OBSERVED', 'AMBIGUOUS_ACK'].includes(first.state) || first.callbacks > 2 ||
+      !Array.isArray(closed?.extraOwners) || closed.extraOwners.length !== extra.length || !closed.extraOwners.every(v => v === true) ||
+      extra.some(e => !e.owner || e.epoch !== saved.epoch || e.generation !== saved.ack || e.serial !== closed.serial)) return;
+  const calls = marks.filter(m => m.kind === 'call');
+  if (calls.length !== first.callbacks || first.ackOrdinal !== 1 || marks.length !== 2 * calls.length ||
+      calls.some((m, i) => marks[2 * i].kind !== 'ack' || marks[2 * i + 1] !== m ||
+        m.request !== first.request + i || m.time > end)) return;
+  const seen = kind => extra.filter(e => e.kind === kind && e.time <= end);
+  const snapshots = seen('snapshot');
+  if (closed.snapshotCount !== snapshots.length || closed.distinctSnapshots !== snapshots.length) return;
+  const manual = snapshots.filter(e => e.ordinary);
+  const begin = seen('begin'), done = seen('done');
+  const pair = begin.length === 1 && done.length === 1 && begin[0].order < done[0].order;
+  // A command can lose ownership while its old pending marker survives.
+  // If manual came first, both samples must witness the very same attempt.
+  const ordinary = manual.length === 1 && manual[0].pending === true &&
+    (!begin.length || manual[0].order > begin[0].order ||
+      (begin.length === 1 && begin[0].pending === true && closed.sameAttempt === true));
+  const other = snapshots.filter(e => !e.ordinary);
+  const overlap = pair && ordinary && other.length === 1 &&
+    begin[0].order < other[0].order && other[0].order < done[0].order && manual[0].order < done[0].order;
+  const rows = calls.map((call, i) => {
+    const target = { request: call.request, ackOrdinal: i + 1 };
+    const { sample } = mac16NotesAwaitReadback(target, marks, fulfilled, saved, closed, end, checked);
+    const valid = sample.state === 'RESOLVED_FRESH' || sample.state === 'RESOLVED_STALE';
+    const index = valid ? fulfilled.findIndex(m => m.request === call.request) : -1;
+    const response = fulfilled[index];
+    const matches = seen('installed').filter(e => closed.matches?.[index]?.[extra.indexOf(e)] != null);
+    const post = sample.state === 'RESOLVED_FRESH' && matches.length === 1 && matches[0].order > response.order &&
+      matches[0].counter === call.request ? matches[0] : null;
+    const changed = post && closed.matches[index][extra.indexOf(post)] === 'CHANGED';
+    return { target, call, response, post, changed, state: sample.state };
+  });
+  // The physical read runs concurrently with the unchanged stock widget wait.
+  // Keep hashes local until that read has authenticated V5 and both Notes.
+  return (physical, savedHash) => {
+    const verified = !!savedHash && physical?.authority && physical.v5 && physical.notesExact && physical.peerExact &&
+      !physical.readFailed && physical.revision === saved.ack;
+    return {
+      snapshots: snapshots.length, ordinary: !!ordinary, overlap: overlap ? 'OBSERVED' : 'UNKNOWN',
+      auto: !pair ? 'UNKNOWN' : done[0].saved ? 'SAVED' : 'OTHER',
+      order: rows.length < 2 || rows.some(r => !r.response) ? 'UNKNOWN'
+        : rows[0].response.order < rows[1].response.order ? 'IN_ORDER' : 'REVERSE',
+      rows: rows.map(({ target, call, response, post, changed, state }) => {
+        const sample = post?.decoration;
+        const installed = !verified || sample?.state !== 'OBSERVED' ? 'UNOBSERVED' :
+          !changed ? 'UNCHANGED' : !sample.count ? 'EMPTY' :
+          sample.count === 1 && sample.noteHash === savedHash ? 'MATCH' : 'OTHER';
+        const source = response?.source;
+        return { ...target, settlement: state,
+          dirty: typeof response?.dirty === 'boolean' ? response.dirty : null,
+          duringAuto: pair ? begin[0].order < call.order && call.order < done[0].order : null,
+          note: !verified || !response?.noteHash ? 'UNKNOWN' : response.noteHash === savedHash ? 'MATCH' : 'OTHER',
+          source: source === 'COMMENT_SAVE_SCENE_FIRST' ? source : source !== 'AVAILABLE' ? 'UNKNOWN' :
+            !verified ? 'UNVERIFIED' : response.sceneHash === physical.scene ? 'MATCH' : 'OTHER',
+          installed };
+      }),
+    };
+  };
 }
 
 function mac16FirstRendererCallObserver(now = () => performance.now()) {
   const token = 'mac16-renderer-call-' + randomUUID();
   const fulfilledToken = token + '-fulfilled';
   const marks = [], fulfilled = [];
-  let order = 0, fulfilledActive = false, fulfilledFault = false, widgetDeadline;
+  const extraToken = token + '-lifecycle', extra = [], ready = new Set();
+  let extraFault = false;
+  let order = 0, awaitSetup = 'UNAVAILABLE', fulfilledFault = false, widgetDeadline;
   let frame, pin, binding, context, script, send, current, baseline, enabled, active, fault, cutoff, expired = false;
   const fail = (why = 'UNAVAILABLE') => { fault ??= why; };
   const atSite = (point, site) => point?.scriptId === script && point?.url === pin.url &&
@@ -5512,19 +5619,38 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         (method === 'Runtime.executionContextDestroyed' && params.executionContextId === context?.id) ||
         method === 'Runtime.executionContextsCleared') fail('FOREIGN');
     if (method === 'Debugger.paused') fail();
-    if (fulfilledActive && active && !fault && method === 'Runtime.consoleAPICalled' && params.args?.[0]?.value === fulfilledToken) {
+    if (active && !fault && method === 'Runtime.consoleAPICalled' && params.args?.[0]?.value === extraToken) {
+      try {
+        const [_, tag, value, ...objects] = params.args;
+        const kind = tag.value, stack = params.stackTrace?.callFrames ?? [];
+        const start = stack.findIndex(p => p.scriptId === script && p.url === pin.url);
+        const d = binding.detail;
+        assert.ok(ready.has(kind) && params.type === 'debug' && params.executionContextId === context.id &&
+          atSite(stack[start], d[kind]) && typeof value.value === 'string' && value.value.length <= 640 &&
+          extra.length < 24 && objects.length === 6);
+        if (kind === 'installed') assert.ok(atSite(stack[start + 1], d.caller) && atSite(stack[start + 2], d.setter));
+        const proof = object(objects.pop(), 'function');
+        const refs = objects.map(arg => object(arg));
+        assert.ok(proof && refs.every(Boolean));
+        extra.push({ ...JSON.parse(value.value), kind, proof, refs, time: now(), order: ++order });
+      } catch { extraFault = true; }
+      return;
+    }
+    if (awaitSetup === 'BOUND' && active && !fault && method === 'Runtime.consoleAPICalled' && params.args?.[0]?.value === fulfilledToken) {
       try {
         const [_, value, ...objects] = params.args;
         const stack = params.stackTrace?.callFrames ?? [];
         const at = stack.find(point => point.scriptId === script && point.url === pin.url);
         assert.ok(params.type === 'debug' && params.executionContextId === context.id &&
           atSite(at, binding.fulfilled.location) && typeof value.value === 'string' &&
-          value.value.length <= 384 && fulfilled.length < 24 && objects.length === 4);
+          value.value.length <= 640 && fulfilled.length < 24 && objects.length === 6);
+        const proof = object(objects.pop(), 'function');
+        assert.ok(proof);
         const refs = objects.map(arg => object(arg));
         const mark = JSON.parse(value.value);
         assert.ok(refs.every(Boolean) && Number.isSafeInteger(mark.request) &&
           [mark.owner, mark.requestOwner, mark.fresh, mark.valid].every(value => typeof value === 'boolean'));
-        fulfilled.push({ ...mark, refs, time: now(), order: ++order });
+        fulfilled.push({ ...mark, refs, proof, time: now(), order: ++order });
       } catch { fulfilledFault = true; }
       return;
     }
@@ -5536,9 +5662,9 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
       const ack = kind === 'ack';
       assert.ok((ack || kind === 'call') && params.type === 'debug' && params.executionContextId === context.id &&
         atSite(stack[index], binding.sites[ack ? 'ack' : 'bridge']) && typeof value.value === 'string' &&
-        value.value.length <= 512 && marks.length < 24 && objects.length === (ack ? 5 : 4));
-      const refs = objects.slice(0, 4).map(arg => object(arg));
-      const reader = ack && object(objects[4], 'function');
+        value.value.length <= 512 && marks.length < 24 && objects.length === (ack ? 6 : 5));
+      const refs = objects.slice(0, 5).map(arg => object(arg));
+      const reader = ack && object(objects[5], 'function');
       assert.ok(refs.every(Boolean) && (!ack || reader));
       const mark = JSON.parse(value.value);
       assert.ok(Number.isSafeInteger(mark.counter) && mark.counter >= 0);
@@ -5557,7 +5683,7 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
       enabled = true;
       await setup('Debugger.enable');
       assert.ok(context && script && !fault);
-      const refs = 'document,window.__mac16FocusOwner,window.__mac16FocusOwner?.editor,window.__mac16FocusOwner?.view';
+      const refs = 'document,window.__mac16FocusOwner,window.__mac16FocusOwner?.editor,window.__mac16FocusOwner?.view,window.__mac16FocusOwner?.editor?.view';
       const hold = await setup('Runtime.evaluate', { contextId: context.id, expression:
         '({refs:[' + refs + '],serial:window.__mac16Authoring?.serial,callbacks:window.__mac16Authoring?.ackCount})' });
       baseline = object(hold.result);
@@ -5584,12 +5710,26 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         '&&window.__mac16Authoring?.last?.projectId===' + literal(pin.project) +
         '&&window.__mac16Authoring?.last?.documentId===' + literal(pin.scene) + '&&' + live + ')';
       const fields = 'owner:' + owned + ',epoch:' + epoch + ',generation:' + generation + ',serial:' + serial + ',counter:' + latest;
-      const reader = '(baseline,primary,...refs)=>({owned:' + owned +
-        '&&baseline.refs.every((v,i)=>v===[' + refs + '][i])&&refs.slice(0,primary).every((v,i)=>v===baseline.refs[i%4])' +
+      // The final read compares remote objects in their own context. Never
+      // serialize a projection, editor, transaction, or the note body.
+      const reader = '(baseline,primary,replies,extras,...args)=>{' +
+        'const width=baseline.refs.length, refs=args.slice(0,primary),' +
+        'same=(v,i)=>v===baseline.refs[i%width],' +
+        'owners=(offset,count)=>Array.from({length:count},(_,i)=>' +
+        'baseline.refs.every((v,j)=>v===args[offset+i*width+j])),' +
+        'checked=primary+replies*width, proof=checked+extras*width,' +
+        'samples=Array.from({length:extras},(_,j)=>args[proof+replies+j]()).filter(Boolean),' +
+        'ids=samples.map(v=>v.id).filter(v=>typeof v==="string"),' +
+        'pair=samples.filter(v=>v.marker);' +
+        'return {owned:' + owned +
+        '&&baseline.refs.every((v,i)=>v===[' + refs + '][i])&&refs.every(same)' +
         '&&baseline.serial===' + serial + ',serial:' + serial + ',epoch:' + epoch + ',generation:' + generation + ',counter:' + latest +
         ',callbacks:window.__mac16Authoring?.ackCount-baseline.callbacks' +
-        ',fulfilledOwners:refs.slice(primary).filter((_,i)=>i%4===0).map((_,i)=>' +
-        'baseline.refs.every((v,j)=>v===refs[primary+i*4+j]))})';
+        ',fulfilledOwners:owners(primary,replies),extraOwners:owners(checked,extras),' +
+        'snapshotCount:ids.length,distinctSnapshots:new Set(ids).size,' +
+        'sameAttempt:pair.length===2&&pair[0].marker===pair[1].marker&&pair[0].attempt===pair[1].attempt&&pair[0].owner===pair[1].owner,' +
+        'matches:Array.from({length:replies},(_,i)=>Array.from({length:extras},(_,j)=>' +
+        'args[proof+i](args[proof+replies+j])))}}';
       const saved = message + '?.ack?.kind==="SAVED"';
       const requested = bridgeQuery + '==="query.projectNotes"';
       const payload = bridgePayload + '?.projectId===' + literal(pin.project) +
@@ -5611,19 +5751,84 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         const { location, request, queryProject, queryScene, response } = binding.fulfilled;
         const start = { scriptId: script, ...location };
         const { locations } = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
-        assert.deepEqual(locations, [start]);
+        if (!isDeepStrictEqual(locations, [start])) { awaitSetup = 'NO_SITE'; return; }
         const originalOwner = queryProject + '===' + literal(pin.project) + '&&' + queryScene + '===' + literal(pin.scene);
         const fresh = request + '===' + latest + '&&' + queryProject + '===' + project + '&&' + queryScene + '===' + scene;
         const valid = response + '!=null&&' + response + '.ok&&' + response + '.projectId===' + queryProject;
+        const details = pin.selectedNote ? ',dirty:!!' + dirty +
+          ',...((v)=>{const a=v?.manuscriptAuthoring,hex=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x)?x:null;' +
+          'if(!v?.ok||v.projectId!==' + literal(pin.project) + ')return {};' +
+          'const matches=Array.isArray(v.notes)&&v.notes.length===2?v.notes.filter(n=>!n?.deleted&&n?.id===' +
+          literal(pin.selectedNote.id) + '&&n.manuscript?.reference?.sceneId===' + literal(pin.leaf) +
+          '&&n.manuscript.reference.sourceTextSha256===' + literal(pin.textHash) +
+          '&&n.manuscript.reference.offsetUtf16===' + literal(pin.selectedNote.offset) + '):[];' +
+          'const noteHash=matches.length===1?hex(matches[0].contentHash):null;' +
+          'if(a?.available===false&&a.reason==="COMMENT_SAVE_SCENE_FIRST")return {source:"COMMENT_SAVE_SCENE_FIRST",noteHash};' +
+          'if(a?.available!==true||a.sceneId!==' + literal(pin.leaf) + '||a.projectId!==' + literal(pin.project) +
+          '||a.sourceTextSha256!==' + literal(pin.textHash) + ')return {noteHash};' +
+          'return {source:"AVAILABLE",sceneHash:hex(a.expectedSceneSha256),noteHash}})(' + response + ')' : '';
+        const proof = '((result,view,state)=>after=>{try{return after(result,view,state)}catch{return null}})(' + response + ',' +
+          editor + '.view,' + editor + '.view.state)';
         const condition = '(console.debug(' + literal(fulfilledToken) + ',JSON.stringify({' + fields +
-          ',request:' + request + ',requestOwner:' + originalOwner + ',fresh:!!(' + fresh + '),valid:!!(' + valid + ')}),' + refs + '),false)';
+          ',request:' + request + ',requestOwner:' + originalOwner + ',fresh:!!(' + fresh + '),valid:!!(' + valid + ')' +
+          details + '}),' + refs + ',' + proof + '),false)';
         const result = await setup('Debugger.setBreakpoint', { location: start, condition });
         if (!isDeepStrictEqual(result.actualLocation, start)) {
-          if (typeof result.breakpointId === 'string') await setup('Debugger.removeBreakpoint', { breakpointId: result.breakpointId });
+          awaitSetup = 'REMOVE_FAILED';
+          if (typeof result.breakpointId === 'string' && result.breakpointId.length) {
+            await setup('Debugger.removeBreakpoint', { breakpointId: result.breakpointId });
+            awaitSetup = 'MOVED';
+          }
           return;
         }
-        fulfilledActive = current() && !fault;
-      } catch { fulfilledFault = true; }
+        if (current() && !fault) awaitSetup = 'BOUND';
+      } catch {
+        if (awaitSetup !== 'REMOVE_FAILED') awaitSetup = 'SETUP_ERROR';
+      }
+      if (awaitSetup !== 'BOUND' || !binding.detail || !pin.selectedNote) return;
+      const d = binding.detail;
+      const pending = d.status + '?.ordinarySavePending';
+      const command = d.status + '?.ordinarySaveCommandOwner?.id';
+      // Mirror ownsOrdinarySaveAttempt at the marker and the start of auto.
+      // Undefined on both sides cannot identify an overlapping command.
+      const pendingHere = '(' + d.status + '===document.querySelector("#status")&&' + d.documentKind + '==="scene"&&' +
+        pending + '?.projectId===' + project + '&&' + pending + '.documentId===' + scene +
+        '&&' + pending + '.documentEpoch===(' + epoch + '||0)&&' + pending + '.generation===' + generation +
+        '&&typeof ' + command + '==="string"&&' + command + '.length>0&&(' + pending + '.id??' +
+        pending + '.commandOwnerAtMarker)===' + command + ')';
+      const auto = d.signal + '==="signal.autoSave.request"';
+      const snapshot = d.snapshotArg;
+      // Compare IDs and pending identity inside the renderer. Only the
+      // counts and equality result leave the closure.
+      const markerProof = (id, marker) => '((id,marker,owner)=>{const attempt=marker?.attempt;return (...args)=>args.length?null:' +
+        '({id:typeof id==="string"&&/^[a-f0-9]{16}$/.test(id)?id:null,marker,owner,attempt})})(' +
+        id + ',' + marker + ',' + command + ')';
+      const after = '((obj,pm,state)=>(result,view,before)=>{' +
+        'if(!result||obj!==result||view!==pm)return null;' +
+        'const key=state?.plugins?.find(p=>p.spec?.key?.key?.startsWith("manuscriptNoteReferences$"))?.key;' +
+        'return state===before||(key&&state[key]&&state[key]===before?.[key]&&state[key].find().length)?"SAME":"CHANGED"})(' + d.projection + ',' + editor + '.view,' + editor + '.view.state)';
+      const expected = literal({ noteId: pin.selectedNote.id, offset: pin.selectedNote.offset });
+      for (const [kind, type, filter, extraFields, proof] of [
+        ['snapshot', 'call', 'true', ',ordinary:Number.isSafeInteger(' + snapshot + '?.ordinarySaveAttempt)&&' +
+          snapshot + '.ordinarySaveAttempt>0,pending:' + pendingHere + '&&' + pending + '?.attempt===' + snapshot + '?.ordinarySaveAttempt',
+          markerProof(snapshot + '?.requestId', snapshot + '?.ordinarySaveAttempt?' + pending + ':null')],
+        ['begin', 'call', auto, ',pending:' + pendingHere, markerProof('null', pending)],
+        ['done', undefined, auto, ',saved:((x)=>x?.ok===true&&x.ack?.kind==="SAVED"&&x.ack.savedGeneration===' +
+          generation + '&&x.ack.latestEditGeneration===' + generation + ')(' + d.outcome + ')'],
+        ['installed', 'return', d.editor + '===' + editor, ',decoration:(' + mac16ReadOwnedDecoration +
+          ')(true,' + expected + ')', after],
+      ]) {
+        try {
+          const start = { scriptId: script, ...d[kind] };
+          const { locations } = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
+          if (!isDeepStrictEqual(locations, [type ? { ...start, type } : start])) continue;
+          const condition = '(' + filter + '&&console.debug(' + literal(extraToken) + ',' + literal(kind) +
+            ',JSON.stringify({' + fields + extraFields + '}),' + refs + ',' + (proof || '(()=>null)') + '),false)';
+          const result = await setup('Debugger.setBreakpoint', { location: start, condition });
+          if (isDeepStrictEqual(result.actualLocation, start)) ready.add(kind);
+          else if (result.breakpointId) await setup('Debugger.removeBreakpoint', { breakpointId: result.breakpointId });
+        } catch { break; }
+      }
     } catch { fail(); }
   }
   return {
@@ -5633,19 +5838,21 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
     async finish(saved) {
       const closedAt = now();
       cutoff ??= closedAt;
-      let closed, fulfilledClosed = false;
+      let closed, checked = 0;
       try {
         const ack = marks.find(mark => mark.kind === 'ack');
         if (active && !fault && current() && ack) {
           const observed = marks.length, responses = fulfilled.length;
           const primary = marks.flatMap(mark => mark.refs);
-          const refs = [...primary, ...fulfilled.flatMap(mark => mark.refs)];
+          const data = [...fulfilled, ...extra];
+          const refs = [...primary, ...data.flatMap(mark => mark.refs), ...data.map(mark => mark.proof)];
           const reply = await send('Runtime.callFunctionOn', { objectId: ack.reader, silent: true, returnByValue: true,
             functionDeclaration: 'function (...args) { return this(...args); }',
-            arguments: [{ objectId: baseline }, { value: primary.length }, ...refs.map(objectId => ({ objectId }))] }, 1000);
+            arguments: [{ objectId: baseline }, { value: primary.length }, { value: responses }, { value: extra.length },
+              ...refs.map(objectId => ({ objectId }))] }, 1000);
           if (!reply.exceptionDetails && current() && marks.length === observed) {
             closed = reply.result?.value;
-            fulfilledClosed = fulfilled.length === responses;
+            checked = responses;
           }
         }
       } catch { fail(); }
@@ -5654,10 +5861,14 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         try { await send('Debugger.disable', {}, 1000); } catch { fail(); }
       }
       const sample = mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, fault);
-      const notesAwait = fulfilledClosed && !fulfilledFault
-        ? mac16NotesAwaitReadback(sample, marks, fulfilled, saved, closed, Math.min(widgetDeadline, closedAt))
-        : { state: 'UNOBSERVED' };
-      return { ...sample, notesAwait, ...(frame && script ? { frame: sha256(JSON.stringify(frame)), bundle: binding.hash } : {}) };
+      const end = Math.min(widgetDeadline, closedAt);
+      const { sample: notesAwait, check: awaitCheck } = awaitSetup !== 'BOUND' || fulfilledFault
+        ? { sample: { state: 'UNOBSERVED' }, check: fulfilledFault ? 'INVALID_EVENT' : 'NOT_ARMED' }
+        : mac16NotesAwaitReadback(sample, marks, fulfilled, saved, closed, end, checked);
+      const saveSequence = mac16SaveSequence({ first: sample, marks, fulfilled, checked, extra, closed, saved, end,
+        setup: awaitSetup, fault: fulfilledFault || extraFault || ready.size !== 4 });
+      return { ...sample, notesAwait, awaitSetup, awaitCheck, saveSequence,
+        ...(frame && script ? { frame: sha256(JSON.stringify(frame)), bundle: binding.hash } : {}) };
     },
   };
 }
@@ -5808,9 +6019,12 @@ async function mac16ObserveSaveWindow(observed, observer, { save, widget, physic
   } finally {
     if (firstRenderer) {
       try {
-        const { notesAwait = { state: 'UNOBSERVED' }, ...firstRendererCall } = await firstRenderer.finish(observed);
+        const { notesAwait = { state: 'UNOBSERVED' }, awaitSetup, awaitCheck, saveSequence, ...firstRendererCall } = await firstRenderer.finish(observed);
         observed.firstRendererCall = firstRendererCall;
         observed.notesAwait = notesAwait;
+        observed.awaitSetup = awaitSetup;
+        observed.awaitCheck = awaitCheck;
+        observed.saveSequence = saveSequence;
       } catch {
         observed.firstRendererCall = { state: 'UNAVAILABLE' };
       }
@@ -6510,7 +6724,8 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     },
     firstFailure: trace.fail,
     emit(phase, value) {
-      receipt(phase, { ...value, ownedDecoration: mac16MatchOwnedDecoration(value.ownedDecoration, observedNoteHash, savedNoteHash) });
+      receipt(phase, { ...value, saveSequence: value.saveSequence?.(value.physical, savedNoteHash),
+        ownedDecoration: mac16MatchOwnedDecoration(value.ownedDecoration, observedNoteHash, savedNoteHash) });
     },
   });
   trace.at('current-v2-read');
