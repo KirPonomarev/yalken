@@ -5418,21 +5418,33 @@ function mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, f
   if (!callbacks.length || callbacks.length !== closed.callbacks || callbacks.length < saved.ackCount ||
       callbacks.some(mark => !mark.clean || mark.saved !== saved.ack || mark.latest !== saved.ack)) return unavailable;
   let ack, ordinal = 0;
+  let observedCounter = callbacks[0].counter;
+  let continuousPrefix = true;
   const calls = [];
   for (const mark of marks) {
-    if (mark.kind === 'ack') { ack = mark; ordinal++; continue; }
+    if (mark.kind === 'ack') {
+      // Counter movement between observed calls leaves an unobserved request.
+      continuousPrefix &&= mark.counter === observedCounter;
+      ack = mark;
+      ordinal++;
+      observedCounter = mark.counter;
+      continue;
+    }
     if (!ack || !mark.fromAck || !mark.requestOwner || mark.request !== ack.counter + 1 || mark.request !== mark.counter) {
       return { state: 'FOREIGN' };
     }
-    calls.push({ request: mark.request, ackOrdinal: ordinal, time: mark.time });
+    continuousPrefix &&= mark.request === observedCounter + 1;
+    calls.push({ request: mark.request, ackOrdinal: ordinal, time: mark.time, continuousPrefix });
+    observedCounter = mark.counter;
   }
   const onTime = calls.filter(mark => mark.time <= cutoff);
   const first = onTime[0];
   if (callbacks.length > 1 || onTime.length > 1) return {
     state: callbacks.length > 1 ? 'AMBIGUOUS_ACK' : 'AMBIGUOUS_SEND',
-    callbacks: callbacks.length, ...(first ? { request: first.request, ackOrdinal: first.ackOrdinal } : {}),
+    callbacks: callbacks.length, ...(first?.continuousPrefix ? { request: first.request, ackOrdinal: first.ackOrdinal } : {}),
   };
-  if (first) return { state: 'OBSERVED', callbacks: 1, request: first.request, ackOrdinal: first.ackOrdinal };
+  if (first) return first.continuousPrefix
+    ? { state: 'OBSERVED', callbacks: 1, request: first.request, ackOrdinal: first.ackOrdinal } : unavailable;
   if (calls.length) return { state: 'LATE', callbacks: 1 };
   // The range is independently closed with the stock monotone renderer
   // counter. Silence on the debugger pipe alone cannot prove absence.

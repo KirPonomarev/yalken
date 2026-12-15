@@ -494,7 +494,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   const { mac16FirstNotesBinding, mac16FirstRendererCallObserver } = await import('./support/packaged-scene-review-docx.mjs');
   const sites = mac16FirstNotesBinding(Buffer.from(firstNotesSource));
   async function observe(sequence, { wrongScript = false, wrongBreakpoint = false, foreign = false, incomplete = false, endAfterCutoff = true,
-    staleOwner = false } = {}) {
+    staleOwner = false, endCounter } = {}) {
     let time = 0;
     const witness = mac16FirstRendererCallObserver(() => time);
     const frame = { sessionId: 'session', frameId: 'frame', loaderId: 'loader', targetId: 'page' };
@@ -561,6 +561,7 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
         assert.equal(vm.runInContext(points[ack ? 0 : 1].condition, context), false);
         if (ack) wire.ackCount++;
       }
+      if (endCounter !== undefined) context.latest = endCounter;
       if (staleOwner) browser.__mac16FocusOwner = { editor, view: physicalView };
       if (endAfterCutoff) witness.deadline(20);
     }
@@ -574,7 +575,11 @@ test('MAC-16 attributes the first renderer Notes call to its own SAVED callback'
   assert.deepEqual(compare(await observe([ack, send, second, callB, ['reply', 8, 5], ['apply', 8, 6], ['reply', 7, 7]])),
     ['AMBIGUOUS_ACK', 7, 1, 2]);
   assert.deepEqual(compare(await observe([ack, ['ack', 6, 3], callB.map((v, i) => i === 1 ? 7 : v)])), ['AMBIGUOUS_ACK', 7, 2, 2]);
+  assert.deepEqual(compare(await observe([ack, second, callB])), ['AMBIGUOUS_ACK', undefined, undefined, 2],
+    'request 8 cannot establish the first renderer call when request 7 was not observed');
+  assert.equal((await observe([ack, second, callB], { incomplete: true })).state, 'UNAVAILABLE');
   assert.equal((await observe([ack])).state, 'NO_SEND');
+  assert.equal((await observe([ack], { endCounter: 7 })).state, 'UNAVAILABLE');
   assert.equal((await observe([ack], { incomplete: true })).state, 'UNAVAILABLE');
   assert.equal((await observe([ack], { endAfterCutoff: false })).state, 'UNAVAILABLE');
   assert.equal((await observe([ack, send], { wrongScript: true })).state, 'FOREIGN');
@@ -666,6 +671,10 @@ test('MAC-16 preserves the post-Save observation and the original failure at the
   assert.deepEqual([supplemental.grade, supplemental.widget, supplemental.firstRendererCall], ['PARTIAL', 'MISSING', firstCall]);
   const duplicate = { ...firstCall, state: 'AMBIGUOUS_ACK', callbacks: 2, ackOrdinal: 2 };
   assert.deepEqual((await observe({ ...missing, ackCount: 2, firstRendererCall: duplicate })).firstRendererCall, duplicate);
+  const ambiguousCall = { state: 'AMBIGUOUS_ACK', callbacks: 2, frame: query.frame, bundle: query.bundle };
+  const withoutAttribution = await observe({ ...missing, ackCount: 2, firstRendererCall: ambiguousCall }, fail, { realExit: true });
+  assert.deepEqual([withoutAttribution.grade, withoutAttribution.widget, withoutAttribution.firstRendererCall],
+    ['PARTIAL', 'MISSING', ambiguousCall]);
   for (const [delta, state] of [[{ frame: sha(9) }, 'FOREIGN'], [{ rawText: 'fixture-secret' }, 'UNAVAILABLE']]) {
     const dropped = await observe({ ...missing, firstRendererCall: { ...firstCall, ...delta } });
     assert.deepEqual(dropped.firstRendererCall, { state });
