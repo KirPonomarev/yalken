@@ -253,6 +253,167 @@ test('Ordinary Notes Update binds the displayed source before any recovery or pu
   assert.deepEqual(fs.readFileSync(f.oldFile), f.oldBytes);
 });
 
+async function ordinarySourcePair(t, target, length) {
+  const f = await fixture(t);
+  const { projectId } = f.active;
+  const title = 'а'.repeat(length - 2) + '🦊';
+  const { note: b } = await f.ok('cmd.project.notes.create', { projectId, title: 'B', body: 'B0' });
+  const { note: s } = await f.ok('cmd.project.notes.create', { projectId, title: 'S', body: 'S0' });
+  const source = JSON.parse(fs.readFileSync(f.activeFile));
+  const row = source.notes.find(n => n.id === (target === 'B' ? b.id : s.id));
+  row.title = title;
+  const raw = Buffer.from(JSON.stringify(source) + '\n');
+  fs.writeFileSync(f.activeFile, raw);
+  const list = await f.query(projectId);
+  assert.equal(list.notesSourceSha256, sha(raw));
+  assert.equal(list.notes.find(n => n.id === row.id).title, title.slice(0, 512));
+  const recovery = recoveryBytes(f.activeFile);
+  let stages = 0;
+  observePrimaryStaging(t, f.activeFile, () => { stages++; });
+  const result = await f.call('cmd.project.notes.update', {
+    projectId, noteId: b.id, title: list.notes.find(n => n.id === b.id).title, body: 'B1',
+    editorMode: 'tiptap', expectedNotesSourceSha256: list.notesSourceSha256,
+  });
+  assert.deepEqual(fs.readFileSync(f.oldFile), f.oldBytes);
+  if (length === 512) {
+    assert.equal(result.ok, true);
+    assert.equal(result.value.note.body, 'B1');
+    assert.equal(stages, 1);
+    source.notes.find(n => n.id === b.id).body = 'B1';
+    source.notes.find(n => n.id === b.id).updatedAtUtc = result.value.note.updatedAtUtc;
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.activeFile)), source);
+    return;
+  }
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.value, { ok: false, code: 'E_NOTES_SOURCE_FIELDS_UNSAFE',
+    reason: 'NOTES_SOURCE_FIELDS_UNSAFE', op: 'cmd.project.notes.update' });
+  assert.equal(stages, 0);
+  assert.deepEqual(recoveryBytes(f.activeFile), recovery);
+  assert.deepEqual(fs.readFileSync(f.activeFile), raw);
+  assert.deepEqual(await f.query(projectId), list);
+}
+
+test('Ordinary Update preserves a complete 512-unit source title', async t => {
+  await ordinarySourcePair(t, 'B', 512);
+});
+
+test('Ordinary Update rejects a truncated title on its own row before recovery', async t => {
+  await ordinarySourcePair(t, 'B', 513);
+});
+
+test('Ordinary Update rejects a truncated neighboring title before recovery', async t => {
+  await ordinarySourcePair(t, 'S', 513);
+});
+
+test('Ordinary Update distinguishes physical sources with identical projections and keeps direct body updates', async t => {
+  const f = await fixture(t);
+  const { projectId, documentId: nodeId } = f.active;
+  const { note: b } = await f.ok('cmd.project.notes.create', { projectId, title: 'B', body: 'B0' });
+  const { note: s } = await f.ok('cmd.project.notes.create', { projectId, title: 'S', body: 'S0' });
+  await f.ok('cmd.project.notes.attachToScene', { projectId, noteId: s.id, nodeId });
+  const source = JSON.parse(fs.readFileSync(f.activeFile));
+  const other = source.notes.find(n => n.id === s.id);
+  const id = 'cmd.project.notes.update';
+  let stages = 0;
+  observePrimaryStaging(t, f.activeFile, () => { stages++; });
+  const before = recoveryBytes(f.activeFile);
+  async function display(doc) {
+    const bytes = Buffer.from(JSON.stringify(doc));
+    fs.writeFileSync(f.activeFile, bytes);
+    const list = await f.query(projectId);
+    assert.equal(list.notesSourceSha256, sha(bytes));
+    return { bytes, list };
+  }
+  async function reject(doc, payload) {
+    const { bytes, list } = await display(doc);
+    const reply = await f.call(id, { projectId, noteId: b.id, ...payload,
+      expectedNotesSourceSha256: list.notesSourceSha256 });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.value.code, 'E_NOTES_SOURCE_FIELDS_UNSAFE');
+    assert.equal(stages, 0);
+    assert.deepEqual(recoveryBytes(f.activeFile), before);
+    assert.deepEqual(fs.readFileSync(f.activeFile), bytes);
+    return list;
+  }
+  const edit = { title: 'B', body: 'B1' };
+  const full = 'а'.repeat(510) + '🦊';
+  other.title = full + 'X';
+  const refused = await reject(source, edit);
+  other.title = full;
+  const { list } = await display(source);
+  assert.deepEqual(list.notes, refused.notes);
+  assert.equal(list.documentHash, refused.documentHash);
+  assert.notEqual(list.notesSourceSha256, refused.notesSourceSha256);
+  const duplicate = structuredClone(source);
+  duplicate.notes.push({ ...other, body: 'hidden' });
+  await reject(duplicate, edit);
+  await reject(source, { ...edit, title: full + 'X' });
+  const split = 'а'.repeat(511) + ' X';
+  await reject({ ...source, notes: source.notes.map(n => n.id === b.id ? { ...n, title: split } : n) },
+    { title: split.slice(0, 511), body: 'B1' });
+  await reject({ ...source, notes: source.notes.map(n => n.id === s.id ? { ...n, body: 'x'.repeat(200001) } : n) }, edit);
+  await display(source);
+  const direct = await f.ok(id, { projectId, noteId: b.id, body: 'B1' });
+  assert.equal(direct.note.title, 'B');
+  assert.equal(direct.note.body, 'B1');
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.activeFile)).notes.find(n => n.id === s.id), other);
+  const legacy = JSON.parse(fs.readFileSync(f.activeFile));
+  delete legacy.notes.find(n => n.id === b.id).createdAtUtc;
+  const fresh = await display(legacy);
+  const body = '  новая строка\n🦊  ';
+  const both = await f.ok(id, { projectId, noteId: b.id, title: ' ' + full + ' ', body,
+    expectedNotesSourceSha256: fresh.list.notesSourceSha256 });
+  assert.deepEqual([both.note.title, both.note.body], [full, body]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.activeFile)).notes.find(n => n.id === s.id), other);
+  assert.equal(stages, 2);
+});
+
+test('Ordinary Update distinguishes a field edit from line endings removed by the form', async t => {
+  const f = await fixture(t);
+  const { projectId } = f.active;
+  const { note } = await f.ok('cmd.project.notes.create', { projectId, title: 'T', body: 'B0' });
+  const doc = JSON.parse(fs.readFileSync(f.activeFile));
+  const row = doc.notes.find(n => n.id === note.id);
+  const id = 'cmd.project.notes.update';
+  const base = { projectId, noteId: note.id };
+  let stages = 0;
+  observePrimaryStaging(t, f.activeFile, () => { stages++; });
+  for (const newline of ['\r\n', '\r', '\n']) {
+    const original = 'A' + newline + 'B';
+    for (const singleLine of [true, false]) {
+      row.title = singleLine ? original : 'T';
+      row.body = singleLine ? 'B0' : original;
+      const raw = Buffer.from(JSON.stringify(doc));
+      fs.writeFileSync(f.activeFile, raw);
+      const list = await f.query(projectId);
+      assert.equal(list.notesSourceSha256, sha(raw));
+      const request = { ...base, editorMode: 'tiptap', expectedNotesSourceSha256: list.notesSourceSha256 };
+      const recovery = recoveryBytes(f.activeFile);
+      const before = stages;
+      if (singleLine || newline !== '\n') {
+        const folded = singleLine ? { title: 'AB', body: 'B1' } : { title: 'T1', body: 'A\nB' };
+        const refused = await f.call(id, { ...request, ...folded });
+        assert.equal(refused.ok, false);
+        assert.equal(refused.value.code, 'E_NOTES_SOURCE_FIELDS_UNSAFE');
+        assert.equal(stages, before);
+        assert.deepEqual(recoveryBytes(f.activeFile), recovery);
+        assert.deepEqual(fs.readFileSync(f.activeFile), raw);
+      }
+      const fields = singleLine ? { title: original, body: 'B1' } : { title: 'T1', body: original };
+      const result = await f.ok(id, { ...request, ...fields });
+      const stored = JSON.parse(fs.readFileSync(f.activeFile)).notes.find(n => n.id === note.id);
+      for (const key of ['title', 'body']) {
+        assert.equal(result.note[key], fields[key]);
+        assert.equal(stored[key], fields[key]);
+      }
+    }
+  }
+  const direct = await f.ok(id, { ...base, body: 'A\nB\nC' });
+  assert.equal(direct.note.body, 'A\nB\nC');
+  assert.equal(direct.note.title, 'T1');
+  assert.deepEqual(fs.readFileSync(f.oldFile), f.oldBytes);
+});
+
 test('Ordinary Notes Update rechecks the pinned version under the writer lease', async t => {
   const f = await fixture(t);
   const { projectId } = f.active;

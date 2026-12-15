@@ -13353,8 +13353,15 @@ function ordinaryNoteKey(note) {
   return JSON.stringify([currentProjectId, note.id]);
 }
 
+const ordinarySourceWarning = 'Не сохранено. При записи можно потерять исходные данные заметок. Скопируйте свою правку перед закрытием.';
+
+function ordinarySourceRefused(draft) {
+  return Boolean(draft?.refusedSource && draft.refusedSource === notesWorkspaceState.notesSourceSha256);
+}
+
 function ordinaryNoteConflict(note, draft) {
   return ordinaryNoteAcknowledgements.has(ordinaryNoteKey(note))
+    || ordinarySourceRefused(draft)
     || (draft && (draft.review || draft.baseTitle !== note.title || draft.baseBody !== note.body));
 }
 
@@ -13373,10 +13380,26 @@ function ordinaryInputBase(note) {
   return ordinaryNoteAcknowledgements.get(ordinaryNoteKey(note)) ?? note;
 }
 
+// Text inputs strip line breaks and textareas present CR and CRLF as LF.
+// Keep the original value while the control still shows that same text.
+function readOrdinaryFields(pair) {
+  const title = notesDetailTitle?.value ?? pair.title;
+  const body = notesDetailBody?.value ?? pair.body;
+  return {
+    title: title === pair.title.replace(/[\r\n]/g, '') ? pair.title : title,
+    body: body === pair.body.replace(/\r\n?/g, '\n') ? pair.body : body,
+  };
+}
+
+function showsOrdinaryFields(pair) {
+  const fields = readOrdinaryFields(pair);
+  return fields.title === pair.title && fields.body === pair.body;
+}
+
 function showOrdinaryAcknowledgement(key) {
   const saved = ordinaryNoteAcknowledgements.get(key);
   if (!saved || notesWorkspaceState.state !== 'ready' || !notesWorkspaceState.notesSourceSha256) return;
-  const matches = saved.title === notesDetailTitle?.value && saved.body === notesDetailBody?.value;
+  const matches = showsOrdinaryFields(saved);
   setNotesWorkspaceStatus(matches
     ? 'Заметка сохранена. Откройте список заново перед следующей правкой.'
     : 'Текущая правка не сохранена. Откройте список заново для сверки.');
@@ -13399,9 +13422,11 @@ function rememberOrdinaryNoteInput(field) {
     return;
   }
   if (!key) return;
-  storeOrdinaryNoteInput(key, ordinaryInputBase(note),
-    notesDetailTitle?.value ?? note.title, notesDetailBody?.value ?? note.body);
-  showOrdinaryAcknowledgement(key);
+  const base = ordinaryInputBase(note);
+  const fields = readOrdinaryFields(ordinaryNoteDrafts.get(key) ?? base);
+  storeOrdinaryNoteInput(key, base, fields.title, fields.body);
+  if (notesStatusElement?.textContent === ordinarySourceWarning) renderNotesWorkspaceStatus();
+  else showOrdinaryAcknowledgement(key);
   if (notesSaveButton) notesSaveButton.disabled = notesWorkspaceState.state !== 'ready' || !notesWorkspaceState.notesSourceSha256
     || Boolean(ordinaryNoteConflict(note, ordinaryNoteDrafts.get(key)));
 }
@@ -13411,10 +13436,8 @@ for (const field of [notesDetailTitle, notesDetailBody]) {
   field?.addEventListener('compositionstart', () => {
     const note = displayedNote();
     if (note && !note.deleted && !note.manuscript) {
-      ordinaryComposition = {
-        field, key: ordinaryNoteKey(note), base: ordinaryInputBase(note),
-        title: notesDetailTitle?.value ?? note.title, body: notesDetailBody?.value ?? note.body,
-      };
+      const key = ordinaryNoteKey(note), base = ordinaryInputBase(note);
+      ordinaryComposition = { field, key, base, ...readOrdinaryFields(ordinaryNoteDrafts.get(key) ?? base) };
     }
   });
   field?.addEventListener('compositionend', () => {
@@ -13882,6 +13905,10 @@ function renderNotesWorkspace() {
   renderNotesLeftList();
   renderNotesWorkspaceList();
   renderNotesWorkspaceDetail();
+  renderNotesWorkspaceStatus();
+}
+
+function renderNotesWorkspaceStatus() {
   const countText = `${notesWorkspaceState.counts.inbox || 0} входящих`;
   const note = getSelectedNotesWorkspaceNote();
   if (notesWorkspaceState.state === 'ready' && notesWorkspaceState.targetId && !note) {
@@ -13890,6 +13917,8 @@ function renderNotesWorkspace() {
     setNotesWorkspaceStatus('Сохранение не подтверждено. Откройте список заметок заново для сверки.');
   } else if (note && !note.manuscript && ordinaryNoteAcknowledgements.has(ordinaryNoteKey(note))) {
     showOrdinaryAcknowledgement(ordinaryNoteKey(note));
+  } else if (note && !note.manuscript && !note.deleted && ordinarySourceRefused(ordinaryNoteDrafts.get(ordinaryNoteKey(note)))) {
+    setNotesWorkspaceStatus(ordinarySourceWarning);
   } else if (note && !note.manuscript && ordinaryNoteConflict(note, ordinaryNoteDrafts.get(ordinaryNoteKey(note)))) {
     setNotesWorkspaceStatus('Заметка изменилась в проекте. Скопируйте свой текст перед закрытием.');
   } else {
@@ -13941,6 +13970,8 @@ async function refreshNotesWorkspace(options = {}) {
     for (const row of readModel.notes) {
       if (row.manuscript || row.deleted) continue;
       const key = ordinaryNoteKey(row);
+      const draft = ordinaryNoteDrafts.get(key);
+      if (draft?.refusedSource && draft.refusedSource !== readModel.notesSourceSha256) delete draft.refusedSource;
       if (acknowledged.has(key) && ordinaryNoteAcknowledgements.get(key) === acknowledged.get(key)) {
         ordinaryNoteAcknowledgements.delete(key);
       }
@@ -14210,9 +14241,9 @@ async function saveSelectedNote() {
   if (note.manuscript) { await saveManuscriptNote(note); return; }
   const key = ordinaryNoteKey(note);
   const sent = ordinaryNoteDrafts.get(key);
-  const { notesSourceSha256, selection } = notesWorkspaceState;
+  const { notesSourceSha256, selection, projectId } = notesWorkspaceState;
   if (notesMutationPending || ordinaryComposition || !notesSourceSha256 || ordinaryNoteConflict(note, sent)) return;
-  const title = notesDetailTitle?.value ?? '', body = notesDetailBody?.value ?? '';
+  const { title, body } = readOrdinaryFields(sent ?? note);
   if (title.trim().length > NOTES_CAPTURE_TITLE_LIMIT) {
     setNotesWorkspaceStatus('Сократите заголовок до 512 знаков. Эмодзи могут занимать два знака.');
     notesDetailTitle?.focus({ preventScroll: true });
@@ -14242,13 +14273,34 @@ async function saveSelectedNote() {
       }
     } else {
       const error = result?.error;
-      const refused = result?.ok === false && error?.op === EXTRA_COMMAND_IDS.NOTES_UPDATE
-        && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(error.reason)
+      const updateError = result?.ok === false && error?.op === EXTRA_COMMAND_IDS.NOTES_UPDATE
         && error.code === 'E_' + error.reason;
+      const unsafe = updateError && error.reason === 'NOTES_SOURCE_FIELDS_UNSAFE';
+      const refused = unsafe || (updateError
+        && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(error.reason));
       if (latest && refused) {
         if (latest.title === latest.baseTitle && latest.body === latest.baseBody) ordinaryNoteDrafts.delete(key);
       } else if (latest) latest.review = true;
-      if (visible) {
+      if (unsafe) {
+        // A refresh temporarily clears the displayed SHA. Keep the refusal on
+        // the submitted edit and publish it only against its own source.
+        const currentSource = notesWorkspaceState.projectId === projectId && notesWorkspaceState.notesSourceSha256;
+        if (latest && latest === sent && (!currentSource || currentSource === notesSourceSha256)) {
+          latest.refusedSource = notesSourceSha256;
+        }
+        // A reselected card has a new selection. Its current draft, fields
+        // and source determine the warning independently of the old view.
+        const current = getSelectedNotesWorkspaceNote();
+        if (current && !current.deleted && !current.manuscript && ordinaryNoteKey(current) === key
+            && latest === sent && ordinarySourceRefused(latest)
+            && showsOrdinaryFields(latest)) {
+          notesSaveButton.disabled = true;
+          renderNotesWorkspaceStatus();
+        } else if (visible && !latest && !sent && currentSource === notesSourceSha256) {
+          notesSaveButton.disabled = true;
+          setNotesWorkspaceStatus(ordinarySourceWarning);
+        }
+      } else if (visible) {
         if (!refused) notesSaveButton.disabled = true;
         setNotesWorkspaceStatus(refused ? 'Не сохранено' : 'Сохранение не подтверждено. Откройте список заметок заново для сверки.');
       }
