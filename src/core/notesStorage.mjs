@@ -242,7 +242,7 @@ export function toPublicNote(note) {
 }
 
 export function buildNotesReadModel(document, options = {}) {
-  const normalized = normalizeNotesDocument(document, options).value;
+  const { value: normalized, hash: documentHash } = normalizeNotesDocument(document, options);
   const includeDeleted = options.includeDeleted === true;
   const scope = normalizeOptionalString(options.scope, 64).toLowerCase();
   const notes = normalized.notes
@@ -253,7 +253,7 @@ export function buildNotesReadModel(document, options = {}) {
   return {
     ok: true,
     schemaVersion: 'notes-read-model.v1',
-    documentHash: computeNotesHash(normalized),
+    documentHash,
     projectId: normalized.projectId,
     state: 'ready',
     scope: scope || 'all',
@@ -263,7 +263,6 @@ export function buildNotesReadModel(document, options = {}) {
       deleted: normalized.notes.filter((note) => note.deleted === true).length,
       inbox: normalized.notes.filter((note) => note.deleted !== true && note.scope === 'inbox').length,
     },
-    documentHash: computeNotesHash(normalized),
   };
 }
 
