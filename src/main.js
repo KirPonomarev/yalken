@@ -28473,7 +28473,7 @@ async function readArchiveOrderedCreateHistory({ entries, directories, byPath, p
   return { entries: owns.map(name => byPath.get(name)), directory: history.directory, treeMarkers: history.treeMarkers };
 }
 
-function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64) {
+function isArchiveCopyCrossChapterMove(plan, nodeId, from, to, sceneBase64, plainCompanionBytes = null) {
   const before = JSON.parse(plan.beforeManifestText).treeIdentity?.nodes || {};
   const after = JSON.parse(plan.manifestText).treeIdentity?.nodes || {};
   const binds = (node, kind, relativePath) => node?.kind === kind && node.present !== false
@@ -28484,10 +28484,19 @@ function isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, sceneBase64)
     binds(before[id], 'chapter-folder', relativePath) && binds(after[id], 'chapter-folder', relativePath));
   const sourceChapter = liveChapter(fromParent), targetChapter = liveChapter(toParent);
   if (!sourceChapter || !targetChapter || sourceChapter === targetChapter) return false;
-  const scene = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(sceneBase64, 'base64'));
-  const { parseObservablePayload } = require('./core/document-content-envelope-v1.cjs');
-  const parsed = parseObservablePayload(scene);
-  return parsed.version === 1 && !parsed.issue && !parsed.hasMetaBlock && !parsed.hasCardsBlock;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const { parseObservablePayload, composeObservablePayload } = require('./core/document-content-envelope-v1.cjs');
+  const hasAdditionalState = payload => payload.issue || payload.hasMetaBlock || payload.hasCardsBlock;
+  const sceneBytes = Buffer.from(sceneBase64, 'base64');
+  const parsed = parseObservablePayload(decoder.decode(sceneBytes));
+  if (hasAdditionalState(parsed)) return false;
+  if (parsed.version === 1) return true;
+  // Only the verified two-scene owner supplies the other scene. The encoder
+  // checks canonical bytes here; the Copy still carries the original bytes.
+  if (!plainCompanionBytes || parsed.payloadVersion !== 2
+    || !sceneBytes.equals(Buffer.from(composeObservablePayload({ doc: parsed.doc })))) return false;
+  const companion = parseObservablePayload(decoder.decode(plainCompanionBytes));
+  return companion.version === 1 && !hasAdditionalState(companion);
 }
 
 async function verifyArchiveCopyTerminalSave({ current, verified, byPath, directories, manifestPath, projectId, decode }) {
@@ -28638,7 +28647,7 @@ async function verifyArchiveCopyTreeHistory({ byPath, directories, donor, source
     const beforeMarker = packet.entries.find(entry => entry.role === 'sceneCommit' && entry.relativePath === commitPathFor(from));
     if (typeof beforeScene?.beforeBase64 !== 'string' || typeof beforeMarker?.beforeBase64 !== 'string') return null;
     if (firstMove && (beforeScene.beforeBase64 !== afterScene.afterBase64
-      || !isArchiveCopyPlainCrossChapterMove(plan, nodeId, from, to, beforeScene.beforeBase64))) return null;
+      || !isArchiveCopyCrossChapterMove(plan, nodeId, from, to, beforeScene.beforeBase64))) return null;
 
     // A later Rename may have a new backup checkpoint. The next link must
     // match the scene, manifest and marker; its own backup cohort is regenerated.
@@ -28748,7 +28757,7 @@ async function archiveCopyHasUnsupportedSplitHistory({ entries, directories }, p
     const moved = prior.entries.find(entry => entry.role === 'scene' && entry.relativePath === sourcePath);
     return move.copy === false && move.nodeId === source.nodeId && move.newNodeId === source.nodeId
       && move.toRelativePath === sourcePath && typeof moved?.afterBase64 === 'string' && moved.afterBase64 !== sourceBefore
-      && isArchiveCopyPlainCrossChapterMove(prior.plan, source.nodeId, move.fromRelativePath, sourcePath, moved.afterBase64)
+      && isArchiveCopyCrossChapterMove(prior.plan, source.nodeId, move.fromRelativePath, sourcePath, moved.afterBase64)
       && prior.entries.some(entry => entry.role === 'sceneCommit' && entry.relativePath === neighborMarker.relativePath
         && entry.afterBase64 === neighborMarker.beforeBase64);
   } catch {
@@ -30027,7 +30036,8 @@ async function planArchiveCopyOwnedMixedMove(archive, projectId, mixedMovePaths)
       || binding.toRelativePath !== to || names.includes(key(from)) || names.includes(key(commitPathFor(from)))
       || before?.beforeBase64 !== movedBody.buffer.toString('base64') || before.afterBase64 !== null
       || after?.afterBase64 !== before.beforeBase64 || afterCommit?.afterBase64 !== markers[movedIndex].buffer.toString('base64')
-      || !isArchiveCopyPlainCrossChapterMove(packet.plan, binding.nodeId, from, to, before.beforeBase64)
+      || !isArchiveCopyCrossChapterMove(packet.plan, binding.nodeId, from, to, before.beforeBase64,
+        byPath.get(relativePaths[savedIndex])?.buffer)
       || savedNode?.present !== true || savedNode.kind !== 'scene' || savedNode.bindingKey !== 'file:' + relativePaths[savedIndex]) {
       throw Error('LOCAL_COPY_MOVE_BINDING');
     }
