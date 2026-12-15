@@ -685,6 +685,28 @@ function mac16AwaitEvidence(row, first, durable) {
   return { ...evidence, saveSequence: { ...sequence, rows } };
 }
 
+// Optional evidence cannot invalidate the original grade or the other signal.
+function mac16AwaitSiteReceipt(prefix, row, first, evidence) {
+  if (!prefix || !first?.request || !first.ackOrdinal || !['OBSERVED', 'AMBIGUOUS_ACK'].includes(first.state) ||
+      ['firstRendererCall', 'notesAwait', 'awaitSetup', 'awaitCheck', 'saveSequence'].some(k => Object.hasOwn(prefix, k)) ||
+      prefix.awaitSiteShape !== row.awaitSiteShape) return 'UNKNOWN';
+  const shape = row.awaitSiteShape;
+  if (shape === 'EXACT' && ['BOUND', 'MOVED', 'REMOVE_FAILED'].includes(evidence.awaitSetup)) return shape;
+  return evidence.awaitSetup === 'NO_SITE' && evidence.awaitCheck === 'NOT_ARMED' &&
+    row.notesAwait?.state === 'UNOBSERVED' && Object.keys(row.notesAwait).length === 1 && !Object.hasOwn(row, 'saveSequence') &&
+    ['EMPTY', 'EXACT_TYPED', 'SINGLE_OTHER', 'EXACT_PLUS_OTHER', 'OTHER_OR_INVALID'].includes(shape) ? shape : 'UNKNOWN';
+}
+
+function mac16DecorationKeyReceipt(prefix, row, decoration, durable) {
+  if (!prefix || Object.hasOwn(prefix, 'keyProof') || !durable || decoration?.state !== 'OBSERVED' ||
+      typeof decoration.matchesExpected !== 'boolean') return 'UNKNOWN';
+  const proof = closedFields(row.keyProof, { refs: oneOf('VERIFIED_DISTINCT'), hasKey: boolean, oldMatch: boolean });
+  if (!proof || Object.keys(row.keyProof).length !== 3) return 'UNKNOWN';
+  if (!proof.hasKey) return proof.oldMatch || decoration.matchesExpected ? 'UNKNOWN' : 'NO_KEY';
+  if (!decoration.count || (proof.oldMatch && decoration.matchesExpected)) return 'UNKNOWN';
+  return proof.oldMatch ? 'OLD' : decoration.matchesExpected ? 'NEW' : 'OTHER';
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -694,7 +716,8 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   const packaged = rows.filter(r => r.phase === 'mac16-history-package');
   const base = prepared[0], app = packaged[0];
   const capture = row.phase === beforeWidgetPhase ? 'BEFORE_WIDGET' : 'FINAL';
-  const provenance = { phase, capture, normalEof, collector: child.modules?.collector, observer: child.modules?.observer,
+  const provenance = { phase, capture, normalEof, awaitSiteShape: 'UNKNOWN', decorationKey: 'UNKNOWN',
+    collector: child.modules?.collector, observer: child.modules?.observer,
     seal: digest(json(sealed)), head: sealed.head, tree: sealed.tree, run: sealed.run, attempt: sealed.attempt, asar: sealed.bundle.asar };
   if (!hash(provenance.collector) || !hash(provenance.observer) || !base || !app) return { ...provenance, grade: 'UNBOUND' };
   const prefixes = rows.filter(r => r.phase === beforeWidgetPhase);
@@ -745,11 +768,14 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     capture, identity, callbacks: row.ackCount, prefixFrame, frame: query.frame,
     renderer: sealed.roles?.['src/renderer/editor.bundle.js']?.sha256,
   }) : undefined;
+  const evidence = mac16AwaitEvidence(row, firstRendererCall, durable);
+  const prefix = capture === 'FINAL' ? prefixes[0] : undefined;
   return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
     ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
     grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}),
     ...(firstRendererCall ? { firstRendererCall } : {}),
-    ...mac16AwaitEvidence(row, firstRendererCall, durable) };
+    ...evidence, awaitSiteShape: mac16AwaitSiteReceipt(prefix, row, firstRendererCall, evidence),
+    decorationKey: mac16DecorationKeyReceipt(prefix, row, ownedDecoration, durable) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {

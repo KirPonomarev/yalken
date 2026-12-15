@@ -13,7 +13,7 @@ import authorityCodec from '../../src/core/word-review-authority-codec-v1.cjs';
 import documentCodec from '../../src/core/document-content-envelope-v1.cjs';
 import projectTransaction from '../../src/core/project-transaction-v1.cjs';
 import manuscriptNotes from '../../src/core/word-manuscript-notes-v1.cjs';
-import { buildEmptyNotesDocument, buildNotesReadModel, computeNotesHash } from '../../src/core/notesStorage.mjs';
+import { buildEmptyNotesDocument, buildNotesReadModel, computeNotesHash, toPublicNote } from '../../src/core/notesStorage.mjs';
 import { isMac07FinalizedSizeRefusal } from './product-required-evidence.mjs';
 
 const profile = 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21';
@@ -5586,12 +5586,34 @@ function mac16SaveSequence({ first, marks, fulfilled, checked, extra, closed, sa
   };
 }
 
+// Classify only the existing response. This never selects a breakpoint.
+function mac16AwaitSiteShape(locations, start) {
+  if (!Array.isArray(locations)) return 'UNKNOWN';
+  if (!locations.length) return 'EMPTY';
+  if (isDeepStrictEqual(locations, [start])) return 'EXACT';
+  const valid = point => {
+    if (point?.scriptId !== start.scriptId || !Number.isSafeInteger(point.lineNumber) || point.lineNumber < 0 ||
+        !Number.isSafeInteger(point.columnNumber) || point.columnNumber < 0) return false;
+    const position = { scriptId: start.scriptId, lineNumber: point.lineNumber, columnNumber: point.columnNumber };
+    return isDeepStrictEqual(point, position) || (['call', 'return', 'debuggerStatement'].includes(point.type) &&
+      isDeepStrictEqual(point, { ...position, type: point.type }));
+  };
+  if (!locations.every(valid)) return 'OTHER_OR_INVALID';
+  if (locations.length === 1) {
+    const [point] = locations;
+    return point.lineNumber === start.lineNumber && point.columnNumber === start.columnNumber
+      ? 'EXACT_TYPED' : 'SINGLE_OTHER';
+  }
+  return locations.filter(point => isDeepStrictEqual(point, start)).length === 1 ? 'EXACT_PLUS_OTHER' : 'OTHER_OR_INVALID';
+}
+
 function mac16FirstRendererCallObserver(now = () => performance.now()) {
   const token = 'mac16-renderer-call-' + randomUUID();
   const fulfilledToken = token + '-fulfilled';
   const marks = [], fulfilled = [];
   const extraToken = token + '-lifecycle', extra = [], ready = new Set();
   let extraFault = false;
+  let awaitSiteShape = 'UNKNOWN';
   let order = 0, awaitSetup = 'UNAVAILABLE', fulfilledFault = false, widgetDeadline;
   let frame, pin, binding, context, script, send, current, baseline, enabled, active, fault, cutoff, expired = false;
   const fail = (why = 'UNAVAILABLE') => { fault ??= why; };
@@ -5751,6 +5773,7 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
         const { location, request, queryProject, queryScene, response } = binding.fulfilled;
         const start = { scriptId: script, ...location };
         const { locations } = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
+        awaitSiteShape = mac16AwaitSiteShape(locations, start);
         if (!isDeepStrictEqual(locations, [start])) { awaitSetup = 'NO_SITE'; return; }
         const originalOwner = queryProject + '===' + literal(pin.project) + '&&' + queryScene + '===' + literal(pin.scene);
         const fresh = request + '===' + latest + '&&' + queryProject + '===' + project + '&&' + queryScene + '===' + scene;
@@ -5833,6 +5856,7 @@ function mac16FirstRendererCallObserver(now = () => performance.now()) {
   }
   return {
     arm, event,
+    get awaitSiteShape() { return fault ? 'UNKNOWN' : awaitSiteShape; },
     startWindow(value) { widgetDeadline = value; },
     deadline(value) { cutoff = value; expired = true; },
     async finish(saved) {
@@ -5998,6 +6022,19 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
   return { ...result, state: accept.requestOwner && accept.ok && accept.notes && accept.sceneHash === reply.sceneHash ? 'ACCEPTED' : 'FOREIGN' };
 }
 
+// Only the final capture can compare the first owned sample with both verified
+// revisions. The key hashes stay local, including when a reference is missing.
+function mac16SaveSample(phase, value, observed, previous, saved) {
+  const ownedDecoration = mac16MatchOwnedDecoration(value.ownedDecoration, observed, saved);
+  const sample = { ...value, saveSequence: value.saveSequence?.(value.physical, saved), ownedDecoration };
+  const hash = v => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
+  if (phase === 'mac16-post-save' && ownedDecoration?.state === 'OBSERVED' &&
+      hash(previous) && hash(saved) && previous !== saved && (observed === null || hash(observed))) {
+    sample.keyProof = { refs: 'VERIFIED_DISTINCT', hasKey: observed !== null, oldMatch: observed === previous };
+  }
+  return sample;
+}
+
 // The original Save and widget failure own the verdict. The two bounded child
 // samples become one collector receipt even if only the pre-verdict sample arrives.
 async function mac16ObserveSaveWindow(observed, observer, { save, widget, physical, firstFailure, emit, firstRenderer }) {
@@ -6006,6 +6043,7 @@ async function mac16ObserveSaveWindow(observed, observer, { save, widget, physic
     try { await physical(durable); } catch { observed.physical.readFailed = true; }
   };
   try {
+    if (firstRenderer) observed.awaitSiteShape = firstRenderer.awaitSiteShape ?? 'UNKNOWN';
     durable = await save();
     const verdict = widget(); // Starts the existing clock and the first renderer read.
     reading = readPhysical();
@@ -6624,6 +6662,9 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   await focusEnd(first);
   const caretSource = await mac16ReadPreparedBook(root, prepared, trace);
   assert.deepEqual(caretSource.transaction, readback.transaction, 'MAC-16 verified insertion source');
+  // The retained physical note has just been rechecked at offset 49.
+  let previousNoteHash;
+  try { previousNoteHash = toPublicNote(firstNote)?.contentHash; } catch { /* Optional evidence only. */ }
   const beforeCaret = await visible(first, archive);
   trace.at('caret-before-end');
   assert.equal(beforeCaret.to, archive.length);
@@ -6724,8 +6765,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     },
     firstFailure: trace.fail,
     emit(phase, value) {
-      receipt(phase, { ...value, saveSequence: value.saveSequence?.(value.physical, savedNoteHash),
-        ownedDecoration: mac16MatchOwnedDecoration(value.ownedDecoration, observedNoteHash, savedNoteHash) });
+      receipt(phase, mac16SaveSample(phase, value, observedNoteHash, previousNoteHash, savedNoteHash));
     },
   });
   trace.at('current-v2-read');
@@ -8115,7 +8155,7 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration,
+export { mac16NotesObserver, mac16ObserveSaveWindow, mac16SaveSample, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration,
   mac16FirstNotesBinding, mac16FirstRendererCallObserver, mac16FirstRendererCallReadback };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
