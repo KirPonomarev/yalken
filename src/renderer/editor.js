@@ -809,6 +809,9 @@ let manuscriptProjectionRequest = 0;
 let pendingManuscriptSaveQuery = null;
 const manuscriptDrafts = new Map();
 const ordinaryNoteDrafts = new Map();
+// An Update can settle while another card is selected. Its confirmed pair
+// supplies the fields until a new list read binds the next physical source.
+const ordinaryNoteAcknowledgements = new Map();
 let ordinaryUpdateKey = null;
 let ordinaryCardGeneration = 0;
 let ordinaryComposition = null;
@@ -13351,7 +13354,8 @@ function ordinaryNoteKey(note) {
 }
 
 function ordinaryNoteConflict(note, draft) {
-  return draft && (draft.review || draft.baseTitle !== note.title || draft.baseBody !== note.body);
+  return ordinaryNoteAcknowledgements.has(ordinaryNoteKey(note))
+    || (draft && (draft.review || draft.baseTitle !== note.title || draft.baseBody !== note.body));
 }
 
 function storeOrdinaryNoteInput(key, base, title, body) {
@@ -13366,8 +13370,16 @@ function storeOrdinaryNoteInput(key, base, title, body) {
 }
 
 function ordinaryInputBase(note) {
-  const confirmed = notesWorkspaceState.selection.confirmed;
-  return confirmed?.id === note.id ? confirmed : note;
+  return ordinaryNoteAcknowledgements.get(ordinaryNoteKey(note)) ?? note;
+}
+
+function showOrdinaryAcknowledgement(key) {
+  const saved = ordinaryNoteAcknowledgements.get(key);
+  if (!saved || notesWorkspaceState.state !== 'ready' || !notesWorkspaceState.notesSourceSha256) return;
+  const matches = saved.title === notesDetailTitle?.value && saved.body === notesDetailBody?.value;
+  setNotesWorkspaceStatus(matches
+    ? 'Заметка сохранена. Откройте список заново перед следующей правкой.'
+    : 'Текущая правка не сохранена. Откройте список заново для сверки.');
 }
 
 function rememberOrdinaryNoteInput(field) {
@@ -13382,12 +13394,14 @@ function rememberOrdinaryNoteInput(field) {
     storeOrdinaryNoteInput(composing.key, composing.base,
       name === 'title' ? field.value : pair.title, name === 'body' ? field.value : pair.body);
     const visible = note && !note.manuscript && ordinaryNoteDrafts.get(ordinaryNoteKey(note));
-    field.value = visible?.[name] ?? note?.[name] ?? '';
+    const current = key ? ordinaryInputBase(note) : note;
+    field.value = visible?.[name] ?? current?.[name] ?? '';
     return;
   }
   if (!key) return;
   storeOrdinaryNoteInput(key, ordinaryInputBase(note),
     notesDetailTitle?.value ?? note.title, notesDetailBody?.value ?? note.body);
+  showOrdinaryAcknowledgement(key);
   if (notesSaveButton) notesSaveButton.disabled = notesWorkspaceState.state !== 'ready' || !notesWorkspaceState.notesSourceSha256
     || Boolean(ordinaryNoteConflict(note, ordinaryNoteDrafts.get(key)));
 }
@@ -13528,7 +13542,8 @@ function renderNotesWorkspaceDetail() {
     notesDetailMeta.textContent = `${presentNoteScope(note.scope)}${attached}`;
   }
   const draft = !note.manuscript && ordinaryNoteDrafts.get(ordinaryNoteKey(note));
-  const title = draft?.title ?? note.title, body = draft?.body ?? note.body;
+  const current = !note.manuscript && !note.deleted ? ordinaryInputBase(note) : note;
+  const title = draft?.title ?? current.title, body = draft?.body ?? current.body;
   if (notesDetailTitle && notesDetailTitle.value !== title) notesDetailTitle.value = title;
   if (notesDetailBody && notesDetailBody.value !== body) notesDetailBody.value = body;
   if (notesDetailTitle) notesDetailTitle.readOnly = note.deleted;
@@ -13873,6 +13888,8 @@ function renderNotesWorkspace() {
     setNotesWorkspaceStatus('Заметка недоступна. Выберите другую заметку из списка.');
   } else if (note && !note.manuscript && (!notesWorkspaceState.notesSourceSha256 || ordinaryNoteDrafts.get(ordinaryNoteKey(note))?.review)) {
     setNotesWorkspaceStatus('Сохранение не подтверждено. Откройте список заметок заново для сверки.');
+  } else if (note && !note.manuscript && ordinaryNoteAcknowledgements.has(ordinaryNoteKey(note))) {
+    showOrdinaryAcknowledgement(ordinaryNoteKey(note));
   } else if (note && !note.manuscript && ordinaryNoteConflict(note, ordinaryNoteDrafts.get(ordinaryNoteKey(note)))) {
     setNotesWorkspaceStatus('Заметка изменилась в проекте. Скопируйте свой текст перед закрытием.');
   } else {
@@ -13893,6 +13910,7 @@ async function refreshNotesWorkspace(options = {}) {
   if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
   // A read already in flight at settlement cannot resolve an uncertain write.
   const reviews = [...ordinaryNoteDrafts].filter(([, draft]) => draft.review);
+  const acknowledged = new Map(ordinaryNoteAcknowledgements);
   // Each selection, open, close or new read replaces this publication.
   const loading = {
     ...notesWorkspaceState, state: 'loading', notesSourceSha256: '',
@@ -13909,7 +13927,6 @@ async function refreshNotesWorkspace(options = {}) {
     result = null;
   }
   if (loading !== notesWorkspaceState || loading.projectId !== currentProjectId) return false;
-  delete loading.selection.confirmed;
   if (!result?.ok || result.projectId !== loading.projectId || result.state !== 'ready') {
     if (loading.selectedId) ordinaryCardGeneration++;
     notesWorkspaceState = {
@@ -13921,6 +13938,18 @@ async function refreshNotesWorkspace(options = {}) {
   }
   const readModel = normalizeNotesWorkspaceReadModel(result);
   if (readModel.notesSourceSha256) {
+    for (const row of readModel.notes) {
+      if (row.manuscript || row.deleted) continue;
+      const key = ordinaryNoteKey(row);
+      if (acknowledged.has(key) && ordinaryNoteAcknowledgements.get(key) === acknowledged.get(key)) {
+        ordinaryNoteAcknowledgements.delete(key);
+      }
+      // A composition can outlive several list publications. Never let a
+      // read started before an acknowledgement replace its confirmed pair.
+      if (ordinaryComposition?.key === key && !ordinaryNoteAcknowledgements.has(key)) {
+        ordinaryComposition.base = row;
+      }
+    }
     for (const [key, draft] of reviews) {
       if (ordinaryNoteDrafts.get(key) !== draft) continue;
       const row = readModel.notes.find(note => ordinaryNoteKey(note) === key);
@@ -14202,7 +14231,7 @@ async function saveSelectedNote() {
       && !saved.manuscript && !saved.deleted && saved.title === title.trim() && saved.body === body;
     if (accepted) {
       const confirmed = { id: saved.id, title: saved.title, body: saved.body };
-      if (visible) selection.confirmed = confirmed;
+      ordinaryNoteAcknowledgements.set(key, confirmed);
       // A late IME input can still target this edit after the card changed.
       if (ordinaryComposition?.key === key) ordinaryComposition.base = confirmed;
       if (latest && latest === sent && visible) ordinaryNoteDrafts.delete(key);
