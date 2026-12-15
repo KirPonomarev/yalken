@@ -627,6 +627,18 @@ function mac16FirstRendererCallReceipt(sample, { capture, identity, callbacks, p
     ...(attributed ? { request: sample.request, ackOrdinal: sample.ackOrdinal } : {}) };
 }
 
+function mac16NotesAwaitReceipt(sample, firstRendererCall) {
+  const unobserved = { state: 'UNOBSERVED' };
+  if (!count(firstRendererCall?.request) || !count(firstRendererCall?.ackOrdinal)) return unobserved;
+  const value = closedFields(sample, {
+    state: oneOf('RESOLVED_FRESH', 'RESOLVED_STALE', 'RESOLVED_FRESH_INVALID', 'FOREIGN', 'LATE', 'AMBIGUOUS'),
+    request: count, ackOrdinal: count,
+  });
+  if (!value || Object.keys(sample).length !== 3 ||
+      value.request !== firstRendererCall.request || value.ackOrdinal !== firstRendererCall.ackOrdinal) return unobserved;
+  return value;
+}
+
 function mac16SaveReceipt(row, rows, sealed, child) {
   const childPid = child.pid;
   const phase = postSavePhase;
@@ -690,7 +702,8 @@ function mac16SaveReceipt(row, rows, sealed, child) {
   return { ...provenance, ...ids, driverPid: childPid, appPid: row.appPid, epoch: integer(row.epoch), ack: integer(row.ack),
     ackCount: integer(row.ackCount), physical, query, widget, onScreen: typeof row.onScreen === 'boolean' ? row.onScreen : null,
     grade: complete ? 'OBSERVED' : 'PARTIAL', ...(ownedDecoration ? { ownedDecoration } : {}),
-    ...(firstRendererCall ? { firstRendererCall } : {}) };
+    ...(firstRendererCall ? { firstRendererCall } : {}),
+    ...(Object.hasOwn(row, 'notesAwait') ? { notesAwait: mac16NotesAwaitReceipt(row.notesAwait, firstRendererCall) } : {}) };
 }
 
 function technicalReceipts(name, rows, evidence, failed, sealed, child) {
