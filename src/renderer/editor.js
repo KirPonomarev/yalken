@@ -809,6 +809,9 @@ let manuscriptProjectionRequest = 0;
 let pendingManuscriptSaveQuery = null;
 const manuscriptDrafts = new Map();
 const ordinaryNoteDrafts = new Map();
+let ordinaryUpdateKey = null;
+let ordinaryCardGeneration = 0;
+let ordinaryComposition = null;
 const captureDrafts = new Map();
 // Key by the actual input revision, including when two sends have identical text.
 const captureSubmissions = new Map();
@@ -826,8 +829,15 @@ let destroyStoryEditor = null;
 let notesMutationPending = 0;
 function guardManuscriptNoteDraftUnload(event) {
   const authoring = manuscriptDrafts.size || notesMutationPending || storyDrafts.size || storyMutationPending;
-  if (!authoring && !captureDrafts.size && !captureSubmissions.size) return;
+  const ordinary = ordinaryNoteDrafts.size || ordinaryComposition;
+  if (!authoring && !ordinary && !captureDrafts.size && !captureSubmissions.size) return;
   event.preventDefault(); event.returnValue = false; event.stopImmediatePropagation();
+  if (ordinary || ordinaryUpdateKey) {
+    const message = 'Закрытие отменено. В «Заметках» сохраните правку или откройте «Черновики заметок» и отмените её.';
+    setNotesWorkspaceStatus(message);
+    updateStatusText(message, { visible: true });
+    return;
+  }
   if (authoring) {
     setNotesWorkspaceStatus(notesMutationPending ? 'Дождитесь сохранения сноски.' : 'Закрытие отменено: сохраните текст сноски или колонтитула либо отмените изменения.');
     return;
@@ -13103,6 +13113,8 @@ function normalizeNotesWorkspaceReadModel(result = {}) {
     state: typeof result.state === 'string' ? result.state : 'unavailable',
     notes,
     documentHash: typeof result.documentHash === 'string' ? result.documentHash : '',
+    notesSourceSha256: typeof result.notesSourceSha256 === 'string' && /^[a-f0-9]{64}$/u.test(result.notesSourceSha256)
+      ? result.notesSourceSha256 : '',
     manuscriptAuthoring: result.manuscriptAuthoring || { available: false },
     counts: {
       total: Number.isInteger(counts.total) ? Math.max(0, counts.total) : notes.filter((note) => !note.deleted).length,
@@ -13115,7 +13127,11 @@ function normalizeNotesWorkspaceReadModel(result = {}) {
 // The fields belong to the book, independently of the selected note and its refreshes.
 function updateCaptureChoices() {
   if (!captureDiscardButton) return;
-  captureDiscardButton.hidden = !captureDrafts.size && !captureSubmissions.size;
+  captureDiscardButton.hidden = !captureDrafts.size && !captureSubmissions.size && !ordinaryNoteDrafts.size;
+  if (ordinaryNoteDrafts.size) {
+    captureDiscardButton.textContent = 'Черновики заметок…';
+    return;
+  }
   const uncertain = [...captureSubmissions.values()].some(entry => entry.unknown);
   captureDiscardButton.textContent = uncertain ? 'Сверьте список заметок. Есть неподтверждённые отправки…'
     : captureSubmissions.size ? 'Черновики и отправки быстрого захвата…' : 'Отменить черновик быстрого захвата…';
@@ -13187,7 +13203,9 @@ function forgetCaptureDraft(owner, draft) {
 }
 
 function chooseCaptureDraftToDiscard() {
-  if ((!captureDrafts.size && !captureSubmissions.size) || notesWorkspace?.hidden) return;
+  if ((!captureDrafts.size && !captureSubmissions.size && !ordinaryNoteDrafts.size) || notesWorkspace?.hidden) return;
+  const { projectId, selection: selected, selectedId } = notesWorkspaceState;
+  const generation = ordinaryCardGeneration;
   const visit = captureVisit;
   const choices = new Map();
   const dialog = document.createElement('dialog');
@@ -13196,7 +13214,7 @@ function chooseCaptureDraftToDiscard() {
   const title = document.createElement('h2');
   title.className = 'modal__title';
   title.id = 'notes-discard-title';
-  title.textContent = 'Черновики быстрого захвата';
+  title.textContent = ordinaryNoteDrafts.size ? 'Черновики заметок' : 'Черновики быстрого захвата';
   const select = document.createElement('select');
   select.className = 'notes-button';
   select.setAttribute('aria-label', 'Книга с несохранённым черновиком');
@@ -13204,10 +13222,13 @@ function chooseCaptureDraftToDiscard() {
   placeholder.textContent = 'Выберите черновик';
   placeholder.disabled = placeholder.selected = true;
   select.append(placeholder);
+  function bookLabel(owner) {
+    const name = projectLibraryState.entries.find(entry => entry.projectId === owner)?.projectName;
+    return owner === currentProjectId ? 'Текущая книга' : (name ? name + ' · ' : 'Книга ') + owner;
+  }
   function addChoice(owner, draft, active) {
     const option = document.createElement('option');
-    const name = projectLibraryState.entries.find(entry => entry.projectId === owner)?.projectName;
-    const book = owner === currentProjectId ? 'Текущая книга' : (name ? name + ' · ' : 'Книга ') + owner;
+    const book = bookLabel(owner);
     const send = captureSubmissions.get(draft);
     const state = send?.pending ? 'отправляется' : send?.unknown ? 'сверьте список перед повторной отправкой' : 'не сохранено';
     option.textContent = book + (active ? ' · в форме' : '') + (send ? ' · №' + send.visit + ' · ' + state : '');
@@ -13217,6 +13238,16 @@ function chooseCaptureDraftToDiscard() {
   for (const [owner, draft] of captureDrafts) addChoice(owner, draft, true);
   for (const [draft, send] of captureSubmissions) {
     if (captureDrafts.get(send.owner) !== draft) addChoice(send.owner, draft, false);
+  }
+  for (const [key, draft] of ordinaryNoteDrafts) {
+    const [owner, id] = JSON.parse(key);
+    const option = document.createElement('option');
+    option.textContent = bookLabel(owner) + ' · заметка ' + id
+      + (draft.review ? ' · сверьте сохранение' : '');
+    option.disabled = Boolean(notesMutationPending || ordinaryComposition);
+    choices.set(option, { key, owner, id, draft, baseTitle: draft.baseTitle, baseBody: draft.baseBody,
+      review: draft.review, blocked: option.disabled });
+    select.append(option);
   }
   const actions = document.createElement('div');
   actions.className = 'modal__actions';
@@ -13232,12 +13263,12 @@ function chooseCaptureDraftToDiscard() {
   const canReview = item => item?.active && item.send?.unknown && item.owner === currentProjectId
     && item.owner === notesWorkspaceState.projectId && item.send.reviewedVisit !== captureVisit
     && notesCaptureTitle.value === item.draft.title && notesCaptureBody.value === item.draft.body;
-  const canRestore = item => item && !item.active && !item.send?.pending
+  const canRestore = item => item && !item.key && !item.active && !item.send?.pending
     && item.owner === currentProjectId && item.owner === notesWorkspaceState.projectId
     && !captureDrafts.has(item.owner) && !notesCaptureTitle.value && !notesCaptureBody.value;
   select.addEventListener('change', () => {
     const item = selection();
-    discard.disabled = !item || item.send?.pending === true;
+    discard.disabled = !item || item.blocked === true || item.send?.pending === true;
     restore.textContent = canReview(item) ? 'Список проверен. Разрешить повтор' : 'Вернуть в пустую форму';
     restore.disabled = !canRestore(item) && !canReview(item);
   });
@@ -13249,7 +13280,20 @@ function chooseCaptureDraftToDiscard() {
     if (dialog.open) dialog.close();
     dialog.remove();
     if (visit !== captureVisit || notesWorkspace?.hidden) return;
-    if (item && captureSubmissions.get(item.draft) === item.send
+    if (item?.key) {
+      // The selected card may differ from the draft explicitly chosen here.
+      // An acknowledgement can change the base without replacing the draft.
+      const current = ordinaryNoteDrafts.get(item.key);
+      if (action === 'discard' && !discard.disabled && !item.blocked && !notesMutationPending && !ordinaryComposition
+          && projectId === currentProjectId && projectId === notesWorkspaceState.projectId
+          && selected === notesWorkspaceState.selection && selectedId === notesWorkspaceState.selectedId
+          && generation === ordinaryCardGeneration && current && current === item.draft
+          && current.baseTitle === item.baseTitle && current.baseBody === item.baseBody && current.review === item.review) {
+        ordinaryNoteDrafts.delete(item.key);
+        updateCaptureChoices();
+        if (item.owner === projectId && item.id === selectedId) renderNotesWorkspace();
+      }
+    } else if (item && captureSubmissions.get(item.draft) === item.send
         && (captureDrafts.get(item.owner) === item.draft) === item.active && !item.send?.pending) {
       if (action === 'discard' && !discard.disabled) forgetCaptureDraft(item.owner, item.draft);
       if (action === 'restore' && !restore.disabled && canReview(item)) {
@@ -13307,29 +13351,65 @@ function ordinaryNoteKey(note) {
 }
 
 function ordinaryNoteConflict(note, draft) {
-  return draft && (draft.baseTitle !== note.title || draft.baseBody !== note.body);
+  return draft && (draft.review || draft.baseTitle !== note.title || draft.baseBody !== note.body);
 }
 
-function rememberOrdinaryNoteInput() {
-  const note = displayedNote();
-  if (!note || note.deleted || note.manuscript) return;
-  const key = ordinaryNoteKey(note);
+function storeOrdinaryNoteInput(key, base, title, body) {
   const previous = ordinaryNoteDrafts.get(key);
-  const confirmed = notesWorkspaceState.selection.confirmed;
-  const base = confirmed?.id === note.id ? confirmed : note;
-  const title = notesDetailTitle?.value ?? note.title, body = notesDetailBody?.value ?? note.body;
-  if (!notesMutationPending && title === base.title && body === base.body) {
+  if (ordinaryUpdateKey !== key && !previous?.review && title === base.title && body === base.body) {
     ordinaryNoteDrafts.delete(key);
   } else {
     ordinaryNoteDrafts.set(key, { title, body, baseTitle: previous?.baseTitle ?? base.title,
-      baseBody: previous?.baseBody ?? base.body });
+      baseBody: previous?.baseBody ?? base.body, review: previous?.review });
   }
-  if (notesSaveButton) notesSaveButton.disabled = notesWorkspaceState.state !== 'ready'
+  updateCaptureChoices();
+}
+
+function ordinaryInputBase(note) {
+  const confirmed = notesWorkspaceState.selection.confirmed;
+  return confirmed?.id === note.id ? confirmed : note;
+}
+
+function rememberOrdinaryNoteInput(field) {
+  const note = displayedNote();
+  const key = note && !note.deleted && !note.manuscript ? ordinaryNoteKey(note) : null;
+  const composing = ordinaryComposition;
+  if (composing && composing.field === field && composing.key !== key) {
+    // The same DOM field may have been republished for a different card.
+    // Only the composing field belongs to the old owner, never its sibling.
+    const pair = ordinaryNoteDrafts.get(composing.key) ?? composing;
+    const name = field === notesDetailTitle ? 'title' : 'body';
+    storeOrdinaryNoteInput(composing.key, composing.base,
+      name === 'title' ? field.value : pair.title, name === 'body' ? field.value : pair.body);
+    const visible = note && !note.manuscript && ordinaryNoteDrafts.get(ordinaryNoteKey(note));
+    field.value = visible?.[name] ?? note?.[name] ?? '';
+    return;
+  }
+  if (!key) return;
+  storeOrdinaryNoteInput(key, ordinaryInputBase(note),
+    notesDetailTitle?.value ?? note.title, notesDetailBody?.value ?? note.body);
+  if (notesSaveButton) notesSaveButton.disabled = notesWorkspaceState.state !== 'ready' || !notesWorkspaceState.notesSourceSha256
     || Boolean(ordinaryNoteConflict(note, ordinaryNoteDrafts.get(key)));
 }
 
-notesDetailTitle?.addEventListener('input', rememberOrdinaryNoteInput);
-notesDetailBody?.addEventListener('input', rememberOrdinaryNoteInput);
+for (const field of [notesDetailTitle, notesDetailBody]) {
+  field?.addEventListener('input', () => rememberOrdinaryNoteInput(field));
+  field?.addEventListener('compositionstart', () => {
+    const note = displayedNote();
+    if (note && !note.deleted && !note.manuscript) {
+      ordinaryComposition = {
+        field, key: ordinaryNoteKey(note), base: ordinaryInputBase(note),
+        title: notesDetailTitle?.value ?? note.title, body: notesDetailBody?.value ?? note.body,
+      };
+    }
+  });
+  field?.addEventListener('compositionend', () => {
+    if (ordinaryComposition?.field !== field) return;
+    const note = displayedNote(), { key } = ordinaryComposition;
+    ordinaryComposition = null;
+    if (note && ordinaryNoteKey(note) === key) rememberOrdinaryNoteInput(field);
+  });
+}
 
 function setNotesWorkspaceStatus(text) {
   if (notesStatusElement) {
@@ -13456,7 +13536,8 @@ function renderNotesWorkspaceDetail() {
   if (notesDetailBody) notesDetailBody.hidden = Boolean(note.manuscript);
   if (notesDetailTitle) notesDetailTitle.hidden = Boolean(note.manuscript);
   renderManuscriptNoteBody(note);
-  if (notesSaveButton) notesSaveButton.disabled = note.deleted || Boolean(ordinaryNoteConflict(note, draft));
+  if (notesSaveButton) notesSaveButton.disabled = note.deleted || (!note.manuscript && !notesWorkspaceState.notesSourceSha256)
+    || Boolean(ordinaryNoteConflict(note, draft));
   if (notesAttachSceneButton) {
     notesAttachSceneButton.disabled = note.deleted || !currentDocumentId || currentDocumentKind !== 'scene';
     notesAttachSceneButton.textContent = note.manuscript ? 'К текущей позиции' : 'К сцене';
@@ -13790,6 +13871,8 @@ function renderNotesWorkspace() {
   const note = getSelectedNotesWorkspaceNote();
   if (notesWorkspaceState.state === 'ready' && notesWorkspaceState.targetId && !note) {
     setNotesWorkspaceStatus('Заметка недоступна. Выберите другую заметку из списка.');
+  } else if (note && !note.manuscript && (!notesWorkspaceState.notesSourceSha256 || ordinaryNoteDrafts.get(ordinaryNoteKey(note))?.review)) {
+    setNotesWorkspaceStatus('Сохранение не подтверждено. Откройте список заметок заново для сверки.');
   } else if (note && !note.manuscript && ordinaryNoteConflict(note, ordinaryNoteDrafts.get(ordinaryNoteKey(note)))) {
     setNotesWorkspaceStatus('Заметка изменилась в проекте. Скопируйте свой текст перед закрытием.');
   } else {
@@ -13808,9 +13891,11 @@ function getNotesCommandResult(dispatchResult) {
 async function refreshNotesWorkspace(options = {}) {
   if (!notesWorkspace) return;
   if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
+  // A read already in flight at settlement cannot resolve an uncertain write.
+  const reviews = [...ordinaryNoteDrafts].filter(([, draft]) => draft.review);
   // Each selection, open, close or new read replaces this publication.
   const loading = {
-    ...notesWorkspaceState, state: 'loading',
+    ...notesWorkspaceState, state: 'loading', notesSourceSha256: '',
     includeDeleted: options.includeDeleted === true || notesWorkspaceState.includeDeleted === true,
   };
   notesWorkspaceState = loading;
@@ -13826,6 +13911,7 @@ async function refreshNotesWorkspace(options = {}) {
   if (loading !== notesWorkspaceState || loading.projectId !== currentProjectId) return false;
   delete loading.selection.confirmed;
   if (!result?.ok || result.projectId !== loading.projectId || result.state !== 'ready') {
+    if (loading.selectedId) ordinaryCardGeneration++;
     notesWorkspaceState = {
       ...loading, state: 'unavailable', notes: [], selectedId: '', documentHash: '', manuscriptAuthoring: null,
       counts: { total: 0, deleted: 0, inbox: 0 },
@@ -13834,12 +13920,25 @@ async function refreshNotesWorkspace(options = {}) {
     return false;
   }
   const readModel = normalizeNotesWorkspaceReadModel(result);
+  if (readModel.notesSourceSha256) {
+    for (const [key, draft] of reviews) {
+      if (ordinaryNoteDrafts.get(key) !== draft) continue;
+      const row = readModel.notes.find(note => ordinaryNoteKey(note) === key);
+      if (!row || row.deleted || row.manuscript) continue;
+      delete draft.review;
+      if (draft.title === row.title && draft.body === row.body && !ordinaryNoteConflict(row, draft)) {
+        ordinaryNoteDrafts.delete(key);
+      }
+    }
+    updateCaptureChoices();
+  }
   const wanted = loading.targetId || loading.selectedId;
   const selected = readModel.notes.find(note => note.id === wanted);
   notesWorkspaceState = {
     ...loading, ...readModel,
     selectedId: selected?.id ?? (loading.targetId ? '' : readModel.notes[0]?.id || ''),
   };
+  if (notesWorkspaceState.selectedId !== loading.selectedId) ordinaryCardGeneration++;
   renderNotesWorkspace();
   return true;
 }
@@ -13969,7 +14068,7 @@ function hideManualMapPlanWorkspace() {
   mainContent?.classList.remove('main-content--manual-map');
 }
 
-async function runNotesMutation(commandId, payload, successStatus, onFailure, onAccepted, captureSubmission) {
+async function runNotesMutation(commandId, payload, successStatus, onFailure, onAccepted, captureSubmission, settleOrdinary) {
   notesMutationPending++;
   try {
   const requestProjectId = currentProjectId, selection = notesWorkspaceState.selection;
@@ -13981,10 +14080,11 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
       isCurrentPresentation: () => ownsSubmission() && selection === notesWorkspaceState.selection,
     } : undefined);
   } catch (error) {
-    if (!captureSubmission) throw error;
+    if (!captureSubmission && !settleOrdinary) throw error;
     result = null;
   }
   const notesResult = getNotesCommandResult(result);
+  if (settleOrdinary && !settleOrdinary(result, notesResult?.note)) return null;
   if (captureSubmission) {
     // Settle the dispatched pair even if a newer send now owns the list and the card.
     const { draft, owner } = captureSubmission;
@@ -14081,24 +14181,51 @@ async function saveSelectedNote() {
   if (note.manuscript) { await saveManuscriptNote(note); return; }
   const key = ordinaryNoteKey(note);
   const sent = ordinaryNoteDrafts.get(key);
-  if (notesMutationPending || ordinaryNoteConflict(note, sent)) return;
+  const { notesSourceSha256, selection } = notesWorkspaceState;
+  if (notesMutationPending || ordinaryComposition || !notesSourceSha256 || ordinaryNoteConflict(note, sent)) return;
+  const title = notesDetailTitle?.value ?? '', body = notesDetailBody?.value ?? '';
+  if (title.trim().length > NOTES_CAPTURE_TITLE_LIMIT) {
+    setNotesWorkspaceStatus('Сократите заголовок до 512 знаков. Эмодзи могут занимать два знака.');
+    notesDetailTitle?.focus({ preventScroll: true });
+    return;
+  }
+  const generation = ordinaryCardGeneration;
+  ordinaryUpdateKey = key;
   await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_UPDATE, {
-    projectId: currentProjectId,
-    noteId: note.id,
-    title: notesDetailTitle?.value || '',
-    body: notesDetailBody?.value || '',
-  }, 'Заметка обновлена', null, saved => {
-    if (saved.id !== note.id || saved.manuscript || saved.deleted
-      || typeof saved.title !== 'string' || typeof saved.body !== 'string') return;
-    // During readback the displayed row still predates this acknowledged edit.
-    notesWorkspaceState.selection.confirmed = { id: saved.id, title: saved.title, body: saved.body };
+    projectId: currentProjectId, noteId: note.id, title, body, expectedNotesSourceSha256: notesSourceSha256,
+  }, 'Заметка обновлена', null, null, null, (result, saved) => {
+    ordinaryUpdateKey = null;
     const latest = ordinaryNoteDrafts.get(key);
-    if (latest === sent) ordinaryNoteDrafts.delete(key);
-    else if (latest) {
-      // The response confirms only what was sent. Keep subsequent typing.
-      latest.baseTitle = saved.title;
-      latest.baseBody = saved.body;
+    const visible = selection === notesWorkspaceState.selection && generation === ordinaryCardGeneration
+      && displayedNote()?.id === note.id;
+    const accepted = result?.ok !== false && result?.value?.ok !== false && saved?.id === note.id
+      && !saved.manuscript && !saved.deleted && saved.title === title.trim() && saved.body === body;
+    if (accepted) {
+      const confirmed = { id: saved.id, title: saved.title, body: saved.body };
+      if (visible) selection.confirmed = confirmed;
+      // A late IME input can still target this edit after the card changed.
+      if (ordinaryComposition?.key === key) ordinaryComposition.base = confirmed;
+      if (latest && latest === sent && visible) ordinaryNoteDrafts.delete(key);
+      else if (latest) {
+        latest.baseTitle = saved.title;
+        latest.baseBody = saved.body;
+        if (latest === sent) latest.review = true;
+      }
+    } else {
+      const error = result?.error;
+      const refused = result?.ok === false && error?.op === EXTRA_COMMAND_IDS.NOTES_UPDATE
+        && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(error.reason)
+        && error.code === 'E_' + error.reason;
+      if (latest && refused) {
+        if (latest.title === latest.baseTitle && latest.body === latest.baseBody) ordinaryNoteDrafts.delete(key);
+      } else if (latest) latest.review = true;
+      if (visible) {
+        if (!refused) notesSaveButton.disabled = true;
+        setNotesWorkspaceStatus(refused ? 'Не сохранено' : 'Сохранение не подтверждено. Откройте список заметок заново для сверки.');
+      }
     }
+    updateCaptureChoices();
+    return accepted && visible;
   });
 }
 

@@ -18798,6 +18798,9 @@ async function saveCopiedNoteWithAuthority(context, current, mutation, note, gua
   const pending = state.pending?.receipt;
   const requestDigest = computeHash(JSON.stringify([mutation.noteId, mutation.title ?? null, mutation.body ?? null]));
   const authority = pending?.details.intent;
+  // Only an authenticated PREPARED continuation may already have published
+  // the new bytes. Its request still belongs to the verified preimage.
+  if (!pending && publication.staleSource) throw notesPublicationFailure('E_NOTES_REVISION_STALE');
   const eligible = mutation.op === 'update' && typeof mutation.body === 'string' && !mutation.manuscriptRequest
     && note && !note.deleted && !note.manuscript;
   if (pending && (!eligible || requestDigest !== authority.requestDigest)) throw notesPublicationFailure();
@@ -18812,6 +18815,9 @@ async function saveCopiedNoteWithAuthority(context, current, mutation, note, gua
   if (!proof) {
     if (pending) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
     return write(current, null, null);
+  }
+  if (pending && publication.expectedSource && computeHash(proof.before) !== publication.expectedSource) {
+    throw notesPublicationFailure('E_NOTES_REVISION_STALE');
   }
   const runtime = activeStage10ApplicationBootstrap?.getRuntime();
   if (!runtime?.commitNotesPublication) throw notesPublicationFailure('E_NOTES_PUBLICATION_RUNTIME');
@@ -19437,6 +19443,22 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
   };
   const staleRevision = () => Object.assign(Error('NOTES_REVISION_STALE'), { code: 'E_NOTES_REVISION_STALE' });
   const initialNote = read.current.document.notes.find(note => note.id === mutation.noteId);
+  // The list revision covers the physical source, including hidden records.
+  // Normalizing a legacy document may supply a different timestamp per read.
+  const updating = mutation.op === 'update';
+  const pinned = updating && Object.hasOwn(payload, 'expectedNotesSourceSha256');
+  const expectedSource = pinned ? payload.expectedNotesSourceSha256 : null;
+  const legacyCopy = updating && !pinned && !Object.hasOwn(payload, 'editorMode')
+    && initialNote?.attachment?.nodeId && mutation.title === initialNote.title;
+  if (pinned ? typeof expectedSource !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSource)
+      : updating && !legacyCopy && (Object.hasOwn(payload, 'title') || Object.hasOwn(payload, 'editorMode'))) {
+    return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
+  }
+  const sourceChanged = source => pinned && (!source.sourceExists || computeHash(source.sourceText) !== expectedSource);
+  const initiallyStale = sourceChanged(read.current);
+  if (initiallyStale && !initialNote?.attachment?.nodeId) {
+    return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
+  }
   const needsProductQueue = mutation.op === 'update' && initialNote?.attachment?.nodeId
     && typeof mutation.body === 'string' && mutation.title === initialNote.title;
   try {
@@ -19451,7 +19473,10 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
         if (current.current.document.notes.some(note => note.id === mutation.noteId && note.manuscript)) {
           return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
         }
+        const staleSource = initiallyStale || sourceChanged(current.current);
         const write = async (before, preparedResult, pendingReceipt) => {
+          // A legacy full pair is valid only on the existing copied-note path.
+          if ((legacyCopy || staleSource) && !preparedResult) throw staleRevision();
           const notesGuard = () => assertNotesPublicationAllowed(port, context.projectId, lease, guard, pendingReceipt);
           await notesGuard();
           const result = preparedResult || context.notesStorage.applyNotesMutation(before.document, mutation, {
@@ -19516,7 +19541,7 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
         };
         return saveCopiedNoteWithAuthority(context, current.current, mutation,
           current.current.document.notes.find(note => note.id === mutation.noteId), guard,
-          { port, lease, commit, now: options.now }, write);
+          { port, lease, commit, now: options.now, expectedSource, staleSource }, write);
       });
     }, 'ordinary notes mutation');
     return await (needsProductQueue ? enqueueProductCommandTransaction(currentProjectName, queuedWrite) : queuedWrite());
@@ -19624,6 +19649,7 @@ async function handleWorkspaceProjectNotesQuery(payload = {}) {
     scope: typeof payload.scope === 'string' ? payload.scope : '',
     includeDeleted: payload.includeDeleted === true,
   });
+  if (read.current.sourceExists) projection.notesSourceSha256 = computeHash(read.current.sourceText);
   try {
     const source = await readCommentAuthoringContext();
     if (source.projectId !== context.projectId) throw Error('NOTE_PROJECT_CHANGED');
