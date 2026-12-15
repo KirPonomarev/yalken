@@ -85,7 +85,7 @@ async function until(read, label, timeout = 9000, onDeadline) {
     await delay(Math.max(0, Math.min(80, deadline - performance.now())));
   }
   const error = new Error(`${label}: readiness deadline exceeded`);
-  onDeadline?.(error);
+  onDeadline?.(error, deadline);
   throw error;
 }
 
@@ -5307,6 +5307,284 @@ function mac16FirstFailure() {
   };
 }
 
+function mac16FirstNotesBinding(bytes) {
+  const source = bytes.toString('utf8');
+  if (!Buffer.from(source).equals(bytes)) return { failure: 'notes-binding-invalid-utf8' };
+  const identifier = '[A-Za-z_$][\\w$]*';
+  const id = '(' + identifier + ')';
+  const literal = value => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  class BindingError extends Error {
+    constructor(reason) { super('notes-binding-' + reason); }
+  }
+  function one(input, pattern, stage) {
+    const matches = input.matchAll(pattern);
+    const first = matches.next();
+    if (first.done) throw new BindingError('missing-' + stage);
+    if (!matches.next().done) throw new BindingError('ambiguous-' + stage);
+    return first.value;
+  }
+  // These emitted bodies use strings and template interpolations but no
+  // slash tokens. Refuse an unfamiliar shape inside a candidate body.
+  function body(start, stage) {
+    const limit = Math.min(start + 16 * 1024, source.length);
+    function close(at, delimiter, depth) {
+      if (depth > 32) throw new BindingError('unsupported-' + stage);
+      for (let i = at; i < limit; i += 1) {
+        const char = source[i];
+        if (char === delimiter) return i;
+        if (delimiter === '}') {
+          if (char === '/') break;
+          if (char === '{' || char === '"' || char === "'" || char === '`') {
+            i = close(i + 1, char === '{' ? '}' : char, depth + 1);
+          }
+        } else if (char === '\\') i += 1;
+        else if (delimiter === '`' && char === '$' && source[i + 1] === '{') i = close(i + 2, '}', depth + 1);
+      }
+      throw new BindingError('unsupported-' + stage);
+    }
+    return source.slice(start, close(start, '}', 0));
+  }
+  const pattern = (value) => new RegExp(value, 'gu');
+  function point(index) {
+    const before = source.slice(0, index);
+    const lines = before.split(/\r\n|[\n\r\u2028\u2029]/u);
+    return { lineNumber: lines.length - 1, columnNumber: lines.at(-1).length };
+  }
+  try {
+    const chain = one(source, pattern('async function ' + id + '\\(\\)\\{if\\(!' + identifier + '\\|\\|!' + id + '\\|\\|!' + id +
+      '\\)return;let ' + id + '=\\+\\+' + id + ',' + id + '=\\2,' + id + '=\\3,' + id + '=await ' + id +
+      '\\(' + id + ',\\{projectId:\\6\\}\\);\\4!==\\5\\|\\|\\6!==\\2\\|\\|\\7!==\\3\\|\\|' + id +
+      '\\(\\8!=null&&\\8\\.ok&&\\8\\.projectId===\\6\\?\\8:null\\)\\}'), 'chain');
+    const [, refresh, project, scene, , latest, queryProject, , , bridge, query] = chain;
+    const bridgeSignature = one(source, pattern('async function ' + literal(bridge) + '\\(' + id + ',' + id + '=\\{\\}\\)\\{'), 'bridge');
+    const bridgeStart = bridgeSignature.index + bridgeSignature[0].length;
+    const bridgeCall = one(body(bridgeStart, 'bridge'),
+      pattern('window\\.electronAPI\\.invokeWorkspaceQueryBridge\\(\\{queryId:' + literal(bridgeSignature[1]) +
+        ',payload:' + literal(bridgeSignature[2]) + '\\}\\)'), 'bridge-call');
+    const [, catalog] = one(source, pattern('[,;]\\s*' + literal(query) + '=' + id + '\\.PROJECT_NOTES(?=[,;])'), 'query-alias');
+    const [, imported] = one(source, pattern('\\{WORKSPACE_QUERY_IDS:' + literal(catalog) + '(?:,[^{}]+)?\\}=' + id + '\\.default'), 'catalog-import');
+    const [, module] = one(source, pattern('var ' + literal(imported) + '=' + identifier + '\\(' + id + '\\(\\)\\);'), 'catalog-module');
+    const moduleStart = one(source, pattern('var ' + literal(module) + '=' + identifier + '\\(\\(' + id + ',' + id + '\\)=>\\{'), 'catalog-definition');
+    const catalogBody = body(moduleStart.index + moduleStart[0].length, 'catalog-definition');
+    const [, table] = one(catalogBody, pattern(literal(moduleStart[2]) + '\\.exports=Object\\.freeze\\(\\{WORKSPACE_QUERY_IDS:' + id + '[,}]'), 'catalog-export');
+    const notes = one(catalogBody, pattern('var ' + literal(table) + '=Object\\.freeze\\(\\{([^{}]*)\\}\\)'), 'catalog-table');
+    one(notes[1], /(?:^|,)PROJECT_NOTES:"query\.projectNotes"(?=,|$)/gu, 'project-notes');
+
+    const callback = one(source, pattern('window\\.electronAPI\\.onSetDirty\\(' + id + '=>\\{'), 'ack-handler');
+    const callbackStart = callback.index + callback[0].length;
+    const callbackBody = body(callbackStart, 'ack-handler');
+    const call = one(callbackBody, pattern(id + '\\|\\|' + literal(refresh) + '\\(\\)'), 'ack-call');
+    const dirty = call[1], message = callback[1];
+    const guard = one(callbackBody, pattern('let ' + id + '=' + literal(message) +
+      '\\.ack;if\\(\\1&&\\1\\.kind==="SAVED"\\)\\{[^{}]{0,150}\\1\\.savedGeneration===' + id + '\\)\\{'), 'saved-ack');
+    const savedBody = body(callbackStart + guard.index + guard[0].length, 'saved-generation');
+    if (guard.index + guard[0].length + savedBody.length >= call.index ||
+        !pattern('(?:[;,])' + literal(dirty) + '=!1(?=[,;])').test(savedBody)) throw new BindingError('missing-clean-ack');
+
+
+    // A qualified ACK and a later equal counter can rule out a missing console
+    // event. Refuse aliases, resets, or extra uses of the extracted counter.
+    const uses = [...source.matchAll(pattern('(?<![\\w$])' + literal(latest) + '(?![\\w$])'))];
+    const initial = one(source, pattern('[,;]\\s*' + literal(latest) + '=0(?=[,;])'), 'counter-initial');
+    const chainUses = uses.filter(use => use.index >= chain.index && use.index < chain.index + chain[0].length);
+    if (uses.length !== 3 || chainUses.length !== 2 || initial.index >= chain.index ||
+        !uses.some(use => use.index > initial.index && use.index < initial.index + initial[0].length)) {
+      throw new BindingError('counter-writes');
+    }
+    const callsite = one(chain[0], pattern(literal(bridge + '(' + query + ',{projectId:' + queryProject + '})')), 'position');
+    return {
+      hash: sha256(bytes), project, scene, latest, dirty, message, generation: guard[2],
+      bridgeQuery: bridgeSignature[1], bridgePayload: bridgeSignature[2],
+      sites: {
+        ack: point(callbackStart + call.index + dirty.length + 2),
+        request: point(chain.index + callsite.index),
+        bridge: point(bridgeStart + bridgeCall.index + 'window.electronAPI.'.length),
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof BindingError)) throw error;
+    return { failure: error.message };
+  }
+}
+
+function mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, fault) {
+  const unavailable = { state: fault ?? 'UNAVAILABLE' };
+  if (fault || !closed || !Number.isFinite(cutoff) || ![saved.epoch, saved.ack, saved.ackCount].every(
+    value => Number.isSafeInteger(value) && value > 0) || !Number.isSafeInteger(closed.counter)) return unavailable;
+  if (!closed.owned || closed.epoch !== saved.epoch || closed.generation !== saved.ack ||
+      marks.some(mark => !mark.owner || mark.epoch !== saved.epoch ||
+      mark.generation !== saved.ack || mark.serial !== closed.serial)) return { state: 'FOREIGN' };
+  const callbacks = marks.filter(mark => mark.kind === 'ack');
+  if (!callbacks.length || callbacks.length !== closed.callbacks || callbacks.length < saved.ackCount ||
+      callbacks.some(mark => !mark.clean || mark.saved !== saved.ack || mark.latest !== saved.ack)) return unavailable;
+  let ack, ordinal = 0;
+  let observedCounter = callbacks[0].counter;
+  let continuousPrefix = true;
+  const calls = [];
+  for (const mark of marks) {
+    if (mark.kind === 'ack') {
+      // Counter movement between observed calls leaves an unobserved request.
+      continuousPrefix &&= mark.counter === observedCounter;
+      ack = mark;
+      ordinal++;
+      observedCounter = mark.counter;
+      continue;
+    }
+    if (!ack || !mark.fromAck || !mark.requestOwner || mark.request !== ack.counter + 1 || mark.request !== mark.counter) {
+      return { state: 'FOREIGN' };
+    }
+    continuousPrefix &&= mark.request === observedCounter + 1;
+    calls.push({ request: mark.request, ackOrdinal: ordinal, time: mark.time, continuousPrefix });
+    observedCounter = mark.counter;
+  }
+  const onTime = calls.filter(mark => mark.time <= cutoff);
+  const first = onTime[0];
+  if (callbacks.length > 1 || onTime.length > 1) return {
+    state: callbacks.length > 1 ? 'AMBIGUOUS_ACK' : 'AMBIGUOUS_SEND',
+    callbacks: callbacks.length, ...(first?.continuousPrefix ? { request: first.request, ackOrdinal: first.ackOrdinal } : {}),
+  };
+  if (first) return first.continuousPrefix
+    ? { state: 'OBSERVED', callbacks: 1, request: first.request, ackOrdinal: first.ackOrdinal } : unavailable;
+  if (calls.length) return { state: 'LATE', callbacks: 1 };
+  // The range is independently closed with the stock monotone renderer
+  // counter. Silence on the debugger pipe alone cannot prove absence.
+  return expired && callbacks[0].time <= cutoff && closed.counter === callbacks[0].counter
+    ? { state: 'NO_SEND', callbacks: 1 } : unavailable;
+}
+
+function mac16FirstRendererCallObserver(now = () => performance.now()) {
+  const token = 'mac16-renderer-call-' + randomUUID();
+  const marks = [];
+  let frame, pin, binding, context, script, send, current, baseline, enabled, active, fault, cutoff, expired = false;
+  const fail = (why = 'UNAVAILABLE') => { fault ??= why; };
+  const atSite = (point, site) => point?.scriptId === script && point?.url === pin.url &&
+    point.lineNumber === site.lineNumber && point.columnNumber === site.columnNumber;
+  const object = (arg, type = 'object') => arg?.type === type && typeof arg.objectId === 'string' &&
+    arg.objectId.length <= 256 && arg.objectId;
+  function event({ method, sessionId, params = {} }) {
+    if (!frame) return;
+    if ((method === 'Target.detachedFromTarget' && (params.sessionId === frame.sessionId || params.targetId === frame.targetId)) ||
+        (['Target.targetDestroyed', 'Target.targetCrashed'].includes(method) && params.targetId === frame.targetId)) fail('FOREIGN');
+    const marked = method === 'Runtime.consoleAPICalled' && params.args?.[0]?.value === token;
+    if (sessionId !== frame.sessionId) { if (marked) fail('FOREIGN'); return; }
+    if (method === 'Runtime.executionContextCreated' && params.context?.auxData?.isDefault &&
+        params.context.auxData.frameId === frame.frameId) {
+      if (context || !Number.isSafeInteger(params.context.id) || !params.context.uniqueId) fail('FOREIGN');
+      else context = params.context;
+    }
+    if (method === 'Debugger.scriptParsed' && params.url === pin.url && params.executionContextId === context?.id) {
+      if (script || params.hash !== binding.hash) fail('FOREIGN');
+      else script = params.scriptId;
+    }
+    if ((method === 'Page.frameNavigated' && params.frame?.id === frame.frameId && params.frame.loaderId !== frame.loaderId) ||
+        (method === 'Page.frameDetached' && params.frameId === frame.frameId) ||
+        (method === 'Runtime.executionContextDestroyed' && params.executionContextId === context?.id) ||
+        method === 'Runtime.executionContextsCleared') fail('FOREIGN');
+    if (method === 'Debugger.paused') fail();
+    if (!active || !marked || fault) return;
+    try {
+      const [_, tag, value, ...objects] = params.args;
+      const kind = tag.value, stack = params.stackTrace?.callFrames ?? [];
+      const index = stack.findIndex(point => point.scriptId === script && point.url === pin.url);
+      const ack = kind === 'ack';
+      assert.ok((ack || kind === 'call') && params.type === 'debug' && params.executionContextId === context.id &&
+        atSite(stack[index], binding.sites[ack ? 'ack' : 'bridge']) && typeof value.value === 'string' &&
+        value.value.length <= 512 && marks.length < 24 && objects.length === (ack ? 5 : 4));
+      const refs = objects.slice(0, 4).map(arg => object(arg));
+      const reader = ack && object(objects[4], 'function');
+      assert.ok(refs.every(Boolean) && (!ack || reader));
+      const mark = JSON.parse(value.value);
+      assert.ok(Number.isSafeInteger(mark.counter) && mark.counter >= 0);
+      marks.push({ ...mark, kind, refs, reader, time: now(), fromAck:
+        atSite(stack[index + 1], binding.sites.request) && atSite(stack[index + 2], binding.sites.ack) });
+    } catch { fail(); }
+  }
+  async function arm({ driver, ownerFrame, owner, sites, sendBound, isCurrent }) {
+    if (!sites?.hash) { fail(); return; }
+    frame = ownerFrame; pin = owner; binding = sites; send = sendBound; current = isCurrent;
+    const armDeadline = now() + 1500;
+    const setup = (method, params) => send(method, params, workTimeout(armDeadline, 1000));
+    try {
+      assert.ok(current() && driver.targetId === frame.targetId && driver.sessionId === frame.sessionId);
+      await setup('Runtime.enable');
+      enabled = true;
+      await setup('Debugger.enable');
+      assert.ok(context && script && !fault);
+      const refs = 'document,window.__mac16FocusOwner,window.__mac16FocusOwner?.editor,window.__mac16FocusOwner?.view';
+      const hold = await setup('Runtime.evaluate', { contextId: context.id, expression:
+        '({refs:[' + refs + '],serial:window.__mac16Authoring?.serial,callbacks:window.__mac16Authoring?.ackCount})' });
+      baseline = object(hold.result);
+      assert.ok(baseline && !hold.exceptionDetails);
+      for (const point of Object.values(binding.sites)) {
+        const start = { scriptId: script, ...point };
+        const checked = await setup('Debugger.getPossibleBreakpoints', { start, end: { ...start, columnNumber: start.columnNumber + 1 } });
+        assert.deepEqual(checked.locations, [{ ...start, type: 'call' }]);
+      }
+      const literal = JSON.stringify;
+      const { project, scene, generation, latest, message, dirty, bridgeQuery, bridgePayload } = binding;
+      const isOwner = project + '===' + literal(pin.project) + '&&' + scene + '===' + literal(pin.scene);
+      const view = 'window.__mac16FocusOwner?.view';
+      const editor = 'window.__mac16FocusOwner?.editor';
+      const epoch = 'document.querySelector("#status")?.ordinarySaveDocumentEpoch';
+      const serial = 'window.__mac16Authoring?.serial';
+      const editorRoot = '#editor[data-editor-surface="tiptap"] .tiptap.ProseMirror';
+      const activeRow = '.tree__row[data-active-document="true"][aria-current="true"]';
+      const live = '((views, rows)=>views.length===1&&views[0]===' + view +
+        '&&rows.length===1&&rows[0].isConnected&&rows[0].dataset.documentId===' + literal(pin.scene) +
+        ')(document.querySelectorAll(' + literal(editorRoot) + '),document.querySelectorAll(' + literal(activeRow) + '))';
+      const owned = '(' + isOwner + '&&window.__mac16FocusDocument===document&&' + view +
+        '?.isConnected===true&&' + view + '.editor===' + editor + '&&' + editor + '?.view?.dom===' + view +
+        '&&window.__mac16Authoring?.last?.projectId===' + literal(pin.project) +
+        '&&window.__mac16Authoring?.last?.documentId===' + literal(pin.scene) + '&&' + live + ')';
+      const fields = 'owner:' + owned + ',epoch:' + epoch + ',generation:' + generation + ',serial:' + serial + ',counter:' + latest;
+      const reader = '(baseline,...refs)=>({owned:' + owned +
+        '&&baseline.refs.every((v,i)=>v===[' + refs + '][i])&&refs.every((v,i)=>v===baseline.refs[i%4])' +
+        '&&baseline.serial===' + serial + ',serial:' + serial + ',epoch:' + epoch + ',generation:' + generation + ',counter:' + latest +
+        ',callbacks:window.__mac16Authoring?.ackCount-baseline.callbacks})';
+      const saved = message + '?.ack?.kind==="SAVED"';
+      const requested = bridgeQuery + '==="query.projectNotes"';
+      const payload = bridgePayload + '?.projectId===' + literal(pin.project) +
+        '&&Object.keys(' + bridgePayload + ').join(",")==="projectId"';
+      for (const [kind, point, filter, extra, proof] of [
+        ['ack', binding.sites.ack, saved, ',clean:' + message + '.state===false&&!' + dirty +
+          ',saved:' + message + '.ack.savedGeneration,latest:' + message + '.ack.latestEditGeneration', ',(' + reader + ')'],
+        ['call', binding.sites.bridge, requested, ',requestOwner:' + payload + ',request:' + latest, ''],
+      ]) {
+        const location = { scriptId: script, ...point };
+        const condition = '(' + filter + '&&console.debug(' + literal(token) + ',' + literal(kind) +
+          ',JSON.stringify({' + fields + extra + '}),' + refs + proof + '),false)';
+        const result = await setup('Debugger.setBreakpoint', { location, condition });
+        assert.deepEqual(result.actualLocation, location);
+      }
+      active = current() && !fault;
+    } catch { fail(); }
+  }
+  return {
+    arm, event,
+    deadline(value) { cutoff = value; expired = true; },
+    async finish(saved) {
+      cutoff ??= now();
+      let closed;
+      try {
+        const ack = marks.find(mark => mark.kind === 'ack');
+        if (active && !fault && current() && ack) {
+          const observed = marks.length;
+          const reply = await send('Runtime.callFunctionOn', { objectId: ack.reader, silent: true, returnByValue: true,
+            functionDeclaration: 'function (...args) { return this(...args); }',
+            arguments: [baseline, ...marks.flatMap(mark => mark.refs)].map(objectId => ({ objectId })) }, 1000);
+          if (!reply.exceptionDetails && current() && marks.length === observed) closed = reply.result?.value;
+        }
+      } catch { fail(); }
+      active = false;
+      if (enabled) {
+        try { await send('Debugger.disable', {}, 1000); } catch { fail(); }
+      }
+      const sample = mac16FirstRendererCallReadback(marks, saved, closed, cutoff, expired, fault);
+      return { ...sample, ...(frame && script ? { frame: sha256(JSON.stringify(frame)), bundle: binding.hash } : {}) };
+    },
+  };
+}
+
 // These four non-pausing sites belong to one exact emitted renderer. A changed
 // bundle or moved V8 location makes the query observation unavailable.
 const mac16NotesBundle = 'd081fffad4f09a92eda410f90c042ed1c1c0b455916c5334ddb78c14e32c04a4';
@@ -5434,7 +5712,7 @@ function mac16QueryReadback(marks, epoch, generation, fault) {
 
 // The original Save and widget failure own the verdict. The two bounded child
 // samples become one collector receipt even if only the pre-verdict sample arrives.
-async function mac16ObserveSaveWindow(observed, observer, { save, widget, physical, firstFailure, emit }) {
+async function mac16ObserveSaveWindow(observed, observer, { save, widget, physical, firstFailure, emit, firstRenderer }) {
   let durable, reading;
   const readPhysical = async () => {
     try { await physical(durable); } catch { observed.physical.readFailed = true; }
@@ -5451,6 +5729,10 @@ async function mac16ObserveSaveWindow(observed, observer, { save, widget, physic
     firstFailure(error);
     throw error;
   } finally {
+    if (firstRenderer) {
+      try { observed.firstRendererCall = await firstRenderer.finish(observed); }
+      catch { observed.firstRendererCall = { state: 'UNAVAILABLE' }; }
+    }
     try { observed.query = await observer.finish(observed.epoch, observed.ack); }
     catch { observed.query = { state: 'UNAVAILABLE' }; }
     await (reading ?? readPhysical());
@@ -5541,8 +5823,11 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
   const focusFrame = phase === 'cold' ? null : mac16FocusFrameWitness();
   trace.at('pipe-setup');
   const notesObserver = phase === 'warm' ? mac16NotesObserver() : null;
+  const firstRenderer = phase === 'warm' && session.diagnostic.bundleHash !== mac16NotesBundle
+    ? mac16FirstRendererCallObserver() : null;
   const pipe = connectPipe(child, focusFrame ? event => {
     notesObserver?.event(event);
+    firstRenderer?.event(event);
     focusFrame.observe(event);
     confirm?.observe(event);
   } : undefined, confirm ? 3 : 1);
@@ -5557,7 +5842,7 @@ async function mac16HistorySession(session, phase, exercise, trace, deadline = p
     const driver = await mac14Editor(cdp, rendererPath, 'MAC-16', trace);
     trace.at('session-exercise');
     const result = await exercise({ driver, cdp, rendererPath, confirm, focusFrame, deadline, pid: child.pid,
-      trace, mark: trace.checkpoint, notesObserver, diagnostic: session.diagnostic });
+      trace, mark: trace.checkpoint, notesObserver, firstRenderer, diagnostic: session.diagnostic });
     trace.at('session-confirm-sequence');
     confirm?.complete();
     completed = true;
@@ -5826,7 +6111,7 @@ async function mac16CreateSibling(driver, projectId, roman, parent, sameFrame, t
   return sibling;
 }
 
-async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark, pid, notesObserver, diagnostic }, root, prepared, startup) {
+async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusFrame, deadline, trace, mark, pid, notesObserver, firstRenderer, diagnostic }, root, prepared, startup) {
   const { intro, insertion, passage, siblingText, noteText, siblingNoteText, projectName } = mac16Fixture;
   const archive = intro + passage;
   const current = intro + insertion + passage;
@@ -6074,6 +6359,15 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
     selectedNote: { id: firstNote.id, leaf: selected.leaf, offset: 82, body: noteText, textHash: sha256(current) },
     peerNote: { id: neighborNote.id, leaf: neighbor.leaf, offset: 25, body: siblingNoteText, textHash: sha256(siblingText) } };
   await notesObserver.arm(driver, frame, expectedNotes, diagnostic.bundleHash);
+  await firstRenderer?.arm({
+    driver, ownerFrame: frame, owner: expectedNotes, sites: diagnostic.firstNotes,
+    isCurrent: () => focusFrame.focusCurrent(frame, caretFrame),
+    async sendBound(method, params, timeout) {
+      const result = await cdp(method, params, frame.sessionId, timeout, true);
+      if (!result.qualifies()) throw new Error('MAC-16 renderer call observation reply unbound');
+      return result.reply;
+    },
+  });
   const stockWidgetRead = '(' + mac16WidgetOnScreen + ')((' + mac16ReadEditor + ')())';
   const withOwnedDecoration = (read, expected) => '(() => { const sample = ' + read +
     '; if (sample) sample.ownedDecoration = (' + mac16ReadOwnedDecoration + ')(sample, ' + JSON.stringify(expected) +
@@ -6126,7 +6420,8 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   };
   await mac16ObserveSaveWindow(observed, notesObserver, {
     save: () => save(first, current, observed, readBeforeOwned),
-    widget: () => mac16VisibleReference(observedEditor, first, noteText, offset(current), trace),
+    widget: () => mac16VisibleReference(observedEditor, first, noteText, offset(current), trace, firstRenderer),
+    firstRenderer,
     async physical(durable) {
       savedNoteHash = await mac16PostSavePhysical(observed.physical, prepared, readback, durable);
     },
@@ -6264,7 +6559,7 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   return { projectId, first, current, book, documents, selected, undone };
 }
 
-async function mac16VisibleReference(editor, sceneId, noteText, offset, trace) {
+async function mac16VisibleReference(editor, sceneId, noteText, offset, trace, firstRenderer) {
   const expected = [{ label: 'Сноска 1: ' + noteText, ordinal: '1', offset }];
   return until(async () => {
     trace?.at('widget-read');
@@ -6280,7 +6575,7 @@ async function mac16VisibleReference(editor, sceneId, noteText, offset, trace) {
     // During normal remapping the same existing widget can still show its old offset.
     trace?.at('widget-offset');
     return state.widgets[0].offset === offset ? state.widgets : null;
-  }, 'MAC-16 owned footnote widget at exact UTF-16 offset');
+  }, 'MAC-16 owned footnote widget at exact UTF-16 offset', undefined, (_, deadline) => firstRenderer?.deadline(deadline));
 }
 
 async function mac16CheckRebasedAuthority(protectedBook, trace) {
@@ -6374,7 +6669,7 @@ async function mainMac16History(trace) {
   const tree = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
   trace.at('asar-reader');
   const { extractFile } = createRequire(import.meta.url)('@electron/asar');
-  let bundleHash, rendererSHA;
+  let bundleHash, rendererSHA, firstNotes;
   for (const path of ['src/main.js', 'src/renderer/index.html', 'src/preload.bundle.cjs', 'src/renderer/editor.bundle.js']) {
     trace.at('package-source-role');
     const expected = path.includes('.bundle.') ? readOwnedFile(resolve(path))
@@ -6385,6 +6680,7 @@ async function mainMac16History(trace) {
       const lines = expected.toString().split('\n');
       rendererSHA = sha256(expected);
       if (mac16NotesSites.every(([, line, col, prefix]) => lines[line]?.startsWith(prefix, col))) bundleHash = rendererSHA;
+      firstNotes = mac16FirstNotesBinding(expected);
     }
   }
   trace.at('package-seal');
@@ -6404,7 +6700,7 @@ async function mainMac16History(trace) {
   try {
     if (realpathSync(process.argv[1]) === modulePath) observer = markdownFile(modulePath).proof.sha256;
   } catch { /* The collector will classify missing module identity separately. */ }
-  const diagnostic = { bundleHash, rendererSHA,
+  const diagnostic = { bundleHash, rendererSHA, firstNotes,
     binding: { head, tree, asar: sealed[0].sha256, run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, observer } };
   const session = { root, executable, asar, sealed, tmp, assertProfile, diagnostic };
   trace.at('package-receipt');
@@ -7520,7 +7816,8 @@ async function testMac16History() {
   });
 }
 
-export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration };
+export { mac16NotesObserver, mac16ObserveSaveWindow, mac16PostSavePhysical, mac16ReadOwnedDecoration, mac16MatchOwnedDecoration,
+  mac16FirstNotesBinding, mac16FirstRendererCallObserver, mac16FirstRendererCallReadback };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === '--mac16-history-selftest') await testMac16History();
