@@ -21864,7 +21864,8 @@ function getAtlasAssociationDraft() {
   if (!atlasAssociationAuthorDrafts.has(currentProjectId)) atlasAssociationAuthorDrafts.set(currentProjectId, {
     projectId: currentProjectId, fields: { associationKind: '', sourceEntityId: '', targetEntityId: '', direction: 'DIRECTED', scopeKind: 'SCENE' },
     causalFields: { causalRelation: '', sourcePropositionId: '', targetPropositionId: '' }, causalBasis: null,
-    revision: 0, source: null, selectedId: '', intentId: '', offset: 0, dirty: false, pending: null, status: '', form: null, controls: {}, actions: {},
+    revision: 0, source: null, selectedId: '', selectedRevision: null, intentId: '', offset: 0,
+    dirty: false, pending: null, status: '', form: null, controls: {}, actions: {},
   });
   return atlasAssociationAuthorDrafts.get(currentProjectId);
 }
@@ -21876,9 +21877,11 @@ function getAtlasAssociationState(entry) {
 }
 
 function getAtlasAssociationSelectedRow(entry, state = getAtlasAssociationState(entry)) {
-  const id = entry.selectedId || entry.intentId;
-  const row = state?.rows.find(value => value.associationId === id) || (state?.selected?.associationId === id ? state.selected : null);
-  return row && /^[a-f0-9]{64}$/.test(row.recordHash || '') && reviewSurfaceIsPlainObject(row.latest) ? row : null;
+  const { selectedId: id, selectedRevision: basis } = entry;
+  if (!state || !id || !basis || basis.projectId !== state.projectId || basis.associationId !== id) return null;
+  const row = state.rows.find(value => value.associationId === id) || (state.selected?.associationId === id ? state.selected : null);
+  return row && typeof row.recordHash === 'string' && /^[a-f0-9]{64}$/.test(row.recordHash) && row.recordHash === basis.recordHash
+    && reviewSurfaceIsPlainObject(row.latest) && ['active', 'retracted'].includes(basis.status) && row.latest.status === basis.status ? row : null;
 }
 
 function isAtlasAssociationPresentationCurrent(entry) {
@@ -21958,6 +21961,10 @@ async function refreshAtlasAssociationCausalChoices(entry, move = null) {
 function syncAtlasAssociationForm(entry) {
   if (!entry.form) return;
   const state = getAtlasAssociationState(entry), selected = getAtlasAssociationSelectedRow(entry, state);
+  // A refresh may advance the manifest, but it cannot select a different revision for the author.
+  const intentExists = entry.intentId && (state?.selected?.associationId === entry.intentId
+    || state?.rows.some(row => row.associationId === entry.intentId));
+  const conflict = Boolean(state && (entry.selectedId ? !selected : intentExists));
   if (state && entry.entityCatalog !== state.entities) {
     entry.entityCatalog = state.entities; entry.entityIds = new Set(state.entities.map(row => row.entityId));
   }
@@ -22008,9 +22015,11 @@ function syncAtlasAssociationForm(entry) {
     && entry.fields.sourceEntityId !== entry.fields.targetEntityId;
   const kind = Boolean(entry.fields.associationKind.trim()) && entry.fields.associationKind.length <= 200;
   const causalReady = !causal || Object.entries(propositionOptions).every(([key, rows]) => rows.some(row => row.factId === entry.causalFields[key]));
-  entry.actions.record.disabled = !active || pending || !state || !pair || !kind || !causalReady || !sourceCurrent;
-  entry.actions.record.textContent = selected ? selected.latest.status === 'retracted' ? 'Восстановить связь' : 'Сохранить изменение' : 'Сохранить связь';
-  entry.actions.retract.disabled = !active || pending || entry.dirty || !state || !selected || selected.latest.status !== 'active' || localDirty || localEditGeneration !== lastAckedGeneration;
+  entry.actions.record.disabled = !active || pending || !state || conflict || !pair || !kind || !causalReady || !sourceCurrent;
+  entry.actions.record.textContent = !entry.selectedId ? 'Сохранить связь'
+    : entry.selectedRevision?.status === 'retracted' ? 'Восстановить связь' : 'Сохранить изменение';
+  entry.actions.retract.disabled = !active || pending || entry.dirty || !selected || selected.latest.status !== 'active'
+    || localDirty || localEditGeneration !== lastAckedGeneration;
   entry.actions.source.disabled = !active || pending || localDirty || localEditGeneration !== lastAckedGeneration || !currentDocumentId;
   for (const key of ['reload', 'discard']) entry.actions[key].disabled = !active || pending;
   for (const [key, control] of Object.entries(entry.controls)) {
@@ -22019,8 +22028,14 @@ function syncAtlasAssociationForm(entry) {
   for (const { button, row } of entry.savedButtons || []) button.disabled = !active || entry.dirty || pending || (button.dataset.atlasAssociationSavedAction === 'open' && row.sourceState !== 'current');
   entry.form.setAttribute('aria-busy', pending ? 'true' : 'false');
   const quote = entry.source?.quote;
-  entry.sourceNotice.textContent = quote ? `Источник: ${quote.slice(0, 160)}${quote.length > 160 ? '…' : ''} (${quote.length} знаков). ${isAtlasAssociationSourceCurrent(entry) ? 'Сохранённое выделение.' : 'Источник изменился: сохраните сцену и выберите фрагмент снова.'}`
+  entry.sourceNotice.textContent = quote ? `Источник: ${quote.slice(0, 160)}${quote.length > 160 ? '…' : ''} (${quote.length} знаков). ${sourceCurrent ? 'Сохранённое выделение.' : 'Источник изменился: сохраните сцену и выберите фрагмент снова.'}`
     : 'Сохраните сцену, выделите источник связи и нажмите «Использовать выделение».';
+  if (conflict) {
+    entry.notice.textContent = entry.dirty
+      ? 'Версия связи изменилась или недоступна. Ввод сохранён. Чтобы выбрать связь заново, сначала сбросьте ввод.'
+      : 'Версия связи изменилась или недоступна. Выберите актуальную связь заново.';
+    return;
+  }
   entry.notice.textContent = entry.status || (!state ? 'Данные связей недоступны. Ввод сохранён; обновите связи.'
     : !pair ? 'Выберите двух разных участников из Atlas.' : !kind ? 'Укажите тип связи (до 200 знаков).'
       : !causalReady ? 'Подтвердите выделение и выберите два сохранённых утверждения.' : 'Изменения сохраняются отдельным действием.');
@@ -22092,7 +22107,9 @@ function getAtlasAssociationAuthorForm(entry) {
         else {
           entry.fields = { associationKind: '', sourceEntityId: '', targetEntityId: '', direction: 'DIRECTED', scopeKind: 'SCENE' };
           entry.causalFields = { causalRelation: '', sourcePropositionId: '', targetPropositionId: '' }; entry.causalBasis = null;
-          entry.selectedId = ''; entry.intentId = ''; entry.source = null; entry.dirty = false; entry.revision++; entry.status = 'Ввод сброшен. Сохранённые связи остаются в проекте.'; syncAtlasAssociationForm(entry);
+          entry.selectedId = ''; entry.selectedRevision = null; entry.intentId = ''; entry.source = null;
+          entry.dirty = false; entry.revision++; entry.status = 'Ввод сброшен. Сохранённые связи остаются в проекте.';
+          syncAtlasAssociationForm(entry);
         }
       } catch (error) { console.error('ATLAS_ASSOCIATION_ACTION_FAILED', error); entry.status = 'Действие не подтверждено. Ввод сохранён; обновите связи.'; if (isAtlasAssociationPresentationCurrent(entry)) syncAtlasAssociationForm(entry); }
     });
@@ -22130,10 +22147,12 @@ async function runAtlasAssociationCommand(entry, operation) {
   syncAtlasAssociationForm(entry);
   if (!['record', 'retract'].includes(operation) || !isAtlasAssociationPresentationCurrent(entry) || entry.pending?.active || entry.actions[operation].disabled) return;
   const state = getAtlasAssociationState(entry), selected = getAtlasAssociationSelectedRow(entry, state), source = entry.source;
-  let id = selected?.associationId || entry.selectedId || entry.intentId;
+  if (!state || (entry.selectedId && !selected) || (operation === 'record' && !isAtlasAssociationSourceCurrent(entry))) return;
+  let id = entry.selectedId || entry.intentId;
   if (!id) { if (typeof window.crypto?.randomUUID !== 'function') { entry.status = 'Идентификатор связи недоступен. Ввод сохранён.'; syncAtlasAssociationForm(entry); return; }
     id = `atlas-association:${window.crypto.randomUUID()}`; entry.intentId = id; }
-  const payload = { operation, projectId: entry.projectId, associationId: id, expectedManifestRevision: state.manifestRevision, expectedAssociationHash: selected?.recordHash || '' };
+  const payload = { operation, projectId: entry.projectId, associationId: id,
+    expectedManifestRevision: state.manifestRevision, expectedAssociationHash: entry.selectedRevision?.recordHash || '' };
   if (operation === 'record') {
     Object.assign(payload, entry.fields, { expectedSceneRevision: source.sceneRevision,
       source: { sceneId: source.sceneId, startOffset: source.startOffset, endOffset: source.endOffset, sceneTextHash: source.sceneTextHash } });
@@ -22150,16 +22169,35 @@ async function runAtlasAssociationCommand(entry, operation) {
   try { result = await dispatchUiCommand('atlas.association.record', payload, { isCurrentPresentation: current }); }
   catch (error) { console.error('ATLAS_ASSOCIATION_COMMAND_FAILED', error); }
   finally { token.active = false; }
-  if (!current()) { if (entry.pending === token) { entry.pending = null; entry.status = 'Ответ относится к прежнему состоянию. Ввод сохранён; обновите связи.'; } if (present()) syncAtlasAssociationForm(entry); return; }
+  if (!current()) {
+    if (entry.pending === token) {
+      entry.pending = null;
+      entry.status = 'Ответ относится к прежнему состоянию. Ввод сохранён; обновите связи.';
+      if (isAtlasAssociationPresentationCurrent(entry)) syncAtlasAssociationForm(entry);
+    }
+    return;
+  }
   const value = result?.value, receipt = value?.result?.receipt;
   const accepted = result?.ok === true && value?.performed === true && value.commandAuthority === 'CommandKernel'
     && value.commandId === 'atlas.association.record' && value.result?.ok === true && receipt?.schemaVersion === 'command-kernel.receipt.v1'
     && receipt.commandId === 'atlas.association.record' && receipt.status === 'APPLIED' && receipt.capabilityRevalidated === true && receipt.storageWritten === true;
-  if (accepted) { entry.selectedId = id; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.dirty = false;
-    entry.status = operation === 'retract' ? 'Связь отозвана. Вся история сохранена.' : selected ? 'Изменение связи сохранено.' : 'Авторская связь сохранена.'; }
-  else entry.status = 'Сохранение не подтверждено. Ввод сохранён; обновите связи перед повтором.';
-  entry.pending = null; syncAtlasAssociationForm(entry);
+  if (accepted) {
+    // Bind only the revision returned by this command, never the first row read after it.
+    const session = value.result.session;
+    const project = session?.coreState?.data?.projects?.[entry.projectId];
+    const saved = project?.atlas?.authoredAssociations?.[id];
+    const status = operation === 'retract' ? 'retracted' : 'active';
+    entry.selectedRevision = session?.projectId === entry.projectId && session.sessionId === receipt.sessionId
+      && project?.id === entry.projectId && saved?.projectId === entry.projectId && saved.id === id
+      && Array.isArray(saved.revisions) && saved.revisions.at(-1)?.status === status
+      ? { projectId: entry.projectId, associationId: id, recordHash: hashCanonicalValue(saved), status } : null;
+    entry.selectedId = id; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.dirty = false;
+    entry.status = operation === 'retract' ? 'Связь отозвана. Вся история сохранена.'
+      : selected ? 'Изменение связи сохранено.' : 'Авторская связь сохранена.';
+  } else entry.status = 'Сохранение не подтверждено. Ввод сохранён; обновите связи перед повтором.';
+  entry.pending = null;
   if (accepted && present()) await refreshAtlasRelationDossier({ isCurrent: present });
+  if (present()) syncAtlasAssociationForm(entry);
 }
 
 async function navigateAtlasAssociationSource(row, projectId, manifestRevision, sceneRevision, current) {
@@ -22204,10 +22242,15 @@ function renderAtlasAuthoredAssociations(parent, entry) {
       entry.savedButtons.push({ button, row });
       button.addEventListener('click', async () => {
         if (button.disabled || !button.isConnected || !isAtlasAssociationPresentationCurrent(entry) || entry.dirty || entry.pending?.active || getAtlasAssociationState(entry)?.projectionHash !== state.projectionHash) return;
-        if (action === 'select') { entry.selectedId = row.associationId; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.revision++;
+        if (action === 'select') {
+          entry.selectedRevision = { projectId: state.projectId, associationId: row.associationId, recordHash: row.recordHash, status: latest.status };
+          entry.selectedId = row.associationId; entry.intentId = ''; entry.source = null; entry.causalBasis = null; entry.revision++;
           entry.causalFields = { causalRelation: latest.causal?.relation || '', sourcePropositionId: latest.causal?.source.propositionId || '',
             targetPropositionId: latest.causal?.target.propositionId || '' };
-          for (const key of Object.keys(entry.fields)) entry.fields[key] = latest[key]; entry.status = 'Связь выбрана. Для изменения снова укажите сохранённое выделение.'; syncAtlasAssociationForm(entry); }
+          for (const key of Object.keys(entry.fields)) entry.fields[key] = latest[key];
+          entry.status = 'Связь выбрана. Для изменения снова укажите сохранённое выделение.';
+          syncAtlasAssociationForm(entry);
+        }
         else try { await openAtlasAssociationSource(entry, row); } catch (error) { console.error('ATLAS_ASSOCIATION_NAVIGATION_FAILED', error); if (isAtlasAssociationPresentationCurrent(entry)) { entry.status = 'Источник не открыт. Обновите связи и проверьте сцену.'; syncAtlasAssociationForm(entry); } }
       });
       section.append(button);
