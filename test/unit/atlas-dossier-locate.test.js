@@ -2586,3 +2586,587 @@ test('registered Dossier Locate selects the restored scene after retained Delete
     physical: baseline.map(scene => ({ id: scene.id, body: scene.wp201.sceneDigest, marker: scene.markerSha })),
   }));
 });
+
+// The registered Main owns scheduling and computation. Hold individual awaits
+// without synthesizing either a scheduler reply or an evidence ledger.
+async function observeDossierMain(open, observed) {
+  const Module = require('node:module');
+  const main = require.resolve('../../src/main.js');
+  const analytics = require('../../src/derived/atlas/atlasAnalyticsScheduler.cjs');
+  const load = Module._load, compile = Module.prototype._compile;
+  try {
+    Module._load = function (id, parent, ...args) {
+      const loaded = load.call(this, id, parent, ...args);
+      if (parent?.filename !== main || loaded !== analytics) return loaded;
+      return { ...loaded, createAtlasAnalyticsScheduler(options) {
+        const stock = observed.scheduler = analytics.createAtlasAnalyticsScheduler(options);
+        return { ...stock,
+          synchronizeSource(input) {
+            observed.syncs.push(input.sourceRevision);
+            return stock.synchronizeSource(input);
+          },
+          schedule(input) {
+            return observed.schedule ? observed.schedule(input, stock) : stock.schedule(input);
+          },
+        };
+      } };
+    };
+    Module.prototype._compile = function (source, filename) {
+      if (filename === main) source += `
+module.exports.traceDossier = observe => {
+  const load = loadAtlasEntityDossierModule;
+  loadAtlasEntityDossierModule = async () => {
+    const module = await load();
+    return { ...module, deriveAtlasEntityDossier(input) {
+      observe(input.coreState.data.projects[input.params.projectId]);
+      return module.deriveAtlasEntityDossier(input);
+    } };
+  };
+};`;
+      return compile.call(this, source, filename);
+    };
+    const f = await open();
+    f.host.main.traceDossier(project => observed.derived.push(
+      project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision])));
+    return f;
+  } finally {
+    Module.prototype._compile = compile;
+    Module._load = load;
+  }
+}
+
+function pauseDossier() {
+  const reached = Promise.withResolvers(), release = Promise.withResolvers();
+  return {
+    stop(value) { reached.resolve(value); return release.promise; },
+    resume: release.resolve,
+    wait(pending) {
+      return Promise.race([reached.promise, pending.then(reply =>
+        assert.fail('Request ended before the expected boundary: ' + JSON.stringify(reply?.error)))]);
+    },
+  };
+}
+
+async function openDossierPair(t) {
+  const { EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const entityId = 'dossier-anna';
+  const observed = { syncs: [], derived: [] };
+  const f = await observeDossierMain(() => openSavedTopologyDossierBook(t, 'Saved evidence',
+    [{ blocks: ['🧭 Anna walks.'] }, { name: 'Other scene', blocks: ['Scene Anna.'] }],
+    entityId, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN), observed);
+  const { projectId } = f;
+  for (const [id, name] of [[entityId, 'Anna'], ['dossier-mira', 'Mira'], ['dossier-scene', 'Scene']]) {
+    await f.ok('atlas.entity.create', { projectId, entityId: id, name, entityKind: 'character', editorMode: 'tiptap' });
+  }
+  const paths = await Promise.all(f.ids.map(async id => (await f.saved(id)).nodePath));
+  const read = (limit = 8, id = entityId) =>
+    f.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId: id, limit });
+  return { ...f, paths, read, entityId, observed };
+}
+
+function checkAnna(f, reply, mode, start = 3) {
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  const { atlasEntityDossier: dossier, analyticsScheduler } = reply;
+  assert.equal(analyticsScheduler.mode, mode);
+  assert.deepEqual([dossier.projectId, dossier.selectedEntityId, dossier.state], [f.projectId, f.entityId, 'ready']);
+  const rows = dossier.evidenceLedger.rows.filter(row => row.rowKind === 'observation');
+  assert.equal(rows.length, 2);
+  for (const [sceneId, offset] of [[f.ids[0], start], [f.ids[1], 6]]) {
+    const row = rows.find(item => item.sceneId === sceneId);
+    assert.deepEqual([row.evidenceState, row.evidenceAnchor.sceneId, row.quote, row.startOffset, row.endOffset],
+      ['CURRENT', sceneId, 'Anna', offset, offset + 4]);
+  }
+  return analyticsScheduler.jobId;
+}
+
+function checkDossierRefusal(reply, code = 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED') {
+  assert.deepEqual([reply.ok, reply.error?.code, Object.hasOwn(reply, 'atlasEntityDossier')], [false, code, false]);
+}
+
+test('registered Dossier refuses a single lost directory entry before replacing a complete result', async t => {
+  const f = await openDossierPair(t);
+  const [file] = f.paths;
+  const before = readFileSync(f.manifestPath);
+  const job = checkAnna(f, await f.read(), 'completed');
+  const list = fs.promises.readdir;
+  let omitted = false;
+  t.mock.method(fs.promises, 'readdir', async (folder, options) => {
+    const entries = await list(folder, options);
+    if (folder !== path.dirname(file) || omitted) return entries;
+    omitted = true;
+    return entries.filter(entry => entry.name !== path.basename(file));
+  });
+  const reply = await f.read();
+  assert.ok(omitted);
+  assert.deepEqual(readFileSync(f.manifestPath), before);
+  assert.equal(f.manifest().treeIdentity.nodes[f.ids[0]].present, true);
+  checkDossierRefusal(reply, 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED');
+  assert.equal(f.observed.syncs.length, 1);
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+  assert.equal(f.observed.derived.length, 1);
+});
+
+// Attach the second reader to the real, still active job. An early refusal
+// must unblock the test even if it happens before the second schedule call.
+function joinDossier(f, delayed) {
+  const running = pauseDossier(), joined = Promise.withResolvers();
+  let requests = 0;
+  f.observed.schedule = async (input, stock) => {
+    if (input.queryId !== WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER || requests >= 2) return stock.schedule(input);
+    if (++requests === 1) return stock.schedule({ ...input, async run(job) {
+      await running.stop(job.jobId);
+      return input.run(job);
+    } });
+    const result = stock.schedule(input);
+    joined.resolve();
+    const reply = await result;
+    if (delayed && reply.ok) await delayed.stop(reply.scheduler);
+    return reply;
+  };
+  return {
+    running,
+    async attach(reader) {
+      try {
+        await Promise.race([joined.promise, reader.then(reply => assert.fail('Join refused: ' + JSON.stringify(reply.error)))]);
+      } finally { running.resume(); }
+    },
+  };
+}
+
+test('Dossier owner and joiner both finish when the last directory read loses a scene', async t => {
+  const f = await openDossierPair(t);
+  const healthy = checkAnna(f, await f.read(7), 'completed');
+  const { running, attach } = joinDossier(f);
+  const list = fs.promises.readdir;
+  let visits = 0;
+  t.mock.method(fs.promises, 'readdir', async (folder, options) => {
+    const entries = await list(folder, options);
+    if (folder === path.dirname(f.paths[0]) && ++visits === 4) {
+      return entries.filter(entry => entry.name !== path.basename(f.paths[0]));
+    }
+    return entries;
+  });
+  const owner = f.read();
+  await running.wait(owner);
+  const reader = f.read();
+  await attach(reader);
+  for (const reply of await Promise.all([owner, reader])) checkDossierRefusal(reply);
+  assert.equal(visits, 4);
+  const state = f.observed.scheduler.inspect();
+  assert.deepEqual(state.activeJobs, []);
+  assert.deepEqual(state.retainedJobs.map(job => job.jobId), [healthy]);
+  assert.equal(state.counters.coalesced, 1);
+  assert.equal(checkAnna(f, await f.read(7), 'retained'), healthy);
+  checkAnna(f, await f.read(), 'completed');
+});
+
+test('a late Dossier joiner cannot return an earlier quote or displace its replacement', async t => {
+  const f = await openDossierPair(t);
+  const delayed = pauseDossier();
+  const { running, attach } = joinDossier(f, delayed);
+  const owner = f.read();
+  await running.wait(owner);
+  const reader = f.read();
+  let fresh;
+  try {
+    await attach(reader);
+    const first = checkAnna(f, await owner, 'completed');
+    const proposed = await delayed.wait(reader);
+    assert.deepEqual([proposed.mode, proposed.jobId], ['coalesced', first]);
+    fs.writeFileSync(f.paths[0], composeObservablePayload({ doc: buildParagraphDocumentFromText('🧭 walks Anna.') }));
+    fresh = checkAnna(f, await f.read(), 'completed', 9);
+    assert.notEqual(fresh, first);
+  } finally { delayed.resume(); }
+  checkDossierRefusal(await reader);
+  assert.equal(checkAnna(f, await f.read(), 'retained', 9), fresh);
+  assert.equal(f.observed.derived.length, 2);
+});
+
+test('a delayed retained Dossier refuses a different file even with identical bytes', async t => {
+  const f = await openDossierPair(t);
+  const job = checkAnna(f, await f.read(), 'completed');
+  const file = f.paths[0];
+  const before = fs.statSync(file);
+  f.observed.schedule = async (input, stock) => {
+    const result = await stock.schedule(input);
+    assert.equal(result.scheduler.mode, 'retained');
+    const next = path.join(f.host.root, 'replacement.txt');
+    fs.copyFileSync(file, next);
+    fs.renameSync(next, file);
+    return result;
+  };
+  checkDossierRefusal(await f.read());
+  assert.notEqual(fs.statSync(file).ino, before.ino);
+  f.observed.schedule = null;
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+  assert.equal(f.observed.derived.length, 1);
+});
+
+test('returning to Anna does not revive either older Dossier choice before synchronization', async t => {
+  const f = await openDossierPair(t);
+  const earlier = [pauseDossier(), pauseDossier()], active = pauseDossier();
+  const readFile = fs.promises.readFile;
+  let held = 0;
+  t.mock.method(fs.promises, 'readFile', async (file, options) => {
+    const bytes = await readFile(file, options);
+    if (file === f.paths[0] && held < 2) await earlier[held++].stop();
+    return bytes;
+  });
+  f.observed.schedule = (input, stock) => stock.schedule({ ...input, async run(job) {
+    await active.stop(job.jobId);
+    return input.run(job);
+  } });
+  const first = f.read();
+  await earlier[0].wait(first);
+  const other = f.read(8, 'dossier-scene');
+  await earlier[1].wait(other);
+  const last = f.read();
+  let job;
+  try {
+    job = await active.wait(last);
+    for (const pause of earlier) pause.resume();
+    for (const reply of await Promise.all([first, other])) checkDossierRefusal(reply);
+    assert.equal(f.observed.syncs.length, 1);
+    assert.equal(f.observed.scheduler.inspect().counters.cancelled, 0);
+  } finally {
+    for (const pause of earlier) pause.resume();
+    active.resume();
+  }
+  assert.equal(checkAnna(f, await last, 'completed'), job);
+  assert.equal(f.observed.derived.length, 1);
+});
+
+// Hold only the explicit Locate response, after the destination refresh that
+// owns the shared job. Both consumers go through the registered Main bridge.
+test('registered Locate rechecks ownership of a shared Anna quote before focusing the editor', async t => {
+  const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, buildAtlasDossierLayoutPresentation, hashCanonicalValue,
+    positionForTextOffset, textOffsetForPosition };
+  for (const reassign of [false, true]) {
+    await t.test(reassign ? 'Reassign withdraws A and leaves B' : 'unchanged A remains selectable', async st => {
+      const f = await openDossierPair(st);
+      const { projectId, entityId, ids: [a, b], observed } = f;
+      const origin = await f.openScene(b);
+      const projection = await f.dossier();
+      const quote = id => projection.evidenceLedger.rows.find(row => row.sceneId === id && row.rowKind === 'observation');
+      const command = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
+      let open, moveMention, received, group, owner, reader;
+      registerProjectCommands({ registerCommand(spec, run) {
+        if (spec.id === command) open = run;
+        if (spec.id === 'atlas.observation.reassign') moveMention = run;
+      } }, { electronAPI: { async invokeUiCommandBridge({ commandId, payload, route }) {
+        assert.equal(route, 'command.bus');
+        if (commandId === 'atlas.observation.reassign') return f.raw(commandId, payload);
+        assert.deepEqual([commandId, payload.nodeId, payload.atlasDossierLocate], [command, a, true]);
+        const reply = await f.raw(commandId, payload);
+        assert.equal(reply.ok, true, JSON.stringify(reply.error));
+        assert.equal(reply.value.editorPublicationId, received.periodicBackupPublicationId);
+        ui.receive(received);
+        return reply;
+      } } });
+      const ui = mountPublishedDossier({ projectId, entityId, sceneId: a, projection, api, bridges: {
+        open: (_, payload) => open(payload),
+        async query(...args) {
+          if (!group) return f.query(...args);
+          if (!owner) return owner = f.query(...args);
+          await group.running.wait(owner);
+          reader = f.query(...args);
+          await group.attach(reader);
+          return reader;
+        },
+      } });
+      ui.receive(origin);
+      await ui.awaitRefresh();
+      const send = f.contents.send;
+      f.contents.send = function(channel, message) {
+        if (channel === 'editor:set-text') received = structuredClone(message);
+        return send.call(this, channel, message);
+      };
+      const count = observed.derived.length;
+      const delayed = pauseDossier();
+      group = joinDossier(f, delayed);
+      const action = ui.locate();
+      let job;
+      try {
+        const proposed = await delayed.wait(action);
+        job = checkAnna(f, await owner, 'completed');
+        assert.deepEqual([proposed.mode, proposed.jobId], ['coalesced', job]);
+        await ui.awaitRefresh();
+        assert.equal(ui.snapshot().documentId, a);
+        assert.deepEqual(ui.effects, []);
+        if (reassign) {
+          const scene = await f.query(WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId, nodeId: a });
+          const [mention] = scene.atlasCurrentScene.mentions;
+          assert.equal(mention.evidenceAnchor.projectId, projectId);
+          for (const [key, value] of Object.entries(quote(a).evidenceAnchor)) {
+            assert.equal(mention.evidenceAnchor[key], value, key);
+          }
+          const moved = await moveMention({
+            projectId, sceneId: a, sourceEntityId: entityId, targetEntityId: 'dossier-mira',
+            mentionId: mention.mentionId, evidenceAnchor: mention.evidenceAnchor,
+            reassignmentId: 'atlas-reassign-22222222-2222-4222-8222-222222222222',
+            reason: 'author-reviewed', editorMode: 'tiptap',
+          });
+          assert.equal(moved.ok, true, JSON.stringify(moved.error));
+          assert.equal(moved.value.result.receipt.status, 'APPLIED');
+        }
+      } finally {
+        group.running.resume();
+        delayed.resume();
+        f.contents.send = send;
+        await action;
+      }
+      assert.equal(observed.derived.length, count + 1);
+      if (reassign) {
+        checkDossierRefusal(await reader);
+        assert.deepEqual(ui.effects, []);
+        const fresh = await f.dossier();
+        assert.deepEqual(fresh.evidenceLedger.rows.filter(row => row.rowKind === 'observation'), [quote(b)]);
+      } else {
+        assert.equal(checkAnna(f, await reader, 'coalesced'), job);
+        assert.deepEqual(ui.effects, [['focus', a], ['select', a, 3, 7, 'Anna']]);
+        assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+        assert.equal(observed.derived.length, count + 1);
+      }
+    });
+  }
+});
+
+// Preserve text, offsets and byte length while moving the bold mark.
+function formattedAnna(word) {
+  const text = '🧭 Anna walks home.';
+  const i = text.indexOf(word);
+  return Buffer.from(composeObservablePayload({ doc: { type: 'doc', content: [{ type: 'paragraph', content: [
+    { type: 'text', text: text.slice(0, i) }, { type: 'text', text: word, marks: [{ type: 'bold' }] },
+    { type: 'text', text: text.slice(i + word.length) },
+  ] }] } }));
+}
+
+const sceneRevision = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+
+test('Dossier checks the ordered raw Core input even when both outside reads agree', async t => {
+  const f = await openDossierPair(t);
+  const [a, b] = f.paths;
+  const before = formattedAnna('Anna'), after = formattedAnna('walks');
+  assert.equal(before.length, after.length);
+  assert.notEqual(sceneRevision(before), sceneRevision(after));
+  assert.equal(parseObservablePayload(before.toString()).text, parseObservablePayload(after.toString()).text);
+  fs.writeFileSync(a, before);
+  const readFile = fs.promises.readFile;
+  let substitutions = 0;
+  const swap = t.mock.method(fs.promises, 'readFile', async (file, options) => {
+    if (file === a && options === undefined && /buildProductCoreStateForCurrentProject/.test(new Error().stack)) {
+      substitutions++;
+      return after;
+    }
+    return readFile(file, options);
+  });
+  const reply = await f.read();
+  swap.mock.restore();
+  assert.equal(substitutions, 1);
+  checkDossierRefusal(reply);
+  assert.deepEqual(f.observed.derived, []);
+  assert.deepEqual(f.observed.scheduler.inspect().retainedJobs, []);
+  checkAnna(f, await f.read(), 'completed');
+  assert.deepEqual(f.observed.derived[0], [[f.ids[0], sceneRevision(before)], [f.ids[1], sceneRevision(readFileSync(b))]]);
+});
+
+test('late book reads cannot cancel active work or evict fresh quotes after a formatting change', async t => {
+  const f = await openDossierPair(t);
+  const [a, b] = f.paths;
+  const { projectId, observed } = f;
+  const dossier = () => f.read();
+  const overview = () => f.query(WORKSPACE_QUERY_IDS.ATLAS_OVERVIEW, { projectId });
+  const matrices = () => f.query(WORKSPACE_QUERY_IDS.ATLAS_MATRICES, { projectId });
+  const before = formattedAnna('Anna'), after = formattedAnna('walks');
+  const readFile = fs.promises.readFile;
+  let hold;
+  t.mock.method(fs.promises, 'readFile', async (file, options) => {
+    const source = file === b && hold && options === undefined && /readAtlasAnalyticsSourceRecord/.test(new Error().stack);
+    const bytes = await readFile(file, options);
+    if (source) {
+      const current = hold;
+      hold = null;
+      await current.stop();
+    }
+    return bytes;
+  });
+  fs.writeFileSync(a, before);
+  for (const [old, current, active] of [
+    [overview, dossier, true], [matrices, dossier, false], [dossier, overview, true], [dossier, dossier, false],
+  ]) {
+    const next = readFileSync(a).equals(before) ? after : before;
+    const input = hold = pauseDossier(), running = pauseDossier();
+    const late = old();
+    let fresh, reply, job;
+    try {
+      await input.wait(late);
+      fs.writeFileSync(a, next);
+      if (active) observed.schedule = (request, stock) => stock.schedule({ ...request, async run(info) {
+        await running.stop(info.jobId);
+        return request.run(info);
+      } });
+      fresh = current();
+      job = active ? await running.wait(fresh) : (await fresh).analyticsScheduler.jobId;
+      const snapshot = observed.scheduler.inspect();
+      const syncs = observed.syncs.length;
+      input.resume();
+      const stale = await late;
+      assert.deepEqual([stale.ok, stale.error?.code], [false, 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED']);
+      assert.equal(observed.syncs.length, syncs);
+      assert.deepEqual(observed.scheduler.inspect(), snapshot);
+    } finally {
+      input.resume();
+      running.resume();
+      observed.schedule = null;
+      reply = await fresh;
+    }
+    assert.equal(reply.analyticsScheduler.jobId, job);
+    if (current === dossier) {
+      checkAnna(f, reply, 'completed');
+      assert.deepEqual(observed.derived.at(-1), [[f.ids[0], sceneRevision(next)], [f.ids[1], sceneRevision(readFileSync(b))]]);
+      const count = observed.derived.length;
+      assert.equal(checkAnna(f, await dossier(), 'retained'), job);
+      assert.equal(observed.derived.length, count);
+    } else {
+      assert.equal(reply.atlasOverview.state, 'ready');
+      const repeat = await overview();
+      assert.deepEqual([repeat.analyticsScheduler.mode, repeat.analyticsScheduler.jobId], ['retained', job]);
+    }
+  }
+  assert.equal((await matrices()).atlasMatrices.state, 'ready');
+});
+
+test('a late Dossier joiner rechecks the dependency generation after the final await', async t => {
+  const f = await openDossierPair(t);
+  const delayed = pauseDossier();
+  const { running, attach } = joinDossier(f, delayed);
+  const owner = f.read();
+  await running.wait(owner);
+  const reader = f.read();
+  const finalRead = pauseDossier();
+  let first, last;
+  try {
+    await attach(reader);
+    first = checkAnna(f, await owner, 'completed');
+    await delayed.wait(reader);
+    const readFile = fs.promises.readFile;
+    const trap = t.mock.method(fs.promises, 'readFile', async (file, options) => {
+      const source = file === f.paths[1] && options === undefined && /readAtlasAnalyticsSourceRecord/.test(new Error().stack);
+      const bytes = await readFile(file, options);
+      if (source) await finalRead.stop();
+      return bytes;
+    });
+    delayed.resume();
+    await finalRead.wait(reader);
+    trap.mock.restore();
+    // Invalidate only the original job. The current book bytes remain unchanged.
+    const { projectId } = f;
+    f.observed.scheduler.invalidate({ projectId, dependencyKeys: ['project:' + projectId + ':scenes'] });
+    last = checkAnna(f, await f.read(), 'completed');
+    assert.notEqual(last, first);
+  } finally { delayed.resume(); finalRead.resume(); }
+  checkDossierRefusal(await reader);
+  assert.equal(checkAnna(f, await f.read(), 'retained'), last);
+  assert.equal(f.observed.derived.length, 2);
+});
+
+test('Dossier rejects a retained reply across a different book and reopening the same project ID', async t => {
+  const f = await openDossierPair(t);
+  const first = checkAnna(f, await f.read(), 'completed');
+  const held = pauseDossier();
+  f.observed.schedule = async (input, stock) => {
+    const reply = await stock.schedule(input);
+    if (input.queryId === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER) await held.stop(reply.scheduler);
+    return reply;
+  };
+  const pending = f.read();
+  try {
+    assert.equal((await held.wait(pending)).mode, 'retained');
+    f.observed.schedule = null;
+    const other = await f.ok('cmd.project.lifecycle.create', { projectName: 'Another authoring session' });
+    assert.notEqual(other.projectId, f.projectId);
+    checkDossierRefusal(await f.read(), 'E_ATLAS_ANALYTICS_PROJECT_MISMATCH');
+    await f.ok('cmd.project.lifecycle.open', { projectId: f.projectId });
+  } finally { held.resume(); }
+  checkDossierRefusal(await pending);
+  assert.notEqual(checkAnna(f, await f.read(), 'completed'), first);
+});
+
+test('Dossier uses reading order as well as the shared sorted revision for joins and retained results', async t => {
+  const f = await openDossierPair(t);
+  const dir = path.dirname(f.paths[0]);
+  // Equal numeric prefixes and display names leave the discovery order significant.
+  for (const name of ['099_Legacy.txt', '99_Legacy.txt']) {
+    fs.writeFileSync(path.join(dir, name), name, { flag: 'wx' });
+  }
+  const list = fs.promises.readdir;
+  let reversed = false;
+  t.mock.method(fs.promises, 'readdir', async (folder, options) => {
+    const entries = await list(folder, options);
+    return folder === dir && reversed ? entries.reverse() : entries;
+  });
+  const first = await f.read();
+  const job = checkAnna(f, first, 'completed');
+  reversed = true;
+  const second = await f.read();
+  const other = checkAnna(f, second, 'completed');
+  assert.equal(first.analyticsScheduler.sourceRevision, second.analyticsScheduler.sourceRevision);
+  assert.notEqual(job, other);
+  const [before, after] = f.observed.derived;
+  assert.equal(before.length, 4);
+  assert.deepEqual(after, [...before.slice(0, 2), ...before.slice(2).reverse()]);
+  assert.equal(checkAnna(f, await f.read(), 'retained'), other);
+  reversed = false;
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+  assert.equal(f.observed.derived.length, 2);
+
+  const held = pauseDossier();
+  f.observed.schedule = (input, stock) => stock.schedule({ ...input, async run(info) {
+    await held.stop();
+    return input.run(info);
+  } });
+  const pending = f.read(7);
+  await held.wait(pending);
+  try {
+    reversed = true;
+    f.observed.schedule = null;
+    const fresh = await f.read(7);
+    checkAnna(f, fresh, 'completed');
+    assert.equal(f.observed.scheduler.inspect().counters.cancelled, 1);
+    assert.deepEqual(f.observed.derived.at(-1), after);
+  } finally { held.resume(); }
+  checkDossierRefusal(await pending, 'E_ATLAS_ANALYTICS_JOB_CANCELLED');
+  assert.equal(checkAnna(f, await f.read(), 'retained'), other);
+});
+
+test('refusing a Dossier proposal after the last revision check releases its waiting reader', async t => {
+  const f = await openDossierPair(t);
+  const { running, attach } = joinDossier(f);
+  const schedule = f.observed.schedule;
+  const confirmations = [];
+  f.observed.schedule = async (input, stock) => {
+    const result = await schedule(input, stock);
+    if (result.scheduler?.mode !== 'completed') return result;
+    fs.writeFileSync(f.paths[0], '🧭 walks Anna.');
+    return { ...result, confirmPublication(accepted) {
+      confirmations.push(accepted);
+      return result.confirmPublication(accepted);
+    } };
+  };
+  const first = f.read();
+  await running.wait(first);
+  const reader = f.read();
+  await attach(reader);
+  checkDossierRefusal(await first);
+  assert.deepEqual(confirmations, [false]);
+  checkDossierRefusal(await reader);
+  const state = f.observed.scheduler.inspect();
+  assert.deepEqual([state.activeJobs, state.retainedJobs], [[], []]);
+  f.observed.schedule = null;
+  checkAnna(f, await f.read(), 'completed', 9);
+});
