@@ -1916,6 +1916,186 @@ test('Ordinary Notes compares a continuing hidden composition with each fresh ro
   }
 });
 
+const sourceFieldsRefusal = { ok: false, error: {
+  op: 'cmd.project.notes.update', code: 'E_NOTES_SOURCE_FIELDS_UNSAFE', reason: 'NOTES_SOURCE_FIELDS_UNSAFE',
+} };
+
+test('Ordinary Notes retains a source refusal with the same draft after rereading the same bytes', async () => {
+  const f = notesWorkspaceFixture();
+  const raw = 'а'.repeat(511) + '🦊';
+  const b = { ...noteCard('B', 'B0', false), title: raw.slice(0, 512) };
+  const s = noteCard('S', 'S0', false);
+  const list = notesReply('same', [b, s]);
+  f.list();
+  await f.answer(0, list);
+  f.notesDetailBody.value = 'B1';
+  f.notesDetailBody.emit('input');
+  f.save();
+  assert.equal(f.commands[0].id, 'cmd.project.notes.update');
+  assert.deepEqual(f.commands[0].payload, { projectId: 'book', noteId: b.id, title: b.title,
+    body: 'B1', expectedNotesSourceSha256: list.notesSourceSha256 });
+  f.commands[0].resolve(sourceFieldsRefusal);
+  await f.tick();
+  const warning = f.notesStatusElement.textContent;
+  assert.match(warning, /не сохранено.*исходн/i);
+  assert.ok(f.unload());
+  assert.equal(f.queries.length, 1);
+  f.published();
+  await f.answer(1, list);
+  assert.equal(f.notesStatusElement.textContent, warning);
+  assert.deepEqual(f.fields(), [b.title, 'B1']);
+  assert.ok(f.unload());
+  f.pick('S');
+  assert.deepEqual(f.fields(), [s.title, s.body]);
+  assert.notEqual(f.notesStatusElement.textContent, warning);
+  f.pick('B');
+  assert.equal(f.notesStatusElement.textContent, warning);
+  f.edit(b.title, 'B2');
+  assert.notEqual(f.notesStatusElement.textContent, warning);
+  assert.ok(f.unload());
+  assert.equal(f.commands.length, 1);
+});
+
+test('Ordinary Notes binds a source warning to physical bytes even for identical public notes', async () => {
+  for (const conflict of [false, true]) {
+    const f = notesWorkspaceFixture();
+    const b = noteCard('B', 'B0', false);
+    const s = { ...noteCard('S', 'S0', false), title: 'а'.repeat(510) + '🦊' };
+    const digest = rows => require('node:crypto').createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    const before = notesReply('same', [b, s]);
+    before.notesSourceSha256 = digest([b, { ...s, title: s.title + 'X' }]);
+    f.list();
+    await f.answer(0, before);
+    f.edit(b.title, 'B1');
+    f.save();
+    f.commands[0].resolve(sourceFieldsRefusal);
+    await f.tick();
+    const warning = f.notesStatusElement.textContent;
+    assert.match(warning, /не сохранено.*исходн/i);
+    assert.ok(f.notesSaveButton.disabled);
+    const fresh = notesReply(conflict ? 'new' : 'same', [conflict ? { ...b, body: 'B3' } : b, s]);
+    fresh.notesSourceSha256 = digest(fresh.notes);
+    assert.notEqual(fresh.notesSourceSha256, before.notesSourceSha256);
+    f.published();
+    await f.answer(1, fresh);
+    assert.notEqual(f.notesStatusElement.textContent, warning);
+    assert.deepEqual(f.fields(), [b.title, 'B1']);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.notesSaveButton.disabled, conflict);
+    if (conflict) assert.match(f.notesStatusElement.textContent, /изменилась/);
+    assert.ok(f.unload());
+    f.save();
+    assert.equal(f.commands.length, conflict ? 1 : 2);
+    if (!conflict) assert.equal(f.commands[1].payload.expectedNotesSourceSha256, fresh.notesSourceSha256);
+  }
+});
+
+test('Ordinary Notes keeps a late source refusal off other owners, selections and edits', async () => {
+  for (const change of ['book', 'card', 'reselect', 'edit', 'retype', 'replaced', 'loading', 'new-source']) {
+    const { f, b, s } = await ordinaryList();
+    f.edit(b.title, 'B1');
+    f.save();
+    if (change === 'book') {
+      f.project('other'); f.list();
+      await f.answer(1, notesReply('initial', [b, s], 'other'));
+    }
+    if (change === 'card' || change === 'reselect') f.pick('S');
+    if (change === 'reselect') f.pick('B');
+    if (change === 'edit' || change === 'retype') f.edit('', 'B2');
+    if (change === 'retype') f.edit(b.title, 'B1');
+    if (['replaced', 'loading', 'new-source'].includes(change)) f.published();
+    if (change === 'replaced') await f.answer(1, notesReply('new', [b, s]));
+    const fields = f.fields();
+    f.commands[0].resolve(sourceFieldsRefusal);
+    await f.tick();
+    if (change === 'reselect') {
+      assert.deepEqual(f.selected(), ['B']);
+      assert.deepEqual(f.fields(), [b.title, 'B1']);
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+      assert.equal(f.evaluate('ordinaryNoteDrafts.get(ordinaryNoteKey(displayedNote())).refusedSource'), f.state().notesSourceSha256);
+      assert.equal(f.notesSaveButton.disabled, true);
+      assert.match(f.notesStatusElement.textContent, /не сохранено.*исходн/i);
+      f.save();
+      assert.equal(f.commands.length, 1);
+      assert.match(f.notesStatusElement.textContent, /не сохранено.*исходн/i);
+      f.pick('S');
+      assert.deepEqual(f.fields(), [s.title, s.body]);
+      assert.doesNotMatch(f.notesStatusElement.textContent, /исходн/i);
+      assert.equal(f.notesSaveButton.disabled, false);
+      f.pick('B');
+    } else if (change === 'loading') {
+      await f.answer(1, notesReply('initial', [b, s]));
+      assert.match(f.notesStatusElement.textContent, /не сохранено.*исходн/i);
+      assert.ok(f.notesSaveButton.disabled);
+    } else {
+      if (change === 'new-source') {
+        await f.answer(1, notesReply('new', [b, s]));
+        assert.equal(f.notesSaveButton.disabled, false);
+      }
+      assert.doesNotMatch(f.notesStatusElement.textContent, /исходн|не подтверждено/i);
+    }
+    assert.deepEqual(f.fields(), fields);
+    if (change === 'replaced' || change === 'new-source') {
+      assert.equal(f.evaluate('ordinaryNoteDrafts.values().next().value.refusedSource'), undefined);
+    }
+    if (change === 'card') {
+      assert.deepEqual(f.fields(), [s.title, s.body]);
+      f.published();
+      await f.answer(1, notesReply('initial', [b, s]));
+      assert.deepEqual(f.fields(), [s.title, s.body]);
+      assert.doesNotMatch(f.notesStatusElement.textContent, /исходн/i);
+      f.pick('B');
+      assert.deepEqual(f.fields(), [b.title, 'B1']);
+      assert.match(f.notesStatusElement.textContent, /не сохранено.*исходн/i);
+      assert.ok(f.notesSaveButton.disabled);
+    }
+    assert.equal(f.commands.length, 1);
+    assert.ok(f.unload());
+  }
+});
+
+test('Ordinary Notes edits one field without submitting the display normalization of the other', async () => {
+  for (const newline of ['\r\n', '\r', '\n']) {
+    for (const singleLine of [true, false]) {
+      const f = notesWorkspaceFixture();
+      // Model the value conversions of a text input and a textarea.
+      for (const [field, title] of [[f.notesDetailTitle, true], [f.notesDetailBody, false]]) {
+        let value = '';
+        Object.defineProperty(field, 'value', {
+          get: () => value,
+          set(text) { value = title ? text.replace(/[\r\n]/g, '') : text.replace(/\r\n?/g, '\n'); },
+        });
+      }
+      const original = 'A' + newline + 'B';
+      const b = { ...noteCard('B', singleLine ? 'B0' : original, false), title: singleLine ? original : 'T' };
+      const s = noteCard('S', 'S0', false);
+      const list = notesReply('initial', [b, s]);
+      f.list();
+      await f.answer(0, list);
+      assert.deepEqual(f.fields(), singleLine ? ['AB', 'B0'] : ['T', 'A\nB']);
+      const input = singleLine ? f.notesDetailBody : f.notesDetailTitle;
+      input.value = singleLine ? 'B1' : 'T1';
+      input.emit('input');
+      f.pick('S');
+      assert.deepEqual(f.fields(), [s.title, s.body]);
+      f.pick('B');
+      const fields = singleLine ? { title: original, body: 'B1' } : { title: 'T1', body: original };
+      const draft = f.evaluate('ordinaryNoteDrafts.get(ordinaryNoteKey(displayedNote()))');
+      assert.deepEqual([draft.title, draft.body], [fields.title, fields.body]);
+      f.save();
+      assert.equal(f.commands.length, 1);
+      assert.deepEqual(f.commands[0].payload, { projectId: 'book', noteId: b.id, ...fields,
+        expectedNotesSourceSha256: list.notesSourceSha256 });
+      const saved = { ...b, ...fields };
+      f.commands[0].resolve({ value: { ok: true, note: saved } });
+      await f.tick();
+      await f.answer(1, notesReply('new', [saved, s]));
+      assert.equal(f.unload(), false);
+      assert.deepEqual(f.fields(), singleLine ? ['AB', 'B1'] : ['T1', 'A\nB']);
+    }
+  }
+});
+
 test('Ordinary Notes waits for a new read after an uncertain Update and preserves a manual return', async () => {
   for (const changed of [false, true]) {
     const { f, b, s } = await ordinaryList();

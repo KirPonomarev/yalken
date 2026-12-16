@@ -18792,6 +18792,43 @@ function guardPhysicalNotesPublication(projectRoot, guard, adapter = fs) {
   };
 }
 
+// A matching source hash alone cannot detect data lost during normalization.
+// The form sends both fields, including the displayed value of an untouched one.
+function preservesOrdinaryNoteFields(sourceText, displayed, mutation, prepared) {
+  const source = JSON.parse(sourceText);
+  const rows = source?.notes;
+  if (!Array.isArray(rows) || rows.length !== prepared.notes.length
+      || (source.projectId !== undefined && source.projectId !== prepared.projectId)) return false;
+  const before = new Map(displayed.notes.map(row => [row.id, row]));
+  const after = new Map(prepared.notes.map(row => [row.id, row]));
+  if (!after.has(mutation.noteId) || after.size !== rows.length || before.size !== rows.length) return false;
+  for (const raw of rows) {
+    const shown = before.get(raw?.id);
+    const next = after.get(raw?.id);
+    if (!shown || !next) return false;
+    after.delete(raw.id);
+    for (const name of ['title', 'body']) {
+      const input = mutation[name];
+      const requested = name === 'title' ? input?.trim() : input;
+      // A slice at the title limit can itself end in whitespace. The public
+      // projection trims that suffix again before the form sends it back.
+      const projected = name === 'title' ? shown.title.trim() : shown.body;
+      // In a full pair, an HTML control can change the untouched field.
+      // A direct single-field command explicitly targets the supplied field.
+      const formValue = name === 'title' ? projected.replace(/[\r\n]/g, '').trim() : projected.replace(/\r\n?/g, '\n');
+      const fullPair = mutation.title !== undefined && mutation.body !== undefined;
+      const edited = raw.id === mutation.noteId && requested !== undefined && requested !== projected
+        && (!fullPair || requested !== formValue);
+      const expected = edited ? requested : Object.hasOwn(raw, name) ? raw[name] : '';
+      if (next[name] !== expected || (edited && !expected.isWellFormed())) return false;
+    }
+    for (const name of ['scope', 'sceneId', 'nodeId', 'attachment', 'manuscript']) {
+      if (Object.hasOwn(raw, name) && !isDeepStrictEqual(raw[name], next[name])) return false;
+    }
+  }
+  return true;
+}
+
 async function saveCopiedNoteWithAuthority(context, current, mutation, note, guard, publication, write) {
   const { port, lease, commit } = publication;
   const state = await port.inspectNotesPublication(context.projectId, guard, { allowAbsent: true });
@@ -18835,6 +18872,11 @@ async function saveCopiedNoteWithAuthority(context, current, mutation, note, gua
   if (pending && !isDeepStrictEqual(intent, authority)) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
   if (computeHash(current.sourceText) !== proof.currentDigest) throw notesPublicationFailure('E_NOTES_PUBLICATION_STALE');
   state.assertCurrent();
+  // A committed file only needs its authenticated continuation, never a rewrite.
+  if (proof.currentDigest !== afterNotesDigest
+    && !preservesOrdinaryNoteFields(proof.before, current.document, mutation, result.document)) {
+    return makeNotesCommandError(NOTES_UPDATE_COMMAND_ID, 'E_NOTES_SOURCE_FIELDS_UNSAFE', 'NOTES_SOURCE_FIELDS_UNSAFE');
+  }
   if (!pending) await runtime.commitNotesPublication(intent, 'PREPARED', lease, commit);
   const prepared = (await port.inspectNotesPublication(context.projectId, guard)).pending?.receipt;
   if (!prepared || !isDeepStrictEqual(prepared.details.intent, intent)) throw notesPublicationFailure();
@@ -19484,6 +19526,10 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
             ...(typeof options.now === 'function' ? { now: options.now } : {}),
           });
           if (!result.ok) return makeNotesCommandError(commandId, result.code, result.reason);
+          if (updating && !preparedResult
+            && !preservesOrdinaryNoteFields(before.sourceText, before.document, mutation, result.document)) {
+            return makeNotesCommandError(commandId, 'E_NOTES_SOURCE_FIELDS_UNSAFE', 'NOTES_SOURCE_FIELDS_UNSAFE');
+          }
           const beforeEffects = async () => {
             guard();
             const [manifestRaw, latest] = await Promise.all([
@@ -25874,8 +25920,8 @@ async function handleNotesUpdateCommand(payload = {}, options = {}) {
   }
   return runNotesMutationCommand(NOTES_UPDATE_COMMAND_ID, payload, {
     op: 'update',
-    title: typeof payload.title === 'string' ? payload.title : undefined,
-    body: typeof payload.body === 'string' ? payload.body : undefined,
+    ...(typeof payload.title === 'string' ? { title: payload.title } : {}),
+    ...(typeof payload.body === 'string' ? { body: payload.body } : {}),
     ...(Object.hasOwn(payload, 'manuscript') ? { manuscriptRequest: payload.manuscript } : {}),
   }, options);
 }
