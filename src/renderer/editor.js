@@ -36,7 +36,7 @@ import {
   setTiptapRuntimeHandlers,
   undoTiptap,
 } from './tiptap/index.js';
-import { positionForTextOffset } from './tiptap/textCoordinates.mjs';
+import { positionForTextOffset, textOffsetForPosition } from './tiptap/textCoordinates.mjs';
 import { storyInventory } from './tiptap/documentStories.mjs';
 import { createManuscriptBodyEditor, commentBodyDocumentForEditor, renderCommentBodyHtml } from './tiptap/manuscriptNotes.mjs';
 import { tableParagraphs } from '../io/documentTables.js';
@@ -19441,6 +19441,59 @@ function makeAtlasCommandButton(label, commandId, payload, options = {}) {
 
 let atlasDossierEvidenceRequest = null;
 
+function atlasDossierDividerRange(doc, canonicalText, anchor) {
+  let text = '';
+  let from;
+  let to;
+  let supported = true;
+  doc.forEach((block, blockPosition, index) => {
+    if (index > 0) text += '\n';
+    if (block.type.name === 'horizontalRule') return;
+    if (!block.isTextblock || !['paragraph', 'heading'].includes(block.type.name)) {
+      supported = false;
+      return;
+    }
+    block.forEach((node, position) => {
+      if (node.type.name === 'image') return;
+      if (node.type.name === 'hardBreak') {
+        text += '\n';
+        return;
+      }
+      if (!node.isText || /[\r\n]/u.test(node.text)) {
+        supported = false;
+        return;
+      }
+      const start = text.length;
+      text += node.text;
+      const end = text.length;
+      const contentPosition = blockPosition + 1 + position;
+      if (start <= anchor.startOffset && anchor.startOffset < end) from = contentPosition + anchor.startOffset - start;
+      if (start < anchor.endOffset && anchor.endOffset <= end) to = contentPosition + anchor.endOffset - start;
+    });
+  });
+  // An empty trailing paragraph can be present in Tiptap but omitted by the canonical codec.
+  return supported && from !== undefined && to !== undefined && text.startsWith(canonicalText)
+    && /^\n*$/u.test(text.slice(canonicalText.length)) ? { from, to } : null;
+}
+
+function atlasDossierTextRange(doc, canonicalText, anchor) {
+  const from = positionForTextOffset(doc, anchor.startOffset);
+  let to = positionForTextOffset(doc, anchor.endOffset);
+  // Inline images have a ProseMirror position but consume no manuscript text.
+  while (to > from) {
+    const previous = doc.resolve(to).nodeBefore;
+    if (previous?.type.name !== 'image') break;
+    to -= previous.nodeSize;
+  }
+  let dividerBeforeEnd = false;
+  doc.forEach((block, position) => {
+    if (position < to && block.type.name === 'horizontalRule') dividerBeforeEnd = true;
+  });
+  if (dividerBeforeEnd) return atlasDossierDividerRange(doc, canonicalText, anchor);
+  return to > from && textOffsetForPosition(doc, from) === anchor.startOffset
+    && textOffsetForPosition(doc, to) === anchor.endOffset ? { from, to } : null;
+}
+
 async function openAtlasDossierEvidenceInScene(button) {
   const request = { onDestinationRefresh: null };
   atlasDossierEvidenceRequest = request;
@@ -19553,13 +19606,25 @@ async function openAtlasDossierEvidenceInScene(button) {
     const focusOrigin = document.activeElement;
     if (tiptap) await new Promise(resolve => requestAnimationFrame(resolve));
     if (document.activeElement !== focusOrigin || !canSelect()) return unavailable();
+    let range;
+    if (tiptap) {
+      range = atlasDossierTextRange(sourceDoc, manuscript.text, anchor);
+      if (!range) return unavailable();
+      let containsImage = false;
+      let containsDivider = false;
+      sourceDoc.nodesBetween(range.from, range.to, node => {
+        if (node.type.name === 'image') containsImage = true;
+        if (node.type.name === 'horizontalRule') containsDivider = true;
+      });
+      if (containsImage) return updateStatusText('Внутри цитаты есть изображение. Выделить только текст невозможно.', { visible: true });
+      if (containsDivider) return updateStatusText('Внутри цитаты есть разделитель. Выделить только текст невозможно.', { visible: true });
+      if (sourceDoc.textBetween(range.from, range.to, '\n', node => node.type.name === 'hardBreak' ? '\n' : '') !== anchor.quote) return unavailable();
+    }
     const focus = focusEditorSurface('atlas-dossier', { immediate: true });
     // DOM focus can synchronously publish a new editor state or revoke this row.
     if (!focus.performed || !canSelect() || (view && !view.hasFocus())) return unavailable();
     if (tiptap) {
-      const from = positionForTextOffset(sourceDoc, anchor.startOffset);
-      const to = positionForTextOffset(sourceDoc, anchor.endOffset);
-      if (!tiptap.chain().setTextSelection({ from, to }).scrollIntoView().run()) return unavailable();
+      if (!tiptap.chain().setTextSelection(range).scrollIntoView().run()) return unavailable();
     } else {
       setSelectionRange(anchor.startOffset, anchor.endOffset);
     }
