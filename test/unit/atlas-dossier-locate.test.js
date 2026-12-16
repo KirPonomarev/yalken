@@ -2619,21 +2619,47 @@ async function observeDossierMain(open, observed) {
     };
     Module.prototype._compile = function (source, filename) {
       if (filename === main) source += `
-module.exports.traceDossier = observe => {
+module.exports.dossierBinding = () => resolveProjectBindingForFile(currentFilePath);
+module.exports.tryImportedBook = async binding => {
+  const read = fileManager.readFile;
+  fileManager.readFile = async (file, ...args) => isPathInside(binding.projectRoot, file)
+    ? { success: false } : read.call(fileManager, file, ...args);
+  try {
+    return await openImportedArchiveProject(binding, {
+      window: mainWindow, contents: mainWindow.webContents, session: commentAuthoringSessionId,
+      owner: activeStage10ApplicationBootstrap, projectName: currentProjectName, filePath: currentFilePath,
+      generation: lastSignaledEditGeneration,
+    });
+  } finally { fileManager.readFile = read; }
+};
+module.exports.traceDossier = observed => {
   const load = loadAtlasEntityDossierModule;
   loadAtlasEntityDossierModule = async () => {
     const module = await load();
-    return { ...module, deriveAtlasEntityDossier(input) {
-      observe(input.coreState.data.projects[input.params.projectId]);
-      return module.deriveAtlasEntityDossier(input);
-    } };
+    return {
+      ...module,
+      createDossierIndexSession() {
+        const begin = module.createDossierIndexSession();
+        return () => {
+          const work = begin();
+          return { read: work.read, commit() { observed.commits++; return work.commit(); } };
+        };
+      },
+      deriveAtlasEntityDossier(input, ...args) {
+        const project = input.coreState.data.projects[input.params.projectId];
+        observed.derived.push(project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision]));
+        if (observed.disabled) input.capabilitySnapshot.capabilities[observed.disabled] = false;
+        observed.input = input;
+        return module.deriveAtlasEntityDossier(input, ...args);
+      },
+    };
   };
 };`;
       return compile.call(this, source, filename);
     };
     const f = await open();
-    f.host.main.traceDossier(project => observed.derived.push(
-      project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision])));
+    observed.commits = 0;
+    f.host.main.traceDossier(observed);
     return f;
   } finally {
     Module.prototype._compile = compile;
@@ -2688,6 +2714,356 @@ function checkAnna(f, reply, mode, start = 3) {
 function checkDossierRefusal(reply, code = 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED') {
   assert.deepEqual([reply.ok, reply.error?.code, Object.hasOwn(reply, 'atlasEntityDossier')], [false, code, false]);
 }
+
+// Compare the actual shard entries with the independent call count. In particular,
+// one redundant build of A cannot compensate for a missing build of B.
+async function observeShardBuilds(call) {
+  const { Session } = require('node:inspector');
+  const session = new Session();
+  const post = require('node:util').promisify(session.post).bind(session);
+  const file = require.resolve('../../src/derived/atlas/deriveAtlasMentionIndex.mjs');
+  const url = require('node:url').pathToFileURL(file).href;
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const lineNumber = lines.findIndex(line => line.startsWith('function deriveSceneShard(')) + 1;
+  assert.ok(lineNumber > 0);
+  await import(url);
+  const entries = [];
+  session.connect();
+  try {
+    await post('Debugger.enable');
+    const { breakpointId, locations } = await post('Debugger.setBreakpointByUrl', { url, lineNumber });
+    assert.equal(locations.length, 1);
+    assert.equal(locations[0].lineNumber, lineNumber);
+    session.on('Debugger.paused', ({ params }) => {
+      const [frame] = params.callFrames;
+      if (params.hitBreakpoints?.includes(breakpointId) && frame.functionName === 'deriveSceneShard') {
+        session.post('Debugger.evaluateOnCallFrame', {
+          callFrameId: frame.callFrameId, expression: '[projectId, sceneId, scene.sceneRevision]', returnByValue: true,
+        }, (err, value) => entries.push(err ? null : value?.result?.value));
+      }
+      session.post('Debugger.resume');
+    });
+    await post('Profiler.enable');
+    await post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+    const output = await call();
+    const { result } = await post('Profiler.takePreciseCoverage');
+    const calls = (source, name) => result.filter(script => script.url === source).flatMap(script => script.functions)
+      .filter(fn => fn.functionName === name).reduce((n, fn) => n + fn.ranges[0].count, 0);
+    assert.equal(entries.length, calls(url, 'deriveSceneShard'));
+    const aggregateURL = new URL('deriveAtlasObservationAggregate.mjs', url).href;
+    return { output, entries, indexes: calls(url, 'buildAtlasMentionIndex'),
+      aggregates: calls(aggregateURL, 'deriveAtlasObservationAggregate') };
+  } finally { session.disconnect(); }
+}
+
+async function saveDossierText(f, plainText) {
+  const generation = f.host.editor.generation + 1;
+  const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(plainText) });
+  f.host.editor = { ...f.host.editor, generation, content, plainText };
+  const signal = await f.invoke('ui:save-lifecycle-signal-bridge', 'signal.localDirty.set', { state: true, generation });
+  assert.equal(signal.ok, true);
+  await f.ok('cmd.project.save');
+  assert.equal(f.acks.at(-1), generation);
+}
+
+async function checkFullDossier(f, reply) {
+  // Compute the reference outside the instrumented interval, without any parts.
+  const { deriveAtlasEntityDossier } = await import('../../src/derived/atlas/deriveAtlasEntityDossier.mjs');
+  const full = deriveAtlasEntityDossier(f.observed.input);
+  assert.ok(full.ok && reply.ok);
+  assert.deepEqual(reply.atlasEntityDossier, full.value);
+}
+
+function expectedShards(f, ids = f.ids) {
+  return [...ids].sort().map(id => [f.projectId, id, sceneRevision(readFileSync(f.paths[f.ids.indexOf(id)]))]);
+}
+
+test('Dossier rebuilds only the saved scene in the same open book', async t => {
+  const f = await openDossierPair(t);
+  await f.openScene(f.ids[0]);
+  const first = await observeShardBuilds(f.read);
+  assert.equal(first.indexes, 1);
+  checkAnna(f, first.output, 'completed');
+  assert.deepEqual(first.entries, expectedShards(f));
+  await saveDossierText(f, '🧭 walks Anna.');
+  const saved = await observeShardBuilds(f.read);
+  checkAnna(f, saved.output, 'completed', 9);
+  assert.deepEqual(saved.entries, expectedShards(f, [f.ids[0]]));
+  assert.equal(f.observed.commits, 2);
+  await checkFullDossier(f, saved.output);
+});
+
+test('Dossier cannot publish across a failed imported book switch that restores the same project', async t => {
+  const f = await openDossierPair(t);
+  const other = await f.ok('cmd.project.lifecycle.create', { projectName: 'Imported copy' });
+  const binding = await f.host.main.dossierBinding();
+  assert.equal(binding.projectId, other.projectId);
+  await f.ok('cmd.project.lifecycle.open', { projectId: f.projectId });
+  const old = checkAnna(f, await f.read(), 'completed');
+  f.observed.schedule = async (input, stock) => {
+    const proposed = await stock.schedule(input);
+    assert.equal(proposed.scheduler.mode, 'completed');
+    await assert.rejects(f.host.main.tryImportedBook(binding), { code: 'E_PROJECT_OPEN_READ_FAILED' });
+    return proposed;
+  };
+  const late = await f.read(7);
+  f.observed.schedule = null;
+  checkDossierRefusal(late);
+  assert.equal(f.observed.commits, 1);
+  const fresh = await observeShardBuilds(f.read);
+  assert.notEqual(checkAnna(f, fresh.output, 'completed'), old);
+  assert.deepEqual(fresh.entries, expectedShards(f));
+  assert.equal(f.observed.commits, 2);
+});
+
+test('Dossier commits only the confirmed owner when a late file replacement rejects a response', async t => {
+  for (const join of [false, true]) {
+    const f = await openDossierPair(t);
+    const [a] = f.ids;
+    await f.openScene(a);
+    checkAnna(f, await f.read(), 'completed');
+    await saveDossierText(f, '🧭 walks Anna.');
+    const changed = expectedShards(f, [a]);
+    const file = f.paths[0], before = fs.statSync(file);
+    const replacement = path.join(f.host.root, 'same-bytes.txt');
+    fs.copyFileSync(file, replacement);
+    const held = pauseDossier();
+    const delayed = await observeShardBuilds(async () => {
+      let pending;
+      try {
+        if (join) {
+          const { running, attach } = joinDossier(f, held);
+          const owner = f.read();
+          await running.wait(owner);
+          pending = f.read();
+          await attach(pending);
+          const id = checkAnna(f, await owner, 'completed', 9);
+          const joined = await held.wait(pending);
+          assert.deepEqual([joined.mode, joined.jobId], ['coalesced', id]);
+        } else {
+          f.observed.schedule = async (input, stock) => {
+            const result = await stock.schedule(input);
+            await held.stop(result.scheduler);
+            return result;
+          };
+          pending = f.read();
+          assert.equal((await held.wait(pending)).mode, 'completed');
+        }
+        assert.equal(f.observed.commits, join ? 2 : 1);
+        fs.renameSync(replacement, file);
+        assert.notEqual(fs.statSync(file).ino, before.ino);
+        assert.deepEqual(expectedShards(f, [a]), changed);
+      } finally {
+        f.observed.schedule = null;
+        held.resume();
+      }
+      return pending;
+    });
+    checkDossierRefusal(delayed.output);
+    assert.deepEqual(delayed.entries, changed);
+    assert.equal(f.observed.commits, join ? 2 : 1);
+    // A different limit forces a calculation even if the owner kept a ready answer.
+    const next = await observeShardBuilds(() => f.read(7));
+    checkAnna(f, next.output, 'completed', 9);
+    assert.deepEqual(next.entries, join ? [] : changed);
+    assert.equal(f.observed.commits, join ? 3 : 2);
+    assert.deepEqual(f.observed.derived[1], f.observed.derived[2]);
+    await checkFullDossier(f, next.output);
+  }
+});
+
+test('Dossier retains unavailable replies without committing parts and accepts a valid empty result', async t => {
+  for (const [capability, reason] of [
+    ['atlasTemporalContinuity', 'ATLAS_TEMPORAL_CONTINUITY_DISABLED'],
+    ['atlasEvidenceReattachmentInbox', 'ATLAS_EVIDENCE_REATTACHMENT_INBOX_DISABLED'],
+  ]) {
+    const f = await openDossierPair(t);
+    const [a] = f.ids;
+    await f.openScene(a);
+    checkAnna(f, await f.read(), 'completed');
+    await saveDossierText(f, '🧭 walks Anna.');
+    f.observed.disabled = capability;
+    const failed = await observeShardBuilds(f.read);
+    const { atlasEntityDossier: value, analyticsScheduler: job } = failed.output;
+    assert.deepEqual([failed.output.ok, job.mode, value.state, value.unavailableReason],
+      [true, 'completed', 'unavailable', reason]);
+    // Changing a capability changes the index basis too. This isolated
+    // calculation must leave the original, fully enabled basis intact.
+    assert.deepEqual(failed.entries, expectedShards(f));
+    assert.equal(failed.indexes, 1);
+    f.observed.disabled = null;
+    const retained = await f.read();
+    assert.deepEqual(retained.atlasEntityDossier, value);
+    assert.deepEqual([retained.analyticsScheduler.mode, retained.analyticsScheduler.jobId], ['retained', job.jobId]);
+    assert.deepEqual([f.observed.commits, f.observed.derived.length], [1, 2]);
+    const next = await observeShardBuilds(() => f.read(7));
+    checkAnna(f, next.output, 'completed', 9);
+    assert.deepEqual(next.entries, expectedShards(f, [a]));
+    assert.equal(f.observed.commits, 2);
+    await checkFullDossier(f, next.output);
+    const empty = await observeShardBuilds(() => f.read(7, 'dossier-mira'));
+    assert.equal(empty.output.atlasEntityDossier.state, 'empty');
+    assert.equal(empty.output.atlasEntityDossier.selectedEntityId, 'dossier-mira');
+    assert.deepEqual(empty.entries, []);
+    assert.equal(f.observed.commits, 3);
+    await checkFullDossier(f, empty.output);
+    if (capability === 'atlasTemporalContinuity') {
+      // The outer fallback also resolves successfully, before any index work.
+      f.observed.disabled = 'atlasEntityDossier';
+      const fallback = await observeShardBuilds(() => f.read(6));
+      assert.equal(fallback.output.atlasEntityDossier.unavailableReason, 'ATLAS_ENTITY_DOSSIER_DISABLED');
+      assert.deepEqual([fallback.indexes, f.observed.commits], [0, 3]);
+    }
+  }
+});
+
+test('Dossier recomputes evidence decisions without rebuilding unchanged scene parts', async t => {
+  const f = await openDossierPair(t);
+  const [a] = f.ids;
+  const { projectId, entityId } = f;
+  await f.openScene(a);
+  const mention = async () => {
+    const reply = await f.query(WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId, nodeId: a });
+    assert.equal(reply.ok, true);
+    return reply.atlasCurrentScene.mentions.find(row => row.entityId === entityId);
+  };
+  const original = await mention();
+  await f.ok('atlas.mention.confirm', { projectId, entityId, sceneId: a, mentionId: original.mentionId,
+    evidenceAnchor: original.evidenceAnchor, editorMode: 'tiptap' });
+  checkAnna(f, await f.read(), 'completed');
+  await saveDossierText(f, '🧭 walks Anna.');
+  const stale = await observeShardBuilds(f.read);
+  assert.deepEqual(stale.entries, expectedShards(f, [a]));
+  const before = stale.output.atlasEntityDossier;
+  const decision = before.evidenceLedger.rows.find(row => row.sourceRecordKind === 'decision');
+  assert.equal(decision.evidenceState, 'REVIEW_REQUIRED');
+  assert.equal(decision.startOffset, 3);
+  const current = await mention();
+  await f.ok('atlas.evidence.reattach', { projectId, sourceRecordKind: 'decision',
+    sourceRecordId: decision.sourceRecordId, expectedSourceRecordHash: decision.sourceRecordHash,
+    staleEvidenceAnchor: decision.evidenceAnchor, newEvidenceAnchor: current.evidenceAnchor,
+    reattachmentId: 'updated-evidence', reason: 'author-reviewed', editorMode: 'tiptap' });
+  const result = await observeShardBuilds(f.read);
+  assert.deepEqual(result.entries, []);
+  checkAnna(f, result.output, 'completed', 9);
+  await checkFullDossier(f, result.output);
+  const after = result.output.atlasEntityDossier;
+  const updated = after.evidenceLedger.rows.find(row => row.ledgerRowId === decision.ledgerRowId);
+  assert.deepEqual([updated.sourceRecordHash, updated.evidenceState, updated.currentEvidenceAnchor],
+    [decision.sourceRecordHash, 'REATTACHED', current.evidenceAnchor]);
+  assert.notEqual(after.evidence.sourceHashes.inboxHash, before.evidence.sourceHashes.inboxHash);
+  assert.notEqual(after.evidence.dossierHash, before.evidence.dossierHash);
+});
+
+test('Dossier keeps 255 unchanged scenes after Save and none across a new opening or dictionary', { timeout: 60000 }, async t => {
+  const f = await openDossierPair(t);
+  const { projectId, ids: [a, b] } = f;
+  for (const [nodeId, name] of [[a, '01_First'], [b, '02_Second']]) {
+    const { treeRevision } = await f.tree();
+    await f.ok('cmd.project.tree.renameNode', { projectId, nodeId, name, expectedTreeRevision: treeRevision });
+  }
+  await f.openScene(b);
+  await saveDossierText(f, '🧭 Anna walks.');
+  const folder = path.dirname((await f.saved(b)).nodePath);
+  const doc = text => Buffer.from(composeObservablePayload({ doc: buildParagraphDocumentFromText(text) }));
+  const blank = doc('🧭 John walks.');
+  for (let i = 1; i <= 256; i++) {
+    // Rename preserves an existing numeric prefix. Put the padding on
+    // either side of both saved files without changing their bindings.
+    if (i === 128 || i === 129) continue;
+    const prefix = i < 128 ? '00' : '999';
+    fs.writeFileSync(path.join(folder, prefix + '_Leaf' + i + '.txt'), blank, { flag: 'wx' });
+  }
+  const initial = doc('🧭 Anna walks.'), changed = doc('🧭 walks Anna.');
+  assert.deepEqual([initial.length, changed.length, blank.length], [208, 208, 208]);
+  const check = async (after, all) => {
+    const { entries, output, indexes } = await observeShardBuilds(f.read);
+    assert.equal(indexes, 1);
+    assert.equal(output.analyticsScheduler.mode, 'completed');
+    const order = f.observed.derived.at(-1);
+    assert.equal(order.length, 256);
+    assert.equal(new Set(order.map(([id]) => id)).size, 256);
+    assert.deepEqual(order.slice(127, 129).map(([id]) => id), [a, b],
+      JSON.stringify([a, b].map(id => order.findIndex(([item]) => item === id))));
+    const expected = order.map(([id]) => [projectId, id,
+      sceneRevision(id === a || id === b ? (after && id === b ? changed : initial) : blank)]);
+    assert.deepEqual(order, expected.map(([, id, rev]) => [id, rev]));
+    const targets = all ? expected.sort((x, y) => x[1].localeCompare(y[1], 'en')) : [expected[128]];
+    assert.deepEqual(entries, targets);
+    const rows = output.atlasEntityDossier.evidenceLedger.rows;
+    assert.equal(rows.length, 2);
+    for (const [id, start] of [[a, 3], [b, after ? 9 : 3]]) {
+      const row = rows.find(item => item.sceneId === id);
+      assert.deepEqual([row.evidenceState, row.quote, row.startOffset, row.endOffset], ['CURRENT', 'Anna', start, start + 4]);
+    }
+    await checkFullDossier(f, output);
+    t.diagnostic('DOSSIER_SCENE_PARTS ' + JSON.stringify({ projectId, job: output.analyticsScheduler.jobId,
+      built: entries.length, a, b, revisions: order.slice(127, 129), digest: createHash('sha256').update(JSON.stringify(entries)).digest('hex') }));
+    return output;
+  };
+  await check(false, true);
+  await saveDossierText(f, '🧭 walks Anna.');
+  const saved = await check(true, false);
+  const hit = await f.read();
+  assert.deepEqual([hit.analyticsScheduler.mode, hit.analyticsScheduler.jobId], ['retained', saved.analyticsScheduler.jobId]);
+  assert.deepEqual(hit.atlasEntityDossier, saved.atlasEntityDossier);
+  assert.deepEqual([f.observed.derived.length, f.observed.commits], [2, 2]);
+  await f.ok('cmd.project.lifecycle.create', { projectName: 'Another book' });
+  await f.ok('cmd.project.lifecycle.open', { projectId });
+  const reopened = await check(true, true);
+  assert.notEqual(reopened.analyticsScheduler.jobId, saved.analyticsScheduler.jobId);
+  await f.ok('atlas.entity.create', { projectId, entityId: 'john', name: 'John', entityKind: 'character', editorMode: 'tiptap' });
+  await check(true, true);
+  assert.equal(f.observed.commits, 4);
+});
+
+test('Dossier shares index work across distinct language Aggregates without accepting payload work', async t => {
+  const { deriveAtlasEntityDossier, createDossierIndexSession } = await import('../../src/derived/atlas/deriveAtlasEntityDossier.mjs');
+  const f = await openDossierPair(t);
+  checkAnna(f, await f.read(), 'completed');
+  const input = structuredClone(f.observed.input);
+  input.coreState.data.projects[f.projectId].languageCode = 'ru';
+  for (const languageCode of ['ru', 'en']) {
+    const params = { ...input.params, languageCode };
+    const full = deriveAtlasEntityDossier({ ...input, params });
+    assert.equal(full.value.state, 'ready');
+    const read = () => assert.fail('Unexpected work from a query payload');
+    const direct = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params, buildIndex: read }));
+    assert.deepEqual(direct.output, full);
+    assert.deepEqual([direct.aggregates, direct.indexes], [2, 2]);
+    const work = createDossierIndexSession()();
+    const shared = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params }, work.read));
+    assert.deepEqual([shared.aggregates, shared.indexes], [2, 1]);
+    assert.deepEqual(shared.entries, expectedShards(f));
+    assert.deepEqual(shared.output, full);
+  }
+});
+
+test('Cancelling a computed Dossier leaves the prior parts for the new owner', async t => {
+  const f = await openDossierPair(t);
+  const [a] = f.ids;
+  await f.openScene(a);
+  checkAnna(f, await f.read(), 'completed');
+  await saveDossierText(f, '🧭 walks Anna.');
+  const held = pauseDossier();
+  f.observed.schedule = (input, stock) => stock.schedule({ ...input, async run(job) {
+    const result = await input.run(job);
+    await held.stop(job.signal);
+    return result;
+  } });
+  const pending = f.read();
+  try {
+    const signal = await held.wait(pending);
+    assert.equal(f.observed.commits, 1);
+    f.observed.schedule = null;
+    const fresh = await observeShardBuilds(() => f.read(7));
+    assert.equal(signal.aborted, true);
+    checkAnna(f, fresh.output, 'completed', 9);
+    assert.deepEqual(fresh.entries, expectedShards(f, [a]));
+  } finally { held.resume(); }
+  checkDossierRefusal(await pending);
+  assert.equal(f.observed.commits, 2);
+});
 
 test('registered Dossier refuses a single lost directory entry before replacing a complete result', async t => {
   const f = await openDossierPair(t);
@@ -3258,12 +3634,18 @@ test('Dossier checks the ordered raw Core input even when both outside reads agr
   });
   const reply = await f.read();
   swap.mock.restore();
+  assert.equal(f.observed.commits, 0);
   assert.equal(substitutions, 1);
   checkDossierRefusal(reply);
   assert.deepEqual(f.observed.derived, []);
   assert.deepEqual(f.observed.scheduler.inspect().retainedJobs, []);
   checkAnna(f, await f.read(), 'completed');
   assert.deepEqual(f.observed.derived[0], [[f.ids[0], sceneRevision(before)], [f.ids[1], sceneRevision(readFileSync(b))]]);
+  fs.writeFileSync(a, after);
+  const changed = await observeShardBuilds(f.read);
+  checkAnna(f, changed.output, 'completed');
+  assert.deepEqual(changed.entries, [[f.projectId, f.ids[0], sceneRevision(after)]]);
+  await checkFullDossier(f, changed.output);
 });
 
 test('late book reads cannot cancel active work or evict fresh quotes after a formatting change', async t => {
@@ -3404,7 +3786,10 @@ test('Dossier uses reading order as well as the shared sorted revision for joins
   const first = await f.read();
   const job = checkAnna(f, first, 'completed');
   reversed = true;
-  const second = await f.read();
+  const { output: second, entries, indexes } = await observeShardBuilds(f.read);
+  assert.equal(indexes, 1);
+  assert.deepEqual(entries, []);
+  await checkFullDossier(f, second);
   const other = checkAnna(f, second, 'completed');
   assert.equal(first.analyticsScheduler.sourceRevision, second.analyticsScheduler.sourceRevision);
   assert.notEqual(job, other);
