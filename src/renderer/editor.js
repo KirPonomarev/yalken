@@ -20791,7 +20791,7 @@ function renderAtlasJourneyState() {
   actionBar.appendChild(makeAtlasCommandButton('Reattach evidence', 'atlas.evidence.reattach', () => ({
     reason: 'author-reviewed',
   }), { actionId: 'reattach-evidence', disabled: !reattachment || Boolean(waiting),
-    reason: waiting?.status === 'unknown' ? waiting.result : 'Choose a saved confirmation in the entity dossier, then an exact current occurrence' }));
+    reason: waiting && waiting.status !== 'running' ? waiting.result : 'Choose a saved confirmation in the entity dossier, then an exact current occurrence' }));
   atlasJourneyHost.appendChild(actionBar);
 
   const targetSummary = document.createElement('div');
@@ -21466,6 +21466,12 @@ function isAtlasReattachmentCurrent(context) {
     && Object.entries(getAtlasReattachmentContext()).every(([key, value]) => context[key] === value);
 }
 
+function getAtlasReattachmentPayload(source, anchor) {
+  return { sourceRecordKind: source.sourceRecordKind, sourceRecordId: source.sourceRecordId,
+    expectedSourceRecordHash: source.sourceRecordHash, staleEvidenceAnchor: source.evidenceAnchor, newEvidenceAnchor: anchor,
+    reason: 'author-reviewed' };
+}
+
 function getAtlasReattachmentIntent() {
   const source = atlasJourneyDraft.reattachmentSource, context = atlasJourneyDraft.reattachmentContext;
   const records = getAtlasReattachmentSources();
@@ -21483,9 +21489,8 @@ function getAtlasReattachmentIntent() {
     || anchor.startOffset !== mention.startOffset || anchor.endOffset !== mention.endOffset
     || canonical.slice(anchor.startOffset, anchor.endOffset) !== anchor.quote || anchor.quoteHash !== hashCanonicalValue(anchor.quote)
     || anchor.sceneTextHash !== hashCanonicalValue(canonical) || atlasCurrentSceneState.summary.sceneTextHash !== anchor.sceneTextHash) return null;
-  return { sourceRecordKind: source.sourceRecordKind, sourceRecordId: source.sourceRecordId,
-    expectedSourceRecordHash: source.sourceRecordHash, staleEvidenceAnchor: source.evidenceAnchor, newEvidenceAnchor: anchor,
-    reason: 'author-reviewed' };
+  if (source.evidenceState === 'REATTACHED' && hashCanonicalValue(source.currentEvidenceAnchor) === hashCanonicalValue(anchor)) return null;
+  return getAtlasReattachmentPayload(source, anchor);
 }
 
 function renderAtlasReattachmentSources(parent, state) {
@@ -21494,6 +21499,11 @@ function renderAtlasReattachmentSources(parent, state) {
   appendAtlasOverviewRow(parent, `Saved sources: ${records.length} of ${state.evidenceLedger.sourceRecordCount}`, '', '');
   const context = getAtlasReattachmentContext();
   for (const source of records) {
+    if (source.evidenceState === 'REATTACHED' && source.reattachmentId && source.currentEvidenceAnchor && isAtlasReattachmentSource(source)) {
+      const key = getAtlasReattachmentAttemptKey(getAtlasReattachmentPayload(source, source.currentEvidenceAnchor));
+      const attempt = atlasReattachmentAttempts.get(key);
+      if (attempt?.status === 'applied' && attempt.id === source.reattachmentId) atlasReattachmentAttempts.delete(key);
+    }
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'right-rail-atlas-action';
     button.dataset.atlasSourceRecordSelect = source.sourceRecordId || '';
@@ -21593,31 +21603,32 @@ async function runAtlasReattachmentCommand() {
   if (atlasReattachmentAttempts.get(key) !== attempt) return result;
   attempt.status = accepted ? 'applied' : rejected ? 'failed' : 'unknown';
   attempt.result = accepted ? 'persisted' : rejected ? 'SOURCE_RECORD_STALE' : 'Исход перепривязки неизвестен. Проверьте результат.';
-  if (accepted || rejected) {
-    atlasReattachmentAttempts.delete(key);
-    if (ownsDraft()) atlasJourneyDraft.reattachmentPending = false;
-  }
+  if (accepted) atlasReattachmentAttempts.set(key, { status: 'applied', result: attempt.result, id });
+  if (rejected) atlasReattachmentAttempts.delete(key);
+  if ((accepted || rejected) && ownsDraft()) atlasJourneyDraft.reattachmentPending = false;
+
+  let ownsRefresh = context;
   if (!current()) {
     const owner = atlasJourneyEntityDraftOwner;
-    if (!accepted && !atlasJourneyDraft.reattachmentId && !atlasJourneyDraft.reattachmentIntentKey
-      && sequence === atlasCommandPublicationSequence
-      && tab === 'atlas' && currentRightTab === tab && surface === 'journey' && currentAtlasSurface === surface
-      && atlasJourneyHost instanceof HTMLElement && atlasJourneyHost.isConnected
-      && owner?.projectId === requestContext.projectId && owner.documentId === requestContext.sceneId
-      && owner.publicationEpoch === requestContext.epoch && isAtlasReattachmentCurrent(requestContext)
-      && mapDraftOwner === manualMapDraftOwnership && mapDraftRevision === manualMapDraftRevision) {
-      const selected = getAtlasReattachmentIntent();
-      if (selected && getAtlasReattachmentAttemptKey(selected) === key) {
-        atlasJourneyState = { status: attempt.status, lastCommandId: 'atlas.evidence.reattach',
-          lastResult: attempt.result, commandSeq: sequence };
-        renderAtlasJourneyState();
-      }
-    }
-    return result;
+    if (atlasJourneyDraft.reattachmentId || atlasJourneyDraft.reattachmentIntentKey
+      || sequence !== atlasCommandPublicationSequence
+      || tab !== 'atlas' || currentRightTab !== tab || surface !== 'journey' || currentAtlasSurface !== surface
+      || !(atlasJourneyHost instanceof HTMLElement) || !atlasJourneyHost.isConnected
+      || owner?.projectId !== requestContext.projectId || owner.documentId !== requestContext.sceneId
+      || owner.publicationEpoch !== requestContext.epoch || !isAtlasReattachmentCurrent(requestContext)
+      || mapDraftOwner !== manualMapDraftOwnership || mapDraftRevision !== manualMapDraftRevision) return result;
+    const selected = getAtlasReattachmentIntent();
+    if (!selected || getAtlasReattachmentAttemptKey(selected) !== key) return result;
+    atlasJourneyState = { status: attempt.status, lastCommandId: 'atlas.evidence.reattach',
+      lastResult: attempt.result, commandSeq: sequence };
+    renderAtlasJourneyState();
+    if (!accepted) return result;
+    ownsRefresh = captureAtlasPublication();
+  } else {
+    renderAtlasJourneyState();
   }
-  renderAtlasJourneyState();
   if (attempt.status === 'unknown') return result;
-  const refreshCurrent = () => context() && tab === currentRightTab && surface === currentAtlasSurface && sequence === atlasCommandPublicationSequence;
+  const refreshCurrent = () => ownsRefresh() && tab === currentRightTab && surface === currentAtlasSurface && sequence === atlasCommandPublicationSequence;
   await refreshAtlasCurrentScene({ force: true, isCurrent: refreshCurrent });
   if (refreshCurrent()) void refreshAtlasProductSurfaces({ currentScene: false, isCurrent: refreshCurrent }).catch(error => console.warn('Atlas reattachment refresh failed', error));
   return result;

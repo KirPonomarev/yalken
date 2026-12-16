@@ -1849,13 +1849,15 @@ test('registered Entity Dossier settles only the submitted reattachment across a
     return makeCommandBridgeFailure(result.error.reason, result);
   };
 
-  for (const outcome of ['hidden-refusal', 'ordinary-refusal', 'hidden-applied', 'timeout', 'reselected-refusal',
-    'reselected-timeout', 'pending-neighbor', 'prior-publication-refusal', 'duplicate-id']) {
+  for (const outcome of ['reselected-applied', 'ordinary-applied', 'hidden-refusal', 'ordinary-refusal', 'hidden-applied',
+    'timeout', 'reselected-refusal', 'reselected-timeout', 'pending-neighbor', 'prior-publication-refusal',
+    'prior-publication-applied', 'duplicate-id']) {
+    let dossierReply = dossier;
     const mounted = mountExplicitDossierSelection({ projectId, documentId: sceneId, generation: 0,
       treeContentPublicationId: 'accepted-scene' }, scene, (id, payload) => {
       assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
       assert.deepEqual(payload, { projectId, entityId, limit: 8 });
-      return { ok: true, atlasEntityDossier: structuredClone(dossier) };
+      return { ok: true, atlasEntityDossier: structuredClone(dossierReply) };
     }, hashCanonicalValue);
     const { view } = mounted;
     await mounted.select(entityId);
@@ -1896,6 +1898,10 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       crypto: { randomUUID: () => '00000000-0000-4000-8000-00000000000' + ++serial },
       dispatchUiCommand(id, payload) { assert.equal(id, commandId); return run({ ...payload, editorMode: 'tiptap' }); },
       async invokeWorkspaceQueryBridge(id, payload) {
+        if (id === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER) {
+          assert.deepEqual({ ...payload }, { projectId, entityId, limit: 8 });
+          return { ok: true, atlasEntityDossier: structuredClone(dossierReply) };
+        }
         assert.deepEqual([id, { ...payload }], [WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId, nodeId: sceneId }]);
         refreshes.push(id);
         return { ok: true, atlasCurrentScene: structuredClone(scene) };
@@ -1920,7 +1926,9 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       'runAtlasReattachmentCommand = (...args) => reattachmentReply = dispatchReattachment(...args);',
       'const refreshJourney = refreshActiveAtlasSurface;',
       'refreshActiveAtlasSurface = (...args) => journeyRefresh = refreshJourney(...args);',
-      '({ applyRightTab, setCurrentAtlasSurface, intent: getAtlasReattachmentIntent, draft: () => atlasJourneyDraft });',
+      `({ applyRightTab, setCurrentAtlasSurface, intent: getAtlasReattachmentIntent, draft: () => atlasJourneyDraft,
+        intentKey: () => { const intent = getAtlasReattachmentIntent(); return intent && getAtlasReattachmentAttemptKey(intent); },
+        attempts: () => atlasReattachmentAttempts.size, render: renderAtlasJourneyState });`,
     ].join('\n'), view);
     const action = () => walk(journey).find(element => element.dataset.atlasJourneyAction === 'reattach-evidence');
     const status = () => [view.atlasJourneyState.status, view.atlasJourneyState.lastResult];
@@ -1928,7 +1936,7 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       const current = controls.draft();
       return [current.reattachmentId, current.reattachmentIntentKey, current.reattachmentTarget, current.reattachmentPending];
     };
-    const choose = async sourceId => {
+    const choose = async (sourceId, chosenTarget = target) => {
       controls.setCurrentAtlasSurface('entity', { refresh: false });
       assert.equal(dossierHost.hidden, false);
       const source = walk(dossierHost).find(element => element.dataset.atlasSourceRecordSelect === sourceId);
@@ -1937,8 +1945,8 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       controls.setCurrentAtlasSurface('journey');
       await view.journeyRefresh;
       const mention = walk(journey).find(element => element.dataset.atlasJourneyField === 'mentionId');
-      assert.ok(mention.children.some(option => option.value === target.mentionId));
-      mention.value = target.mentionId;
+      assert.ok(mention.children.some(option => option.value === chosenTarget.mentionId));
+      mention.value = chosenTarget.mentionId;
       mention.listeners.get('change')();
     };
     const send = sourceId => {
@@ -1954,6 +1962,56 @@ test('registered Entity Dossier settles only the submitted reattachment across a
     const [answerA, resultA] = send(sourceIds[0]);
     const originalA = draft(), payloadA = calls[0].payload;
     const stale = () => refuse(changedSource, payloadA, 'E_ATLAS_SOURCE_RECORD_STALE');
+    if (outcome === 'ordinary-applied') {
+      const readsBefore = refreshes.length;
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+      assert.deepEqual([draft(), status(), action().disabled, calls.length], [['', '', '', false], ['applied', 'persisted'], true, 1]);
+      assert.ok(refreshes.length > readsBefore);
+      continue;
+    }
+    if (outcome === 'reselected-applied') {
+      await choose(sourceIds[1]);
+      assert.notEqual(controls.intentKey(), originalA[1]);
+      assert.equal(action().disabled, false);
+      await choose(sourceIds[0]);
+      const owner = view.atlasJourneyEntityDraftOwner;
+      const publication = view.currentTreeContentPublicationId;
+      const dossierHash = hashCanonicalValue(view.atlasEntityDossierState);
+      const oldTarget = originalA[2];
+      assert.deepEqual([controls.intentKey(), draft(), controls.attempts(), action().disabled, calls.length],
+        [originalA[1], ['', '', oldTarget, false], 1, true, 1]);
+
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status, receipt.storageWritten], [opA, 'APPLIED', true]);
+      controls.render();
+      assert.equal(action().disabled, true, 'a stale rerender must not offer a second command for the accepted exact intent');
+      assert.deepEqual([controls.intentKey(), draft(), status(), calls.length, controls.attempts()],
+        [originalA[1], ['', '', oldTarget, false], ['applied', 'persisted'], 1, 1]);
+      assert.equal(view.atlasJourneyEntityDraftOwner, owner);
+      assert.equal(view.currentTreeContentPublicationId, publication);
+      assert.equal(hashCanonicalValue(view.atlasEntityDossierState), dossierHash);
+
+      await choose(sourceIds[1]);
+      assert.deepEqual([action().disabled, calls.length], [false, 1]);
+      const accepted = reduceCoreState(coreState, { type: commandId, payload: payloadA });
+      assert.equal(accepted.ok, true, JSON.stringify(accepted.error));
+      dossierReply = deriveAtlasEntityDossier({ coreState: accepted.state, params: { projectId, entityId, limit: 8 },
+        capabilitySnapshot }).value;
+      const confirmed = dossierReply.evidenceLedger.sourceRecords.find(row => row.sourceRecordId === sourceIds[0]);
+      assert.deepEqual([confirmed.evidenceState, confirmed.reattachmentId, confirmed.currentEvidenceAnchor],
+        ['REATTACHED', payloadA.reattachmentId, payloadA.newEvidenceAnchor]);
+      controls.setCurrentAtlasSurface('entity');
+      await view.journeyRefresh;
+      await choose(sourceIds[0]);
+      assert.notEqual(hashCanonicalValue(view.atlasEntityDossierState), dossierHash);
+      assert.deepEqual([controls.intent(), controls.attempts(), action().disabled, calls.length], [null, 0, true, 1]);
+      await choose(sourceIds[0], scene.mentions[1]);
+      assert.deepEqual([controls.intent().newEvidenceAnchor.startOffset, action().disabled, calls.length], [9, false, 1]);
+      continue;
+    }
     if (outcome === 'ordinary-refusal' || outcome === 'duplicate-id') {
       if (outcome === 'duplicate-id') {
         const accepted = reduceCoreState(coreState, { type: commandId, payload: payloadA });
@@ -2019,7 +2077,7 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       await returnToAtlas();
       assert.deepEqual([draft(), status(), action().disabled, calls.length],
         [[...originalA.slice(0, 3), false], ['failed', 'SOURCE_RECORD_STALE'], false, 1]);
-    } else if (outcome === 'prior-publication-refusal') {
+    } else if (outcome === 'prior-publication-refusal' || outcome === 'prior-publication-applied') {
       view.currentTreeContentPublicationId = 'new-accepted-scene';
       view.atlasPublicationEpoch += 1;
       await returnToAtlas();
@@ -2028,8 +2086,15 @@ test('registered Entity Dossier settles only the submitted reattachment across a
       await choose(sourceIds[0]);
       const before = [hashCanonicalValue(controls.intent()), draft(), status(), action().disabled, refreshes.length];
       assert.deepEqual(before.slice(2, 4), [['idle', ''], true]);
-      answerA.resolve(stale());
-      assert.equal((await resultA).error.details.innerCode, 'E_ATLAS_SOURCE_RECORD_STALE');
+      if (outcome === 'prior-publication-applied') {
+        answerA.resolve(applied(opA));
+        const { receipt } = (await resultA).value.result;
+        assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+        controls.render();
+      } else {
+        answerA.resolve(stale());
+        assert.equal((await resultA).error.details.innerCode, 'E_ATLAS_SOURCE_RECORD_STALE');
+      }
       assert.deepEqual([hashCanonicalValue(controls.intent()), draft(), status(), action().disabled, refreshes.length], before);
       assert.equal(calls.length, 1);
     } else if (outcome === 'hidden-applied') {
