@@ -469,7 +469,7 @@ export function deriveAtlasEntityDossier(input = {}) {
         coreState,
         params: { projectId: params.projectId },
         capabilitySnapshot,
-      });
+      }, undefined, aggregateResult);
       if (!temporalResult.ok) {
         return unavailable(params.projectId, params.entityId, temporalResult.error?.reason || 'ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE', temporalResult.error || null);
       }
