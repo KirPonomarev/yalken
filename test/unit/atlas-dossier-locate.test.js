@@ -777,7 +777,13 @@ async function openSavedTopologyDossierBook(st, projectName, specs, entityId, op
     assert.equal(parentOf((await tree()).root, first).nodeId, parent.nodeId);
   }
   const ids = [first];
-  for (const spec of specs.slice(1)) {
+  if (specs[0].chapterFile) {
+    const roman = initialTree.root.children.find(node => node.kind === 'roman-root');
+    const chapter = await ok('cmd.project.tree.createNode',
+      { projectId, parentNodeId: roman.nodeId, kind: 'chapter-file', name: 'First chapter' });
+    ids.unshift(chapter.nodeId);
+  }
+  for (const spec of specs.slice(ids.length)) {
     let parentNodeId = parent.nodeId;
     if (spec.chapter) {
       const roman = (await tree()).root.children.find(node => node.kind === 'roman-root');
@@ -2647,12 +2653,12 @@ function pauseDossier() {
   };
 }
 
-async function openDossierPair(t) {
+async function openDossierPair(t, chapterFile = false) {
   const { EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
   const entityId = 'dossier-anna';
   const observed = { syncs: [], derived: [] };
   const f = await observeDossierMain(() => openSavedTopologyDossierBook(t, 'Saved evidence',
-    [{ blocks: ['🧭 Anna walks.'] }, { name: 'Other scene', blocks: ['Scene Anna.'] }],
+    [{ chapterFile, blocks: ['🧭 Anna walks.'] }, { name: 'Other scene', blocks: ['Scene Anna.'] }],
     entityId, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN), observed);
   const { projectId } = f;
   for (const [id, name] of [[entityId, 'Anna'], ['dossier-mira', 'Mira'], ['dossier-scene', 'Scene']]) {
@@ -2732,6 +2738,291 @@ function joinDossier(f, delayed) {
     },
   };
 }
+
+// The gate holds the owner's run until the second source read has joined.
+// From that point the owner checks its result before the reader checks it again.
+async function joinedDossierReads(f, trace, limit = 8) {
+  const { running, attach } = joinDossier(f);
+  const schedule = f.observed.schedule;
+  trace.failure = null;
+  async function observe(phase, call) {
+    trace.phase = phase;
+    try {
+      return await call();
+    } catch (error) {
+      trace.failure = [phase, error.code, error.message];
+      if (error.details?.nodeId) trace.failure.push(error.details.nodeId);
+      throw error;
+    }
+  }
+  f.observed.schedule = async (input, stock) => {
+    const result = await schedule({
+      ...input,
+      run: job => observe('core', () => input.run(job)),
+      getCurrentRevision: () => observe('owner check', input.getCurrentRevision),
+    }, stock);
+    if (result.scheduler?.mode === 'coalesced') trace.phase = 'reader check';
+    return result;
+  };
+  trace.phase = 'owner input';
+  const owner = f.read(limit);
+  await running.wait(owner);
+  trace.phase = 'reader input';
+  const reader = f.read(limit);
+  try {
+    await attach(reader);
+    return await Promise.all([owner, reader]);
+  } finally {
+    f.observed.schedule = null;
+  }
+}
+
+function traceDossierReads(t, f) {
+  const trace = { phase: 'input', attempts: [], paths: new Map(f.paths.map((file, i) => [file, f.ids[i]])) };
+  const read = fs.promises.readFile;
+  t.mock.method(fs.promises, 'readFile', async (file, options) => {
+    const id = trace.paths.get(file);
+    if (!id) return read(file, options);
+    const attempt = { phase: trace.phase, id, via: options === undefined ? 'direct' : options === 'utf8' ? 'Navigator' : 'unknown' };
+    trace.attempts.push(attempt);
+    try {
+      const direct = () => read(file, options);
+      const bytes = await (trace.override?.(attempt, direct) ?? direct());
+      attempt.bytes = Buffer.byteLength(bytes);
+      return bytes;
+    } catch (error) {
+      attempt.error = error.code;
+      attempt.bytes = 0;
+      throw error;
+    }
+  });
+  return trace;
+}
+
+test('Dossier reads each document once per phase for an owner and a joined reader', async t => {
+  const f = await openDossierPair(t, true);
+  const nodes = f.manifest().treeIdentity.nodes;
+  assert.deepEqual(f.ids.map(id => nodes[id].kind), ['chapter-file', 'scene']);
+  const sections = Object.entries(nodes).filter(([, node]) => node.kind === 'roman-section' && node.present);
+  assert.ok(sections.length > 1);
+  const [present] = sections[0];
+  const sectionPath = node => path.join(f.root, node.bindingKey.slice('file:'.length));
+  const section = sectionPath(nodes[present]);
+  fs.writeFileSync(section, 'Optional text.', { flag: 'wx' });
+  const trace = traceDossierReads(t, f);
+  for (const [id, node] of sections) trace.paths.set(sectionPath(node), id);
+  // A second pass using synchronous file descriptors would escape readFile counts.
+  const opened = [];
+  const openSync = fs.openSync;
+  const sync = t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (trace.paths.has(file)) opened.push([trace.phase, trace.paths.get(file)]);
+    return openSync(file, ...args);
+  });
+  const [owner, reader] = await joinedDossierReads(f, trace);
+  sync.mock.restore();
+  assert.deepEqual(opened, []);
+  const job = checkAnna(f, owner, 'completed');
+  assert.equal(checkAnna(f, reader, 'coalesced'), job);
+  assert.deepEqual(reader.atlasEntityDossier, owner.atlasEntityDossier);
+  const files = [section, ...f.paths];
+  const ids = [present, ...f.ids];
+  assert.deepEqual(f.observed.derived, [files.map((file, i) => [ids[i], sceneRevision(readFileSync(file))])]);
+  const phases = ['owner input', 'reader input', 'core', 'owner check', 'reader check'];
+  const expected = new Map(files.map((file, i) => [ids[i], fs.statSync(file).size]));
+  const attempts = id => trace.attempts.filter(row => row.id === id);
+  assert.deepEqual(f.ids.map(id => attempts(id).length), [5, 5]);
+  for (const id of trace.paths.values()) {
+    assert.deepEqual(attempts(id), phases.map(phase => ({
+      phase, id, via: 'direct', ...(expected.has(id) ? { bytes: expected.get(id) } : { error: 'ENOENT', bytes: 0 }),
+    })));
+  }
+  t.diagnostic('DOSSIER_DOCUMENT_READS ' + JSON.stringify({
+    phases, derived: f.observed.derived.length, syncOpens: opened.length,
+    documents: ids.map(id => [nodes[id].kind, id, attempts(id).map(row => row.bytes)]),
+    absent: sections.slice(1).map(([id]) => [id, attempts(id).length]),
+  }));
+  trace.phase = 'repeat';
+  trace.attempts.length = 0;
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+  assert.equal(f.observed.derived.length, 1);
+  for (const id of f.ids) {
+    assert.deepEqual(attempts(id), [{ phase: 'repeat', id, via: 'direct', bytes: expected.get(id) }]);
+  }
+});
+
+function damagedDossierDocument(file) {
+  const bytes = readFileSync(file);
+  const header = bytes.indexOf('[doc-v2 ');
+  const brace = bytes.indexOf('{', header);
+  assert.ok(header >= 0 && brace > header);
+  bytes[brace] = 33;
+  assert.equal(parseObservablePayload(bytes.toString()).issue.code, 'E_DOC_PAYLOAD_INVALID');
+  return bytes;
+}
+
+test('Dossier cannot serve retained quotes after an unreadable or damaged input', async t => {
+  const f = await openDossierPair(t, true);
+  const job = checkAnna(f, await f.read(), 'completed');
+  const { countNavigatorWords } = await import('../../src/derived/navigatorCounters.mjs');
+  const trace = traceDossierReads(t, f);
+  for (const [index, fault] of [[0, 'EIO'], [0, 'invalid'], [1, 'invalid']]) {
+    const bytes = damagedDossierDocument(f.paths[index]);
+    const io = Object.assign(new Error('Cannot read chapter'), { code: 'EIO' });
+    let expected = io;
+    if (fault === 'invalid') {
+      assert.throws(() => countNavigatorWords(bytes.toString()), error => {
+        expected = error;
+        return error.code === 'E_DOC_PAYLOAD_INVALID';
+      });
+    }
+    const before = f.observed.syncs.length;
+    trace.attempts.length = 0;
+    trace.override = ({ id }) => {
+      if (id !== f.ids[index]) return;
+      trace.override = null;
+      if (fault === 'EIO') throw io;
+      return bytes;
+    };
+    const refused = await f.read();
+    checkDossierRefusal(refused, expected.code);
+    assert.equal(refused.error.reason, expected.message);
+    assert.deepEqual(trace.attempts.map(row => row.id), f.ids.slice(0, index + 1));
+    assert.deepEqual(trace.attempts.at(-1), {
+      phase: 'input', id: f.ids[index], via: 'direct',
+      ...(fault === 'EIO' ? { error: 'EIO', bytes: 0 } : { bytes: bytes.length }),
+    });
+    assert.equal(f.observed.syncs.length, before);
+    assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+    assert.equal(f.observed.derived.length, 1);
+  }
+});
+
+test('Dossier rejects malformed Core or final bytes for both readers before retaining a result', async t => {
+  const f = await openDossierPair(t, true);
+  const trace = traceDossierReads(t, f);
+  for (const phase of ['core', 'owner check']) {
+    for (const [i, id] of f.ids.entries()) {
+      const bad = damagedDossierDocument(f.paths[i]);
+      const before = f.observed.derived.length;
+      trace.attempts.length = 0;
+      trace.override = row => {
+        if (row.phase !== phase || row.id !== id) return;
+        trace.override = null;
+        return bad;
+      };
+      const replies = await joinedDossierReads(f, trace);
+      for (const reply of replies) {
+        checkDossierRefusal(reply, 'E_DOC_PAYLOAD_INVALID');
+        assert.equal(reply.error.reason, 'E_DOC_PAYLOAD_INVALID');
+      }
+      assert.equal(trace.override, null);
+      assert.deepEqual(trace.failure, [phase, 'E_DOC_PAYLOAD_INVALID', 'Navigator scene payload is invalid']);
+      assert.deepEqual(trace.attempts.filter(row => row.phase === phase).map(row => row.id), f.ids.slice(0, i + 1));
+      assert.equal(f.observed.derived.length - before, phase === 'core' ? 0 : 1);
+      const state = f.observed.scheduler.inspect();
+      assert.deepEqual([state.activeJobs, state.retainedJobs], [[], []]);
+    }
+  }
+  // A filesystem failure in Core keeps the projection's public error boundary.
+  trace.override = row => {
+    if (row.phase !== 'core' || row.id !== f.ids[0]) return;
+    trace.override = null;
+    throw Object.assign(new Error('Private I/O detail'), { code: 'EIO' });
+  };
+  for (const reply of await joinedDossierReads(f, trace)) {
+    checkDossierRefusal(reply, 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED');
+    assert.equal(reply.error.reason, 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED');
+    assert.doesNotMatch(JSON.stringify(reply), /Private I\/O detail/);
+  }
+  assert.equal(trace.override, null);
+  assert.deepEqual(trace.failure, ['core', 'E_ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED',
+    'ATLAS_PRODUCT_SCENE_DOCUMENT_READ_FAILED', f.ids[0]]);
+  assert.deepEqual(f.observed.scheduler.inspect().retainedJobs, []);
+  const job = checkAnna(f, await f.read(), 'completed');
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+});
+
+test('Dossier refuses incomplete Core coverage and a valid change at the owner check', async t => {
+  const f = await openDossierPair(t, true);
+  const trace = traceDossierReads(t, f);
+  const list = fs.promises.readdir;
+  const [chapter] = f.paths;
+  let omitted = false;
+  const trap = t.mock.method(fs.promises, 'readdir', async (folder, options) => {
+    const entries = await list(folder, options);
+    if (omitted || trace.phase !== 'core' || folder !== path.dirname(chapter)) return entries;
+    omitted = true;
+    return entries.filter(entry => entry.name !== path.basename(chapter));
+  });
+  for (const reply of await joinedDossierReads(f, trace)) checkDossierRefusal(reply);
+  trap.mock.restore();
+  assert.ok(omitted);
+  assert.deepEqual(trace.attempts.filter(row => row.phase === 'core').map(row => row.id), [f.ids[1]]);
+  assert.equal(f.observed.derived.length, 0);
+  assert.deepEqual(f.observed.scheduler.inspect().retainedJobs, []);
+
+  const changed = Buffer.from(composeObservablePayload({ doc: buildParagraphDocumentFromText('🧭 walks Anna.') }));
+  assert.equal(changed.length, fs.statSync(chapter).size);
+  assert.equal(parseObservablePayload(changed.toString()).issue, null);
+  trace.override = row => {
+    if (row.phase !== 'owner check' || row.id !== f.ids[0]) return;
+    trace.override = null;
+    return changed;
+  };
+  for (const reply of await joinedDossierReads(f, trace)) {
+    checkDossierRefusal(reply);
+    assert.equal(reply.error.reason, 'SOURCE_REVISION_CHANGED');
+    assert.notEqual(reply.error.details.sourceRevision, reply.error.details.liveRevision);
+  }
+  assert.equal(trace.override, null);
+  assert.equal(f.observed.derived.length, 1);
+  assert.deepEqual(f.observed.scheduler.inspect().retainedJobs, []);
+});
+
+test('Dossier rechecks the chapter file identity while a joined reader awaits the next scene', async t => {
+  const f = await openDossierPair(t, true);
+  const trace = traceDossierReads(t, f);
+  const [chapter] = f.paths;
+  const original = fs.statSync(chapter);
+  const replacement = path.join(f.host.root, 'same-chapter.txt');
+  fs.copyFileSync(chapter, replacement);
+  trace.override = (row, read) => {
+    if (row.phase !== 'reader check' || row.id !== f.ids[1]) return;
+    trace.override = null;
+    const pending = read();
+    fs.renameSync(replacement, chapter);
+    return pending;
+  };
+  const [owner, reader] = await joinedDossierReads(f, trace);
+  const job = checkAnna(f, owner, 'completed');
+  assert.equal(trace.override, null);
+  checkDossierRefusal(reader);
+  assert.notEqual(fs.statSync(chapter).ino, original.ino);
+  assert.equal(sceneRevision(readFileSync(chapter)), f.observed.derived[0][0][1]);
+  assert.deepEqual(trace.attempts.filter(row => row.phase === 'reader check').map(row => row.id), f.ids);
+  assert.equal(checkAnna(f, await f.read(), 'retained'), job);
+  assert.equal(f.observed.derived.length, 1);
+});
+
+test('Dossier discards a damaged final source for the joiner alone', async t => {
+  const f = await openDossierPair(t, true);
+  const trace = traceDossierReads(t, f);
+  for (const [i, id] of f.ids.entries()) {
+    const bad = damagedDossierDocument(f.paths[i]);
+    trace.override = row => {
+      if (row.phase !== 'reader check' || row.id !== id) return;
+      trace.override = null;
+      return bad;
+    };
+    const limit = 7 + i;
+    const [owner, reader] = await joinedDossierReads(f, trace, limit);
+    const job = checkAnna(f, owner, 'completed');
+    assert.equal(trace.override, null);
+    checkDossierRefusal(reader);
+    assert.equal(checkAnna(f, await f.read(limit), 'retained'), job);
+    assert.equal(f.observed.derived.length, i + 1);
+  }
+});
 
 test('Dossier owner and joiner both finish when the last directory read loses a scene', async t => {
   const f = await openDossierPair(t);

@@ -21012,7 +21012,16 @@ function unreadRegisteredAtlasSceneError(nodeId) {
   );
 }
 
+// Dossier does not use Navigator counts. Preserve its text-unit errors on
+// the bytes already read for the revision or the Core projection.
+function checkDossierDocumentIssue(node, issue) {
+  if (issue && typeof node.nodeId === 'string' && node.nodeId.trim() && ROMAN_META_KINDS.has(node.kind)) {
+    throw Object.assign(new Error(issue.message || 'Navigator scene payload is invalid'), { code: issue.code });
+  }
+}
+
 async function buildProductCoreStateForCurrentProject({
+  dossier = false,
   requireRegisteredSceneCoverage = false,
   includeNavigatorCounters = true,
   bindManifestBytes = !includeNavigatorCounters,
@@ -21119,6 +21128,7 @@ async function buildProductCoreStateForCurrentProject({
     } catch {
       parsed = null;
     }
+    if (dossier) checkDossierDocumentIssue(node, parsed?.issue);
     if (!parsed || parsed.issue) {
       throw makeAtlasProductSceneProjectionError(
         'E_ATLAS_PRODUCT_SCENE_DOCUMENT_PAYLOAD_INVALID',
@@ -21315,9 +21325,10 @@ function overviewSourceBasis(projectId, manifestByteDigest, manifestRevision, or
 async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineSceneId = '', queryId = '', bookMatrices = false) {
   const overview = queryId === ATLAS_OVERVIEW_QUERY_ID;
   const dossier = queryId === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER;
-  const bindBook = overview || dossier || bookMatrices;
+  const validateSourceBytes = overview || dossier;
+  const bindBook = validateSourceBytes || bookMatrices;
   const { projectId, roots, manifestPath, manifest, manifestRaw, manifestByteDigest } = await buildProjectTreeRootsWithIdentitiesReadOnly({
-    includeNavigatorCounters: !overview, bindManifestBytes: bindBook,
+    includeNavigatorCounters: !validateSourceBytes, bindManifestBytes: bindBook,
   });
   if (requestedProjectId && requestedProjectId !== projectId) {
     const error = new Error('ATLAS_ANALYTICS_PROJECT_MISMATCH');
@@ -21349,7 +21360,7 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
   };
   const orderedRevisions = [];
   const scenePaths = bindBook ? Object.create(null) : null;
-  const envelope = overview ? await loadDocumentContentEnvelopeModule() : null;
+  const envelope = validateSourceBytes ? await loadDocumentContentEnvelopeModule() : null;
   const sceneDigests = [];
   let timelineSceneDigest = null;
   for (const node of collectAtlasOverviewSceneNodes(roots)) {
@@ -21386,10 +21397,10 @@ async function readAtlasAnalyticsSourceRecord(requestedProjectId = '', timelineS
       } else {
         text = await fs.readFile(guard.payload.path, 'utf8');
       }
-      // Overview skips Navigator word counts, but still rejects malformed text units.
-      if (overview && ROMAN_META_KINDS.has(node.kind)) {
+      if (validateSourceBytes && ROMAN_META_KINDS.has(node.kind)) {
         const { issue } = envelope.parseObservablePayload(text);
-        if (issue) throw Object.assign(new Error(issue.message), { code: issue.code });
+        if (dossier) checkDossierDocumentIssue(node, issue);
+        else if (issue) throw Object.assign(new Error(issue.message), { code: issue.code });
       }
       sceneDigests.push([node.nodeId, computeHash(text)]);
     } catch (error) {
@@ -22404,7 +22415,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
   const dossierModule = await loadAtlasEntityDossierModule();
   try {
     const { projectId, coreState, manifestByteDigest } = await buildAtlasOverviewCoreState({
-      requireRegisteredSceneCoverage: true, bindManifestBytes: true,
+      dossier: true, includeNavigatorCounters: false, requireRegisteredSceneCoverage: true, bindManifestBytes: true,
     });
     const project = coreState.data.projects[projectId];
     const revisions = project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision]);
