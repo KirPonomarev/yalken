@@ -14140,13 +14140,30 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   const requestProjectId = currentProjectId, selection = notesWorkspaceState.selection;
   const ownsSubmission = () => requestProjectId === currentProjectId
     && (!captureSubmission || (captureSubmission.visit === captureVisit && requestProjectId === notesWorkspaceState.projectId));
+  // A publication can replace the source while keeping the same selection.
+  // An ordinary row action owns its status only while that card is current.
+  const rowAction = Boolean(payload.expectedNotesSourceSha256) && [
+    EXTRA_COMMAND_IDS.NOTES_RESTORE, EXTRA_COMMAND_IDS.NOTES_DELETE, EXTRA_COMMAND_IDS.NOTES_ATTACH_SCENE,
+  ].includes(commandId);
+  const generation = rowAction && ordinaryCardGeneration;
+  const key = rowAction && ordinaryNoteKey({ id: payload.noteId });
+  const draft = rowAction && ordinaryNoteDrafts.get(key);
+  const ownsPresentation = () => {
+    if (!ownsSubmission() || selection !== notesWorkspaceState.selection) return false;
+    if (!rowAction) return true;
+    const card = getSelectedNotesWorkspaceNote();
+    return card?.id === payload.noteId && !card.manuscript
+      && Boolean(card.deleted) === (commandId === EXTRA_COMMAND_IDS.NOTES_RESTORE)
+      && generation === ordinaryCardGeneration && ordinaryNoteDrafts.get(key) === draft
+      && notesWorkspaceState.notesSourceSha256 === payload.expectedNotesSourceSha256;
+  };
   let result;
   try {
-    result = await dispatchUiCommand(commandId, payload, captureSubmission ? {
-      isCurrentPresentation: () => ownsSubmission() && selection === notesWorkspaceState.selection,
+    result = await dispatchUiCommand(commandId, payload, captureSubmission || rowAction ? {
+      isCurrentPresentation: ownsPresentation,
     } : undefined);
   } catch (error) {
-    if (!captureSubmission && !settleOrdinary) throw error;
+    if (!captureSubmission && !settleOrdinary && !rowAction) throw error;
     result = null;
   }
   const notesResult = getNotesCommandResult(result);
@@ -14181,13 +14198,17 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   if (!ownsSubmission()) return null;
   if (selection !== notesWorkspaceState.selection) return captureSubmission ? notesResult : null;
   if (!notesResult) {
+    if (rowAction && !ownsPresentation()) return null;
     const error = result?.error;
     const reason = result?.ok === false && error?.op === commandId && error.code === 'E_' + error.reason
       ? error.reason : '';
-    if (reason === 'NOTES_RESTORE_NOT_APPLIED') setNotesWorkspaceStatus('Заметка не восстановлена. Она по-прежнему удалена.');
-    else if (reason === 'NOTES_SOURCE_FIELDS_UNSAFE') setNotesWorkspaceStatus(ordinarySourceWarning);
+    if (reason === 'NOTES_RESTORE_NOT_APPLIED' && commandId === EXTRA_COMMAND_IDS.NOTES_RESTORE) {
+      setNotesWorkspaceStatus('Заметка не восстановлена. Она по-прежнему удалена.');
+    } else if (reason === 'NOTES_SOURCE_FIELDS_UNSAFE') setNotesWorkspaceStatus(ordinarySourceWarning);
     else if (reason === 'NOTES_REVISION_STALE') setNotesWorkspaceStatus('Заметки изменились. Откройте список заново.');
-    else setNotesWorkspaceStatus('Не сохранено');
+    else if (rowAction && (!result || ['COMMAND_BRIDGE_FAILED', 'COMMAND_FAILED', 'NOTES_STORAGE_WRITE_FAILED'].includes(error?.reason))) {
+      setNotesWorkspaceStatus('Изменение не подтверждено. Сверьте список заметок.');
+    } else setNotesWorkspaceStatus('Не сохранено');
     onFailure?.(error);
     return null;
   }
@@ -14198,7 +14219,8 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
       notesWorkspaceState = { ...notesWorkspaceState, selection: {}, targetId: notesResult.note.id, selectedId: '' };
     }
   }
-  setNotesWorkspaceStatus(successStatus || 'Сохранено');
+  // Even a superseded success requires a readback of the current list.
+  if (!rowAction || ownsPresentation()) setNotesWorkspaceStatus(successStatus || 'Сохранено');
   await refreshNotesWorkspace();
   void refreshManuscriptNoteReferences();
   return notesResult;
