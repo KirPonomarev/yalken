@@ -10,6 +10,8 @@ import {
   sortAtlasEntityRelationRows,
 } from './atlasEntityDossierTypes.mjs';
 
+export { createOverviewIndexSession as createDossierIndexSession } from './deriveAtlasMentionIndex.mjs';
+
 export const ATLAS_ENTITY_DOSSIER_VIEW_ID = 'derived.atlas.entityDossier.v1';
 
 const PROVIDER_ID = 'query.atlasEntityDossier';
@@ -429,7 +431,7 @@ function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temp
   };
 }
 
-export function deriveAtlasEntityDossier(input = {}) {
+export function deriveAtlasEntityDossier(input = {}, buildIndex) {
   const projectId = normalizeString(input?.params?.projectId);
   const requestedEntityId = normalizeString(input?.params?.entityId);
   const limit = normalizeLimit(input?.params?.limit);
@@ -457,11 +459,20 @@ export function deriveAtlasEntityDossier(input = {}) {
     params: { ...input.params, projectId, entityId: requestedEntityId, limit },
     capabilitySnapshot: input.capabilitySnapshot,
     derive: ({ coreState, params, capabilitySnapshot, meta }) => {
+      // Only Main can supply the computation. Share the index within this
+      // snapshot even when Temporal needs its own language-specific Aggregate.
+      let index;
+      const readMentionIndex = typeof buildIndex === 'function' ? (projectId, sourceMeta) => {
+        if (projectId !== params.projectId || sourceMeta.coreStateHash !== meta.coreStateHash
+          || sourceMeta.capabilityHash !== meta.capabilityHash) return undefined;
+        index ??= buildIndex({ coreState, params: { projectId }, capabilitySnapshot });
+        return index;
+      } : undefined;
       const aggregateResult = deriveAtlasObservationAggregate({
         coreState,
         params: { projectId: params.projectId, languageCode: params.languageCode },
         capabilitySnapshot,
-      });
+      }, readMentionIndex);
       if (!aggregateResult.ok) {
         return unavailable(params.projectId, params.entityId, aggregateResult.error?.reason || 'ATLAS_OBSERVATION_AGGREGATE_UNAVAILABLE', aggregateResult.error || null);
       }
@@ -469,7 +480,7 @@ export function deriveAtlasEntityDossier(input = {}) {
         coreState,
         params: { projectId: params.projectId },
         capabilitySnapshot,
-      }, undefined, aggregateResult);
+      }, readMentionIndex, aggregateResult);
       if (!temporalResult.ok) {
         return unavailable(params.projectId, params.entityId, temporalResult.error?.reason || 'ATLAS_TEMPORAL_CONTINUITY_UNAVAILABLE', temporalResult.error || null);
       }

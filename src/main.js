@@ -21241,19 +21241,29 @@ function captureAtlasAnalyticsOwner(event, queryId) {
   };
 }
 
-// Consecutive requests for one selection may join. Returning to a selection
-// after another choice starts a new lifetime, even before the first file read.
-let activeDossierChoice = null;
+// Saved generations and selections fence answers. Verified scene parts can
+// outlive both, but never the book opening that computed them.
+let activeDossierBook = null;
 
 function captureDossierRequest(event, payload) {
-  const owner = captureAtlasAnalyticsOwner(event, ATLAS_ENTITY_DOSSIER_QUERY_ID);
-  if (!owner) return null;
-  const key = JSON.stringify(payload);
-  if (activeDossierChoice?.key !== key || !activeDossierChoice.current()) {
-    activeDossierChoice = { key, token: Symbol(), current: owner.current };
+  const request = captureAtlasAnalyticsOwner(event, ATLAS_ENTITY_DOSSIER_QUERY_ID);
+  if (!request) return null;
+  const { owner, savedKey, current } = request;
+  if (!activeDossierBook || owner.some((value, i) => value !== activeDossierBook.owner[i])) {
+    activeDossierBook = { owner, epoch: crypto.randomUUID(), begin: null, choice: null };
   }
-  const choice = activeDossierChoice;
-  return { choice: choice.token, savedKey: owner.savedKey, current: () => choice === activeDossierChoice && owner.current() };
+  const book = activeDossierBook;
+  // Consecutive requests may join. Returning to a selection starts a new
+  // lifetime even if an earlier read of the same selection is still pending.
+  const key = JSON.stringify(payload);
+  if (book.choice?.key !== key || !book.choice.current()) {
+    book.choice = { key, token: Symbol(), current };
+  }
+  const choice = book.choice;
+  return {
+    book, choice: choice.token, savedKey: [book.epoch, ...savedKey],
+    current: () => activeDossierBook === book && book.choice === choice && current(),
+  };
 }
 
 function captureOverviewRequest(event) {
@@ -21501,6 +21511,14 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       if (source.unreadOverviewSceneId) throw unreadRegisteredAtlasSceneError(source.unreadOverviewSceneId);
       if (!source.filesCurrent()) throw overviewStale();
     }
+    if (dossierChoice) {
+      const book = savedSourceRequest.book;
+      if (book.projectId && book.projectId !== source.projectId) {
+        activeDossierBook = null;
+        throw overviewStale();
+      }
+      book.projectId = source.projectId;
+    }
     if (overviewRequest) {
       if (!overviewRequest.current()) throw overviewStale();
       const book = overviewRequest.book;
@@ -21548,7 +21566,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     ...(languageAnalysisRequested ? { languageRequestNonce: crypto.randomBytes(16).toString('hex') } : {}),
   })));
   const dependencyKeys = Object.keys(source.dependencyRevisions).sort();
-  let overviewJob;
+  let overviewJob, dossierJob;
   const overviewJobIsCurrent = (jobId, sourceRevision) => overviewRequest.current()
     && overviewJob && !overviewJob.signal.aborted && overviewJob.jobId === jobId
     && overviewJob.book.jobId === jobId && sourceRevision === source.sourceRevision;
@@ -21583,11 +21601,14 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
         overviewRequest.book.jobId = jobId;
         overviewJob = { ...overviewRequest, overviewBasis, jobId, signal };
       }
+      if (dossierChoice) {
+        dossierJob = { book: savedSourceRequest.book, basis: overviewBasis, signal, current: savedSourceRequest.current };
+      }
       const result = await (languageAnalysisRequested ? handler(payload, { signal, jobId, sourceRevision })
         : diagnosticsPolicy ? handler(payload, diagnosticsPolicy)
           : pulseSnapshot ? handler(payload, pulseSnapshot)
             : timelineSource ? handler(payload, timelineSource.admission)
-              : dossierChoice ? handler(payload, { projectId: source.projectId, basis: overviewBasis, signal, current: savedSourceRequest.current })
+              : dossierChoice ? handler(payload, dossierJob)
                 : overviewJob ? handler(payload, overviewJob) : handler(payload));
       if (signal.aborted) throw Object.assign(new Error('ATLAS_ANALYTICS_JOB_CANCELLED'), { code: 'E_ATLAS_ANALYTICS_JOB_CANCELLED' });
       if (!languageContextCurrent()) throw Object.assign(new Error('E_ATLAS_LANGUAGE_CONTEXT_REVOKED'), { code: 'E_ATLAS_LANGUAGE_CONTEXT_REVOKED' });
@@ -21658,6 +21679,9 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
       if (pending) {
         pending = false;
         if (scheduled.confirmPublication(true) !== true) throw overviewStale();
+        // A retained answer has no work of its own. An unavailable projection
+        // can also be confirmed, but must never replace the last usable parts.
+        if (scheduled.scheduler.mode === 'completed') dossierJob.index?.commit();
       }
     } catch {
       return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
@@ -22419,11 +22443,13 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
     });
     const project = coreState.data.projects[projectId];
     const revisions = project.sceneOrder.map(id => [id, project.scenes[id].sceneRevision]);
-    if (job.signal.aborted || !job.current() || job.projectId !== projectId
+    if (job.signal.aborted || !job.current() || job.book.projectId !== projectId
       || (safePayload.projectId && safePayload.projectId !== projectId)
       || job.basis !== overviewSourceBasis(projectId, manifestByteDigest, project.manifestRevision, revisions)) {
       throw overviewStale();
     }
+    job.book.begin ??= dossierModule.createDossierIndexSession();
+    const index = job.book.begin();
     const dossier = dossierModule.deriveAtlasEntityDossier({
       coreState,
       params: {
@@ -22440,7 +22466,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
           atlasEvidenceReattachmentInbox: true,
         },
       },
-    });
+    }, index.read);
     if (!dossier.ok) {
       return {
         ok: true,
@@ -22452,6 +22478,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
         ),
       };
     }
+    if (dossier.value.state === 'ready' || dossier.value.state === 'empty') job.index = index;
     return {
       ok: true,
       atlasEntityDossier: dossier.value,
@@ -26508,6 +26535,7 @@ function setActiveProjectNameFromRoot(projectRoot) {
   if (typeof projectRoot !== 'string' || !projectRoot.trim()) return;
   if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
   activeOverviewBook = null;
+  activeDossierBook = null;
   currentProjectName = sanitizeFilename(path.basename(projectRoot));
 }
 
@@ -27378,6 +27406,7 @@ async function handleProjectLifecycleOpenCommand(payload = {}, { followSavedImpo
     if (!openCommitted && ownsPendingOpen()) {
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
       activeOverviewBook = null;
+      activeDossierBook = null;
       currentProjectName = previousActiveProjectName;
       currentFilePath = previousCurrentFilePath;
     }
@@ -28161,6 +28190,7 @@ async function moveProjectDirectoryWithManifestMutationUnderLease({
       currentFilePath = null;
       if (typeof invalidateDocxImportPreviewReferences === 'function') invalidateDocxImportPreviewReferences();
       activeOverviewBook = null;
+      activeDossierBook = null;
       currentProjectName = '';
       sendEditorText('');
       setDirtyState(false);
@@ -39344,6 +39374,7 @@ async function openImportedArchiveProject(binding, captured, preparedStage10 = n
       && (currentFilePath === targetFile || currentFilePath === captured.filePath);
     if (ownsTransition()) {
       activeOverviewBook = null;
+      activeDossierBook = null;
       currentProjectName = captured.projectName;
       currentFilePath = captured.filePath;
       const assertRestored = () => {
@@ -47327,6 +47358,7 @@ function createWindow(startupBook = null) {
 
   mainWindow.on('closed', () => {
     activeOverviewBook = null;
+    activeDossierBook = null;
     if (pendingTxtCurrentProjectPreview?.window === startupWindow) retireTxtCurrentProjectPreview();
     if (pendingColdBookWindow === startupWindow) pendingColdBookWindow = null;
     clearPendingTextRequests('Window closed');
