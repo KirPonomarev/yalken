@@ -627,6 +627,11 @@ test('Dossier Locate preserves target selection and images across a scene Open',
   const borderedImages = ['left first', 'left adjacent', 'right adjacent', 'right last'].map(alt =>
     ({ ...image, attrs: { ...image.attrs, alt } }));
   const crossing = separator => [paragraph(text('Префейс Синий')), separator, paragraph(text('Камень конец.'))];
+  const crossingHardBreak = wordBreakType => ({
+    name: `citation across ${wordBreakType ?? 'line'} break`, decisionId: `crossing-${wordBreakType ?? 'line'}-break`,
+    blocks: [paragraph(text('Префейс Синий'), { type: 'hardBreak', attrs: { wordBreakType } }, text('Камень конец.'))],
+    quote: 'Синий\nКамень', utf: [8, 20], wordBreakType,
+  });
   const cases = [
     { name: 'inside', blocks: [paragraph(text('Anna An'), image, text('na'))], utf: [5, 9] },
     { name: 'bold', blocks: [paragraph(text('Anna An'), { ...text('na'), marks: [{ type: 'bold' }] }, image)],
@@ -649,6 +654,13 @@ test('Dossier Locate preserves target selection and images across a scene Open',
       paragraph(text('Anna!')), { type: 'horizontalRule' }, { type: 'codeBlock', content: [text('надпись')] },
     ], decisionId: 'before-divider', quote: 'Anna', utf: [0, 4], pm: [1, 5], parts: [['Anna', []]],
       rightImages: 0, images: [], afterText: 'X!\n\nнадпись' },
+    { ...crossingHardBreak('page'), refusal: /Внутри цитаты есть разрыв страницы/ },
+    { ...crossingHardBreak('column'), refusal: /Внутри цитаты есть разрыв колонки/ },
+    { ...crossingHardBreak(null), pm: [9, 21], parts: [['Синий', []], ['hardBreak', []], ['Камень', []]],
+      rightImages: 0, images: [], afterText: 'Префейс X конец.' },
+    { ...crossingHardBreak('page'), name: 'citation immediately before page break', decisionId: 'before-page-break',
+      quote: 'Синий', utf: [8, 13], pm: [9, 14], parts: [['Синий', []]], rightImages: 0, images: [],
+      afterText: 'Префейс X\nКамень конец.' },
     { name: 'citation across divider', blocks: crossing({ type: 'horizontalRule' }), decisionId: 'crossing-divider',
       quote: 'Синий\n\nКамень', utf: [8, 21], refusal: /Внутри цитаты есть разделитель/ },
     { name: 'citation across paragraphs', blocks: crossing(paragraph()), decisionId: 'crossing-paragraphs',
@@ -754,6 +766,11 @@ test('Dossier Locate preserves target selection and images across a scene Open',
       assert.equal(atQuery.focus, pm.dom);
       const parsed = parseObservablePayload(target.content);
       assert.ok(doc.eq(schema.nodeFromJSON(parsed.doc)));
+      if (Object.hasOwn(sample, 'wordBreakType')) {
+        const wordBreak = doc.firstChild.child(1);
+        assert.equal(wordBreak.type.name, 'hardBreak');
+        assert.equal(wordBreak.attrs.wordBreakType, sample.wordBreakType);
+      }
       if (sample.decisionId) assert.equal(Editor.prototype.getText.call({ state: pm.state, schema }, { blockSeparator: '\n' }), parsed.text);
       return explicitQuery(id, args);
     };
@@ -770,7 +787,7 @@ test('Dossier Locate preserves target selection and images across a scene Open',
     assert.ok(atQuery, sample.name);
     assert.equal(pm.state.doc, atQuery.doc);
     if (!sample.pm) {
-      assert.deepEqual(calls, ['current']);
+      assert.deepEqual(calls, ['current'], sample.name);
       assert.equal(view.document.activeElement, atQuery.focus);
       assert.equal(pm.state, atQuery.state);
       assert.deepEqual([pm.state.selection.anchor, pm.state.selection.head], [atQuery.anchor, atQuery.head]);
@@ -796,6 +813,10 @@ test('Dossier Locate preserves target selection and images across a scene Open',
     assert.equal(after.text, sample.afterText ?? (sample.name === 'bold' ? 'Anna X' : '🌊 Anna\nX'));
     const images = after.doc.content.flatMap(block => block.content ?? []).filter(node => node.type === 'image');
     assert.deepEqual(images, sample.images ?? [image]);
+    if (sample.wordBreakType) {
+      assert.deepEqual(after.doc.content, [paragraph(text('Префейс X'),
+        { type: 'hardBreak', attrs: { wordBreakType: sample.wordBreakType } }, text('Камень конец.'))]);
+    }
     for (const savedImage of images) assert.deepEqual(validateImageAttrs(savedImage.attrs).bytes, png);
     if (sample.dividerImage) {
       const before = parseObservablePayload(target.content).doc.content;

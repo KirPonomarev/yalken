@@ -19612,12 +19612,20 @@ async function openAtlasDossierEvidenceInScene(button) {
       if (!range) return unavailable();
       let containsImage = false;
       let containsDivider = false;
+      let typedBreak;
       sourceDoc.nodesBetween(range.from, range.to, node => {
         if (node.type.name === 'image') containsImage = true;
         if (node.type.name === 'horizontalRule') containsDivider = true;
+        if (node.type.name === 'hardBreak' && ['page', 'column'].includes(node.attrs.wordBreakType)) {
+          typedBreak ??= node.attrs.wordBreakType;
+        }
       });
       if (containsImage) return updateStatusText('Внутри цитаты есть изображение. Выделить только текст невозможно.', { visible: true });
       if (containsDivider) return updateStatusText('Внутри цитаты есть разделитель. Выделить только текст невозможно.', { visible: true });
+      if (typedBreak) {
+        const description = typedBreak === 'page' ? 'разрыв страницы' : 'разрыв колонки';
+        return updateStatusText(`Внутри цитаты есть ${description}. Выделить только текст невозможно.`, { visible: true });
+      }
       if (sourceDoc.textBetween(range.from, range.to, '\n', node => node.type.name === 'hardBreak' ? '\n' : '') !== anchor.quote) return unavailable();
     }
     const focus = focusEditorSurface('atlas-dossier', { immediate: true });
