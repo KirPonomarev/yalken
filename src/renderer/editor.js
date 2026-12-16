@@ -13334,7 +13334,7 @@ function resetNotesForProject() {
   captureVisit++;
   restoreCaptureFields();
   notesWorkspaceState = {
-    projectId: currentProjectId, state: 'idle', selection: {}, targetId: '', selectedId: '',
+    projectId: currentProjectId, state: 'idle', visit: {}, selection: {}, targetId: '', selectedId: '',
     notes: [], counts: { total: 0, deleted: 0, inbox: 0 }, includeDeleted: true,
   };
   renderNotesWorkspace();
@@ -14014,7 +14014,7 @@ function showNotesWorkspace(targetId = '') {
   if (notesWorkspaceState.projectId !== currentProjectId) resetNotesForProject();
   const target = targetId || (!notesWorkspace?.hidden && notesWorkspaceState.targetId) || '';
   notesWorkspaceState = {
-    ...notesWorkspaceState, selection: {}, targetId: target,
+    ...notesWorkspaceState, visit: notesWorkspaceState.visit ?? {}, selection: {}, targetId: target,
     selectedId: target ? '' : notesWorkspaceState.selectedId,
   };
   if (isTiptapMode) manuscriptInsertionPoint = getTiptapSelectionOffsets().end;
@@ -14037,7 +14037,7 @@ function showNotesWorkspace(targetId = '') {
 function hideNotesWorkspace() {
   if (notesWorkspace) {
     captureVisit++;
-    notesWorkspaceState = { ...notesWorkspaceState, state: 'idle', selection: {}, targetId: '' };
+    notesWorkspaceState = { ...notesWorkspaceState, state: 'idle', visit: null, selection: {}, targetId: '' };
   }
   notesWorkspace?.setAttribute('hidden', '');
   notesWorkspace?.classList.remove('is-active');
@@ -14138,13 +14138,16 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   notesMutationPending++;
   try {
   const requestProjectId = currentProjectId, selection = notesWorkspaceState.selection;
-  const ownsSubmission = () => requestProjectId === currentProjectId
-    && (!captureSubmission || (captureSubmission.visit === captureVisit && requestProjectId === notesWorkspaceState.projectId));
   // A publication can replace the source while keeping the same selection.
   // An ordinary row action owns its status only while that card is current.
   const rowAction = Boolean(payload.expectedNotesSourceSha256) && [
     EXTRA_COMMAND_IDS.NOTES_RESTORE, EXTRA_COMMAND_IDS.NOTES_DELETE, EXTRA_COMMAND_IDS.NOTES_ATTACH_SCENE,
   ].includes(commandId);
+  // The list belongs to the open book. Picking another card changes only the presentation.
+  const visit = notesWorkspaceState.visit;
+  const ownsSubmission = () => requestProjectId === currentProjectId
+    && (!rowAction || (visit && visit === notesWorkspaceState.visit && requestProjectId === notesWorkspaceState.projectId))
+    && (!captureSubmission || (captureSubmission.visit === captureVisit && requestProjectId === notesWorkspaceState.projectId));
   const generation = rowAction && ordinaryCardGeneration;
   const key = rowAction && ordinaryNoteKey({ id: payload.noteId });
   const draft = rowAction && ordinaryNoteDrafts.get(key);
@@ -14196,8 +14199,9 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
     }
   }
   if (!ownsSubmission()) return null;
-  if (selection !== notesWorkspaceState.selection) return captureSubmission ? notesResult : null;
-  if (!notesResult) {
+  if (!rowAction && selection !== notesWorkspaceState.selection) return captureSubmission ? notesResult : null;
+  const unconfirmedRow = rowAction && (result?.ok === false || notesResult?.note?.id !== payload.noteId);
+  if (!notesResult || unconfirmedRow) {
     if (rowAction && !ownsPresentation()) return null;
     const error = result?.error;
     const reason = result?.ok === false && error?.op === commandId && error.code === 'E_' + error.reason
@@ -14206,7 +14210,7 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
       setNotesWorkspaceStatus('Заметка не восстановлена. Она по-прежнему удалена.');
     } else if (reason === 'NOTES_SOURCE_FIELDS_UNSAFE') setNotesWorkspaceStatus(ordinarySourceWarning);
     else if (reason === 'NOTES_REVISION_STALE') setNotesWorkspaceStatus('Заметки изменились. Откройте список заново.');
-    else if (rowAction && (!result || ['COMMAND_BRIDGE_FAILED', 'COMMAND_FAILED', 'NOTES_STORAGE_WRITE_FAILED'].includes(error?.reason))) {
+    else if (rowAction && (result?.ok !== false || ['COMMAND_BRIDGE_FAILED', 'COMMAND_FAILED', 'NOTES_STORAGE_WRITE_FAILED'].includes(error?.reason))) {
       setNotesWorkspaceStatus('Изменение не подтверждено. Сверьте список заметок.');
     } else setNotesWorkspaceStatus('Не сохранено');
     onFailure?.(error);
@@ -14214,7 +14218,7 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   }
   if (notesResult.note && typeof notesResult.note.id === 'string') {
     if (payload.noteId && payload.noteId !== notesResult.note.id) return null;
-    onAccepted?.(notesResult.note);
+    if (!rowAction || ownsPresentation()) onAccepted?.(notesResult.note);
     if (!payload.noteId) {
       notesWorkspaceState = { ...notesWorkspaceState, selection: {}, targetId: notesResult.note.id, selectedId: '' };
     }

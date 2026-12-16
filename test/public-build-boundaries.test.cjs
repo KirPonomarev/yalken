@@ -4206,3 +4206,143 @@ test('Ordinary row response cannot replace a newer card status or discard a new 
     }
   }
 });
+
+async function pendingOrdinaryAction(action = 'restore') {
+  const f = notesWorkspaceFixture();
+  const b = { ...noteCard('B', 'B0', false), deleted: action === 'restore' };
+  const s = noteCard('S', 'S0', false);
+  const updated = { ...b, deleted: action === 'delete' };
+  if (action === 'attachToScene') Object.assign(updated, { scope: 'scene', sceneId: 'chapter/A.txt', nodeId: 'scene' });
+  const first = notesReply('R1', [b, s]);
+  const next = notesReply('R2', [updated, s]);
+  f.list();
+  await f.answer(0, first);
+  const controls = { restore: 'notesRestoreButton', delete: 'notesDeleteButton', attachToScene: 'notesAttachSceneButton' };
+  const { send, history } = holdNotesRowAction(f, controls[action]);
+  assert.equal(send.id, 'cmd.project.notes.' + action);
+  return { f, first, next, send, history, async accept() {
+    history.length = 0;
+    send.resolve({ ok: true, value: { ok: true, note: updated } });
+    await f.tick();
+  } };
+}
+
+test('Ordinary Restore reads back the list after selecting and editing another card', async () => {
+  const { f, next, send, history, accept } = await pendingOrdinaryAction();
+  f.pick('S');
+  f.edit('', ' S1 🦊 ');
+  assert.equal(send.isCurrent(), false);
+  await accept();
+  assert.equal(f.queries.length, 2);
+  assert.deepEqual(history, ['loading']);
+  assert.equal(f.queries[1].payload.projectId, 'book');
+  await f.answer(1, next);
+  assert.deepEqual(f.selected(), ['S']);
+  assert.deepEqual(f.fields(), ['', ' S1 🦊 ']);
+  assert.equal(f.unload(), true);
+  f.pick('B');
+  assert.equal(f.state().notes.find(row => row.id === 'B').deleted, false);
+  assert.equal(f.notesRestoreButton.hidden, true);
+  f.pick('S');
+  assert.deepEqual(f.fields(), ['', ' S1 🦊 ']);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.evaluate('notesMutationPending'), 0);
+});
+
+test('Ordinary Restore reads back on reselection without publishing the old card status', async () => {
+  for (const reselect of [false, true]) {
+    const { f, next, history, accept } = await pendingOrdinaryAction();
+    if (reselect) f.pick('B');
+    await accept();
+    assert.equal(f.queries.length, 2);
+    assert.equal(history.includes('Заметка возвращена'), !reselect);
+    await f.answer(1, next);
+    assert.deepEqual(f.selected(), ['B']);
+    assert.equal(f.notesRestoreButton.hidden, true);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), false);
+  }
+});
+
+test('Ordinary row readback supersedes a query begun before the write was confirmed', async () => {
+  for (const action of ['restore', 'delete', 'attachToScene']) {
+    for (const stage of ['older first', 'older last', 'same tab']) {
+      const { f, first, next, history, accept } = await pendingOrdinaryAction(action);
+      f.pick('S');
+      f.edit('Title S', 'S1');
+      if (stage === 'same tab') {
+        f.list();
+        await f.answer(1, first);
+      } else f.published();
+      assert.equal(f.queries.length, 2);
+      await accept();
+      assert.equal(f.queries.length, 3);
+      assert.deepEqual(history, ['loading']);
+      if (stage === 'older first') {
+        await f.answer(1, first);
+        assert.equal(f.state().state, 'loading');
+      }
+      await f.answer(2, next);
+      if (stage === 'older last') await f.answer(1, first);
+      assert.equal(f.state().notesSourceSha256, next.notesSourceSha256);
+      assert.equal(f.state().notes[0].deleted, action === 'delete');
+      if (action === 'attachToScene') assert.equal(f.state().notes[0].scope, 'scene');
+      assert.deepEqual(f.selected(), ['S']);
+      assert.deepEqual(f.fields(), ['Title S', 'S1']);
+      assert.equal(f.unload(), true);
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.queries.length, 3);
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+    }
+  }
+});
+
+test('Ordinary row readback cannot cross a closed panel or a book change and return', async () => {
+  for (const stage of ['closed', 'reopened', 'other book', 'returned']) {
+    const { f, first, history, accept } = await pendingOrdinaryAction();
+    f.pick('S');
+    f.edit('Title S', 'S1');
+    if (stage === 'closed' || stage === 'reopened') f.close();
+    else {
+      f.project('other');
+      if (stage === 'returned') f.project('book', true);
+    }
+    if (stage !== 'closed') {
+      f.list();
+      await f.answer(f.queries.length - 1, { ...first, projectId: stage === 'other book' ? 'other' : 'book' });
+      f.pick('S');
+      if (stage === 'other book') f.edit('', 'Other');
+    }
+    const before = f.state(), reads = f.queries.length;
+    await accept();
+    assert.equal(f.queries.length, reads);
+    assert.deepEqual(history, []);
+    assert.equal(f.state(), before);
+    if (stage !== 'closed') assert.deepEqual(f.fields(), stage === 'other book' ? ['', 'Other'] : ['Title S', 'S1']);
+    assert.equal(f.unload(), true);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+  }
+});
+
+test('Ordinary row readback requires confirmation for the requested note', async () => {
+  for (const outcome of ['refusal', 'unknown', 'wrong note', 'no note']) {
+    const { f, send, history } = await pendingOrdinaryAction();
+    f.pick('S');
+    f.edit('', 'S1');
+    history.length = 0;
+    if (outcome === 'refusal') refuseRowAction(send, 'NOTES_RESTORE_NOT_APPLIED');
+    if (outcome === 'unknown') send.resolve({ ok: false, error: {
+      code: 'E_COMMAND_FAILED', op: send.id, reason: 'COMMAND_BRIDGE_FAILED',
+    } });
+    if (outcome === 'wrong note') send.resolve({ ok: true, value: { ok: true, note: noteCard('S', 'S0', false) } });
+    if (outcome === 'no note') send.resolve({ ok: true, value: { ok: true } });
+    await f.tick();
+    assert.equal(f.queries.length, 1);
+    assert.equal(f.commands.length, 1);
+    assert.deepEqual(history, []);
+    assert.deepEqual(f.selected(), ['S']);
+    assert.deepEqual(f.fields(), ['', 'S1']);
+    assert.equal(f.unload(), true);
+  }
+});
