@@ -176,6 +176,7 @@ import {
   ATLAS_DEEP_LINK_KIND,
   ATLAS_DOSSIER_LOD,
   buildAtlasDossierLayoutPresentation,
+  getAtlasDossierSavedReattachments,
 } from './atlasDossierLayoutPresentationModel.mjs';
 import {
   getToolbarFunctionCatalogEntryById,
@@ -16090,7 +16091,7 @@ function renderAtlasWorkspaceDossier(presentation, authoredSource) {
     button.className = 'atlas-workspace__deep-link';
     button.dataset.atlasDeepLinkKind = link.kind;
     button.dataset.atlasDeepLinkTargetId = link.targetId;
-    const evidence = dossier.evidence.find((item) => item.evidenceId === link.targetId);
+    const evidence = link.savedReattachment || dossier.evidence.find((item) => item.evidenceId === link.targetId);
     if (evidence) {
       button.dataset.atlasDeepLinkSceneId = evidence.sceneId;
       if (evidence.startOffset !== null) button.dataset.atlasDeepLinkStart = String(evidence.startOffset);
@@ -16290,6 +16291,7 @@ function renderAtlasWorkspaceState() {
   const dossierPresentation = assertAtlasDossierPresentationParity(buildAtlasDossierLayoutPresentation({
     surfacePresentation: presentation,
     lod: atlasDossierLod,
+    projectId: currentProjectId,
     entityDossier: atlasEntityDossierState,
     relationDossier: atlasRelationDossierState,
   }), presentation);
@@ -19447,12 +19449,26 @@ async function openAtlasDossierEvidenceInScene(button) {
   const projectId = currentProjectId, rowId = atlasSurfaceSelectedRowId;
   const evidenceId = button.dataset.atlasDeepLinkTargetId;
   const entity = rowId.startsWith('entity:');
-  const offersEvidence = () => atlasDossierPresentationState?.selectedRowId === rowId
-    && atlasDossierPresentationState.dossier.typedLinks.some(link => link.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE
+  const publishedLink = () => {
+    if (atlasDossierPresentationState?.selectedRowId !== rowId) return null;
+    const links = atlasDossierPresentationState.dossier.typedLinks.filter(link => link.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE
       && link.targetId === evidenceId);
+    return links.length === 1 ? links[0] : null;
+  };
   if (!projectId || !evidenceId || (!entity && !rowId.startsWith('relation:'))
-    || !atlasWorkspaceContent.contains(button) || !offersEvidence()) return;
+    || !atlasWorkspaceContent.contains(button)) return;
+  const link = publishedLink();
+  if (!link) return;
+  const savedReattachment = link.savedReattachment;
   const ownerId = rowId.slice(rowId.indexOf(':') + 1);
+  if (savedReattachment && (!entity || savedReattachment.projectId !== projectId || savedReattachment.entityId !== ownerId)) return;
+  const offersEvidence = () => {
+    const currentLink = publishedLink();
+    return !!currentLink && (savedReattachment
+      ? currentLink.savedReattachment?.sourceDigest === savedReattachment.sourceDigest
+        && currentLink.savedReattachment.projectId === projectId && currentLink.savedReattachment.entityId === ownerId
+      : !currentLink.savedReattachment);
+  };
   const generation = localEditGeneration, surface = currentAtlasSurface, posture = atlasSurfacePosture;
   let interrupted = false;
   const owns = () => !interrupted && request === atlasDossierEvidenceRequest && projectId === currentProjectId
@@ -19467,6 +19483,10 @@ async function openAtlasDossierEvidenceInScene(button) {
   function sourceRow(dossier) {
     if (dossier?.state !== 'ready' || dossier.projectId !== projectId
       || (entity ? dossier.selectedEntityId : dossier.selectedPairId) !== ownerId) return null;
+    if (savedReattachment) {
+      const row = getAtlasDossierSavedReattachments(dossier, projectId, ownerId).find(item => item.ledgerRowId === evidenceId);
+      return row && hashCanonicalValue(row) === savedReattachment.sourceDigest ? row : null;
+    }
     const rows = entity ? dossier.evidenceLedger?.rows : dossier.evidencePacket?.rows;
     if (!Array.isArray(rows)) return null;
     const matches = rows.filter(row => (entity ? row?.ledgerRowId : row?.evidenceRowId) === evidenceId);
@@ -19496,6 +19516,16 @@ async function openAtlasDossierEvidenceInScene(button) {
       document.addEventListener(type, () => { interrupted = true; }, { capture: true, signal: interactions.signal });
     }
     const sourceDigest = hashCanonicalValue(original);
+    const readFreshSource = async (current) => {
+      const response = entity
+        ? await invokeWorkspaceQueryBridge(ATLAS_ENTITY_DOSSIER_QUERY_ID, { projectId, entityId: ownerId, limit: 8 })
+        : await invokeWorkspaceQueryBridge(ATLAS_RELATION_DOSSIER_QUERY_ID, { projectId, pairId: ownerId, limit: 8 });
+      if (!current() || !owns() || !clean() || response?.ok !== true) return false;
+      const dossier = entity ? response.atlasEntityDossier : response.atlasRelationDossier;
+      if (savedReattachment && (dossier?.requestedEntityId !== ownerId || !offersEvidence())) return false;
+      const fresh = sourceRow(dossier);
+      return !!fresh && hashCanonicalValue(fresh) === sourceDigest;
+    };
     if (sceneId !== currentDocumentId) {
       const epoch = atlasPublicationEpoch;
       const command = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
@@ -19518,16 +19548,14 @@ async function openAtlasDossierEvidenceInScene(button) {
         || !owns() || !clean() || currentDocumentId !== sceneId || atlasPublicationEpoch !== epoch + 1) return unavailable();
       destinationPublicationId = publicationId;
       const atDestination = captureAtlasPublication(destinationIsAccepted);
-      const response = entity
-        ? await invokeWorkspaceQueryBridge(ATLAS_ENTITY_DOSSIER_QUERY_ID, { projectId, entityId: ownerId, limit: 8 })
-        : await invokeWorkspaceQueryBridge(ATLAS_RELATION_DOSSIER_QUERY_ID, { projectId, pairId: ownerId, limit: 8 });
-      if (!atDestination() || !owns() || !clean() || response?.ok !== true) return unavailable();
-      const fresh = sourceRow(entity ? response.atlasEntityDossier : response.atlasRelationDossier);
-      if (!fresh || hashCanonicalValue(fresh) !== sourceDigest) return unavailable();
+      if (!await readFreshSource(atDestination) || !atDestination()) return unavailable();
       if (destinationRefresh) {
         const completed = await destinationRefresh;
         if (!completed || !atDestination() || !owns() || !clean()) return unavailable();
       }
+    } else if (savedReattachment) {
+      const atDestination = captureAtlasPublication(destinationIsAccepted);
+      if (!await readFreshSource(atDestination) || !atDestination()) return unavailable();
     }
     const manuscript = parseDocumentContent(composeDocumentContent());
     const text = getPlainText();

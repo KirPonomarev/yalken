@@ -45,17 +45,53 @@ function evidenceRows(rows) {
   }
   return result;
 }
-function buildSelectedDossier(row, entityDossier = {}, relationDossier = {}) {
+export function getAtlasDossierSavedReattachments(dossier, projectId, entityId) {
+  const ledger = dossier?.evidenceLedger;
+  const records = ledger?.sourceRecords;
+  if (!projectId || !entityId || dossier?.state !== 'ready' || dossier.projectId !== projectId
+    || dossier.selectedEntityId !== entityId || ledger?.state !== 'ready'
+    || !Array.isArray(records) || records.length > 24 || typeof ledger.sourceRecordsComplete !== 'boolean'
+    || !Number.isSafeInteger(ledger.sourceRecordCount) || ledger.sourceRecordCount < records.length
+    || ledger.sourceRecordsComplete && ledger.sourceRecordCount !== records.length) return [];
+
+  const counts = new Map();
+  for (const record of records) counts.set(record?.ledgerRowId, (counts.get(record?.ledgerRowId) || 0) + 1);
+  return records.filter(record => {
+    if (record?.rowKind !== 'sourceRecord' || record.evidenceState !== 'REATTACHED'
+      || record.projectId !== projectId || record.entityId !== entityId
+      || !['decision', 'suppression', 'reassignment'].includes(record.sourceRecordKind)
+      || typeof record.sourceRecordId !== 'string' || !record.sourceRecordId
+      || record.ledgerRowId !== 'atlas-ledger-source:' + record.sourceRecordKind + ':' + record.sourceRecordId
+      || safeText(record.ledgerRowId) !== record.ledgerRowId || counts.get(record.ledgerRowId) !== 1
+      || typeof record.sourceRecordHash !== 'string' || !/^[a-f0-9]{64}$/u.test(record.sourceRecordHash)
+      || typeof record.reattachmentId !== 'string' || !record.reattachmentId) return false;
+    const anchor = record.currentEvidenceAnchor;
+    return anchor?.schemaVersion === 'atlas.evidenceAnchor.v1' && anchor.projectId === projectId && anchor.entityId === entityId
+      && typeof anchor.anchorId === 'string' && Boolean(anchor.anchorId)
+      && typeof record.sceneId === 'string' && Boolean(record.sceneId) && anchor.sceneId === record.sceneId
+      && Number.isSafeInteger(anchor.startOffset) && anchor.startOffset >= 0
+      && Number.isSafeInteger(anchor.endOffset) && anchor.endOffset > anchor.startOffset
+      && anchor.startOffset === record.startOffset && anchor.endOffset === record.endOffset
+      && typeof anchor.quote === 'string' && anchor.quote.length === anchor.endOffset - anchor.startOffset
+      && anchor.quote === record.quote && hashCanonicalValue(anchor.quote) === anchor.quoteHash
+      && typeof anchor.sceneTextHash === 'string' && /^[a-f0-9]{64}$/u.test(anchor.sceneTextHash);
+  });
+}
+
+function buildSelectedDossier(row, entityDossier = {}, relationDossier = {}, projectId) {
   if (!row) return freezeDeep({ state: 'empty', rowId: '', kicker: 'Dossier', title: 'Select an Atlas item', meta: 'Evidence and typed links stay bound to the current selection.', evidence: [], typedLinks: [] });
   if (row.kind === ATLAS_WORKSPACE_AUTHORED_KIND) return freezeDeep({
     state: 'ready', rowId: row.rowId, kicker: row.status, title: row.title, meta: row.subtitle, evidence: [], typedLinks: [],
   });
   const typedLinks = [typedLink(ATLAS_DEEP_LINK_KIND.ROW, row.rowId, row.title, row.kind)];
-  let evidence = [];
+  let evidence = [], savedReattachments = [];
   if (row.kind === 'ENTITY') {
     const entityId = row.rowId.slice('entity:'.length);
     typedLinks.push(typedLink(ATLAS_DEEP_LINK_KIND.ENTITY, entityId, 'Open entity dossier', row.status));
-    if (safeText(entityDossier?.selectedEntityId) === entityId) evidence = evidenceRows(entityDossier?.evidenceLedger?.rows);
+    if (safeText(entityDossier?.selectedEntityId) === entityId) {
+      evidence = evidenceRows(entityDossier?.evidenceLedger?.rows);
+      savedReattachments = getAtlasDossierSavedReattachments(entityDossier, projectId, entityId);
+    }
   } else if (row.kind === 'RELATION') {
     const pairId = row.rowId.slice('relation:'.length);
     typedLinks.push(typedLink(ATLAS_DEEP_LINK_KIND.RELATION, pairId, 'Open relation dossier', row.status));
@@ -70,6 +106,16 @@ function buildSelectedDossier(row, entityDossier = {}, relationDossier = {}) {
     if (item.startOffset !== null && targetCounts.get(item.evidenceId) === 1) {
       typedLinks.push(typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, item.evidenceId, 'Locate evidence', item.sceneId));
     }
+  }
+  for (const record of savedReattachments) {
+    if (targetCounts.has(record.ledgerRowId)) continue;
+    const { sceneId, startOffset, endOffset } = record.currentEvidenceAnchor;
+    typedLinks.push({
+      ...typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, record.ledgerRowId, 'Найти сохранённую привязку',
+        `${sceneId} · [${startOffset}, ${endOffset})`),
+      savedReattachment: { projectId: record.projectId, entityId: record.entityId, sourceDigest: hashCanonicalValue(record),
+        sceneId, startOffset, endOffset },
+    });
   }
   return freezeDeep({
     state: 'ready', rowId: row.rowId, kicker: `${row.kind} dossier`, title: row.title,
@@ -86,14 +132,16 @@ export function buildAtlasDossierLayoutPresentation(input = {}) {
   const selectedRow = rows.find((row) => row?.rowId === selectedRowId) || null;
   const lod = normalizeLod(input.lod);
   const detail = { OVERVIEW: 'DOT', CONTEXT: 'LABEL', EVIDENCE: 'EVIDENCE_COUNT' }[lod];
-  const graphNodes = rows.map((row) => Object.freeze({ ...stablePosition(row.rowId), detail, selected: row.rowId === selectedRowId, evidenceCount: row.rowId === selectedRowId ? buildSelectedDossier(row, input.entityDossier, input.relationDossier).evidence.length : 0 }));
+  const dossier = buildSelectedDossier(selectedRow, input.entityDossier, input.relationDossier, input.projectId);
+  const graphNodes = rows.map((row) => Object.freeze({ ...stablePosition(row.rowId), detail, selected: row.rowId === selectedRowId,
+    evidenceCount: row.rowId === selectedRowId ? dossier.evidence.length : 0 }));
   const positionDigest = `sha256:${hashCanonicalValue(graphNodes.map(({ rowId, x, y }) => ({ rowId, x, y })).sort((a, b) => compare(a.rowId, b.rowId)))}`;
   return freezeDeep({
     schemaVersion: ATLAS_DOSSIER_PRESENTATION_SCHEMA_VERSION,
     state: source.state === 'unavailable' ? 'unavailable' : rows.length ? 'ready' : 'empty',
     lod, selectedRowId, rowIds, rowCount: rows.length, graphNodes, positionDigest,
-    dossier: buildSelectedDossier(selectedRow, input.entityDossier, input.relationDossier),
-    summary: Object.freeze({ dossierCount: rows.length, selectedEvidenceCount: selectedRow ? buildSelectedDossier(selectedRow, input.entityDossier, input.relationDossier).evidence.length : 0, linkCount: selectedRow ? buildSelectedDossier(selectedRow, input.entityDossier, input.relationDossier).typedLinks.length : 0 }),
+    dossier,
+    summary: Object.freeze({ dossierCount: rows.length, selectedEvidenceCount: dossier.evidence.length, linkCount: dossier.typedLinks.length }),
   });
 }
 
