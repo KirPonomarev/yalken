@@ -1340,7 +1340,8 @@ function notesWorkspaceFixture() {
   ui.notesWorkspace.hidden = true;
   const queries = [], commands = [];
   const queryId = 'query.projectNotes';
-  const actions = { NOTES_CREATE: 'cmd.project.notes.create', NOTES_DELETE: 'cmd.project.notes.delete', NOTES_UPDATE: 'cmd.project.notes.update' };
+  const actions = { NOTES_CREATE: 'cmd.project.notes.create', NOTES_DELETE: 'cmd.project.notes.delete', NOTES_UPDATE: 'cmd.project.notes.update',
+    NOTES_ATTACH_SCENE: 'cmd.project.notes.attachToScene', NOTES_RESTORE: 'cmd.project.notes.restore' };
   let status, body, editable, change;
   window.electronAPI = {
     onStatusUpdate(listener) { status = listener; },
@@ -1380,7 +1381,7 @@ function notesWorkspaceFixture() {
     section('function manuscriptMutationBinding(', 'function captureManuscriptSaveOwner('),
     section('async function saveManuscriptNote(', 'function showProjectSearchWorkspace('),
     section('function hideProjectSearchWorkspace()', 'function dismissProjectSearchOnEscape('),
-    section('async function runNotesMutation(', 'async function attachSelectedNoteToActiveScene('),
+    section('async function runNotesMutation(', 'async function convertSelectedNoteToScene('),
     section('function applyLeftTab(', 'function ensureCommandsOpenerInRightInspectorSurface('),
     section('if (notesCaptureForm) {', 'projectLibraryCloseButtons.forEach('),
     section('window.electronAPI.onStatusUpdate((status)', 'window.electronAPI.onSetDirty('),
@@ -3959,5 +3960,102 @@ test('MAC-16 separates the pre-Save await site from the first owned key across b
   for (const pair of [[final, prefix], [prefix, prefix, final], [prefix, final, final], [prefix], [final]]) {
     const r = await collect(pair);
     assert.deepEqual([r.awaitSiteShape, r.decorationKey], ['UNKNOWN', 'UNKNOWN']);
+  }
+});
+
+test('Quick capture distinguishes a proven source refusal from a lost Create acknowledgement', async () => {
+  for (const reason of ['COMMAND_BRIDGE_FAILED', 'NOTES_SOURCE_FIELDS_UNSAFE']) {
+    for (const edited of [false, true]) {
+      const f = await readyCapture();
+      f.submitCapture();
+      if (edited) f.typeCapture(...nextCapture);
+      const [send] = f.commands;
+      send.resolve(await captureCommandOutcome(send, reason));
+      await f.tick();
+      const refused = reason === 'NOTES_SOURCE_FIELDS_UNSAFE';
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+      assert.equal(f.evaluate('[...captureSubmissions.values()][0].unknown'), !refused);
+      if (!edited) assert.match(f.notesStatusElement.textContent, refused ? /не сохранено/i : /не подтверждено/i);
+      assert.deepEqual(f.capture(), edited ? nextCapture : captured);
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.queries.length, 1);
+      assert.equal(f.unload(), true);
+      const choice = captureChoice(f, edited ? 2 : 1, refused ? /не сохранено/i : /сверьте/i);
+      if (edited) assert.equal(choice.restore.disabled, true);
+      choice.cancel.emit('click');
+    }
+  }
+});
+
+test('Ordinary Notes row actions require the displayed SHA and remain unavailable during a new read', async () => {
+  for (const [action, control] of [['delete', 'notesDeleteButton'], ['restore', 'notesRestoreButton'], ['attachToScene', 'notesAttachSceneButton']]) {
+    const f = notesWorkspaceFixture();
+    const card = { ...noteCard('B', 'B0', false), deleted: action === 'restore' };
+    const next = notesReply('R2', [card]);
+    f.list();
+    await f.answer(0, notesReply('R1', [card]));
+    assert.equal(f[control].disabled, false);
+    f.published();
+    assert.equal(f.state().state, 'loading');
+    assert.equal(f[control].disabled, true);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 0);
+    await f.answer(1, { ...next, notesSourceSha256: 'invalid' });
+    assert.equal(f[control].disabled, true);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 0);
+    f.published();
+    await f.answer(2, next);
+    assert.equal(f[control].disabled, false);
+    assert.equal(f.commands.length, 0);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 1);
+    const [send] = f.commands;
+    assert.equal(send.id, 'cmd.project.notes.' + action);
+    assert.deepEqual(send.payload, { projectId: 'book', noteId: card.id, expectedNotesSourceSha256: next.notesSourceSha256,
+      ...(action === 'attachToScene' ? { nodeId: 'scene' } : {}) });
+    const reason = action === 'restore' ? 'NOTES_RESTORE_NOT_APPLIED' : 'NOTES_REVISION_STALE';
+    send.resolve({ ok: false, error: { code: 'E_' + reason, op: send.id, reason } });
+    await f.tick();
+    assert.match(f.notesStatusElement.textContent, action === 'restore' ? /не восстановлена/i : /изменились/i);
+    assert.equal(f.queries.length, 3);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Quick capture keeps proven rejection with its exact submission through selection and book changes', async () => {
+  for (const branch of ['selection', 'book', 'visit', 'retype', 'wrong code', 'wrong op']) {
+    const f = await readyCapture();
+    const row = noteCard('S', 'S0', false);
+    f.published();
+    await f.answer(1, notesReply('other', [row]));
+    f.submitCapture();
+    const [send] = f.commands;
+    const refusal = await captureCommandOutcome(send, 'NOTES_SOURCE_FIELDS_UNSAFE');
+    if (branch === 'selection') f.pick('S');
+    if (branch === 'book') {
+      f.project('other');
+      f.typeCapture(...nextCapture);
+    }
+    if (branch === 'visit') {
+      f.close();
+      f.list();
+      await f.answer(2, notesReply('again', [row]));
+    }
+    if (branch === 'retype') {
+      f.typeCapture(...nextCapture);
+      f.typeCapture(...captured);
+    }
+    const wrong = branch.startsWith('wrong');
+    const status = f.notesStatusElement.textContent;
+    send.resolve(wrong ? { ...refusal, error: { ...refusal.error,
+      ...(branch === 'wrong op' ? { op: 'cmd.project.notes.update' } : { code: 'E_COMMAND_FAILED' }) } } : refusal);
+    await f.tick();
+    assert.deepEqual(f.capture(), branch === 'book' ? nextCapture : captured);
+    if (wrong) assert.match(f.notesStatusElement.textContent, /не подтверждено/i);
+    else assert.equal(f.notesStatusElement.textContent, status);
+    assert.equal(f.evaluate('[...captureSubmissions.values()][0].unknown'), wrong);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), true);
   }
 });

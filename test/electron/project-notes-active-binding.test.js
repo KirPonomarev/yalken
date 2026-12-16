@@ -439,3 +439,255 @@ test('Ordinary Notes Update rechecks the pinned version under the writer lease',
   assert.deepEqual(fs.readFileSync(f.activeFile), newer);
   assert.deepEqual(recoveryBytes(f.activeFile), before);
 });
+
+function ordinaryRow(id, title, deleted = false) {
+  const stamp = '2026-07-18T20:00:00.000Z';
+  return { schemaVersion: 1, id, scope: 'inbox', title, body: id + ' body', deleted,
+    createdAtUtc: stamp, updatedAtUtc: stamp, ...(deleted ? { deletedAtUtc: stamp } : {}),
+    attachment: { scope: 'inbox', extra: { private: 1 } }, future: { keep: [1, 2] } };
+}
+
+async function sourceFixture(t) {
+  const f = await fixture(t);
+  const { projectId } = f.active;
+  const file = f.activeFile;
+  let stages = 0;
+  observePrimaryStaging(t, file, () => { stages++; });
+  function seed(notes, fields = {}) {
+    const source = { schemaVersion: 1, projectId, notes, ...fields };
+    fs.writeFileSync(file, JSON.stringify(source) + '\n');
+    return source;
+  }
+  async function refuse(op, payload, code = 'E_NOTES_SOURCE_FIELDS_UNSAFE') {
+    const raw = fs.readFileSync(file);
+    const backups = recoveryBytes(file);
+    const count = stages;
+    const id = 'cmd.project.notes.' + op;
+    const result = await f.call(id, { projectId, ...payload });
+    assert.equal(result.ok, false, op);
+    assert.deepEqual(result.value, { ok: false, code, op: id, reason: code.slice(2) });
+    assert.equal(stages, count);
+    assert.deepEqual(fs.readFileSync(file), raw);
+    assert.deepEqual(recoveryBytes(file), backups);
+    assert.deepEqual(fs.readFileSync(f.oldFile), f.oldBytes);
+  }
+  return { ...f, projectId, seed, refuse, stageCount: () => stages, read: () => JSON.parse(fs.readFileSync(file, 'utf8')) };
+}
+
+test('Inbox Create preserves existing title at 512 units and refuses truncation before recovery', async t => {
+  const f = await sourceFixture(t);
+  const payload = { projectId: f.projectId, scope: 'inbox', title: 'New', body: 'N0' };
+  const s = ordinaryRow('note-S', 'а'.repeat(510) + '🦊');
+  f.seed([s]);
+  const { note, receipt } = await f.ok('cmd.project.notes.create', payload);
+  assert.equal(note.id, receipt.noteId);
+  assert.deepEqual(f.read().notes.filter(row => row.id !== note.id), [s]);
+  f.seed([{ ...s, title: 'а'.repeat(511) + '🦊' }]);
+  await f.refuse('create', payload);
+});
+
+test('Inbox Create accepts a missing file and an empty array without discarding a populated object', async t => {
+  const f = await sourceFixture(t);
+  const payload = { projectId: f.projectId, scope: 'inbox', title: 'First', body: 'N0' };
+  for (const empty of [false, true]) {
+    if (empty) f.seed([]);
+    else assert.equal(fs.existsSync(f.activeFile), false);
+    const { note } = await f.ok('cmd.project.notes.create', payload);
+    assert.deepEqual(f.read().notes.map(row => row.id), [note.id]);
+  }
+  f.seed({ S: ordinaryRow('note-S', 'S') });
+  await f.refuse('create', payload);
+});
+
+test('Inbox Create permits an insertion but refuses to reorder or silently replace existing IDs', async t => {
+  const f = await sourceFixture(t);
+  const b = ordinaryRow('note-' + '0'.repeat(32), 'B');
+  const s = ordinaryRow('note-' + 'f'.repeat(32), 'S');
+  s.conversions = [{ kind: 'scene', sceneId: 'old', createdAtUtc: s.createdAtUtc, extra: 7 }];
+  const payload = { projectId: f.projectId, scope: 'inbox', title: 'N', body: 'N0' };
+  f.seed([b, s]);
+  const list = await f.query(f.projectId);
+  const { note, receipt } = await f.ok('cmd.project.notes.create', payload);
+  assert.equal(note.id, receipt.noteId);
+  assert.match(note.id, /^note-[0-9a-f]{32}$/);
+  const rows = f.read().notes;
+  assert.deepEqual(rows.map(row => row.id), [b.id, note.id, s.id]);
+  assert.deepEqual(rows.filter(row => row.id !== note.id), [b, s]);
+  f.seed([s, b]);
+  const reordered = await f.query(f.projectId);
+  assert.equal(reordered.documentHash, list.documentHash);
+  assert.notEqual(reordered.notesSourceSha256, list.notesSourceSha256);
+  await f.refuse('create', payload);
+  for (const other of [{ ...s, id: b.id }, { ...s, id: '' }, null]) {
+    f.seed([b, other]);
+    await f.refuse('create', payload);
+  }
+  f.seed([s], { projectId: f.prior.projectId });
+  await f.refuse('create', payload);
+  const legacy = { ...s };
+  delete legacy.createdAtUtc;
+  f.seed([legacy]);
+  await f.ok('cmd.project.notes.create', payload);
+  const { createdAtUtc, ...retained } = f.read().notes.find(row => row.id === s.id);
+  assert.ok(createdAtUtc);
+  assert.deepEqual(retained, legacy);
+});
+
+test('Ordinary Delete and Restore change only the target state and never truncate a neighbor', async t => {
+  const f = await sourceFixture(t);
+  for (const op of ['delete', 'restore']) {
+    const b = ordinaryRow('note-B', 'B', op === 'restore');
+    const s = ordinaryRow('note-S', 'а'.repeat(510) + '🦊');
+    const payload = { projectId: f.projectId, noteId: b.id };
+    f.seed([b, s]);
+    const result = await f.ok('cmd.project.notes.' + op, payload);
+    const expected = { ...b, deleted: op === 'delete', updatedAtUtc: result.note.updatedAtUtc };
+    if (expected.deleted) expected.deletedAtUtc = expected.updatedAtUtc;
+    else delete expected.deletedAtUtc;
+    assert.equal(result.note.deleted, expected.deleted);
+    assert.deepEqual(f.read().notes, [expected, s]);
+    const unsafe = { ...s, title: 'а'.repeat(511) + '🦊' };
+    for (const current of [b, expected]) {
+      f.seed([current, unsafe]);
+      await f.refuse(op, payload);
+    }
+    f.seed([{ ...b, title: unsafe.title }, s]);
+    await f.refuse(op, payload);
+  }
+});
+
+test('Ordinary Restore rejects a retained tombstone but accepts an already active note', async t => {
+  const f = await sourceFixture(t);
+  const b = ordinaryRow('note-B', 'B');
+  const s = ordinaryRow('note-S', 'S');
+  const payload = { projectId: f.projectId, noteId: b.id };
+  f.seed([b, s]);
+  const active = await f.ok('cmd.project.notes.restore', payload);
+  assert.equal(active.note.deleted, false);
+  assert.deepEqual(f.read().notes, [b, s]);
+  f.seed([{ ...ordinaryRow(b.id, 'B', true), tombstone: true }, s]);
+  await f.refuse('restore', payload, 'E_NOTES_RESTORE_NOT_APPLIED');
+  const list = await f.query(f.projectId);
+  assert.equal(list.counts.deleted, 1);
+  assert.equal(list.notes.find(row => row.id === b.id).deleted, true);
+});
+
+async function sceneBindings(f) {
+  const { createDeterministicTreeNodeId } = await import('../../src/core/projectTreeIdentity.mjs');
+  const root = path.dirname(f.activeFile);
+  const file = path.join(root, 'project.craftsman.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const long = 'roman/' + 'a'.repeat(120) + '/' + 'b'.repeat(125) + '.txt';
+  assert.equal(long.length, 256);
+  const bindings = [long, long + '.txt', 'roman/Other/short.txt'].map(sceneId => {
+    const bindingKey = 'file:' + sceneId;
+    const nodeId = createDeterministicTreeNodeId(f.projectId, bindingKey);
+    const target = path.join(root, sceneId);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'Same body', { flag: 'wx' });
+    manifest.treeIdentity.nodes[nodeId] = { bindingKey, kind: 'scene', present: true };
+    return { scope: 'scene', sceneId, nodeId };
+  });
+  assert.equal(new Set(bindings.map(b => b.nodeId)).size, 3);
+  fs.writeFileSync(file, JSON.stringify(manifest) + '\n');
+  return bindings;
+}
+
+test('Ordinary Attach binds both full scene identifiers and preserves source fields through reattachment', async t => {
+  const f = await sourceFixture(t);
+  const [a, longer, short] = await sceneBindings(f);
+  const b = ordinaryRow('note-B', 'B');
+  const s = ordinaryRow('note-S', 'а'.repeat(510) + '🦊');
+  b.conversions = [{ kind: 'scene', sceneId: 'old', createdAtUtc: b.createdAtUtc }];
+  const payload = { projectId: f.projectId, noteId: b.id, nodeId: a.nodeId };
+  const attached = binding => ({ ...b, ...binding, attachment: { ...b.attachment, ...binding } });
+  const selected = attached({ ...short, scope: 'selection' });
+  selected.attachment.anchor = { kind: 'text-range', start: 0, end: 2, quoteHash: 'ab' };
+  for (const row of [b, selected, attached(longer), attached(short)]) {
+    f.seed([row, s]);
+    const { note } = await f.ok('cmd.project.notes.attachToScene', payload);
+    assert.deepEqual(f.read().notes, [{ ...attached(a), updatedAtUtc: note.updatedAtUtc }, s]);
+    assert.deepEqual(note.attachment, attached(a).attachment);
+  }
+  f.seed([attached(a), s]);
+  await f.refuse('attachToScene', { ...payload, nodeId: longer.nodeId });
+  const oversized = 'а'.repeat(511) + '🦊';
+  f.seed([b, { ...s, title: oversized }]);
+  await f.refuse('attachToScene', payload);
+  f.seed([{ ...b, title: oversized }, s]);
+  await f.refuse('attachToScene', payload);
+});
+
+test('Ordinary row actions reject an obsolete displayed source even if the target ID still matches', async t => {
+  const f = await sourceFixture(t);
+  const [a, , short] = await sceneBindings(f);
+  const s = ordinaryRow('note-S', 'S');
+  const attach = (row, binding) => ({ ...row, ...binding, attachment: { ...row.attachment, ...binding } });
+  for (const op of ['delete', 'restore', 'attachToScene']) {
+    const b = ordinaryRow('note-B', 'B', op === 'restore');
+    const first = op === 'attachToScene' ? attach(b, a) : b;
+    const later = op === 'attachToScene' ? attach(b, short) : { ...b, body: 'B2' };
+    const payload = { projectId: f.projectId, noteId: b.id,
+      ...(op === 'attachToScene' ? { nodeId: f.active.documentId } : {}) };
+    f.seed([first, s]);
+    const prior = await f.query(f.projectId);
+    f.seed([later, s]);
+    const current = await f.query(f.projectId);
+    assert.notEqual(current.notesSourceSha256, prior.notesSourceSha256);
+    const form = { ...payload, editorMode: 'tiptap' };
+    await f.refuse(op, form, 'E_NOTES_REVISION_STALE');
+    for (const pin of [prior.notesSourceSha256, '', 'invalid']) {
+      await f.refuse(op, { ...payload, expectedNotesSourceSha256: pin }, 'E_NOTES_REVISION_STALE');
+      await f.refuse(op, { ...form, expectedNotesSourceSha256: pin }, 'E_NOTES_REVISION_STALE');
+    }
+    const accepted = await f.ok('cmd.project.notes.' + op, { ...form, expectedNotesSourceSha256: current.notesSourceSha256 });
+    assert.equal(accepted.note.id, b.id);
+    assert.equal(accepted.note.body, later.body);
+    assert.equal(accepted.note.deleted, op === 'delete');
+    if (op === 'attachToScene') assert.equal(accepted.note.attachment.nodeId, payload.nodeId);
+    assert.deepEqual(f.read().notes[1], s);
+  }
+});
+
+test('Ordinary Notes holds the initial physical source through the queue for direct commands', async t => {
+  const f = await sourceFixture(t);
+  const s = ordinaryRow('note-S', 'S');
+  const read = fs.promises.readFile;
+  let replace, reads;
+  t.mock.method(fs.promises, 'readFile', async function (file, ...args) {
+    const bytes = await read.call(this, file, ...args);
+    if (file === f.activeFile && ++reads === 1) fs.writeFileSync(file, replace);
+    return bytes;
+  });
+  for (const op of ['delete', 'restore', 'attachToScene', 'create']) {
+    const b = ordinaryRow('note-B', 'B', op === 'restore');
+    const source = f.seed([b, s]);
+    const backups = recoveryBytes(f.activeFile);
+    replace = Buffer.from(JSON.stringify({ ...source, notes: [{ ...b, body: 'B2' }, s] }) + '\n');
+    reads = 0;
+    const payload = op === 'create' ? { scope: 'inbox', title: 'N', body: 'New' }
+      : { noteId: b.id, ...(op === 'attachToScene' ? { nodeId: f.active.documentId } : {}) };
+    const reply = await f.call('cmd.project.notes.' + op, { projectId: f.projectId, ...payload });
+    assert.equal(reply.ok, false, op);
+    assert.equal(reply.value.code, 'E_NOTES_REVISION_STALE');
+    assert.ok(reads >= 2);
+    assert.deepEqual(fs.readFileSync(f.activeFile), replace);
+    assert.deepEqual(recoveryBytes(f.activeFile), backups);
+    assert.equal(f.stageCount(), 0);
+  }
+});
+
+test('Ordinary Notes retains legacy project binding only when the source has no conflicting owner', async t => {
+  const f = await sourceFixture(t);
+  const b = ordinaryRow('note-B', 'B'), s = ordinaryRow('note-S', 'S');
+  f.seed([b, s], { projectId: undefined });
+  const list = await f.query(f.projectId);
+  const payload = { projectId: f.projectId, noteId: b.id, title: 'B', body: 'B1', expectedNotesSourceSha256: list.notesSourceSha256 };
+  const accepted = await f.ok('cmd.project.notes.update', payload);
+  assert.equal(accepted.note.body, 'B1');
+  assert.equal(f.read().projectId, f.projectId);
+  assert.deepEqual(f.read().notes[1], s);
+  f.seed([b, s], { projectId: f.prior.projectId });
+  const latest = await f.query(f.projectId);
+  await f.refuse('update', { ...payload, expectedNotesSourceSha256: latest.notesSourceSha256 });
+});

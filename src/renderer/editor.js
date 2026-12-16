@@ -13546,6 +13546,9 @@ function renderNotesWorkspaceDetail() {
   // has no selected row until its own response proves the target exists.
   if (notesWorkspaceState.state === 'loading' && displayedNote()) {
     if (notesSaveButton) notesSaveButton.disabled = true;
+    if (notesAttachSceneButton) notesAttachSceneButton.disabled = true;
+    if (notesDeleteButton) notesDeleteButton.disabled = true;
+    if (notesRestoreButton) notesRestoreButton.disabled = true;
     return;
   }
   const note = getSelectedNotesWorkspaceNote();
@@ -13576,8 +13579,11 @@ function renderNotesWorkspaceDetail() {
   renderManuscriptNoteBody(note);
   if (notesSaveButton) notesSaveButton.disabled = note.deleted || (!note.manuscript && !notesWorkspaceState.notesSourceSha256)
     || Boolean(ordinaryNoteConflict(note, draft));
+  const unbound = !note.manuscript && !notesWorkspaceState.notesSourceSha256;
+  if (notesDeleteButton) notesDeleteButton.disabled = unbound || note.deleted;
+  if (notesRestoreButton) notesRestoreButton.disabled = unbound || !note.deleted;
   if (notesAttachSceneButton) {
-    notesAttachSceneButton.disabled = note.deleted || !currentDocumentId || currentDocumentKind !== 'scene';
+    notesAttachSceneButton.disabled = unbound || note.deleted || !currentDocumentId || currentDocumentKind !== 'scene';
     notesAttachSceneButton.textContent = note.manuscript ? 'К текущей позиции' : 'К сцене';
   }
   if (notesConvertSceneButton) {
@@ -14149,11 +14155,12 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
     // Settle the dispatched pair even if a newer send now owns the list and the card.
     const { draft, owner } = captureSubmission;
     if (captureSubmissions.get(draft) !== captureSubmission) return null;
-    // Only these project checks are known to stop Create before a write.
-    // A bridge or storage error can also mean the acknowledgement was lost.
+    // Only explicit pre-write refusals settle a failed Create. A lost
+    // acknowledgement or a storage failure still needs review.
     const failure = result?.error;
     const refused = result?.ok === false && failure?.op === commandId
-      && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH'].includes(failure.reason)
+      && ['NOTES_PROJECT_REQUIRED', 'NOTES_PROJECT_BINDING_INVALID', 'NOTES_PROJECT_MISMATCH',
+        'NOTES_SOURCE_FIELDS_UNSAFE'].includes(failure.reason)
       && failure.code === 'E_' + failure.reason;
     const accepted = result?.ok !== false && result?.value?.ok !== false
       && typeof notesResult?.note?.id === 'string' && notesResult.note.id.trim() !== ''
@@ -14164,7 +14171,9 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
       else captureSubmissions.set(draft, { owner, visit: captureSubmission.visit, unknown: !refused });
       updateCaptureChoices();
       if (ownsSubmission() && selection === notesWorkspaceState.selection) {
-        setNotesWorkspaceStatus(refused ? 'Не сохранено' : 'Сохранение не подтверждено. Сверьте список заметок.');
+        if (refused && failure.reason === 'NOTES_SOURCE_FIELDS_UNSAFE') {
+          if (captureDrafts.get(owner) === draft) setNotesWorkspaceStatus(ordinarySourceWarning);
+        } else setNotesWorkspaceStatus(refused ? 'Не сохранено' : 'Сохранение не подтверждено. Сверьте список заметок.');
       }
       return null;
     }
@@ -14172,8 +14181,14 @@ async function runNotesMutation(commandId, payload, successStatus, onFailure, on
   if (!ownsSubmission()) return null;
   if (selection !== notesWorkspaceState.selection) return captureSubmission ? notesResult : null;
   if (!notesResult) {
-    setNotesWorkspaceStatus('Не сохранено');
-    onFailure?.(result?.error);
+    const error = result?.error;
+    const reason = result?.ok === false && error?.op === commandId && error.code === 'E_' + error.reason
+      ? error.reason : '';
+    if (reason === 'NOTES_RESTORE_NOT_APPLIED') setNotesWorkspaceStatus('Заметка не восстановлена. Она по-прежнему удалена.');
+    else if (reason === 'NOTES_SOURCE_FIELDS_UNSAFE') setNotesWorkspaceStatus(ordinarySourceWarning);
+    else if (reason === 'NOTES_REVISION_STALE') setNotesWorkspaceStatus('Заметки изменились. Откройте список заново.');
+    else setNotesWorkspaceStatus('Не сохранено');
+    onFailure?.(error);
     return null;
   }
   if (notesResult.note && typeof notesResult.note.id === 'string') {
@@ -14310,14 +14325,26 @@ async function saveSelectedNote() {
   });
 }
 
+function ordinaryNotesBinding() {
+  const { projectId, state, notesSourceSha256 } = notesWorkspaceState;
+  if (state !== 'ready' || projectId !== currentProjectId || !notesSourceSha256) {
+    setNotesWorkspaceStatus('Откройте список заметок заново для сверки.');
+    return null;
+  }
+  return { expectedNotesSourceSha256: notesSourceSha256 };
+}
+
 async function attachSelectedNoteToActiveScene() {
   const note = getSelectedNotesWorkspaceNote();
   if (!note || note.deleted || !currentDocumentId || currentDocumentKind !== 'scene') return;
   if (note.manuscript) { await saveManuscriptNote(note, true); return; }
+  const binding = ordinaryNotesBinding();
+  if (!binding) return;
   await runNotesMutation(EXTRA_COMMAND_IDS.NOTES_ATTACH_SCENE, {
     projectId: currentProjectId,
     noteId: note.id,
     nodeId: currentDocumentId,
+    ...binding,
   }, 'Привязано к сцене');
 }
 
@@ -33209,7 +33236,7 @@ notesConvertSceneButton?.addEventListener('click', () => {
 notesDeleteButton?.addEventListener('click', () => {
   const note = getSelectedNotesWorkspaceNote();
   if (!note || note.deleted) return;
-  const binding = note.manuscript ? manuscriptMutationBinding() : {};
+  const binding = note.manuscript ? manuscriptMutationBinding() : ordinaryNotesBinding();
   if (!binding) return;
   void runNotesMutation(EXTRA_COMMAND_IDS.NOTES_DELETE, {
     projectId: currentProjectId,
@@ -33221,7 +33248,7 @@ notesDeleteButton?.addEventListener('click', () => {
 notesRestoreButton?.addEventListener('click', () => {
   const note = getSelectedNotesWorkspaceNote();
   if (!note || !note.deleted) return;
-  const binding = note.manuscript ? manuscriptMutationBinding() : {};
+  const binding = note.manuscript ? manuscriptMutationBinding() : ordinaryNotesBinding();
   if (!binding) return;
   void runNotesMutation(EXTRA_COMMAND_IDS.NOTES_RESTORE, {
     projectId: currentProjectId,
