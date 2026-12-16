@@ -16,6 +16,7 @@ import schedulerModule from '../../src/derived/atlas/atlasAnalyticsScheduler.cjs
 import { deriveAtlasMentionIndex } from '../../src/derived/atlas/deriveAtlasMentionIndex.mjs';
 import { createOverviewIndexSession, deriveAtlasOverview } from '../../src/derived/atlas/deriveAtlasOverview.mjs';
 import { deriveAtlasObservationAggregate } from '../../src/derived/atlas/deriveAtlasObservationAggregate.mjs';
+import { deriveAtlasEntityDossier } from '../../src/derived/atlas/deriveAtlasEntityDossier.mjs';
 import { deriveAtlasRelationDossier } from '../../src/derived/atlas/deriveAtlasRelationDossier.mjs';
 import { deriveAtlasLocalGraph } from '../../src/derived/atlas/deriveAtlasLocalGraph.mjs';
 import { buildAtlasTemporalContinuityParityProof, deriveAtlasTemporalContinuity } from '../../src/derived/atlas/deriveAtlasTemporalContinuity.mjs';
@@ -2046,6 +2047,76 @@ test('Temporal preserves exact orientations and anchor order when legacy strings
     temporalHash: summary.temporalHash,
     projectionSHA256: crypto.createHash('sha256').update(JSON.stringify(temporal)).digest('hex'),
   }));
+});
+
+test('Entity Dossier shares only its matching Aggregate with Temporal', async () => {
+  // Compare the entire projection, including the ledger and metadata, with a
+  // standalone Temporal calculation. Both paths use the real projection builders.
+  const url = new URL('../../src/derived/atlas/deriveAtlasEntityDossier.mjs', import.meta.url);
+  const reference = readFileSync(url, 'utf8')
+    .replace(/(from\s+)(['"])(\.[^'"]+)\2/g, (_, from, quote, specifier) =>
+      from + JSON.stringify(new URL(specifier, url).href))
+    .replace('import { deriveAtlasTemporalContinuity }', 'import { deriveAtlasTemporalContinuity as standalone }')
+    + '\nfunction deriveAtlasTemporalContinuity(input) { return standalone(input); }';
+  const full = await import('data:text/javascript;base64,' + Buffer.from(reference).toString('base64'));
+
+  const ids = sceneIds.slice(0, 2);
+  const book = overviewBook(ids);
+  book.data.projects[projectId].atlas.entities = {
+    anna: { id: 'anna', entityKind: 'character', name: 'Anna', aliases: {} },
+    mira: { id: 'mira', entityKind: 'character', name: 'Mira', aliases: {} },
+  };
+  function query(first) {
+    const coreState = structuredClone(book);
+    const scenes = coreState.data.projects[projectId].scenes;
+    for (const [index, text] of [first, 'Scene Anna.'].entries()) {
+      scenes[ids[index]].text = text;
+      scenes[ids[index]].sceneRevision = crypto.createHash('sha256').update(text).digest('hex');
+    }
+    return { coreState, params: { projectId, entityId: 'anna', limit: 8 }, capabilitySnapshot: { platformId: 'node' } };
+  }
+  const measure = call => countDerivedCalls(call,
+    ['deriveAtlasObservationAggregate.mjs', 'deriveAtlasObservationAggregate'],
+    ['deriveAtlasTemporalContinuity.mjs', 'deriveAtlasTemporalContinuity'],
+    ['deriveAtlasMentionIndex.mjs', 'buildAtlasMentionIndex', 'deriveSceneShard']);
+  async function check(input, passes, firstOffset) {
+    const expected = await measure(() => full.deriveAtlasEntityDossier(input));
+    assert.equal(expected.counts.deriveAtlasObservationAggregate, 2);
+    const { output, counts } = await measure(() => deriveAtlasEntityDossier(input));
+    assert.deepEqual(output, expected.output);
+    assert.equal(output.ok, true, JSON.stringify(output.error));
+    assert.equal(output.value.state, firstOffset === null ? 'empty' : 'ready');
+    const rows = output.value.evidenceLedger.rows;
+    const quotes = rows.map(row => [row.sceneId, row.entityId, row.quote, row.startOffset, row.endOffset, row.evidenceState]);
+    assert.deepEqual(quotes.sort(([a], [b]) => a.localeCompare(b)), firstOffset === null ? [] : [
+      [ids[0], 'anna', 'Anna', firstOffset, firstOffset + 4, 'CURRENT'],
+      [ids[1], 'anna', 'Anna', 6, 10, 'CURRENT'],
+    ]);
+    assert.deepEqual(counts, {
+      deriveAtlasObservationAggregate: passes, deriveAtlasTemporalContinuity: 1,
+      buildAtlasMentionIndex: passes, deriveSceneShard: passes * ids.length,
+    });
+    return output;
+  }
+
+  const before = query('🧭 Anna walks.');
+  const initial = await check(before, 1, 3);
+  await check({ ...before, params: { ...before.params, entityId: 'mira' } }, 1, null);
+  // An explicit language changes Aggregate params even when it matches the book.
+  for (const languageCode of ['ru', 'en']) {
+    await check({ ...before, params: { ...before.params, languageCode } }, 2, 3);
+  }
+  const after = query('🧭 walks Anna.');
+  const changed = await check(after, 1, 9);
+  assert.notEqual(changed.meta.coreStateHash, initial.meta.coreStateHash);
+  const old = deriveAtlasObservationAggregate({ ...before, params: { projectId } });
+  assert.equal(old.ok, true, JSON.stringify(old.error));
+  const current = { ...after, params: { projectId } };
+  const fallback = await measure(() => deriveAtlasTemporalContinuity(current, undefined, old));
+  assert.deepEqual(fallback.output, deriveAtlasTemporalContinuity(current));
+  assert.equal(fallback.output.value.summary.temporalHash, changed.value.evidence.sourceHashes.temporalHash);
+  assert.equal(fallback.counts.deriveAtlasObservationAggregate, 1);
+  assert.equal(fallback.counts.deriveSceneShard, ids.length);
 });
 
 test('Temporal only reuses a successful Overview Aggregate for the same input', async t => {
