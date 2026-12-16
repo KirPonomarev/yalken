@@ -1785,8 +1785,359 @@ function mountExplicitDossierSelection(snapshot, currentScene, read, hashCanonic
     },
     select: entityId => observed(() => entry.selectAtlasEntity(entityId)),
     default: () => observed(() => entry.refreshAtlasEntityDossier()),
+    view: state,
   };
 }
+
+test('registered Entity Dossier settles only the submitted reattachment across an Atlas panel visit', async () => {
+  const { CORE_COMMAND_IDS: ids, createInitialCoreState, hashCoreState, reduceCoreState } = await import('../../src/core/runtime.mjs');
+  const { applyCommandWithEventLog, createEmptyEventLog } = await import('../../src/collab/eventLog.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasTextAnchorPacket } = await import('../../src/derived/atlas/atlasTextAnchorNormalization.mjs');
+  const { deriveAtlasCurrentSceneDossier } = await import('../../src/derived/atlas/deriveAtlasCurrentSceneDossier.mjs');
+  const { deriveAtlasEntityDossier } = await import('../../src/derived/atlas/deriveAtlasEntityDossier.mjs');
+  const { registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { makeCommandBridgeSuccess, makeCommandBridgeFailure } = require('../../src/shared/commandBridgeResponse.cjs');
+  const { withTimeoutBudget } = require('../../src/core/ipc-envelope-v1.cjs');
+  const projectId = 'synthetic-reattachment-book', sceneId = 'scene-a', entityId = 'anna';
+  const original = 'Anna walks.', text = 'Now Anna Anna.', commandId = 'atlas.evidence.reattach';
+  const sourceIds = ['decision-review', 'decision-neighbor'];
+  const { evidenceAnchor } = buildAtlasTextAnchorPacket({ projectId, sceneId, entityId, termId: 'anna',
+    sceneText: original, startOffset: 0, endOffset: 4 });
+  const createCore = decisionIds => {
+    let coreState = createInitialCoreState();
+    const apply = (type, payload) => {
+      const next = reduceCoreState(coreState, { type, payload: { projectId, ...payload } });
+      assert.equal(next.ok, true, JSON.stringify(next.error));
+      coreState = next.state;
+    };
+    apply(ids.PROJECT_CREATE, { sceneId, title: 'Synthetic' });
+    apply(ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text: original });
+    apply(ids.ATLAS_ENTITY_CREATE, { entityId, entityKind: 'character', name: 'Anna' });
+    for (const decisionId of decisionIds) apply(ids.ATLAS_MENTION_CONFIRM, { sceneId, entityId, decisionId,
+      mentionId: evidenceAnchor.anchorId, evidenceAnchor });
+    apply(ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text });
+    return coreState;
+  };
+  const coreState = createCore(sourceIds);
+  const changedSource = createCore([...sourceIds].reverse());
+  const capabilitySnapshot = { platformId: 'node', capabilities: {
+    atlasMentionIndex: true, 'atlas.mentionIndex': true, atlasEntityDossier: true,
+    atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasEvidenceReattachmentInbox: true,
+  } };
+  const scene = deriveAtlasCurrentSceneDossier({ coreState, params: { projectId, sceneId }, capabilitySnapshot }).value;
+  const dossier = deriveAtlasEntityDossier({ coreState, params: { projectId, entityId, limit: 8 }, capabilitySnapshot }).value;
+  assert.deepEqual(scene.mentions.map(row => [row.startOffset, row.endOffset]), [[4, 8], [9, 13]]);
+  assert.equal(dossier.evidenceLedger.sourceRecordsComplete, true);
+  assert.deepEqual(dossier.evidenceLedger.sourceRecords.map(row => row.sourceRecordId).sort(), [...sourceIds].sort());
+  assert.ok(dossier.evidenceLedger.sourceRecords.every(row => row.evidenceState === 'REVIEW_REQUIRED'));
+  const [target] = scene.mentions;
+  const content = composeObservablePayload({ doc: buildParagraphDocumentFromText(text) });
+  const opA = 'stage10:0001:atlas-evidence-reattach', opB = 'stage10:0002:atlas-evidence-reattach';
+  const applied = operationId => makeCommandBridgeSuccess({ ok: true, receipt: { schemaVersion: 'command-kernel.receipt.v1',
+    commandId, status: 'APPLIED', capabilityRevalidated: true, storageWritten: true, operationId } });
+  const refuse = (state, payload, innerCode) => {
+    const eventLog = createEmptyEventLog();
+    const result = applyCommandWithEventLog({ eventLog, currentState: state, currentStateHash: hashCoreState(state),
+      commandId, payload, opId: opA, projectId, sessionId: 'synthetic-session', lifecycleId: 'synthetic-lifecycle',
+      applyCommand: reduceCoreState });
+    assert.deepEqual(result.error, { code: 'E_COLLAB_EVENTLOG_APPLY_COMMAND_FAILED', op: 'collab.eventlog.applyCommand',
+      reason: 'APPLY_COMMAND_FAILED', details: { commandId, innerCode } });
+    assert.equal(result.applyResult.error.code, innerCode);
+    assert.deepEqual(result.eventLog, eventLog);
+    assert.deepEqual(result.applyResult.state, state);
+    return makeCommandBridgeFailure(result.error.reason, result);
+  };
+
+  for (const outcome of ['reselected-applied', 'ordinary-applied', 'hidden-refusal', 'ordinary-refusal', 'hidden-applied',
+    'timeout', 'reselected-refusal', 'reselected-timeout', 'pending-neighbor', 'prior-publication-refusal',
+    'prior-publication-applied', 'duplicate-id']) {
+    let dossierReply = dossier;
+    const mounted = mountExplicitDossierSelection({ projectId, documentId: sceneId, generation: 0,
+      treeContentPublicationId: 'accepted-scene' }, scene, (id, payload) => {
+      assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
+      assert.deepEqual(payload, { projectId, entityId, limit: 8 });
+      return { ok: true, atlasEntityDossier: structuredClone(dossierReply) };
+    }, hashCanonicalValue);
+    const { view } = mounted;
+    await mounted.select(entityId);
+    view.window.__PRODUCT_PROFILE = 'WRITER_LOCAL_ATLAS_READ_SURFACES_V8';
+    const node = () => Object.assign(view.document.createElement('div'), { classList: { toggle() {} } });
+    const journey = node(), inspector = node(), atlas = node();
+    const dossierHost = view.atlasEntityDossierHost;
+    journey.dataset.atlasSurfaceShell = 'journey';
+    dossierHost.dataset.atlasSurfaceShell = 'entity';
+    const walk = element => [element, ...element.children.flatMap(walk)];
+    const noop = () => {};
+    const calls = [], refreshes = [];
+    let run, serial = 0;
+    registerProjectCommands({ registerCommand(spec, handler) { if (spec.id === commandId) run = handler; } },
+      { electronAPI: { invokeUiCommandBridge(request) {
+        assert.equal(request.commandId, commandId);
+        assert.equal(request.route, 'command.bus');
+        const reply = Promise.withResolvers();
+        calls.push({ payload: structuredClone(request.payload), reply });
+        return reply.promise.then(value => value === 'timeout'
+          ? withTimeoutBudget(() => new Promise(() => {}), { timeoutMs: 1, correlationId: 'corr-reattachment-regression' })
+          : value);
+      } } });
+    assert.equal(typeof run, 'function');
+    Object.assign(view, {
+      atlasJourneyHost: journey, rightAtlasPanel: atlas, rightInspectorPanel: inspector,
+      rightTabsHost: node(), rightTabButtons: [], atlasSurfaceButtons: [], atlasSurfaceShells: [journey, dossierHost],
+      ATLAS_SURFACE_PROVIDER_BY_ID: { journey: 'atlas.journey', entity: WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER },
+      METADATA_INSPECTOR_QUERY_ID: WORKSPACE_QUERY_IDS.METADATA_INSPECTOR,
+      REVIEW_SURFACE_QUERY_ID: WORKSPACE_QUERY_IDS.REVIEW_SURFACE, SCENE_HISTORY_QUERY_ID: WORKSPACE_QUERY_IDS.SCENE_HISTORY,
+      ATLAS_CURRENT_SCENE_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE,
+      localDirty: false, lastAckedGeneration: 0, fullEnvironmentProjecting: false, fullEnvironmentFormGeneration: 0,
+      fullEnvironmentView: null, atlasStoryEventPanel: null, atlasStoryClockFragmentScope: null, atlasCausalFragmentScope: null,
+      atlasJourneyEntityDraftOwner: null, atlasJourneyState: { status: 'idle', lastCommandId: '', lastResult: '', commandSeq: 0 },
+      syncAtlasReachabilityOpenerState: noop, ensureCommandsOpenerInRightInspectorSurface: noop, refreshMetadataInspector: noop,
+      syncInspectorStateSurface: noop, syncToolbarShellState: noop, syncVisibleAuthoringSurfacesSurface: noop,
+      getPlainText: () => text, composeDocumentContent: () => content, parseDocumentContent: parseObservablePayload,
+      crypto: { randomUUID: () => '00000000-0000-4000-8000-00000000000' + ++serial },
+      dispatchUiCommand(id, payload) { assert.equal(id, commandId); return run({ ...payload, editorMode: 'tiptap' }); },
+      async invokeWorkspaceQueryBridge(id, payload) {
+        if (id === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER) {
+          assert.deepEqual({ ...payload }, { projectId, entityId, limit: 8 });
+          return { ok: true, atlasEntityDossier: structuredClone(dossierReply) };
+        }
+        assert.deepEqual([id, { ...payload }], [WORKSPACE_QUERY_IDS.ATLAS_CURRENT_SCENE, { projectId, nodeId: sceneId }]);
+        refreshes.push(id);
+        return { ok: true, atlasCurrentScene: structuredClone(scene) };
+      },
+    });
+    for (const name of ['rightCommentsPanel', 'rightHistoryPanel', 'reviewSurfaceHost', 'manualMapWorkbenchHost',
+      'projectionInspectorHost', 'atlasOverviewHost', 'atlasWorkspace', 'atlasRelationDossierHost', 'atlasMatricesHost',
+      'atlasHeatmapHost', 'atlasTemporalLayoutHost', 'atlasContinuityLedgerHost', 'atlasReportsHost', 'atlasDiagnosticsHost']) view[name] = null;
+    const fn = name => editorSection((editor.includes('async function ' + name + '(') ? 'async ' : '') +
+      'function ' + name + '(', '\n}') + '\n}';
+    const controls = vm.runInContext([
+      editorSection('const RIGHT_RAIL_SURFACE_PROVIDERS =', '\nconst METADATA_UPDATE_COMMAND_ID'),
+      editorSection('let atlasJourneyDraft =', '\nlet atlasTemporalAuthorDraft'),
+      ...['normalizeRightTab', 'normalizeAtlasSurface', 'syncAtlasSurfaceCompositionState', 'refreshActiveAtlasSurface',
+        'setCurrentAtlasSurface', 'syncRightRailCompositionState', 'applyRightTab', 'noteFullEnvironmentFormChanged',
+        'isAtlasWorkspaceAuthoredVisible', 'makeAtlasCommandButton', 'getAtlasJourneyEntities', 'getAtlasJourneyMentions',
+        'findAtlasJourneyEntity', 'findAtlasJourneyMention', 'reconcileAtlasJourneyDraft', 'appendAtlasJourneyField',
+        'appendAtlasJourneySelect', 'formatAtlasJourneyEntityOption', 'formatAtlasJourneyMentionOption',
+        'runProductJourneyCommand', 'renderAtlasJourneyState', 'runAtlasReattachmentCommand', 'getAtlasSuppressionContext',
+        'isAtlasSuppressionCurrent', 'refreshAtlasCurrentScene', 'refreshAtlasProductSurfaces'].map(fn),
+      'const dispatchReattachment = runAtlasReattachmentCommand;',
+      'runAtlasReattachmentCommand = (...args) => reattachmentReply = dispatchReattachment(...args);',
+      'const refreshJourney = refreshActiveAtlasSurface;',
+      'refreshActiveAtlasSurface = (...args) => journeyRefresh = refreshJourney(...args);',
+      `({ applyRightTab, setCurrentAtlasSurface, intent: getAtlasReattachmentIntent, draft: () => atlasJourneyDraft,
+        intentKey: () => { const intent = getAtlasReattachmentIntent(); return intent && getAtlasReattachmentAttemptKey(intent); },
+        attempts: () => atlasReattachmentAttempts.size, render: renderAtlasJourneyState });`,
+    ].join('\n'), view);
+    const action = () => walk(journey).find(element => element.dataset.atlasJourneyAction === 'reattach-evidence');
+    const status = () => [view.atlasJourneyState.status, view.atlasJourneyState.lastResult];
+    const draft = () => {
+      const current = controls.draft();
+      return [current.reattachmentId, current.reattachmentIntentKey, current.reattachmentTarget, current.reattachmentPending];
+    };
+    const choose = async (sourceId, chosenTarget = target) => {
+      controls.setCurrentAtlasSurface('entity', { refresh: false });
+      assert.equal(dossierHost.hidden, false);
+      const source = walk(dossierHost).find(element => element.dataset.atlasSourceRecordSelect === sourceId);
+      assert.ok(source && !source.disabled);
+      source.listeners.get('click')();
+      controls.setCurrentAtlasSurface('journey');
+      await view.journeyRefresh;
+      const mention = walk(journey).find(element => element.dataset.atlasJourneyField === 'mentionId');
+      assert.ok(mention.children.some(option => option.value === chosenTarget.mentionId));
+      mention.value = chosenTarget.mentionId;
+      mention.listeners.get('change')();
+    };
+    const send = sourceId => {
+      const before = calls.length;
+      assert.equal(action().disabled, false);
+      action().listeners.get('click')();
+      assert.equal(calls.length, before + 1);
+      const call = calls.at(-1);
+      assert.deepEqual([call.payload.sourceRecordId, call.payload.newEvidenceAnchor.anchorId], [sourceId, target.evidenceAnchor.anchorId]);
+      return [call.reply, view.reattachmentReply];
+    };
+    await choose(sourceIds[0]);
+    const [answerA, resultA] = send(sourceIds[0]);
+    const originalA = draft(), payloadA = calls[0].payload;
+    const stale = () => refuse(changedSource, payloadA, 'E_ATLAS_SOURCE_RECORD_STALE');
+    if (outcome === 'ordinary-applied') {
+      const readsBefore = refreshes.length;
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+      assert.deepEqual([draft(), status(), action().disabled, calls.length], [['', '', '', false], ['applied', 'persisted'], true, 1]);
+      assert.ok(refreshes.length > readsBefore);
+      continue;
+    }
+    if (outcome === 'reselected-applied') {
+      await choose(sourceIds[1]);
+      assert.notEqual(controls.intentKey(), originalA[1]);
+      assert.equal(action().disabled, false);
+      await choose(sourceIds[0]);
+      const owner = view.atlasJourneyEntityDraftOwner;
+      const publication = view.currentTreeContentPublicationId;
+      const dossierHash = hashCanonicalValue(view.atlasEntityDossierState);
+      const oldTarget = originalA[2];
+      assert.deepEqual([controls.intentKey(), draft(), controls.attempts(), action().disabled, calls.length],
+        [originalA[1], ['', '', oldTarget, false], 1, true, 1]);
+
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status, receipt.storageWritten], [opA, 'APPLIED', true]);
+      controls.render();
+      assert.equal(action().disabled, true, 'a stale rerender must not offer a second command for the accepted exact intent');
+      assert.deepEqual([controls.intentKey(), draft(), status(), calls.length, controls.attempts()],
+        [originalA[1], ['', '', oldTarget, false], ['applied', 'persisted'], 1, 1]);
+      assert.equal(view.atlasJourneyEntityDraftOwner, owner);
+      assert.equal(view.currentTreeContentPublicationId, publication);
+      assert.equal(hashCanonicalValue(view.atlasEntityDossierState), dossierHash);
+
+      await choose(sourceIds[1]);
+      assert.deepEqual([action().disabled, calls.length], [false, 1]);
+      const accepted = reduceCoreState(coreState, { type: commandId, payload: payloadA });
+      assert.equal(accepted.ok, true, JSON.stringify(accepted.error));
+      dossierReply = deriveAtlasEntityDossier({ coreState: accepted.state, params: { projectId, entityId, limit: 8 },
+        capabilitySnapshot }).value;
+      const confirmed = dossierReply.evidenceLedger.sourceRecords.find(row => row.sourceRecordId === sourceIds[0]);
+      assert.deepEqual([confirmed.evidenceState, confirmed.reattachmentId, confirmed.currentEvidenceAnchor],
+        ['REATTACHED', payloadA.reattachmentId, payloadA.newEvidenceAnchor]);
+      controls.setCurrentAtlasSurface('entity');
+      await view.journeyRefresh;
+      await choose(sourceIds[0]);
+      assert.notEqual(hashCanonicalValue(view.atlasEntityDossierState), dossierHash);
+      assert.deepEqual([controls.intent(), controls.attempts(), action().disabled, calls.length], [null, 0, true, 1]);
+      await choose(sourceIds[0], scene.mentions[1]);
+      assert.deepEqual([controls.intent().newEvidenceAnchor.startOffset, action().disabled, calls.length], [9, false, 1]);
+      continue;
+    }
+    if (outcome === 'ordinary-refusal' || outcome === 'duplicate-id') {
+      if (outcome === 'duplicate-id') {
+        const accepted = reduceCoreState(coreState, { type: commandId, payload: payloadA });
+        assert.equal(accepted.ok, true, JSON.stringify(accepted.error));
+        assert.ok(accepted.state.data.projects[projectId].atlas.evidenceReattachments[payloadA.reattachmentId]);
+        answerA.resolve(refuse(accepted.state, payloadA, 'E_ATLAS_REATTACHMENT_ALREADY_EXISTS'));
+        const { error } = await resultA;
+        assert.equal(error.details.innerCode, 'E_ATLAS_REATTACHMENT_ALREADY_EXISTS');
+        assert.equal(status()[0], 'unknown');
+        assert.deepEqual([draft(), action().disabled, calls.length], [originalA, true, 1]);
+      } else {
+        answerA.resolve(stale());
+        const { error } = await resultA;
+        assert.deepEqual([error.reason, error.details.innerCode], ['APPLY_COMMAND_FAILED', 'E_ATLAS_SOURCE_RECORD_STALE']);
+        assert.deepEqual([draft(), status(), action().disabled, calls.length],
+          [[...originalA.slice(0, 3), false], ['failed', 'SOURCE_RECORD_STALE'], false, 1]);
+      }
+      continue;
+    }
+    if (outcome.startsWith('reselected-')) {
+      const firstIntent = hashCanonicalValue(controls.intent());
+      await choose(sourceIds[1]);
+      assert.notEqual(hashCanonicalValue(controls.intent()), firstIntent);
+      assert.equal(action().disabled, false);
+      await choose(sourceIds[0]);
+      const reselected = draft(), beforeReply = refreshes.length;
+      assert.deepEqual([hashCanonicalValue(controls.intent()), reselected, status(), action().disabled, calls.length],
+        [firstIntent, ['', '', originalA[2], false], ['idle', ''], true, 1]);
+      const timeout = outcome === 'reselected-timeout';
+      answerA.resolve(timeout ? 'timeout' : stale());
+      const { error } = await resultA;
+      assert.equal(error.reason, timeout ? 'PRODUCT_COMMAND_IPC_FAILED' : 'APPLY_COMMAND_FAILED');
+      if (!timeout) assert.equal(error.details.innerCode, 'E_ATLAS_SOURCE_RECORD_STALE');
+      if (timeout) assert.match(error.details.message, /^E_BRIDGE_TIMEOUT\b/);
+      assert.deepEqual([hashCanonicalValue(controls.intent()), draft(), status()[0], action().disabled, calls.length, refreshes.length],
+        [firstIntent, reselected, timeout ? 'unknown' : 'failed', timeout, 1, beforeReply]);
+      if (timeout) {
+        assert.match(status()[1], /Исход перепривязки неизвестен/);
+        assert.match(action().title, /Исход перепривязки неизвестен/);
+      } else {
+        assert.equal(status()[1], 'SOURCE_RECORD_STALE');
+      }
+      continue;
+    }
+    const originalOwner = view.atlasJourneyEntityDraftOwner;
+    controls.applyRightTab('inspector');
+    assert.deepEqual([atlas.hidden, inspector.hidden, draft()], [true, false, originalA]);
+    const returnToAtlas = async () => {
+      const before = refreshes.length;
+      controls.applyRightTab('atlas');
+      assert.equal(typeof view.journeyRefresh?.then, 'function');
+      await view.journeyRefresh;
+      assert.equal(refreshes.length, before + 1);
+      assert.deepEqual([atlas.hidden, inspector.hidden, view.atlasCurrentSceneState.state], [false, true, 'ready']);
+    };
+
+    if (outcome === 'hidden-refusal') {
+      answerA.resolve(stale());
+      const { error } = await resultA;
+      assert.deepEqual([error.reason, error.details.innerCode], ['APPLY_COMMAND_FAILED', 'E_ATLAS_SOURCE_RECORD_STALE']);
+      assert.deepEqual([draft()[3], status(), atlas.hidden, calls.length], [false, ['running', ''], true, 1],
+        'verified EventLog prewrite refusal received in Inspector must settle only its attempt');
+      await returnToAtlas();
+      assert.deepEqual([draft(), status(), action().disabled, calls.length],
+        [[...originalA.slice(0, 3), false], ['failed', 'SOURCE_RECORD_STALE'], false, 1]);
+    } else if (outcome === 'prior-publication-refusal' || outcome === 'prior-publication-applied') {
+      view.currentTreeContentPublicationId = 'new-accepted-scene';
+      view.atlasPublicationEpoch += 1;
+      await returnToAtlas();
+      assert.notEqual(view.atlasJourneyEntityDraftOwner, originalOwner);
+      assert.equal(view.atlasJourneyEntityDraftOwner.publicationEpoch, view.atlasPublicationEpoch);
+      await choose(sourceIds[0]);
+      const before = [hashCanonicalValue(controls.intent()), draft(), status(), action().disabled, refreshes.length];
+      assert.deepEqual(before.slice(2, 4), [['idle', ''], true]);
+      if (outcome === 'prior-publication-applied') {
+        answerA.resolve(applied(opA));
+        const { receipt } = (await resultA).value.result;
+        assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+        controls.render();
+      } else {
+        answerA.resolve(stale());
+        assert.equal((await resultA).error.details.innerCode, 'E_ATLAS_SOURCE_RECORD_STALE');
+      }
+      assert.deepEqual([hashCanonicalValue(controls.intent()), draft(), status(), action().disabled, refreshes.length], before);
+      assert.equal(calls.length, 1);
+    } else if (outcome === 'hidden-applied') {
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+      assert.deepEqual([draft()[3], status(), atlas.hidden, calls.length], [false, ['running', ''], true, 1],
+        'verified APPLIED received in Inspector must settle only its attempt');
+      await returnToAtlas();
+      assert.deepEqual([draft(), status(), action().disabled, calls.length], [['', '', '', false], ['applied', 'persisted'], true, 1]);
+    } else if (outcome === 'timeout') {
+      await returnToAtlas();
+      answerA.resolve('timeout');
+      const { error } = await resultA;
+      assert.equal(error.reason, 'PRODUCT_COMMAND_IPC_FAILED');
+      assert.match(error.details.message, /^E_BRIDGE_TIMEOUT\b/);
+      assert.deepEqual([draft(), action().disabled, calls.length], [originalA, true, 1]);
+      controls.applyRightTab('inspector');
+      await returnToAtlas();
+      assert.equal(status()[0], 'unknown');
+      assert.deepEqual([draft(), action().disabled, calls.length], [originalA, true, 1]);
+    } else {
+      await returnToAtlas();
+      await choose(sourceIds[1]);
+      const [answerB, resultB] = send(sourceIds[1]);
+      assert.notEqual(calls[0].payload.expectedSourceRecordHash, calls[1].payload.expectedSourceRecordHash);
+      assert.deepEqual(calls[0].payload.newEvidenceAnchor, calls[1].payload.newEvidenceAnchor);
+      const beforeB = [draft(), status(), action().disabled, refreshes.length];
+      assert.deepEqual(beforeB.slice(1, 3), [['running', ''], true]);
+      assert.notEqual(beforeB[0][0], originalA[0]);
+      answerA.resolve(applied(opA));
+      const { receipt } = (await resultA).value.result;
+      assert.deepEqual([receipt.operationId, receipt.status], [opA, 'APPLIED']);
+      assert.deepEqual([draft(), status(), action().disabled, refreshes.length], beforeB);
+      assert.equal(calls.length, 2);
+      answerB.resolve(applied(opB));
+      const { receipt: neighborReceipt } = (await resultB).value.result;
+      assert.deepEqual([neighborReceipt.operationId, neighborReceipt.status], [opB, 'APPLIED']);
+      assert.notEqual(neighborReceipt.operationId, receipt.operationId);
+      assert.deepEqual([draft(), status(), action().disabled, calls.length], [['', '', '', false], ['applied', 'persisted'], true, 2]);
+    }
+  }
+});
 
 test('registered Entity Dossier preserves an explicit source entity after Reassign', { timeout: 30000 }, async t => {
   const { EXTRA_COMMAND_IDS, registerProjectCommands } = await import('../../src/renderer/commands/projectCommands.mjs');
