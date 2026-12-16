@@ -18793,20 +18793,60 @@ function guardPhysicalNotesPublication(projectRoot, guard, adapter = fs) {
 }
 
 // A matching source hash alone cannot detect data lost during normalization.
-// The form sends both fields, including the displayed value of an untouched one.
-function preservesOrdinaryNoteFields(sourceText, displayed, mutation, prepared) {
-  const source = JSON.parse(sourceText);
-  const rows = source?.notes;
-  if (!Array.isArray(rows) || rows.length !== prepared.notes.length
-      || (source.projectId !== undefined && source.projectId !== prepared.projectId)) return false;
+// Compare original fields by ID, including extension data and hidden records.
+function preservesOrdinaryNoteFields(sourceText, displayed, mutation, result, { verifiedCopy = false } = {}) {
+  const { document: prepared, noteId, note } = result;
+  const creating = mutation.op === 'create';
+  const source = sourceText === null && creating ? { projectId: displayed.projectId, notes: [] } : JSON.parse(sourceText);
+  if (!Array.isArray(source?.notes) || (source.projectId !== undefined && source.projectId !== prepared.projectId)
+      || prepared.projectId !== displayed.projectId || !noteId || note?.id !== noteId
+      || (!creating && mutation.noteId !== noteId)) return false;
+  for (const name of Object.keys(source)) {
+    if (name !== 'notes' && !isDeepStrictEqual(source[name], prepared[name])) return false;
+  }
+
   const before = new Map(displayed.notes.map(row => [row.id, row]));
-  const after = new Map(prepared.notes.map(row => [row.id, row]));
-  if (!after.has(mutation.noteId) || after.size !== rows.length || before.size !== rows.length) return false;
+  const rows = source.notes;
+  if (before.size !== rows.length || prepared.notes.length !== rows.length + Number(creating)) return false;
+  const target = prepared.notes.find(row => row.id === noteId);
+  if (!target || note.deleted !== target.deleted) return false;
+  if (creating) {
+    if (before.has(noteId) || (mutation.noteId && mutation.noteId !== noteId)
+        || target.deleted || target.scope !== mutation.scope || target.title !== mutation.title.trim()
+        || target.body !== mutation.body || !target.title.isWellFormed() || !target.body.isWellFormed()
+        || note.title !== target.title || note.body !== target.body) return false;
+  } else if (!before.has(noteId)) return false;
+
+  // Core may insert a new note anywhere. It must not reorder the old ones.
+  const retained = creating ? prepared.notes.filter(row => row.id !== noteId) : prepared.notes;
+  if (retained.length !== rows.length) return false;
+  // tree.copyNode appends the copy. Its authenticated UPDATE compares rows by
+  // ID in the order already established by Core, including a PREPARED retry.
+  const order = verifiedCopy ? displayed.notes : rows;
+  if (retained.some((row, i) => row.id !== order[i]?.id)) return false;
+  const after = new Map(retained.map(row => [row.id, row]));
   for (const raw of rows) {
     const shown = before.get(raw?.id);
     const next = after.get(raw?.id);
     if (!shown || !next) return false;
-    after.delete(raw.id);
+    before.delete(raw.id);
+    const action = raw.id === noteId ? mutation.op : null;
+    const expected = { ...raw };
+    if (action && result.changed) expected.updatedAtUtc = note.updatedAtUtc;
+    if (action === 'delete' || action === 'restore') {
+      expected.deleted = action === 'delete';
+      if (next.deleted !== expected.deleted) return false;
+      if (!expected.deleted) {
+        delete expected.deletedAtUtc;
+        if (next.tombstone === true || Object.hasOwn(next, 'deletedAtUtc')) return false;
+      } else if (result.changed) expected.deletedAtUtc = note.updatedAtUtc;
+    }
+    if (action === 'attachToScene') {
+      const binding = { scope: 'scene', sceneId: mutation.sceneId, nodeId: mutation.nodeId };
+      const attachment = { ...(raw.attachment ?? shown.attachment), ...binding };
+      if (shown.scope === 'selection') delete attachment.anchor;
+      Object.assign(expected, binding, { attachment });
+    }
     for (const name of ['title', 'body']) {
       const input = mutation[name];
       const requested = name === 'title' ? input?.trim() : input;
@@ -18817,16 +18857,17 @@ function preservesOrdinaryNoteFields(sourceText, displayed, mutation, prepared) 
       // A direct single-field command explicitly targets the supplied field.
       const formValue = name === 'title' ? projected.replace(/[\r\n]/g, '').trim() : projected.replace(/\r\n?/g, '\n');
       const fullPair = mutation.title !== undefined && mutation.body !== undefined;
-      const edited = raw.id === mutation.noteId && requested !== undefined && requested !== projected
+      const edited = action === 'update' && requested !== undefined && requested !== projected
         && (!fullPair || requested !== formValue);
-      const expected = edited ? requested : Object.hasOwn(raw, name) ? raw[name] : '';
-      if (next[name] !== expected || (edited && !expected.isWellFormed())) return false;
+      expected[name] = edited ? requested : Object.hasOwn(raw, name) ? raw[name] : '';
+      if (edited && !expected[name].isWellFormed()) return false;
     }
-    for (const name of ['scope', 'sceneId', 'nodeId', 'attachment', 'manuscript']) {
-      if (Object.hasOwn(raw, name) && !isDeepStrictEqual(raw[name], next[name])) return false;
+    // Allow defaults for absent legacy fields, never a rewrite of a supplied value.
+    for (const name of Object.keys(expected)) {
+      if (!Object.hasOwn(next, name) || !isDeepStrictEqual(next[name], expected[name])) return false;
     }
   }
-  return true;
+  return before.size === 0;
 }
 
 async function saveCopiedNoteWithAuthority(context, current, mutation, note, guard, publication, write) {
@@ -18874,7 +18915,7 @@ async function saveCopiedNoteWithAuthority(context, current, mutation, note, gua
   state.assertCurrent();
   // A committed file only needs its authenticated continuation, never a rewrite.
   if (proof.currentDigest !== afterNotesDigest
-    && !preservesOrdinaryNoteFields(proof.before, current.document, mutation, result.document)) {
+    && !preservesOrdinaryNoteFields(proof.before, current.document, mutation, result, { verifiedCopy: true })) {
     return makeNotesCommandError(NOTES_UPDATE_COMMAND_ID, 'E_NOTES_SOURCE_FIELDS_UNSAFE', 'NOTES_SOURCE_FIELDS_UNSAFE');
   }
   if (!pending) await runtime.commitNotesPublication(intent, 'PREPARED', lease, commit);
@@ -19488,17 +19529,18 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
   // The list revision covers the physical source, including hidden records.
   // Normalizing a legacy document may supply a different timestamp per read.
   const updating = mutation.op === 'update';
-  const pinned = updating && Object.hasOwn(payload, 'expectedNotesSourceSha256');
+  const pinned = Object.hasOwn(payload, 'expectedNotesSourceSha256');
   const expectedSource = pinned ? payload.expectedNotesSourceSha256 : null;
   const legacyCopy = updating && !pinned && !Object.hasOwn(payload, 'editorMode')
     && initialNote?.attachment?.nodeId && mutation.title === initialNote.title;
-  if (pinned ? typeof expectedSource !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSource)
-      : updating && !legacyCopy && (Object.hasOwn(payload, 'title') || Object.hasOwn(payload, 'editorMode'))) {
+  const requiresSource = (mutation.op !== 'create' && Object.hasOwn(payload, 'editorMode'))
+    || (updating && !legacyCopy && Object.hasOwn(payload, 'title'));
+  if (pinned ? typeof expectedSource !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSource) : requiresSource) {
     return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
   }
   const sourceChanged = source => pinned && (!source.sourceExists || computeHash(source.sourceText) !== expectedSource);
   const initiallyStale = sourceChanged(read.current);
-  if (initiallyStale && !initialNote?.attachment?.nodeId) {
+  if (initiallyStale && (!updating || !initialNote?.attachment?.nodeId)) {
     return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
   }
   const needsProductQueue = mutation.op === 'update' && initialNote?.attachment?.nodeId
@@ -19515,6 +19557,10 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
         if (current.current.document.notes.some(note => note.id === mutation.noteId && note.manuscript)) {
           return makeNotesCommandError(commandId, 'E_NOTES_REVISION_STALE', 'NOTES_REVISION_STALE');
         }
+        // Direct callers without a display pin still own only the bytes read at entry.
+        if (!updating && (sourceChanged(current.current)
+          || read.current.sourceExists !== current.current.sourceExists
+          || read.current.sourceText !== current.current.sourceText)) throw staleRevision();
         const staleSource = initiallyStale || sourceChanged(current.current);
         const write = async (before, preparedResult, pendingReceipt) => {
           // A legacy full pair is valid only on the existing copied-note path.
@@ -19526,8 +19572,13 @@ async function runNotesMutationCommand(commandId, payload = {}, mutationInput = 
             ...(typeof options.now === 'function' ? { now: options.now } : {}),
           });
           if (!result.ok) return makeNotesCommandError(commandId, result.code, result.reason);
-          if (updating && !preparedResult
-            && !preservesOrdinaryNoteFields(before.sourceText, before.document, mutation, result.document)) {
+          if (mutation.op === 'restore' && (result.note?.deleted !== false
+            || result.document.notes.find(row => row.id === mutation.noteId)?.deleted !== false)) {
+            return makeNotesCommandError(commandId, 'E_NOTES_RESTORE_NOT_APPLIED', 'NOTES_RESTORE_NOT_APPLIED');
+          }
+          if (!preparedResult && !preservesOrdinaryNoteFields(
+            before.sourceExists ? before.sourceText : null, before.document, mutation, result,
+          )) {
             return makeNotesCommandError(commandId, 'E_NOTES_SOURCE_FIELDS_UNSAFE', 'NOTES_SOURCE_FIELDS_UNSAFE');
           }
           const beforeEffects = async () => {

@@ -1340,7 +1340,8 @@ function notesWorkspaceFixture() {
   ui.notesWorkspace.hidden = true;
   const queries = [], commands = [];
   const queryId = 'query.projectNotes';
-  const actions = { NOTES_CREATE: 'cmd.project.notes.create', NOTES_DELETE: 'cmd.project.notes.delete', NOTES_UPDATE: 'cmd.project.notes.update' };
+  const actions = { NOTES_CREATE: 'cmd.project.notes.create', NOTES_DELETE: 'cmd.project.notes.delete', NOTES_UPDATE: 'cmd.project.notes.update',
+    NOTES_ATTACH_SCENE: 'cmd.project.notes.attachToScene', NOTES_RESTORE: 'cmd.project.notes.restore' };
   let status, body, editable, change;
   window.electronAPI = {
     onStatusUpdate(listener) { status = listener; },
@@ -1366,9 +1367,9 @@ function notesWorkspaceFixture() {
     },
     NOTES_WORKSPACE_QUERY_ID: queryId, WORKSPACE_QUERY_ID_SET: new Set([queryId]),
     EXTRA_COMMAND_IDS: actions, refreshManuscriptNoteReferences() {},
-    dispatchUiCommand(id, payload) {
+    dispatchUiCommand(id, payload, options) {
       const pending = Promise.withResolvers();
-      commands.push({ ...pending, id, payload: structuredClone(payload) });
+      commands.push({ ...pending, id, payload: structuredClone(payload), isCurrent: options?.isCurrentPresentation });
       return pending.promise;
     },
   });
@@ -1380,7 +1381,7 @@ function notesWorkspaceFixture() {
     section('function manuscriptMutationBinding(', 'function captureManuscriptSaveOwner('),
     section('async function saveManuscriptNote(', 'function showProjectSearchWorkspace('),
     section('function hideProjectSearchWorkspace()', 'function dismissProjectSearchOnEscape('),
-    section('async function runNotesMutation(', 'async function attachSelectedNoteToActiveScene('),
+    section('async function runNotesMutation(', 'async function convertSelectedNoteToScene('),
     section('function applyLeftTab(', 'function ensureCommandsOpenerInRightInspectorSurface('),
     section('if (notesCaptureForm) {', 'projectLibraryCloseButtons.forEach('),
     section('window.electronAPI.onStatusUpdate((status)', 'window.electronAPI.onSetDirty('),
@@ -3959,5 +3960,389 @@ test('MAC-16 separates the pre-Save await site from the first owned key across b
   for (const pair of [[final, prefix], [prefix, prefix, final], [prefix, final, final], [prefix], [final]]) {
     const r = await collect(pair);
     assert.deepEqual([r.awaitSiteShape, r.decorationKey], ['UNKNOWN', 'UNKNOWN']);
+  }
+});
+
+test('Quick capture distinguishes a proven source refusal from a lost Create acknowledgement', async () => {
+  for (const reason of ['COMMAND_BRIDGE_FAILED', 'NOTES_SOURCE_FIELDS_UNSAFE']) {
+    for (const edited of [false, true]) {
+      const f = await readyCapture();
+      f.submitCapture();
+      if (edited) f.typeCapture(...nextCapture);
+      const [send] = f.commands;
+      send.resolve(await captureCommandOutcome(send, reason));
+      await f.tick();
+      const refused = reason === 'NOTES_SOURCE_FIELDS_UNSAFE';
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+      assert.equal(f.evaluate('[...captureSubmissions.values()][0].unknown'), !refused);
+      if (!edited) assert.match(f.notesStatusElement.textContent, refused ? /не сохранено/i : /не подтверждено/i);
+      assert.deepEqual(f.capture(), edited ? nextCapture : captured);
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.queries.length, 1);
+      assert.equal(f.unload(), true);
+      const choice = captureChoice(f, edited ? 2 : 1, refused ? /не сохранено/i : /сверьте/i);
+      if (edited) assert.equal(choice.restore.disabled, true);
+      choice.cancel.emit('click');
+    }
+  }
+});
+
+test('Ordinary Notes row actions require the displayed SHA and remain unavailable during a new read', async () => {
+  for (const [action, control] of [['delete', 'notesDeleteButton'], ['restore', 'notesRestoreButton'], ['attachToScene', 'notesAttachSceneButton']]) {
+    const f = notesWorkspaceFixture();
+    const card = { ...noteCard('B', 'B0', false), deleted: action === 'restore' };
+    const next = notesReply('R2', [card]);
+    f.list();
+    await f.answer(0, notesReply('R1', [card]));
+    assert.equal(f[control].disabled, false);
+    f.published();
+    assert.equal(f.state().state, 'loading');
+    assert.equal(f[control].disabled, true);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 0);
+    await f.answer(1, { ...next, notesSourceSha256: 'invalid' });
+    assert.equal(f[control].disabled, true);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 0);
+    f.published();
+    await f.answer(2, next);
+    assert.equal(f[control].disabled, false);
+    assert.equal(f.commands.length, 0);
+    f[control].emit('click');
+    assert.equal(f.commands.length, 1);
+    const [send] = f.commands;
+    assert.equal(send.id, 'cmd.project.notes.' + action);
+    assert.deepEqual(send.payload, { projectId: 'book', noteId: card.id, expectedNotesSourceSha256: next.notesSourceSha256,
+      ...(action === 'attachToScene' ? { nodeId: 'scene' } : {}) });
+    const reason = action === 'restore' ? 'NOTES_RESTORE_NOT_APPLIED' : 'NOTES_REVISION_STALE';
+    send.resolve({ ok: false, error: { code: 'E_' + reason, op: send.id, reason } });
+    await f.tick();
+    assert.match(f.notesStatusElement.textContent, action === 'restore' ? /не восстановлена/i : /изменились/i);
+    assert.equal(f.queries.length, 3);
+    assert.equal(f.commands.length, 1);
+  }
+});
+
+test('Quick capture keeps proven rejection with its exact submission through selection and book changes', async () => {
+  for (const branch of ['selection', 'book', 'visit', 'retype', 'wrong code', 'wrong op']) {
+    const f = await readyCapture();
+    const row = noteCard('S', 'S0', false);
+    f.published();
+    await f.answer(1, notesReply('other', [row]));
+    f.submitCapture();
+    const [send] = f.commands;
+    const refusal = await captureCommandOutcome(send, 'NOTES_SOURCE_FIELDS_UNSAFE');
+    if (branch === 'selection') f.pick('S');
+    if (branch === 'book') {
+      f.project('other');
+      f.typeCapture(...nextCapture);
+    }
+    if (branch === 'visit') {
+      f.close();
+      f.list();
+      await f.answer(2, notesReply('again', [row]));
+    }
+    if (branch === 'retype') {
+      f.typeCapture(...nextCapture);
+      f.typeCapture(...captured);
+    }
+    const wrong = branch.startsWith('wrong');
+    const status = f.notesStatusElement.textContent;
+    send.resolve(wrong ? { ...refusal, error: { ...refusal.error,
+      ...(branch === 'wrong op' ? { op: 'cmd.project.notes.update' } : { code: 'E_COMMAND_FAILED' }) } } : refusal);
+    await f.tick();
+    assert.deepEqual(f.capture(), branch === 'book' ? nextCapture : captured);
+    if (wrong) assert.match(f.notesStatusElement.textContent, /не подтверждено/i);
+    else assert.equal(f.notesStatusElement.textContent, status);
+    assert.equal(f.evaluate('[...captureSubmissions.values()][0].unknown'), wrong);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), true);
+  }
+});
+
+function holdNotesRowAction(f, control) {
+  const history = [];
+  let text = f.notesStatusElement.textContent;
+  Object.defineProperty(f.notesStatusElement, 'textContent', {
+    get: () => text,
+    set(value) { text = value; history.push(value); },
+  });
+  f[control].emit('click');
+  assert.equal(f.commands.length, 1);
+  const [send] = f.commands;
+  assert.equal(send.payload.noteId, 'B');
+  assert.equal(send.payload.expectedNotesSourceSha256, f.state().notesSourceSha256);
+  return { send, history };
+}
+
+function refuseRowAction(send, reason) {
+  send.resolve({ ok: false, error: { code: 'E_' + reason, op: send.id, reason } });
+}
+
+test('Ordinary Restore reports a refusal only for the same deleted card and source', async () => {
+  for (const stage of ['unchanged', 'selection', 'active', 'different source', 'loading']) {
+    const f = notesWorkspaceFixture();
+    const b = noteCard('B', 'B0', false);
+    const removed = { ...b, deleted: true, tombstone: true };
+    const s = noteCard('S', 'S0', false);
+    const first = notesReply('R1', [removed, s]);
+    f.list();
+    await f.answer(0, first);
+    const { send, history } = holdNotesRowAction(f, 'notesRestoreButton');
+    assert.equal(send.id, 'cmd.project.notes.restore');
+    f.published();
+    if (stage !== 'loading') {
+      const current = stage === 'active' ? notesReply('R2', [b, s])
+        : stage === 'different source' ? { ...first, notesSourceSha256: notesReply('R3', []).notesSourceSha256 } : first;
+      await f.answer(1, current);
+      if (stage === 'selection') f.pick('S');
+    }
+    const editing = stage === 'selection' || stage === 'active';
+    if (editing) f.edit('', 'Local edit');
+    const before = f.notesStatusElement.textContent;
+    history.length = 0;
+    assert.equal(send.isCurrent(), stage === 'unchanged');
+    refuseRowAction(send, 'NOTES_RESTORE_NOT_APPLIED');
+    await f.tick();
+    if (stage === 'unchanged') {
+      assert.match(f.notesStatusElement.textContent, /по-прежнему удалена/);
+      assert.equal(f.notesRestoreButton.disabled, false);
+    } else {
+      assert.deepEqual(history, [], stage);
+      assert.equal(f.notesStatusElement.textContent, before);
+    }
+    if (stage === 'loading') await f.answer(1, notesReply('R2', [b, s]));
+    assert.deepEqual(f.selected(), [stage === 'selection' ? 'S' : 'B']);
+    if (editing) {
+      assert.deepEqual(f.fields(), ['', 'Local edit']);
+      assert.equal(f.notesRestoreButton.hidden, true);
+      assert.equal(f.notesSaveButton.disabled, false);
+    }
+    assert.equal(f.state().notes.find(row => row.id === 'S').body, 'S0');
+    assert.equal(f.unload(), editing);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.queries.length, 2);
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+  }
+});
+
+test('Ordinary Restore rechecks a successful write without announcing it over a newer deletion', async () => {
+  for (const newer of [false, true]) {
+    const f = notesWorkspaceFixture();
+    const b = noteCard('B', 'B0', false), s = noteCard('S', 'S0', false);
+    const removed = { ...b, deleted: true };
+    f.list();
+    await f.answer(0, notesReply('R1', [removed, s]));
+    const { send, history } = holdNotesRowAction(f, 'notesRestoreButton');
+    const latest = newer ? notesReply('R3', [removed, s]) : notesReply('R2', [b, s]);
+    if (newer) {
+      f.published();
+      await f.answer(1, latest);
+    }
+    history.length = 0;
+    assert.equal(send.isCurrent(), !newer);
+    send.resolve({ ok: true, value: { ok: true, note: { ...b, deleted: false } } });
+    await f.tick();
+    assert.equal(f.queries.length, newer ? 3 : 2);
+    assert.equal(f.state().state, 'loading');
+    assert.equal(history.includes('Заметка возвращена'), !newer);
+    await f.answer(f.queries.length - 1, latest);
+    assert.deepEqual(f.selected(), ['B']);
+    assert.equal(f.notesRestoreButton.hidden, !newer);
+    assert.equal(f.state().notesSourceSha256, latest.notesSourceSha256);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), false);
+  }
+});
+
+test('Ordinary row response cannot replace a newer card status or discard a new edit', async () => {
+  for (const [action, control] of [['delete', 'notesDeleteButton'], ['attachToScene', 'notesAttachSceneButton']]) {
+    for (const stage of ['edit', 'new source', 'selection', 'different book', 'success', 'lost reply']) {
+      const f = notesWorkspaceFixture();
+      const b = noteCard('B', 'B0', false), s = noteCard('S', 'S0', false);
+      f.list();
+      await f.answer(0, notesReply('R1', [b, s]));
+      const { send, history } = holdNotesRowAction(f, control);
+      assert.equal(send.id, 'cmd.project.notes.' + action);
+      if (stage === 'selection') f.pick('S');
+      if (stage === 'different book') {
+        f.project('other');
+        f.list();
+        await f.answer(f.queries.length - 1, notesReply('R1', [b, s], 'other'));
+      }
+      const latest = notesReply('R3', [{ ...b, body: 'B3' }, s]);
+      if (stage === 'new source' || stage === 'success') {
+        f.published();
+        await f.answer(1, latest);
+      }
+      if (stage !== 'lost reply') f.edit('', 'Local edit');
+      const before = f.notesStatusElement.textContent;
+      const reads = f.queries.length;
+      history.length = 0;
+      if (stage === 'success') {
+        send.resolve({ ok: true, value: { ok: true, note: { ...b, deleted: action === 'delete' } } });
+      } else if (stage === 'lost reply') {
+        send.resolve({ ok: false, error: { code: 'E_COMMAND_FAILED', op: send.id, reason: 'COMMAND_BRIDGE_FAILED' } });
+      } else {
+        refuseRowAction(send, 'NOTES_SOURCE_FIELDS_UNSAFE');
+      }
+      await f.tick();
+      if (stage === 'success') {
+        assert.equal(f.queries.length, reads + 1);
+        assert.equal(history[0], 'loading');
+        await f.answer(reads, latest);
+      } else if (stage === 'lost reply') {
+        assert.match(f.notesStatusElement.textContent, /не подтверждено/i);
+        assert.equal(f.queries.length, reads);
+      } else {
+        assert.deepEqual(history, [], stage);
+        assert.equal(f.notesStatusElement.textContent, before);
+        assert.equal(f.queries.length, reads);
+      }
+      assert.equal(f.commands.length, 1);
+      assert.deepEqual(f.selected(), [stage === 'selection' ? 'S' : 'B']);
+      if (stage !== 'lost reply') assert.deepEqual(f.fields(), ['', 'Local edit']);
+      assert.equal(f.unload(), stage !== 'lost reply');
+    }
+  }
+});
+
+async function pendingOrdinaryAction(action = 'restore') {
+  const f = notesWorkspaceFixture();
+  const b = { ...noteCard('B', 'B0', false), deleted: action === 'restore' };
+  const s = noteCard('S', 'S0', false);
+  const updated = { ...b, deleted: action === 'delete' };
+  if (action === 'attachToScene') Object.assign(updated, { scope: 'scene', sceneId: 'chapter/A.txt', nodeId: 'scene' });
+  const first = notesReply('R1', [b, s]);
+  const next = notesReply('R2', [updated, s]);
+  f.list();
+  await f.answer(0, first);
+  const controls = { restore: 'notesRestoreButton', delete: 'notesDeleteButton', attachToScene: 'notesAttachSceneButton' };
+  const { send, history } = holdNotesRowAction(f, controls[action]);
+  assert.equal(send.id, 'cmd.project.notes.' + action);
+  return { f, first, next, send, history, async accept() {
+    history.length = 0;
+    send.resolve({ ok: true, value: { ok: true, note: updated } });
+    await f.tick();
+  } };
+}
+
+test('Ordinary Restore reads back the list after selecting and editing another card', async () => {
+  const { f, next, send, history, accept } = await pendingOrdinaryAction();
+  f.pick('S');
+  f.edit('', ' S1 🦊 ');
+  assert.equal(send.isCurrent(), false);
+  await accept();
+  assert.equal(f.queries.length, 2);
+  assert.deepEqual(history, ['loading']);
+  assert.equal(f.queries[1].payload.projectId, 'book');
+  await f.answer(1, next);
+  assert.deepEqual(f.selected(), ['S']);
+  assert.deepEqual(f.fields(), ['', ' S1 🦊 ']);
+  assert.equal(f.unload(), true);
+  f.pick('B');
+  assert.equal(f.state().notes.find(row => row.id === 'B').deleted, false);
+  assert.equal(f.notesRestoreButton.hidden, true);
+  f.pick('S');
+  assert.deepEqual(f.fields(), ['', ' S1 🦊 ']);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.evaluate('notesMutationPending'), 0);
+});
+
+test('Ordinary Restore reads back on reselection without publishing the old card status', async () => {
+  for (const reselect of [false, true]) {
+    const { f, next, history, accept } = await pendingOrdinaryAction();
+    if (reselect) f.pick('B');
+    await accept();
+    assert.equal(f.queries.length, 2);
+    assert.equal(history.includes('Заметка возвращена'), !reselect);
+    await f.answer(1, next);
+    assert.deepEqual(f.selected(), ['B']);
+    assert.equal(f.notesRestoreButton.hidden, true);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.unload(), false);
+  }
+});
+
+test('Ordinary row readback supersedes a query begun before the write was confirmed', async () => {
+  for (const action of ['restore', 'delete', 'attachToScene']) {
+    for (const stage of ['older first', 'older last', 'same tab']) {
+      const { f, first, next, history, accept } = await pendingOrdinaryAction(action);
+      f.pick('S');
+      f.edit('Title S', 'S1');
+      if (stage === 'same tab') {
+        f.list();
+        await f.answer(1, first);
+      } else f.published();
+      assert.equal(f.queries.length, 2);
+      await accept();
+      assert.equal(f.queries.length, 3);
+      assert.deepEqual(history, ['loading']);
+      if (stage === 'older first') {
+        await f.answer(1, first);
+        assert.equal(f.state().state, 'loading');
+      }
+      await f.answer(2, next);
+      if (stage === 'older last') await f.answer(1, first);
+      assert.equal(f.state().notesSourceSha256, next.notesSourceSha256);
+      assert.equal(f.state().notes[0].deleted, action === 'delete');
+      if (action === 'attachToScene') assert.equal(f.state().notes[0].scope, 'scene');
+      assert.deepEqual(f.selected(), ['S']);
+      assert.deepEqual(f.fields(), ['Title S', 'S1']);
+      assert.equal(f.unload(), true);
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.queries.length, 3);
+      assert.equal(f.evaluate('notesMutationPending'), 0);
+    }
+  }
+});
+
+test('Ordinary row readback cannot cross a closed panel or a book change and return', async () => {
+  for (const stage of ['closed', 'reopened', 'other book', 'returned']) {
+    const { f, first, history, accept } = await pendingOrdinaryAction();
+    f.pick('S');
+    f.edit('Title S', 'S1');
+    if (stage === 'closed' || stage === 'reopened') f.close();
+    else {
+      f.project('other');
+      if (stage === 'returned') f.project('book', true);
+    }
+    if (stage !== 'closed') {
+      f.list();
+      await f.answer(f.queries.length - 1, { ...first, projectId: stage === 'other book' ? 'other' : 'book' });
+      f.pick('S');
+      if (stage === 'other book') f.edit('', 'Other');
+    }
+    const before = f.state(), reads = f.queries.length;
+    await accept();
+    assert.equal(f.queries.length, reads);
+    assert.deepEqual(history, []);
+    assert.equal(f.state(), before);
+    if (stage !== 'closed') assert.deepEqual(f.fields(), stage === 'other book' ? ['', 'Other'] : ['Title S', 'S1']);
+    assert.equal(f.unload(), true);
+    assert.equal(f.commands.length, 1);
+    assert.equal(f.evaluate('notesMutationPending'), 0);
+  }
+});
+
+test('Ordinary row readback requires confirmation for the requested note', async () => {
+  for (const outcome of ['refusal', 'unknown', 'wrong note', 'no note']) {
+    const { f, send, history } = await pendingOrdinaryAction();
+    f.pick('S');
+    f.edit('', 'S1');
+    history.length = 0;
+    if (outcome === 'refusal') refuseRowAction(send, 'NOTES_RESTORE_NOT_APPLIED');
+    if (outcome === 'unknown') send.resolve({ ok: false, error: {
+      code: 'E_COMMAND_FAILED', op: send.id, reason: 'COMMAND_BRIDGE_FAILED',
+    } });
+    if (outcome === 'wrong note') send.resolve({ ok: true, value: { ok: true, note: noteCard('S', 'S0', false) } });
+    if (outcome === 'no note') send.resolve({ ok: true, value: { ok: true } });
+    await f.tick();
+    assert.equal(f.queries.length, 1);
+    assert.equal(f.commands.length, 1);
+    assert.deepEqual(history, []);
+    assert.deepEqual(f.selected(), ['S']);
+    assert.deepEqual(f.fields(), ['', 'S1']);
+    assert.equal(f.unload(), true);
   }
 });
