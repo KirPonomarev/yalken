@@ -19791,6 +19791,7 @@ function appendAtlasJourneySelect(parent, config = {}) {
         atlasJourneyDraft.reattachmentId = '';
         atlasJourneyDraft.reattachmentIntentKey = '';
         atlasJourneyDraft.reattachmentPending = false;
+        clearAtlasReattachmentPresentation();
       }
       const mention = findAtlasJourneyMention(select.value);
       if (mention?.entityId) {
@@ -20622,6 +20623,7 @@ function renderAtlasJourneyState() {
   const ownsEntityDraft = () => Boolean(currentProjectId) && currentRightTab === 'atlas' && currentAtlasSurface === 'journey'
     && entityOwner === atlasJourneyEntityDraftOwner && matchesEntityOwner(entityOwner);
   reconcileAtlasJourneyDraft();
+  if (atlasJourneyDraft.reattachmentSource) publishAtlasReattachmentSettlement();
   const authorForm = typeof window !== 'undefined' && ['WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getIdeaMeaningAuthorForm() : null;
   const sceneLanguageForm = typeof window !== 'undefined' && ['WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getSceneLanguageAuthorForm() : null;
   const rangeLanguageForm = typeof window !== 'undefined' && ['WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getRangeLanguageAuthorForm() : null;
@@ -20784,10 +20786,12 @@ function renderAtlasJourneyState() {
     ...(corrections ? {} : { restoreOperationId: ensureAtlasJourneyDraftId('restoreOperationId', 'atlas-split-restore') }),
   }), { actionId: 'split-restore', disabled: corrections ? !savedMerge || correctionPending : !atlasJourneyDraft.mergeOperationId,
     reason: corrections ? 'Select a current saved merge in the entity dossier' : atlasJourneyDraft.mergeOperationId ? '' : 'Merge first' }));
+  const reattachment = atlasJourneyDraft.reattachmentSource ? getAtlasReattachmentIntent() : null;
+  const waiting = reattachment && atlasReattachmentAttempts.get(getAtlasReattachmentAttemptKey(reattachment));
   actionBar.appendChild(makeAtlasCommandButton('Reattach evidence', 'atlas.evidence.reattach', () => ({
     reason: 'author-reviewed',
-  }), { actionId: 'reattach-evidence', disabled: !atlasJourneyDraft.reattachmentSource || !getAtlasReattachmentIntent() || atlasJourneyDraft.reattachmentPending === true,
-    reason: 'Choose a saved confirmation in the entity dossier, then an exact current occurrence' }));
+  }), { actionId: 'reattach-evidence', disabled: !reattachment || Boolean(waiting),
+    reason: waiting?.status === 'unknown' ? waiting.result : 'Choose a saved confirmation in the entity dossier, then an exact current occurrence' }));
   atlasJourneyHost.appendChild(actionBar);
 
   const targetSummary = document.createElement('div');
@@ -21504,6 +21508,7 @@ function renderAtlasReattachmentSources(parent, state) {
         ? { decisionId: source.sourceRecordId, decisionEvidenceAnchor: source.evidenceAnchor } : {}),
         reattachmentSource: JSON.parse(JSON.stringify(source)), reattachmentContext: context, reattachmentTarget: '',
         reattachmentId: '', reattachmentIntentKey: '', reattachmentPending: false };
+      clearAtlasReattachmentPresentation();
       renderAtlasJourneyState();
       updateStatusText('Saved evidence selected. Choose its exact current occurrence.');
     });
@@ -21511,39 +21516,107 @@ function renderAtlasReattachmentSources(parent, state) {
   }
 }
 
+const atlasReattachmentAttempts = new Map();
+let atlasReattachmentPresentation = null;
+
+function getAtlasReattachmentAttemptKey(payload) {
+  return hashCanonicalValue({ projectId: currentProjectId, ...payload });
+}
+
+function clearAtlasReattachmentPresentation() {
+  atlasReattachmentPresentation = null;
+  if (atlasJourneyState.lastCommandId === 'atlas.evidence.reattach') {
+    atlasJourneyState = { ...atlasJourneyState, status: 'idle', lastCommandId: '', lastResult: '' };
+  }
+}
+
+function publishAtlasReattachmentSettlement() {
+  const attempt = atlasReattachmentPresentation;
+  if (!attempt || attempt.status === 'running' || !attempt.current()) return;
+  atlasReattachmentPresentation = null;
+  if (attempt.status === 'applied') {
+    atlasJourneyDraft.reattachmentId = '';
+    atlasJourneyDraft.reattachmentIntentKey = '';
+    atlasJourneyDraft.reattachmentTarget = '';
+  }
+  atlasJourneyState = { status: attempt.status, lastCommandId: 'atlas.evidence.reattach',
+    lastResult: attempt.result, commandSeq: attempt.sequence };
+}
+
 async function runAtlasReattachmentCommand() {
   const payload = getAtlasReattachmentIntent();
-  if (!payload || atlasJourneyDraft.reattachmentPending) return { ok: false, reason: 'ATLAS_REATTACHMENT_SELECTION_REQUIRED' };
-  const key = hashCanonicalValue({ ...payload, context: atlasJourneyDraft.reattachmentContext });
+  if (!payload) return { ok: false, reason: 'ATLAS_REATTACHMENT_SELECTION_REQUIRED' };
+  const key = getAtlasReattachmentAttemptKey(payload);
+  const existing = atlasReattachmentAttempts.get(key);
+  if (existing) return { ok: false, reason: existing.status === 'unknown'
+    ? 'ATLAS_REATTACHMENT_OUTCOME_UNKNOWN' : 'ATLAS_REATTACHMENT_SELECTION_REQUIRED' };
   if (key !== atlasJourneyDraft.reattachmentIntentKey || !atlasJourneyDraft.reattachmentId) {
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
       updateStatusText('ATLAS_REATTACHMENT_IDENTITY_UNAVAILABLE');
       return { ok: false, reason: 'ATLAS_REATTACHMENT_IDENTITY_UNAVAILABLE' };
     }
-    atlasJourneyDraft.reattachmentId = `atlas-reattach-${globalThis.crypto.randomUUID()}`;
+    atlasJourneyDraft.reattachmentId = 'atlas-reattach-' + globalThis.crypto.randomUUID();
     atlasJourneyDraft.reattachmentIntentKey = key;
   }
   const id = atlasJourneyDraft.reattachmentId, context = captureAtlasPublication();
+  const requestContext = getAtlasReattachmentContext();
+  const mapDraftOwner = manualMapDraftOwnership, mapDraftRevision = manualMapDraftRevision;
   const sequence = ++atlasCommandPublicationSequence;
   const tab = currentRightTab, surface = currentAtlasSurface;
-  const current = () => context() && tab === currentRightTab && surface === currentAtlasSurface && sequence === atlasCommandPublicationSequence
-    && atlasJourneyDraft.reattachmentId === id && hashCanonicalValue({ ...getAtlasReattachmentIntent(), context: atlasJourneyDraft.reattachmentContext }) === key;
+  const ownsDraft = () => atlasJourneyDraft.reattachmentId === id && atlasJourneyDraft.reattachmentIntentKey === key;
+  const current = () => {
+    if (!context() || tab !== currentRightTab || surface !== currentAtlasSurface
+      || sequence !== atlasCommandPublicationSequence || !ownsDraft()) return false;
+    const intent = getAtlasReattachmentIntent();
+    return intent !== null && getAtlasReattachmentAttemptKey(intent) === key;
+  };
+  const attempt = { current, sequence, status: 'running', result: '' };
+  atlasReattachmentAttempts.set(key, attempt);
+  atlasReattachmentPresentation = attempt;
   atlasJourneyDraft.reattachmentPending = true;
   atlasJourneyState = { status: 'running', lastCommandId: 'atlas.evidence.reattach', lastResult: '', commandSeq: sequence };
   renderAtlasJourneyState();
   const result = await dispatchUiCommand('atlas.evidence.reattach', { ...payload, projectId: currentProjectId, reattachmentId: id }, { isCurrentPresentation: current });
-  if (!current()) return result;
   const receipt = result?.value?.result?.receipt;
   const accepted = result?.ok === true && result.value?.performed === true
     && result.value.commandAuthority === 'CommandKernel' && result.value.commandId === 'atlas.evidence.reattach'
     && result.value.result?.ok === true && receipt?.schemaVersion === 'command-kernel.receipt.v1'
     && receipt.commandId === 'atlas.evidence.reattach' && receipt.status === 'APPLIED'
     && receipt.capabilityRevalidated === true && receipt.storageWritten === true;
-  atlasJourneyDraft.reattachmentPending = false;
-  if (accepted) { atlasJourneyDraft.reattachmentId = ''; atlasJourneyDraft.reattachmentIntentKey = ''; atlasJourneyDraft.reattachmentTarget = ''; }
-  atlasJourneyState = { status: accepted ? 'applied' : 'failed', lastCommandId: 'atlas.evidence.reattach',
-    lastResult: accepted ? 'persisted' : result?.error?.reason || result?.reason || 'ATLAS_REATTACHMENT_NOT_APPLIED', commandSeq: sequence };
+  const error = result?.error;
+  const directStale = error?.code === 'E_ATLAS_SOURCE_RECORD_STALE'
+    && error.op === 'atlas.evidence.reattach' && error.reason === 'SOURCE_RECORD_STALE';
+  const recordedStale = error?.code === 'E_COLLAB_EVENTLOG_APPLY_COMMAND_FAILED'
+    && error.op === 'collab.eventlog.applyCommand' && error.reason === 'APPLY_COMMAND_FAILED'
+    && error.details?.commandId === 'atlas.evidence.reattach' && error.details.innerCode === 'E_ATLAS_SOURCE_RECORD_STALE';
+  const rejected = result?.ok === false && (directStale || recordedStale);
+  if (atlasReattachmentAttempts.get(key) !== attempt) return result;
+  attempt.status = accepted ? 'applied' : rejected ? 'failed' : 'unknown';
+  attempt.result = accepted ? 'persisted' : rejected ? 'SOURCE_RECORD_STALE' : 'Исход перепривязки неизвестен. Проверьте результат.';
+  if (accepted || rejected) {
+    atlasReattachmentAttempts.delete(key);
+    if (ownsDraft()) atlasJourneyDraft.reattachmentPending = false;
+  }
+  if (!current()) {
+    const owner = atlasJourneyEntityDraftOwner;
+    if (!accepted && !atlasJourneyDraft.reattachmentId && !atlasJourneyDraft.reattachmentIntentKey
+      && sequence === atlasCommandPublicationSequence
+      && tab === 'atlas' && currentRightTab === tab && surface === 'journey' && currentAtlasSurface === surface
+      && atlasJourneyHost instanceof HTMLElement && atlasJourneyHost.isConnected
+      && owner?.projectId === requestContext.projectId && owner.documentId === requestContext.sceneId
+      && owner.publicationEpoch === requestContext.epoch && isAtlasReattachmentCurrent(requestContext)
+      && mapDraftOwner === manualMapDraftOwnership && mapDraftRevision === manualMapDraftRevision) {
+      const selected = getAtlasReattachmentIntent();
+      if (selected && getAtlasReattachmentAttemptKey(selected) === key) {
+        atlasJourneyState = { status: attempt.status, lastCommandId: 'atlas.evidence.reattach',
+          lastResult: attempt.result, commandSeq: sequence };
+        renderAtlasJourneyState();
+      }
+    }
+    return result;
+  }
   renderAtlasJourneyState();
+  if (attempt.status === 'unknown') return result;
   const refreshCurrent = () => context() && tab === currentRightTab && surface === currentAtlasSurface && sequence === atlasCommandPublicationSequence;
   await refreshAtlasCurrentScene({ force: true, isCurrent: refreshCurrent });
   if (refreshCurrent()) void refreshAtlasProductSurfaces({ currentScene: false, isCurrent: refreshCurrent }).catch(error => console.warn('Atlas reattachment refresh failed', error));
