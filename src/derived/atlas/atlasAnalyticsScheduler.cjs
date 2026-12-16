@@ -246,15 +246,19 @@ function createAtlasAnalyticsScheduler(options = {}) {
     if (
       active
       && active.cacheKey === cacheKey
+      && active.choice === input.choice
       && active.sourceRevision === sourceRevision
       && active.dependencySignature === dependencySignature
     ) {
       counters.coalesced += 1;
-      const asCoalesced = (result) => (
-        result.ok
-          ? { ...result, scheduler: { ...result.scheduler, mode: 'coalesced', coalesced: true } }
-          : result
-      );
+      const asCoalesced = result => {
+        if (!result.ok) return result;
+        const joined = { ...result, scheduler: { ...result.scheduler, mode: 'coalesced', coalesced: true } };
+        // The owner already confirmed publication. A late reader can still
+        // check that generation, but cannot publish or touch cache recency.
+        if (active.choice) Object.defineProperty(joined, 'isCurrentSource', { value: () => isCurrentSource(active) });
+        return joined;
+      };
       // Joiners wait for the owner to confirm, even after computation finishes.
       return active.promise.then((result) => active.publication
         ? active.publication.then(asCoalesced)
@@ -278,6 +282,8 @@ function createAtlasAnalyticsScheduler(options = {}) {
       dependencySignature,
       cacheKey,
       laneKey,
+      // Scope joins to an uninterrupted choice without fragmenting the retained cache.
+      choice: input.choice,
       controller,
       cancelReason: '',
       promise: null,
