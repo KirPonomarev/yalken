@@ -203,7 +203,7 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
     else delete globalThis.requestAnimationFrame;
   });
 
-  async function observe(kind, beforeFrame, duringFocus) {
+  async function observe(kind, beforeFrame, duringFocus, { initialDoc = doc, anchor = 2, head = 3, surface = 'ENTITY' } = {}) {
     const queued = Promise.withResolvers();
     const frames = [];
     const queue = callback => { frames.push(callback); queued.resolve(); return frames.length; };
@@ -212,14 +212,19 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
     let active = {};
     let callbacks = 0;
     let view;
-    let state = EditorState.create({ doc, selection: TextSelection.create(doc, 2, 3) });
+    let state = EditorState.create({ doc: initialDoc, selection: TextSelection.create(initialDoc, anchor, head) });
+    let textSelectionCalls = 0;
+    const replaceDocument = nextDoc => {
+      const { anchor, head } = state.selection;
+      state = EditorState.create({ doc: nextDoc, selection: TextSelection.create(nextDoc, anchor, head) });
+    };
     const targetView = {
       dom: { isConnected: true }, get state() { return state; },
       hasFocus: () => active === targetView.dom,
       focus() {
         effects.push(['focus', callbacks, view.currentPeriodicBackupPublicationId]);
         active = targetView.dom;
-        duringFocus?.(view);
+        duringFocus?.(view, replaceDocument, targetView);
       },
     };
     const target = {
@@ -229,6 +234,7 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
       chain() {
         const tr = state.tr;
         const command = name => (...args) => {
+          if (name === 'setTextSelection') textSelectionCalls++;
           commands[name](...args)({ editor: target, view: targetView, tr, dispatch: () => {} });
           return chain;
         };
@@ -236,17 +242,23 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
           scrollIntoView: command('scrollIntoView'),
           run() {
             if (tr.selectionSet) effects.push(['select', callbacks, view.currentPeriodicBackupPublicationId,
-              textOffsetForPosition(doc, tr.selection.from), textOffsetForPosition(doc, tr.selection.to)]);
+              textOffsetForPosition(tr.doc, tr.selection.from), textOffsetForPosition(tr.doc, tr.selection.to)]);
             state = state.apply(tr);
             return true;
           } };
         return chain;
       },
     };
-    const ui = await dossier('ENTITY', { editorPort(sandbox) {
+    const statuses = [];
+    const ui = await dossier(surface, { editorPort(sandbox) {
       view = sandbox;
+      const updateStatusText = view.updateStatusText;
+      view.updateStatusText = (message, options) => {
+        statuses.push(message);
+        updateStatusText(message, options);
+      };
       Object.assign(view, { isTiptapMode: true, primaryTiptapEditor: target, currentEditorInstance: target,
-        requestAnimationFrame: queue, positionForTextOffset, notifyFormattingStateChange() {} });
+        requestAnimationFrame: queue, positionForTextOffset, textOffsetForPosition, notifyFormattingStateChange() {} });
       Object.defineProperty(view.document, 'activeElement', { get: () => active });
     } });
     vm.runInContext([
@@ -261,7 +273,7 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
     assert.ok(frames.length, 'Locate reached a queued editor effect');
     const initiallyQueued = frames.length;
     const before = effects.slice();
-    beforeFrame?.(view, target);
+    beforeFrame?.(view, target, replaceDocument);
     while (frames.length) {
       callbacks++;
       frames.shift()();
@@ -269,10 +281,14 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
     }
     await locating;
     assert.equal(frames.length, 0);
-    const result = { kind, initiallyQueued, callbacks, before, effects,
-      selection: [textOffsetForPosition(doc, state.selection.from), textOffsetForPosition(doc, state.selection.to)] };
+    const { doc: finalDoc, selection } = state;
+    const result = { kind, initiallyQueued, callbacks, before, effects, textSelectionCalls,
+      selection: [selection.from, selection.to].map(value => textOffsetForPosition(finalDoc, value)),
+      anchor: selection.anchor, head: selection.head, status: statuses.at(-1),
+      focused: active === targetView.dom };
     t.diagnostic(JSON.stringify(result));
-    return result;
+    return { ...result, state, documentId: view.currentDocumentId,
+      publicationId: view.currentPeriodicBackupPublicationId };
   }
 
   const replacePublication = view => {
@@ -312,6 +328,86 @@ test('Dossier Locate fences the frame that actually applies focus and exact sele
     assert.deepEqual(focusInvalidated.effects, [['focus', 1, 'publication-a']]);
     assert.deepEqual(focusInvalidated.selection, [1, 2]);
   }
+
+  const imageSchema = new Schema({ nodes: {
+    doc: { content: 'paragraph+' }, paragraph: { content: 'inline*' },
+    text: { group: 'inline' }, image: { group: 'inline', inline: true, atom: true },
+  } });
+  const imageDocument = offset => {
+    const text = doc.textContent;
+    return imageSchema.node('doc', null, [imageSchema.node('paragraph', null, [
+      imageSchema.text(text.slice(0, offset)), imageSchema.node('image'), imageSchema.text(text.slice(offset)),
+    ])]);
+  };
+  const initialDoc = imageDocument(8);
+  const movedDoc = imageDocument(3);
+  assert.equal(initialDoc.textContent, movedDoc.textContent);
+  assert.equal(initialDoc.resolve(9).nodeAfter.type.name, 'image');
+  assert.equal(movedDoc.resolve(4).nodeAfter.type.name, 'image');
+  const inlineParts = selection => {
+    const parts = [];
+    selection.content().content.descendants(node => {
+      if (node.isInline) parts.push(node.isText ? node.text : node.type.name);
+    });
+    return parts;
+  };
+  assert.deepEqual(inlineParts(TextSelection.create(movedDoc, 4, 8)), ['image', 'Ann']);
+  const reached = [];
+  const moveImage = (phase, view, editorView, replaceDocument) => {
+    assert.equal(view.primaryTiptapEditor.view, editorView);
+    assert.equal(editorView.state.doc, initialDoc);
+    assert.equal(editorView.hasFocus(), phase === 'inside-focus');
+    assert.equal(view.currentDocumentId, 'scene-a');
+    assert.equal(view.currentPeriodicBackupPublicationId, 'publication-a');
+    reached.push(phase);
+    replaceDocument(movedDoc);
+    assert.equal(editorView.state.doc, movedDoc);
+  };
+  const before = await observe('document-replaced-before-frame', (view, target, replaceDocument) => {
+    moveImage('before-frame', view, target.view, replaceDocument);
+  }, undefined, { initialDoc, anchor: 5, head: 1 });
+  const inside = await observe('document-replaced-inside-focus', undefined, (view, replaceDocument, editorView) => {
+    moveImage('inside-focus', view, editorView, replaceDocument);
+  }, { initialDoc });
+  const current = await observe('image-document-kept', undefined, undefined, { initialDoc, anchor: 5, head: 1 });
+  assert.deepEqual(reached, ['before-frame', 'inside-focus']);
+  for (const result of [before, inside, current]) {
+    assert.equal(result.initiallyQueued, 1);
+    assert.equal(result.callbacks, 1);
+    assert.deepEqual(result.before, []);
+    assert.equal(result.documentId, 'scene-a');
+    assert.equal(result.publicationId, 'publication-a');
+  }
+  for (const obsolete of [before, inside]) {
+    assert.equal(obsolete.state.doc, movedDoc);
+    assert.equal(obsolete.textSelectionCalls, 0);
+    assert.match(obsolete.status, /Источник Atlas недоступен/);
+  }
+  assert.deepEqual(before.effects, []);
+  assert.equal(before.focused, false);
+  assert.deepEqual([before.anchor, before.head], [5, 1]);
+  assert.deepEqual(before.selection, [0, 3]);
+  assert.deepEqual(inside.effects, [['focus', 1, 'publication-a']]);
+  assert.equal(inside.focused, true);
+  assert.deepEqual([inside.anchor, inside.head], [2, 3]);
+  assert.deepEqual(inside.selection, [1, 2]);
+  assert.equal(current.state.doc, initialDoc);
+  assert.deepEqual(current.effects, [['focus', 1, 'publication-a'], ['select', 1, 'publication-a', 3, 7]]);
+  assert.equal(current.textSelectionCalls, 1);
+  assert.equal(current.status, 'Atlas exact evidence opened in the manuscript');
+  assert.deepEqual([current.anchor, current.head], [4, 8]);
+  assert.deepEqual(inlineParts(current.state.selection), ['Anna']);
+
+  const text = doc.textContent;
+  const bracketed = imageSchema.node('doc', null, [imageSchema.node('paragraph', null, [
+    imageSchema.text(text.slice(0, 3)), imageSchema.node('image'), imageSchema.text('Anna'),
+    imageSchema.node('image'), imageSchema.text(text.slice(7)),
+  ])]);
+  const relation = await observe('relation-image-boundaries', undefined, undefined, { initialDoc: bracketed, surface: 'RELATION' });
+  assert.equal(relation.state.doc, bracketed);
+  assert.deepEqual(relation.effects, [['focus', 1, 'publication-a'], ['select', 1, 'publication-a', 3, 7]]);
+  assert.deepEqual([relation.anchor, relation.head], [5, 9]);
+  assert.deepEqual(inlineParts(relation.state.selection), ['Anna']);
 });
 
 test('an open receipt alone cannot select a quote before editor content is adopted', async () => {
@@ -336,7 +432,7 @@ test('a newer editor interaction keeps its selection when an older Locate reply 
 });
 
 function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw,
-  range = [3, 7], initialRefreshGate }) {
+  range = [3, 7], initialRefreshGate, evidenceId, createEditorState, quote = 'Anna' }) {
   const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
     positionForTextOffset, textOffsetForPosition } = api;
   const rowId = 'entity:' + entityId;
@@ -344,8 +440,9 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     surfacePresentation: { selectedRowId: rowId, rows: [{ rowId, kind: 'ENTITY', title: 'Anna', subtitle: 'Evidence' }] },
     entityDossier: dossier,
   });
-  const row = projection.evidenceLedger.rows.find(item => item.sceneId === sceneId && item.rowKind === 'observation');
-  assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], ['Anna', ...range]);
+  const row = projection.evidenceLedger.rows.find(item => item.sceneId === sceneId
+    && (evidenceId === undefined ? item.rowKind === 'observation' : item.ledgerRowId === evidenceId));
+  assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], [quote, ...range]);
   const initial = presentation(projection);
   const link = initial.dossier.typedLinks.find(item => item.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && item.targetId === row.ledgerRowId);
   assert.ok(link);
@@ -395,7 +492,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
     atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
     initialDocumentAdopted: true, isTiptapMode: true, primaryTiptapEditor: tiptapEditor,
-    positionForTextOffset, requestAnimationFrame: queueMicrotask,
+    positionForTextOffset, textOffsetForPosition, requestAnimationFrame: queueMicrotask,
     editor: { isConnected: true }, toolbarConfiguratorProjectId: projectId,
     activeDocumentRevealRequested: false, projectSearchReplacePending: null, projectSearchState: { sequence: 0 }, leftSearchInput: null,
     projectSearchRefreshTimer: null, projectSearchWorkspace: null, treeDetachedOrigin: null,
@@ -410,7 +507,8 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     parseDocumentContent: parseObservablePayload,
     setTiptapDocumentSnapshot(snapshot) {
       manuscript = snapshot;
-      tiptapView.state = { doc: snapshot.doc ? textSchema.nodeFromJSON(snapshot.doc) : oneParagraph(snapshot.text) };
+      tiptapView.state = createEditorState ? createEditorState(snapshot)
+        : { doc: snapshot.doc ? textSchema.nodeFromJSON(snapshot.doc) : oneParagraph(snapshot.text) };
       return true;
     },
     composeDocumentContent: () => composeObservablePayload({ doc: manuscript.doc, text: manuscript.text }),
@@ -487,6 +585,257 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     },
   };
 }
+
+test('Dossier Locate preserves target selection and images across a scene Open', async () => {
+  const { EditorState, TextSelection } = require('@tiptap/pm/state');
+  const { Editor, getSchema, commands } = require('@tiptap/core');
+  const { createImageAttrs, validateImageAttrs } = require('../../src/io/documentMedia.js');
+  const { default: StarterKit } = await import('@tiptap/starter-kit');
+  const { DocumentBreaks } = await import('../../src/renderer/tiptap/documentBreaks.mjs');
+  const { DocumentMedia } = await import('../../src/renderer/tiptap/documentMedia.mjs');
+  const { applyCoreSequence, createInitialCoreState, CORE_COMMAND_IDS, reduceCoreState } = await import('../../src/core/runtime.mjs');
+  const { deriveAtlasEntityDossier } = await import('../../src/derived/atlas/deriveAtlasEntityDossier.mjs');
+  const { buildAtlasTextAnchorPacket } = await import('../../src/derived/atlas/atlasTextAnchorNormalization.mjs');
+  const { markdownSceneV1ToDocument, parseMarkdownV1 } = await import('../../src/export/markdown/v1/index.mjs');
+  const { EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasDossierLayoutPresentation } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    positionForTextOffset, textOffsetForPosition };
+  const schema = getSchema([StarterKit.configure({ hardBreak: false }), DocumentBreaks, DocumentMedia]);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+  const image = { type: 'image', attrs: createImageAttrs(png, { alt: '紅 🧭 & <alt>', displayName: 'same.png' }) };
+  const text = value => ({ type: 'text', text: value });
+  const paragraph = (...content) => ({ type: 'paragraph', content });
+  const projectId = 'bridge-story', entityId = 'anna';
+  const originId = 'tree-node-' + 'b'.repeat(32), targetId = 'tree-node-' + 'a'.repeat(32);
+  const scenePayload = (id, content) => ({ projectId, documentId: id, kind: 'scene', title: id, content,
+    periodicBackupPublicationId: id === targetId ? 'publication-a' : 'publication-b' });
+  const origin = scenePayload(originId, composeObservablePayload({ doc: buildParagraphDocumentFromText('Mira waits.') }));
+  const setup = applyCoreSequence(createInitialCoreState(), [
+    { type: CORE_COMMAND_IDS.PROJECT_CREATE, payload: { projectId, sceneId: targetId, title: 'Bridge' } },
+    { type: CORE_COMMAND_IDS.ATLAS_ENTITY_CREATE, payload: { projectId, entityId, entityKind: 'character', name: 'Anna' } },
+  ]);
+  assert.equal(setup.ok, true);
+  const second = text('Anna');
+  const dividerDoc = markdownSceneV1ToDocument(parseMarkdownV1('🌙 Ветер.\n\n---\n\n**К**ККК!\n\nРядом тихо.')).doc;
+  const [bold, tail] = dividerDoc.content[2].content;
+  assert.deepEqual([bold, tail], [{ ...text('К'), marks: [{ type: 'bold' }] }, text('ККК!')]);
+  dividerDoc.content[2].content = [bold, text('КК'), image, text('К!')];
+  const borderedImages = ['left first', 'left adjacent', 'right adjacent', 'right last'].map(alt =>
+    ({ ...image, attrs: { ...image.attrs, alt } }));
+  const crossing = separator => [paragraph(text('Префейс Синий')), separator, paragraph(text('Камень конец.'))];
+  const crossingHardBreak = wordBreakType => ({
+    name: `citation across ${wordBreakType ?? 'line'} break`, decisionId: `crossing-${wordBreakType ?? 'line'}-break`,
+    blocks: [paragraph(text('Префейс Синий'), { type: 'hardBreak', attrs: { wordBreakType } }, text('Камень конец.'))],
+    quote: 'Синий\nКамень', utf: [8, 20], wordBreakType,
+  });
+  const cases = [
+    { name: 'inside', blocks: [paragraph(text('Anna An'), image, text('na'))], utf: [5, 9] },
+    { name: 'bold', blocks: [paragraph(text('Anna An'), { ...text('na'), marks: [{ type: 'bold' }] }, image)],
+      utf: [5, 9], pm: [6, 10], parts: [['An', []], ['na', ['bold']]] },
+    { name: 'hardBreak', blocks: [paragraph(text('🌊 Anna'), { type: 'hardBreak' }, second, image)],
+      utf: [8, 12], pm: [9, 13], parts: [['Anna', []]] },
+    { name: 'paragraphs', blocks: [paragraph(text('🌊 Anna')), paragraph(second, image)],
+      utf: [8, 12], pm: [10, 14], parts: [['Anna', []]] },
+    { name: 'left image', blocks: [paragraph(text('Anna '), image, second)], utf: [5, 9], pm: [7, 11],
+      parts: [['Anna', []]], rightImages: 0, afterText: 'Anna X' },
+    { name: 'multiple images and trailing empty paragraph', blocks: [
+      paragraph(text('Anna '), ...borderedImages.slice(0, 2), text('An'), { ...text('na'), marks: [{ type: 'bold' }] },
+        ...borderedImages.slice(2)), paragraph(),
+    ], utf: [5, 9], pm: [8, 12], parts: [['An', []], ['na', ['bold']]], rightImages: 2,
+      images: borderedImages, afterText: 'Anna X' },
+    { name: 'divider with image', blocks: dividerDoc.content, decisionId: 'divider-image-witness', quote: 'ККК',
+      utf: [11, 14], pm: [13, 16], parts: [['К', ['bold']], ['КК', []]], afterText: '🌙 Ветер.\n\nXК!\nРядом тихо.',
+      dividerImage: true },
+    { name: 'citation before divider with a later code block', blocks: [
+      paragraph(text('Anna!')), { type: 'horizontalRule' }, { type: 'codeBlock', content: [text('надпись')] },
+    ], decisionId: 'before-divider', quote: 'Anna', utf: [0, 4], pm: [1, 5], parts: [['Anna', []]],
+      rightImages: 0, images: [], afterText: 'X!\n\nнадпись' },
+    { ...crossingHardBreak('page'), refusal: /Внутри цитаты есть разрыв страницы/ },
+    { ...crossingHardBreak('column'), refusal: /Внутри цитаты есть разрыв колонки/ },
+    { ...crossingHardBreak(null), pm: [9, 21], parts: [['Синий', []], ['hardBreak', []], ['Камень', []]],
+      rightImages: 0, images: [], afterText: 'Префейс X конец.' },
+    { ...crossingHardBreak('page'), name: 'citation immediately before page break', decisionId: 'before-page-break',
+      quote: 'Синий', utf: [8, 13], pm: [9, 14], parts: [['Синий', []]], rightImages: 0, images: [],
+      afterText: 'Префейс X\nКамень конец.' },
+    { name: 'citation across divider', blocks: crossing({ type: 'horizontalRule' }), decisionId: 'crossing-divider',
+      quote: 'Синий\n\nКамень', utf: [8, 21], refusal: /Внутри цитаты есть разделитель/ },
+    { name: 'citation across paragraphs', blocks: crossing(paragraph()), decisionId: 'crossing-paragraphs',
+      quote: 'Синий\n\nКамень', utf: [8, 21], pm: [9, 24], parts: [['Синий', []], ['Камень', []]],
+      rightImages: 0, images: [], afterText: 'Префейс X конец.' },
+  ];
+  for (const sample of cases) {
+    const target = scenePayload(targetId, composeObservablePayload({ doc: { type: 'doc', content: sample.blocks } }));
+    let coreState = structuredClone(setup.state);
+    const project = coreState.data.projects[projectId];
+    project.sceneOrder = [originId, targetId];
+    for (const scene of [origin, target]) {
+      const parsed = parseObservablePayload(scene.content);
+      assert.equal(parsed.issue ?? null, null);
+      project.scenes[scene.documentId] = { ...project.scenes[targetId], id: scene.documentId,
+        title: scene.title, text: parsed.text, sceneRevision: 'sha256:' + createHash('sha256').update(scene.content).digest('hex') };
+    }
+    if (sample.decisionId) {
+      const [startOffset, endOffset] = sample.utf;
+      const { evidenceAnchor } = buildAtlasTextAnchorPacket({ projectId, sceneId: targetId, entityId, termId: 'divider-image',
+        startOffset, endOffset, sceneText: project.scenes[targetId].text });
+      const confirmed = reduceCoreState(coreState, { type: CORE_COMMAND_IDS.ATLAS_MENTION_CONFIRM, payload: {
+        projectId, sceneId: targetId, entityId, decisionId: sample.decisionId, mentionId: evidenceAnchor.anchorId, evidenceAnchor,
+      } });
+      assert.equal(confirmed.ok, true, JSON.stringify(confirmed.error));
+      coreState = confirmed.state;
+    }
+    const result = deriveAtlasEntityDossier({ coreState, params: { projectId, entityId, limit: 8 },
+      capabilitySnapshot: { platformId: 'node', capabilities: { atlasEntityDossier: true,
+        atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasEvidenceReattachmentInbox: true } } });
+    assert.equal(result.ok, true, sample.name);
+    const projection = result.value;
+    let row;
+    if (sample.decisionId) {
+      row = projection.evidenceLedger.rows.find(item => item.sourceRecordId === sample.decisionId);
+    } else {
+      const rows = projection.evidenceLedger.rows.filter(item => item.rowKind === 'observation' && item.sceneId === targetId);
+      assert.deepEqual(rows.map(item => [item.quote, item.evidenceState]), [['Anna', 'CURRENT'], ['Anna', 'CURRENT']]);
+      assert.notEqual(rows[1].ledgerRowId, rows[0].ledgerRowId);
+      row = rows[1];
+    }
+    assert.deepEqual([row?.quote, row?.evidenceState, row?.startOffset, row?.endOffset],
+      [sample.quote ?? 'Anna', 'CURRENT', ...sample.utf]);
+    let atQuery;
+    const calls = [];
+    let opens = 0;
+    const ui = mountPublishedDossier({ projectId, entityId, sceneId: targetId, projection, api,
+      evidenceId: row.ledgerRowId, range: sample.utf, quote: sample.quote,
+      createEditorState(snapshot) {
+        const doc = schema.nodeFromJSON(snapshot.doc);
+        doc.check();
+        const isOrigin = snapshot.text === 'Mira waits.';
+        return EditorState.create({ doc, selection: TextSelection.create(doc, isOrigin ? 2 : 5, isOrigin ? 3 : 1) });
+      },
+      bridges: {
+        query: async () => ({ ok: true, atlasEntityDossier: structuredClone(projection) }),
+        async open(id, payload, options) {
+          assert.equal(id, EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN);
+          assert.deepEqual({ ...payload }, { projectId, nodeId: targetId, atlasDossierLocate: true });
+          assert.equal(options.isCurrentPresentation(), true);
+          opens++;
+          ui.receive(target);
+          return { ok: true, value: { opened: true, projectId, documentId: targetId,
+            editorPublicationId: target.periodicBackupPublicationId } };
+        },
+      },
+    });
+    const view = ui.view, editor = view.primaryTiptapEditor, pm = editor.view;
+    view.focusEditorSurface = cause => {
+      calls.push(cause);
+      view.document.activeElement = pm.dom;
+      return { performed: true };
+    };
+    pm.hasFocus = () => view.document.activeElement === pm.dom;
+    view.revealActiveDocumentAncestors = () => ({ found: true });
+    view.renderTree = ({ restoreEditorFocus }) => {
+      if (restoreEditorFocus) queueMicrotask(() => view.focusEditorSurface('current'));
+    };
+    editor.chain = () => {
+      const state = pm.state, tr = state.tr;
+      const chain = {
+        setTextSelection(range) {
+          calls.push('setTextSelection');
+          commands.setTextSelection(range)({ state, tr, dispatch() {} });
+          return chain;
+        },
+        scrollIntoView: () => chain,
+        run() { pm.state = state.apply(tr); return true; },
+      };
+      return chain;
+    };
+    view.setSelectionRange = () => assert.fail('Unexpected plain-text selection');
+    const explicitQuery = view.invokeWorkspaceQueryBridge;
+    view.invokeWorkspaceQueryBridge = (id, args) => {
+      assert.equal(atQuery, undefined);
+      assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
+      assert.deepEqual({ ...args }, { projectId, entityId, limit: 8 });
+      assert.deepEqual([view.currentProjectId, view.currentDocumentId, view.currentPeriodicBackupPublicationId],
+        [projectId, targetId, target.periodicBackupPublicationId]);
+      const { doc, selection } = pm.state;
+      atQuery = { state: pm.state, doc, anchor: selection.anchor, head: selection.head, focus: view.document.activeElement };
+      assert.deepEqual([atQuery.anchor, atQuery.head], [5, 1]);
+      assert.equal(atQuery.focus, pm.dom);
+      const parsed = parseObservablePayload(target.content);
+      assert.ok(doc.eq(schema.nodeFromJSON(parsed.doc)));
+      if (Object.hasOwn(sample, 'wordBreakType')) {
+        const wordBreak = doc.firstChild.child(1);
+        assert.equal(wordBreak.type.name, 'hardBreak');
+        assert.equal(wordBreak.attrs.wordBreakType, sample.wordBreakType);
+      }
+      if (sample.decisionId) assert.equal(Editor.prototype.getText.call({ state: pm.state, schema }, { blockSeparator: '\n' }), parsed.text);
+      return explicitQuery(id, args);
+    };
+    ui.receive(origin);
+    await ui.awaitRefresh();
+    assert.equal(view.currentDocumentId, originId);
+    assert.deepEqual([pm.state.selection.anchor, pm.state.selection.head], [2, 3]);
+    calls.length = 0;
+    view.document.activeElement = {};
+    assert.equal(ui.evidenceId, row.ledgerRowId);
+    await ui.locate();
+    await ui.awaitRefresh();
+    assert.equal(opens, 1);
+    assert.ok(atQuery, sample.name);
+    assert.equal(pm.state.doc, atQuery.doc);
+    if (!sample.pm) {
+      assert.deepEqual(calls, ['current'], sample.name);
+      assert.equal(view.document.activeElement, atQuery.focus);
+      assert.equal(pm.state, atQuery.state);
+      assert.deepEqual([pm.state.selection.anchor, pm.state.selection.head], [atQuery.anchor, atQuery.head]);
+      assert.match(ui.statuses.at(-1), sample.refusal ?? /Внутри цитаты есть изображение/);
+      assert.ok(!ui.statuses.includes('Atlas exact evidence opened in the manuscript'));
+      continue;
+    }
+    assert.deepEqual(calls, ['current', 'atlas-dossier', 'setTextSelection']);
+    assert.equal(ui.statuses.at(-1), 'Atlas exact evidence opened in the manuscript');
+    const selection = pm.state.selection;
+    assert.deepEqual([selection.from, selection.to], sample.pm);
+    const parts = [];
+    selection.content().content.descendants(node => {
+      if (node.isInline) parts.push([node.isText ? node.text : node.type.name, node.marks.map(mark => mark.type.name)]);
+    });
+    assert.deepEqual(parts, sample.parts);
+    const rightImages = sample.rightImages ?? 1;
+    if (rightImages) assert.equal(pm.state.doc.resolve(selection.to).nodeAfter?.type.name, 'image');
+    if (!sample.dividerImage) assert.equal(positionForTextOffset(pm.state.doc, sample.utf[1]), sample.pm[1] + rightImages);
+    pm.state = pm.state.apply(pm.state.tr.insertText('X'));
+    const after = parseObservablePayload(composeObservablePayload({ doc: pm.state.doc.toJSON() }));
+    assert.equal(after.issue ?? null, null);
+    assert.equal(after.text, sample.afterText ?? (sample.name === 'bold' ? 'Anna X' : '🌊 Anna\nX'));
+    const images = after.doc.content.flatMap(block => block.content ?? []).filter(node => node.type === 'image');
+    assert.deepEqual(images, sample.images ?? [image]);
+    if (sample.wordBreakType) {
+      assert.deepEqual(after.doc.content, [paragraph(text('Префейс X'),
+        { type: 'hardBreak', attrs: { wordBreakType: sample.wordBreakType } }, text('Камень конец.'))]);
+    }
+    for (const savedImage of images) assert.deepEqual(validateImageAttrs(savedImage.attrs).bytes, png);
+    if (sample.dividerImage) {
+      const before = parseObservablePayload(target.content).doc.content;
+      assert.deepEqual(after.doc.content.map(node => node.type), ['paragraph', 'horizontalRule', 'paragraph', 'paragraph']);
+      assert.deepEqual(after.doc.content.slice(0, 2), before.slice(0, 2));
+      assert.deepEqual(after.doc.content[3], before[3]);
+      const [inserted, adjacent, suffix] = after.doc.content[2].content;
+      assert.equal(inserted?.text, 'X');
+      assert.deepEqual(adjacent, image);
+      assert.deepEqual(suffix, text('К!'));
+      assert.equal(after.doc.content[2].content.length, 3);
+      assert.equal(pm.state.doc.resolve(14).nodeAfter?.type.name, 'image');
+    } else if (rightImages) {
+      const blocksWithContent = after.doc.content.filter(block => block.content?.length);
+      assert.equal(blocksWithContent.at(-1).content.at(-1).type, 'image');
+      if (sample.rightImages === 2) assert.equal(after.doc.content.at(-1).content?.length ?? 0, 0);
+    }
+  }
+});
 
 test('registered Dossier Locate selects only the publication from its own Open', { timeout: 30000 }, async t => {
   const host = await openMain(t, { completeStartup: true });
