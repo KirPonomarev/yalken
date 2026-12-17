@@ -336,19 +336,22 @@ test('a newer editor interaction keeps its selection when an older Locate reply 
 });
 
 function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, bridges, withdraw,
-  range = [3, 7], initialRefreshGate }) {
+  range = [3, 7], initialRefreshGate, savedEvidenceId }) {
   const { ATLAS_DEEP_LINK_KIND, EXTRA_COMMAND_IDS, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
-    positionForTextOffset, textOffsetForPosition } = api;
+    positionForTextOffset, textOffsetForPosition, getAtlasDossierSavedReattachments } = api;
   const rowId = 'entity:' + entityId;
   const presentation = dossier => buildAtlasDossierLayoutPresentation({
     surfacePresentation: { selectedRowId: rowId, rows: [{ rowId, kind: 'ENTITY', title: 'Anna', subtitle: 'Evidence' }] },
-    entityDossier: dossier,
+    entityDossier: dossier, projectId,
   });
-  const row = projection.evidenceLedger.rows.find(item => item.sceneId === sceneId && item.rowKind === 'observation');
+  const row = savedEvidenceId
+    ? projection.evidenceLedger.sourceRecords.find(item => item.ledgerRowId === savedEvidenceId)
+    : projection.evidenceLedger.rows.find(item => item.sceneId === sceneId && item.rowKind === 'observation');
   assert.deepEqual([row?.quote, row?.startOffset, row?.endOffset], ['Anna', ...range]);
   const initial = presentation(projection);
   const link = initial.dossier.typedLinks.find(item => item.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && item.targetId === row.ledgerRowId);
-  assert.ok(link);
+  assert.ok(link, savedEvidenceId ? 'The retained source record must have its own Locate link outside Exact evidence' : 'Locate link');
+  if (savedEvidenceId) assert.equal(link.label, 'Найти сохранённую привязку');
   const button = new EvidenceButton(link);
   const effects = [];
   const explicitQueryRead = Promise.withResolvers();
@@ -395,7 +398,7 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     metadataUpdatePending: false, metadataUpdateInFlight: false, manualMapDraftOwnership: null,
     atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0,
     initialDocumentAdopted: true, isTiptapMode: true, primaryTiptapEditor: tiptapEditor,
-    positionForTextOffset, requestAnimationFrame: queueMicrotask,
+    positionForTextOffset, requestAnimationFrame: queueMicrotask, getAtlasDossierSavedReattachments,
     editor: { isConnected: true }, toolbarConfiguratorProjectId: projectId,
     activeDocumentRevealRequested: false, projectSearchReplacePending: null, projectSearchState: { sequence: 0 }, leftSearchInput: null,
     projectSearchRefreshTimer: null, projectSearchWorkspace: null, treeDetachedOrigin: null,
@@ -487,6 +490,140 @@ function mountPublishedDossier({ projectId, entityId, sceneId, projection, api, 
     },
   };
 }
+
+test('Dossier Locate finds a saved reattachment outside Exact evidence', async () => {
+  const { CORE_COMMAND_IDS: ids, createInitialCoreState, reduceCoreState } = await import('../../src/core/runtime.mjs');
+  const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
+  const { buildAtlasTextAnchorPacket } = await import('../../src/derived/atlas/atlasTextAnchorNormalization.mjs');
+  const { deriveAtlasEntityDossier } = await import('../../src/derived/atlas/deriveAtlasEntityDossier.mjs');
+  const { EXTRA_COMMAND_IDS } = await import('../../src/renderer/commands/projectCommands.mjs');
+  const { ATLAS_DEEP_LINK_KIND } = await import('../../src/core/atlas-dossier-layout-links-v1.mjs');
+  const { buildAtlasDossierLayoutPresentation, getAtlasDossierSavedReattachments } = await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs');
+  const { positionForTextOffset, textOffsetForPosition } = await import('../../src/renderer/tiptap/textCoordinates.mjs');
+  const api = { EXTRA_COMMAND_IDS, ATLAS_DEEP_LINK_KIND, hashCanonicalValue, buildAtlasDossierLayoutPresentation,
+    getAtlasDossierSavedReattachments, positionForTextOffset, textOffsetForPosition };
+  const projectId = 'saved-reattachment-locate', entityId = 'anna';
+  const sceneId = 'tree-node-' + 'a'.repeat(32), originId = 'tree-node-' + 'b'.repeat(32);
+  const original = 'Anna walks.', text = 'Now Anna Anna.', aId = 'decision-review', bId = 'decision-neighbor';
+  const transaction = (state, type, payload) => {
+    const result = reduceCoreState(state, { type, payload: { projectId, ...payload } });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    return result.state;
+  };
+  const anchor = (sceneId, sceneText, startOffset, endOffset) => buildAtlasTextAnchorPacket({
+    projectId, sceneId, entityId, termId: 'anna', sceneText, startOffset, endOffset,
+  }).evidenceAnchor;
+  let before = transaction(createInitialCoreState(), ids.PROJECT_CREATE, { sceneId, title: 'Saved reattachment' });
+  before = transaction(before, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text: original });
+  before = transaction(before, ids.ATLAS_ENTITY_CREATE, { entityId, entityKind: 'character', name: 'Anna' });
+  const old = anchor(sceneId, original, 0, 4), current = anchor(sceneId, text, 4, 8);
+  for (const decisionId of [aId, bId]) before = transaction(before, ids.ATLAS_MENTION_CONFIRM,
+    { sceneId, entityId, decisionId, mentionId: old.anchorId, evidenceAnchor: old });
+  before = transaction(before, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text });
+  const project = before.data.projects[projectId];
+  const neighbors = Array.from({ length: 6 }, (_, index) => 'neighbor-' + index);
+  project.sceneOrder = [sceneId, ...neighbors];
+  for (const id of neighbors) project.scenes[id] = { id, title: id, text: 'Anna waits.' };
+  const save = (state, sourceRecordId, reattachmentId) => transaction(state, ids.ATLAS_EVIDENCE_REATTACH, {
+    sourceRecordKind: 'decision', sourceRecordId, reattachmentId,
+    expectedSourceRecordHash: hashCanonicalValue(state.data.projects[projectId].atlas.decisions[sourceRecordId]),
+    staleEvidenceAnchor: old, newEvidenceAnchor: current, reason: 'author-reviewed',
+  });
+  const capabilitySnapshot = { platformId: 'node', capabilities: {
+    atlasMentionIndex: true, 'atlas.mentionIndex': true, atlasEntityDossier: true,
+    atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasEvidenceReattachmentInbox: true,
+  } };
+  const read = coreState => {
+    const reply = deriveAtlasEntityDossier({ coreState, params: { projectId, entityId, limit: 8 }, capabilitySnapshot });
+    assert.equal(reply.ok, true, JSON.stringify(reply.error));
+    return reply.value;
+  };
+  const ledgerRowId = 'atlas-ledger-source:decision:' + aId;
+  const accepted = save(before, aId, 'reattachment-a');
+  const published = read(accepted);
+  const savedA = result => result.evidenceLedger.sourceRecords.find(row => row.ledgerRowId === ledgerRowId);
+  assert.deepEqual([published.summary.currentEvidenceCount, published.evidenceLedger.rows.some(row => row.ledgerRowId === ledgerRowId),
+    savedA(published).evidenceAnchor, savedA(published).currentEvidenceAnchor], [8, false, old, current]);
+  const changedId = read(save(accepted, aId, 'reattachment-a-later'));
+  assert.deepEqual(savedA(changedId), { ...savedA(published), reattachmentId: 'reattachment-a-later' });
+  let crowded = accepted;
+  const ordinary = anchor(neighbors[0], 'Anna waits.', 0, 4);
+  for (let index = 0; index < 7; index++) crowded = transaction(crowded, ids.ATLAS_MENTION_CONFIRM, {
+    sceneId: neighbors[0], entityId, decisionId: 'ordinary-' + index, mentionId: ordinary.anchorId, evidenceAnchor: ordinary,
+  });
+  const partialA = read(crowded), partialB = read(save(crowded, bId, 'reattachment-b'));
+  assert.deepEqual([partialA.evidenceLedger.sourceRecordCount, partialA.evidenceLedger.sourceRecordsComplete,
+    partialA.evidenceLedger.sourceRecords.at(-1).ledgerRowId], [9, false, ledgerRowId]);
+  const nearby = partialB.evidenceLedger.sourceRecords.at(-1);
+  assert.deepEqual([partialB.evidenceLedger.sourceRecordCount, partialB.evidenceLedger.sourceRecordsComplete, savedA(partialB),
+    nearby.sourceRecordId, nearby.currentEvidenceAnchor], [9, false, undefined, bId, current]);
+
+  const content = value => composeObservablePayload({ doc: buildParagraphDocumentFromText(value) });
+  const manuscript = content(text);
+  assert.ok(manuscript.includes('[doc-v2 '));
+  const publication = (documentId, value, id) => ({ projectId, documentId, kind: 'scene', content: content(value),
+    periodicBackupPublicationId: id });
+  const target = publication(sceneId, text, 'saved-target-publication');
+  const ordinaryOrigin = publication(originId, 'Another scene.', 'saved-origin-publication');
+
+  async function locate({ initial = published, fresh = initial, saved = true, otherScene = false, change,
+    reject = false, expectedReads = saved ? 1 : 0 }) {
+    let ui, opens = 0, reads = 0, established = false;
+    const targetEffect = [['focus', sceneId], ['select', sceneId, 4, 8, 'Anna']];
+    ui = mountPublishedDossier({ projectId, entityId, sceneId, projection: structuredClone(initial), api, range: [4, 8],
+      ...(saved ? { savedEvidenceId: ledgerRowId } : {}), bridges: {
+        async open(id, payload, options) {
+          opens++;
+          assert.ok(otherScene && options.isCurrentPresentation());
+          assert.deepEqual([id, { ...payload }], [EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN,
+            { projectId, nodeId: sceneId, atlasDossierLocate: true }]);
+          ui.receive(target);
+          return { ok: true, value: { opened: true, projectId, documentId: sceneId,
+            editorPublicationId: target.periodicBackupPublicationId } };
+        },
+        async query(id, payload) {
+          assert.deepEqual([id, { ...payload }], [WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER, { projectId, entityId, limit: 8 }]);
+          if (established) reads++;
+          if (established && change === 'read-error') return { ok: false };
+          if (established && change === 'publication') ui.view.currentTreeContentPublicationId = 'replaced-in-query';
+          if (established && change === 'generation') ui.view.localEditGeneration++;
+          if (established && change === 'owner') ui.view.atlasSelectedEntityId = 'another-entity';
+          if (established && change === 'project') ui.view.currentProjectId = 'another-project';
+          return { ok: true, atlasEntityDossier: structuredClone(established ? fresh : initial) };
+        },
+      } });
+    ui.receive(otherScene ? ordinaryOrigin : target);
+    await ui.awaitRefresh();
+    const before = ui.snapshot();
+    assert.deepEqual(before.selectionRange, { start: 1, end: 2 });
+    if (change === 'dirty') ui.view.localDirty = true;
+    if (change === 'text') ui.view.setTiptapDocumentSnapshot({
+      doc: buildParagraphDocumentFromText('new ' + text), text: 'new ' + text,
+    });
+    const textBefore = ui.view.composeDocumentContent();
+    established = true;
+    await ui.locate();
+    await ui.awaitRefresh();
+    assert.equal(opens, otherScene ? 1 : 0);
+    assert.equal(reads, expectedReads);
+    assert.deepEqual(ui.effects, reject ? [] : targetEffect);
+    assert.deepEqual(ui.view.getSelectionOffsets(), reject ? before.selectionRange : { start: 4, end: 8 });
+    assert.equal(ui.view.composeDocumentContent(), otherScene ? manuscript : textBefore);
+    if (!reject) assert.equal(ui.statuses.at(-1), 'Atlas exact evidence opened in the manuscript');
+  }
+
+  await locate({});
+  await locate({ saved: false });
+  await locate({ fresh: changedId, reject: true });
+  await locate({ initial: partialA });
+  await locate({ initial: partialA, fresh: partialB, reject: true });
+  await locate({ otherScene: true, expectedReads: 2 });
+  await locate({ otherScene: true, fresh: changedId, reject: true, expectedReads: 2 });
+  for (const change of ['publication', 'generation', 'owner', 'project', 'text', 'read-error']) {
+    await locate({ change, reject: true });
+  }
+  await locate({ change: 'dirty', reject: true, expectedReads: 0 });
+});
 
 test('registered Dossier Locate selects only the publication from its own Open', { timeout: 30000 }, async t => {
   const host = await openMain(t, { completeStartup: true });
