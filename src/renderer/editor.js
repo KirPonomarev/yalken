@@ -21574,7 +21574,8 @@ function renderAtlasReattachmentSources(parent, state) {
   appendAtlasOverviewRow(parent, `Saved sources: ${records.length} of ${state.evidenceLedger.sourceRecordCount}`, '', '');
   const published = getAtlasReattachmentSourcePage();
   const context = getAtlasReattachmentContext();
-  for (const source of records) {
+  const offset = state.evidenceLedger.sourceRecordsOffset;
+  for (const [index, source] of records.entries()) {
     if (source.evidenceState === 'REATTACHED' && source.reattachmentId && source.currentEvidenceAnchor && isAtlasReattachmentSource(source)) {
       const key = getAtlasReattachmentAttemptKey(getAtlasReattachmentPayload(source, source.currentEvidenceAnchor));
       const attempt = atlasReattachmentAttempts.get(key);
@@ -21584,7 +21585,8 @@ function renderAtlasReattachmentSources(parent, state) {
     button.type = 'button'; button.className = 'right-rail-atlas-action';
     button.dataset.atlasSourceRecordSelect = source.sourceRecordId || '';
     const anchor = source.evidenceAnchor;
-    button.textContent = `${anchor?.prefixSelector || ''} [${anchor?.quote || 'Saved evidence'}] ${anchor?.suffixSelector || ''} · ${anchor?.startOffset ?? '?'}–${anchor?.endOffset ?? '?'} · ${source.evidenceState || 'unavailable'}`;
+    const ordinal = Number.isSafeInteger(offset) ? `Источник ${offset + index + 1} · ` : '';
+    button.textContent = `${ordinal}${anchor?.prefixSelector || ''} [${anchor?.quote || 'Saved evidence'}] ${anchor?.suffixSelector || ''} · ${anchor?.startOffset ?? '?'}–${anchor?.endOffset ?? '?'} · ${source.evidenceState || 'unavailable'}`;
     button.disabled = !isAtlasReattachmentSource(source);
     button.addEventListener('click', () => {
       if (button.disabled || !button.isConnected || getAtlasReattachmentSourcePage() !== published || !isAtlasReattachmentCurrent(context)
@@ -21632,7 +21634,9 @@ async function continueAtlasReattachmentSources(button, published, context, cont
   if (!current()) return;
   const projection = readAtlasQueryProjection(result, 'atlasEntityDossier', context.projectId);
   const next = projection?.requestedEntityId === context.entityId ? normalizeAtlasEntityDossier(projection) : null;
-  if (!getAtlasReattachmentSources(next)?.length) {
+  const offset = published.evidenceLedger.sourceRecordsOffset;
+  if (!getAtlasReattachmentSources(next)?.length || !Number.isSafeInteger(offset)
+    || next.evidenceLedger.sourceRecordsOffset !== offset + published.evidenceLedger.sourceRecords.length) {
     atlasReattachmentSourceWarning = { context, surface };
     updateAtlasReattachmentSourceWarning();
     return;
@@ -21871,6 +21875,12 @@ function normalizeAtlasEntityDossier(result = {}) {
   const ledger = source.evidenceLedger && typeof source.evidenceLedger === 'object' && !Array.isArray(source.evidenceLedger)
     ? source.evidenceLedger
     : {};
+  const sourceRecords = Array.isArray(ledger.sourceRecords) ? ledger.sourceRecords : null;
+  const sourceRecordCount = Number.isSafeInteger(ledger.sourceRecordCount) ? ledger.sourceRecordCount : null;
+  const offset = ledger.sourceRecordsOffset;
+  const sourceRecordsOffset = sourceRecords && sourceRecordCount !== null && Number.isSafeInteger(offset)
+    && offset >= 0 && offset <= sourceRecordCount - sourceRecords.length
+    && (offset === 0 || ledger.sourceRecordsComplete === false) ? offset : null;
   const merges = reviewSurfaceIsPlainObject(source.savedMergeOperations) ? source.savedMergeOperations : null;
   const mergeKeys = ['operationId', 'projectId', 'sourceEntityId', 'targetEntityId', 'sourceName', 'targetName',
     'operationHash', 'sourceEntityHash', 'targetEntityHash', 'createdByCommandSeq', 'restoredByCommandSeq', 'restoreState'];
@@ -21919,8 +21929,9 @@ function normalizeAtlasEntityDossier(result = {}) {
       readOnly: ledger.readOnly !== false,
       commandAuthority: typeof ledger.commandAuthority === 'string' ? ledger.commandAuthority : 'none',
       rows: Array.isArray(ledger.rows) ? ledger.rows.filter(reviewSurfaceIsPlainObject) : [],
-      sourceRecords: Array.isArray(ledger.sourceRecords) ? ledger.sourceRecords : null,
-      sourceRecordCount: Number.isSafeInteger(ledger.sourceRecordCount) ? ledger.sourceRecordCount : null,
+      sourceRecords,
+      sourceRecordCount,
+      sourceRecordsOffset,
       sourceRecordsComplete: typeof ledger.sourceRecordsComplete === 'boolean' ? ledger.sourceRecordsComplete : null,
       ...(typeof ledger.sourceRecordsContinuation === 'string' && ledger.sourceRecordsContinuation.length === 36
         ? { sourceRecordsContinuation: ledger.sourceRecordsContinuation } : {}),

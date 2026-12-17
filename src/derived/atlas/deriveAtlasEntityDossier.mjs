@@ -436,7 +436,7 @@ function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temp
     },
     relationRows,
     absenceIntervals,
-    evidenceLedger: { ...buildEvidenceLedger(rows), sourceRecords: sourceRows.slice(firstSource, lastSource),
+    evidenceLedger: { ...buildEvidenceLedger(rows), sourceRecords: sourceRows.slice(firstSource, lastSource), sourceRecordsOffset: firstSource,
       sourceRecordCount: sourceRows.length, sourceRecordsComplete: firstSource === 0 && sourceRows.length <= limit,
       ...(firstSource > 0 ? { sourceRecordsHasMore: lastSource < sourceRows.length } : {}) },
     savedMergeOperations,
