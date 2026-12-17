@@ -2168,8 +2168,31 @@ test('registered Entity Dossier continues saved source records at the same limit
   await saveDossierText(f, '🧭 walks Anna.');
   const read = (selectors = {}) => f.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER,
     { projectId, entityId, limit, ...selectors });
+  const schedulerCalls = [];
+  f.observed.schedule = (input, stock) => {
+    const observed = { retain: input.retain !== false, runs: 0, revisions: 0 };
+    schedulerCalls.push(observed);
+    return stock.schedule({ ...input,
+      run(job) {
+        observed.runs += 1;
+        return input.run(job);
+      },
+      getCurrentRevision() {
+        observed.revisions += 1;
+        return input.getCurrentRevision();
+      },
+    });
+  };
+  const retainedDossierIds = () => f.observed.scheduler.inspect().retainedJobs
+    .filter(job => job.projectId === projectId && job.queryId === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER)
+    .map(job => job.jobId);
+  const neighbor = await read({ limit: 4 });
   const first = await read();
+  assert.equal(neighbor.ok, true, JSON.stringify(neighbor.error));
   assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.deepEqual([neighbor.analyticsScheduler.mode, first.analyticsScheduler.mode], ['completed', 'completed']);
+  const reusableJobs = [neighbor.analyticsScheduler.jobId, first.analyticsScheduler.jobId];
+  assert.deepEqual(retainedDossierIds(), reusableJobs);
   const initial = first.atlasEntityDossier.evidenceLedger;
   assert.deepEqual(initial.sourceRecords.map(record => record.sourceRecordId), visibleIds);
   assert.equal(initial.sourceRecords.every(record => record.evidenceState === 'REVIEW_REQUIRED'), true);
@@ -2188,6 +2211,8 @@ test('registered Entity Dossier continues saved source records at the same limit
   }
   const next = await read({ sourceRecordsContinuation: token });
   assert.equal(next.ok, true, JSON.stringify(next.error));
+  assert.equal(next.analyticsScheduler.mode, 'completed');
+  assert.ok(!reusableJobs.includes(next.analyticsScheduler.jobId));
   const continued = next.atlasEntityDossier.evidenceLedger;
   assert.deepEqual(continued.sourceRecords.map(record => record.sourceRecordId), [nextId]);
   const [selected] = continued.sourceRecords;
@@ -2199,7 +2224,35 @@ test('registered Entity Dossier continues saved source records at the same limit
   assert.deepEqual([continued.sourceRecordsComplete, continued.sourceRecordCount], [false, ids.length]);
   assert.equal(Object.hasOwn(continued, 'sourceRecordsContinuation'), false);
   assert.deepEqual(continued.rows, initial.rows);
+  assert.deepEqual([initial.sourceRecordsOffset, continued.sourceRecordsOffset], [0, limit]);
+  assert.deepEqual(retainedDossierIds(), reusableJobs, 'A published one-shot continuation takes no retained slot');
+  assert.deepEqual(schedulerCalls, [
+    { retain: true, runs: 1, revisions: 1 },
+    { retain: true, runs: 1, revisions: 1 },
+    { retain: false, runs: 1, revisions: 1 },
+  ]);
+  const replayReads = traceDossierReads(t, f);
+  replayReads.paths.set(f.manifestPath, 'manifest');
+  const synchronizations = f.observed.syncs.length;
   checkDossierRefusal(await read({ sourceRecordsContinuation: token }));
+  assert.deepEqual(replayReads.attempts, []);
+  assert.equal(f.observed.syncs.length, synchronizations);
+  assert.equal(schedulerCalls.length, 3);
+
+  const firstHit = await read();
+  const neighborHit = await read({ limit: 4 });
+  assert.deepEqual([firstHit.analyticsScheduler.mode, neighborHit.analyticsScheduler.mode], ['retained', 'retained']);
+  assert.deepEqual([neighborHit.analyticsScheduler.jobId, firstHit.analyticsScheduler.jobId], reusableJobs);
+  assert.deepEqual(firstHit.atlasEntityDossier.evidenceLedger.sourceRecords, initial.sourceRecords);
+  assert.deepEqual(neighborHit.atlasEntityDossier.evidenceLedger.sourceRecords, neighbor.atlasEntityDossier.evidenceLedger.sourceRecords);
+  assert.deepEqual(schedulerCalls.slice(3), [
+    { retain: true, runs: 0, revisions: 0 },
+    { retain: true, runs: 0, revisions: 0 },
+  ]);
+  t.diagnostic('DOSSIER_RETENTION ' + JSON.stringify({
+    reusableJobs, continued: next.analyticsScheduler.jobId, schedulerCalls,
+  }));
+  f.observed.schedule = null;
 
   const current = await sceneDossier();
   const target = current.mentions.find(row => row.entityId === entityId);

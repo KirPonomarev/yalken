@@ -21634,7 +21634,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     requestKey,
     sourceRevision: timelineSource?.revision ?? source.sourceRevision,
     dependencyKeys,
-    ...(graphRequest ? { retain: false } : {}),
+    ...(graphRequest || (dossierChoice && savedSourceRequest.cursor) ? { retain: false } : {}),
     ...(dossierChoice ? { choice: dossierChoice } : {}),
     ...(overviewRequest ? {
       canPublish: ({ jobId, sourceRevision }) => overviewJobIsCurrent(jobId, sourceRevision)
