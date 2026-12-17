@@ -2241,6 +2241,7 @@ test('registered Entity Dossier continues saved source records at the same limit
   checkDossierRefusal(await read({ sourceRecordsContinuation: revisedToken }));
 
   // Use the physical fixture's two checked pages behind the renderer's virtual query port.
+  let firstResponse = () => first;
   let continuedResponse = () => Promise.resolve(stale);
   const queries = [];
   const ui = mountExplicitDossierSelection({ projectId, documentId: sceneId, generation: 1,
@@ -2248,17 +2249,18 @@ test('registered Entity Dossier continues saved source records at the same limit
     assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
     assert.deepEqual([payload.projectId, payload.entityId, payload.limit], [projectId, entityId, 8]);
     queries.push(payload);
-    if (!payload.sourceRecordsContinuation) return first;
-    assert.equal(payload.sourceRecordsContinuation, token);
+    if (!payload.sourceRecordsContinuation) return firstResponse();
+    assert.ok([token, revisedToken].includes(payload.sourceRecordsContinuation));
     return continuedResponse();
   }, hashCanonicalValue);
   const { view } = ui;
   const dispatches = [];
-  const notices = [];
+  const statusElement = { textContent: '', style: {} };
   Object.assign(view, {
     atlasJourneyDraft: {}, atlasJourneyState: { lastCommandId: '' }, lastAckedGeneration: 1, localDirty: false,
     crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000002' },
-    updateStatusText(message, options) { notices.push(structuredClone({ message, options })); },
+    statusElement, initialDocumentFailureStatus: null, heldCommandStatusMessage: false,
+    currentDocumentKind: 'scene', updateStatusIndicators() {},
     renderAtlasJourneyState() {}, refreshAtlasCurrentScene: async () => {}, refreshAtlasProductSurfaces: async () => {},
     findAtlasJourneyMention: id => current.mentions.find(row => row.mentionId === id),
     parseDocumentContent: parseObservablePayload,
@@ -2272,11 +2274,17 @@ test('registered Entity Dossier continues saved source records at the same limit
           capabilityRevalidated: true, storageWritten: true } } } };
     },
   });
+  const { refresh, rememberSave, presentSave } = vm.runInContext(
+    editorSection('function updateStatusText(', '\nfunction clearAcknowledgedSaveStatuses(')
+    + '\n({ refresh: refreshAtlasEntityDossier, rememberSave: rememberOrdinarySaveAttempt, presentSave: presentOrdinarySaveOutcome });', view);
   await ui.select(entityId);
+  const walk = node => [node, ...node.children.flatMap(walk)];
   function button(key, value) {
-    const walk = node => [node, ...node.children.flatMap(walk)];
     return walk(view.atlasEntityDossierHost).find(node => node.dataset[key] === value);
   }
+  const warning = 'Список источников изменился. Обновите досье.';
+  const hasWarning = () => walk(view.atlasEntityDossierHost).some(node =>
+    node.attributes.role === 'alert' && !node.hidden && node.textContent === warning);
   const follow = () => button('atlasSourceRecordsNext', '').listeners.get('click')();
   button('atlasSourceRecordSelect', ids[1]).listeners.get('click')();
   const draft = view.atlasJourneyDraft;
@@ -2286,14 +2294,54 @@ test('registered Entity Dossier continues saved source records at the same limit
   await follow();
   assert.equal(view.atlasEntityDossierState, displayed);
   assert.equal(view.atlasJourneyDraft, draft);
-  assert.deepEqual(notices.at(-1),
-    { message: 'Список источников изменился. Обновите досье.', options: { visible: true } });
+  const visibleAfterRefusal = hasWarning();
+
+  const delayedFirst = Promise.withResolvers();
+  firstResponse = () => delayedFirst.promise;
+  const oldRefresh = refresh();
+  const visibleWhileLoading = hasWarning();
+  firstResponse = () => stale;
+  await refresh();
+  const visibleAfterUnacceptedRefresh = hasWarning();
+  delayedFirst.resolve(refreshed);
+  await oldRefresh;
+  const visibleAfterLateReply = hasWarning();
+
+  firstResponse = () => refreshed;
   const count = queries.length;
   await ui.select(entityId);
   assert.deepEqual(queries.slice(count), [{ projectId, entityId, limit: 8 }]);
+  assert.equal(view.atlasEntityDossierState.evidenceLedger.sourceRecordsContinuation, revisedToken);
+  view.updateStatusText('Прежний источник всё ещё выбран.');
+  assert.equal(statusElement.textContent, 'Прежний источник всё ещё выбран.', 'An accepted first page releases stale feedback');
+  assert.deepEqual([visibleAfterRefusal, visibleWhileLoading, visibleAfterUnacceptedRefresh, visibleAfterLateReply, hasWarning()],
+    [true, true, true, true, false]);
   assert.equal(view.atlasJourneyDraft, draft);
   assert.equal(view.atlasJourneyDraft.reattachmentSource.sourceRecordHash, draftHash);
   assert.equal(dispatches.length, 0);
+
+  for (const [attempt, saveFirst] of [[1, true], [2, false]]) {
+    view.updateStatusText('Готово', { clear: true });
+    const revision = statusElement.commandStatusRevision;
+    if (saveFirst) rememberSave({ ordinarySaveAttempt: attempt });
+    await follow();
+    assert.equal(hasWarning(), true);
+    assert.equal(statusElement.commandStatusRevision, revision);
+    if (!saveFirst) rememberSave({ ordinarySaveAttempt: attempt });
+    assert.equal(statusElement.ordinarySavePending?.attempt, attempt);
+    presentSave({ attempt, projectId, outcome: 'failed-before-write', message: 'Ошибка сохранения' });
+    assert.deepEqual([statusElement.textContent, statusElement.style.visibility], ['Ошибка сохранения', 'visible']);
+    const saveOwner = statusElement.ordinarySaveFailureOwner;
+    const saveRevision = statusElement.commandStatusRevision;
+    await ui.select(entityId);
+    assert.equal(hasWarning(), false);
+    assert.deepEqual([statusElement.textContent, statusElement.style.visibility, statusElement.commandStatusRevision],
+      ['Ошибка сохранения', 'visible', saveRevision]);
+    assert.equal(statusElement.ordinarySaveFailureOwner, saveOwner);
+    assert.equal(view.atlasJourneyDraft, draft);
+    assert.equal(view.atlasJourneyDraft.reattachmentSource.sourceRecordHash, draftHash);
+    assert.equal(dispatches.length, 0);
+  }
 
   const beforeLateReply = view.atlasEntityDossierState;
   const late = Promise.withResolvers();
@@ -2304,6 +2352,7 @@ test('registered Entity Dossier continues saved source records at the same limit
   await following;
   assert.equal(view.atlasEntityDossierState, beforeLateReply);
   assert.equal(view.atlasJourneyDraft, draft);
+  assert.equal(hasWarning(), false);
   assert.equal(dispatches.length, 0);
 
   await ui.select(entityId);
@@ -2311,8 +2360,8 @@ test('registered Entity Dossier continues saved source records at the same limit
   const locateDossier = view.atlasEntityDossierState;
   await follow();
   assert.equal(view.atlasEntityDossierState, locateDossier);
-  assert.deepEqual(locateDossier.evidenceLedger.rows, initial.rows);
-  assert.deepEqual(locateDossier.evidenceLedger.sourceRecords, initial.sourceRecords);
+  assert.deepEqual(locateDossier.evidenceLedger.rows, refreshed.atlasEntityDossier.evidenceLedger.rows);
+  assert.deepEqual(locateDossier.evidenceLedger.sourceRecords, refreshed.atlasEntityDossier.evidenceLedger.sourceRecords);
   assert.equal(view.atlasJourneyDraft, draft);
   assert.equal(button('atlasSourceRecordSelect', ids[1]), undefined);
   button('atlasSourceRecordSelect', ids[2]).listeners.get('click')();

@@ -21633,7 +21633,8 @@ async function continueAtlasReattachmentSources(button, published, context, cont
   const projection = readAtlasQueryProjection(result, 'atlasEntityDossier', context.projectId);
   const next = projection?.requestedEntityId === context.entityId ? normalizeAtlasEntityDossier(projection) : null;
   if (!getAtlasReattachmentSources(next)?.length) {
-    updateStatusText('Список источников изменился. Обновите досье.', { visible: true });
+    atlasReattachmentSourceWarning = { context, surface };
+    updateAtlasReattachmentSourceWarning();
     return;
   }
   atlasReattachmentSourcePages.set(dossier, { state: next, context });
@@ -21927,6 +21928,21 @@ function normalizeAtlasEntityDossier(result = {}) {
   };
 }
 
+let atlasReattachmentSourceWarning = null;
+let atlasReattachmentSourceNotice = null;
+
+function ownsAtlasReattachmentSourceWarning() {
+  const warning = atlasReattachmentSourceWarning;
+  return warning && warning.surface === currentAtlasSurface && isAtlasReattachmentCurrent(warning.context);
+}
+
+function updateAtlasReattachmentSourceWarning() {
+  if (!atlasReattachmentSourceNotice?.isConnected) return;
+  const visible = Boolean(ownsAtlasReattachmentSourceWarning());
+  atlasReattachmentSourceNotice.hidden = !visible;
+  atlasReattachmentSourceNotice.textContent = visible ? 'Список источников изменился. Обновите досье.' : '';
+}
+
 function renderAtlasEntityDossierState() {
   if (!(atlasEntityDossierHost instanceof HTMLElement)) return;
   const state = normalizeAtlasEntityDossier(atlasEntityDossierState);
@@ -21948,6 +21964,12 @@ function renderAtlasEntityDossierState() {
   hash.textContent = state.summary.dossierHash ? state.summary.dossierHash.slice(0, 8) : state.summary.evidenceHealth;
   header.append(label, name, hash);
   atlasEntityDossierHost.appendChild(header);
+
+  atlasReattachmentSourceNotice = document.createElement('div');
+  atlasReattachmentSourceNotice.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
+  atlasReattachmentSourceNotice.setAttribute('role', 'alert');
+  atlasEntityDossierHost.appendChild(atlasReattachmentSourceNotice);
+  updateAtlasReattachmentSourceWarning();
 
   if (state.state === 'unavailable') {
     const unavailable = document.createElement('div');
@@ -22038,6 +22060,9 @@ async function refreshAtlasEntityDossier(options = {}) {
     : { state: 'unavailable', unavailableReason: 'ATLAS_ENTITY_DOSSIER_QUERY_FAILED', projectId: requestProject };
   atlasEntityDossierState = normalizeAtlasEntityDossier(nextState);
   atlasSelectedEntityId = atlasEntityDossierState.selectedEntityId || atlasSelectedEntityId || '';
+  if (ownsAtlasReattachmentSourceWarning() && getAtlasReattachmentSources(atlasEntityDossierState)) {
+    atlasReattachmentSourceWarning = null;
+  }
   renderAtlasEntityDossierState();
   renderAtlasWorkspaceState();
 }
