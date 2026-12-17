@@ -21249,20 +21249,66 @@ function captureDossierRequest(event, payload) {
   const request = captureAtlasAnalyticsOwner(event, ATLAS_ENTITY_DOSSIER_QUERY_ID);
   if (!request) return null;
   const { owner, savedKey, current } = request;
-  if (!activeDossierBook || owner.some((value, i) => value !== activeDossierBook.owner[i])) {
-    activeDossierBook = { owner, epoch: crypto.randomUUID(), begin: null, choice: null };
+  const sameOpening = activeDossierBook && owner.every((value, i) => value === activeDossierBook.owner[i]);
+  if (!sameOpening && payload.sourceRecordsContinuation) return null;
+  if (!sameOpening) {
+    activeDossierBook = { owner, epoch: crypto.randomUUID(), begin: null, choice: null, sourceRecordsContinuations: new Map() };
   }
   const book = activeDossierBook;
+  if (payload.sourceRecordsContinuation) {
+    const cursor = book.sourceRecordsContinuations.get(payload.sourceRecordsContinuation);
+    const choice = book.choice;
+    if (!cursor || cursor.choice !== choice
+      || cursor.projectId !== payload.projectId || cursor.entityId !== payload.entityId || cursor.limit !== payload.limit
+      || !savedKey.every((value, i) => value === cursor.savedKey[i]) || !choice.current()) return null;
+    // Admission of a continuation must not displace a pending first page.
+    return {
+      book, choice: choice.token, savedKey: [book.epoch, ...savedKey], cursor,
+      current: () => activeDossierBook === book && book.choice === choice
+        && book.sourceRecordsContinuations.get(cursor.token) === cursor && current(),
+    };
+  }
   // Consecutive requests may join. Returning to a selection starts a new
   // lifetime even if an earlier read of the same selection is still pending.
   const key = JSON.stringify(payload);
   if (book.choice?.key !== key || !book.choice.current()) {
     book.choice = { key, token: Symbol(), current };
+    book.sourceRecordsContinuations.clear();
   }
   const choice = book.choice;
   return {
     book, choice: choice.token, savedKey: [book.epoch, ...savedKey],
     current: () => activeDossierBook === book && book.choice === choice && current(),
+  };
+}
+
+function publishDossierSourceRecords(value, request, payload, basis) {
+  const dossier = value?.atlasEntityDossier;
+  const ledger = dossier?.evidenceLedger;
+  const boundary = ledger?.sourceRecords?.at(-1);
+  const { book, savedKey, cursor } = request;
+  const cursors = book.sourceRecordsContinuations;
+  if (cursor) cursors.delete(cursor.token);
+  const more = cursor ? ledger?.sourceRecordsHasMore === true : ledger?.sourceRecordsComplete === false;
+  if (dossier?.state !== 'ready' || !more || !boundary) return value;
+  const { hashCanonicalValue } = require('./core/browser-safe-hash.cjs');
+  const after = { ledgerRowId: boundary.ledgerRowId, sourceDigest: hashCanonicalValue(boundary) };
+  const { projectId, selectedEntityId: entityId } = dossier;
+  const { limit } = payload;
+  const key = JSON.stringify([savedKey, basis, projectId, entityId, limit, after]);
+  let next = [...cursors.values()].find(record => record.key === key);
+  if (!next) {
+    const token = crypto.randomUUID();
+    next = { token, key, choice: book.choice, savedKey: savedKey.slice(1), projectId, entityId, limit, basis, after };
+    cursors.set(token, next);
+    if (cursors.size > 4) cursors.delete(cursors.keys().next().value);
+  }
+  return {
+    ...value,
+    atlasEntityDossier: {
+      ...dossier,
+      evidenceLedger: { ...ledger, sourceRecordsContinuation: next.token },
+    },
   };
 }
 
@@ -21513,6 +21559,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     }
     if (dossierChoice) {
       const book = savedSourceRequest.book;
+      const { cursor } = savedSourceRequest;
+      if (cursor && (cursor.basis !== source.overviewBasis || cursor.projectId !== source.projectId)) throw overviewStale();
       if (book.projectId && book.projectId !== source.projectId) {
         activeDossierBook = null;
         throw overviewStale();
@@ -21602,7 +21650,8 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
         overviewJob = { ...overviewRequest, overviewBasis, jobId, signal };
       }
       if (dossierChoice) {
-        dossierJob = { book: savedSourceRequest.book, basis: overviewBasis, signal, current: savedSourceRequest.current };
+        dossierJob = { book: savedSourceRequest.book, basis: overviewBasis, signal, current: savedSourceRequest.current,
+          sourceRecordsAfter: savedSourceRequest.cursor?.after };
       }
       const result = await (languageAnalysisRequested ? handler(payload, { signal, jobId, sourceRevision })
         : diagnosticsPolicy ? handler(payload, diagnosticsPolicy)
@@ -21704,7 +21753,7 @@ async function runScheduledAtlasAnalyticsQuery(queryId, payload, handler, graphR
     return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', reason: 'PULSE_SNAPSHOT_CHANGED' } };
   }
   return {
-    ...scheduled.value,
+    ...(dossierChoice ? publishDossierSourceRecords(scheduled.value, savedSourceRequest, payload, overviewBasis) : scheduled.value),
     analyticsScheduler: scheduled.scheduler,
   };
 }
@@ -21719,10 +21768,14 @@ function normalizeAtlasOverviewPayload(payload = {}) {
 
 function normalizeAtlasEntityDossierPayload(payload = {}) {
   const source = isPlainObjectValue(payload) ? payload : {};
+  const token = source.sourceRecordsContinuation;
+  if (Object.hasOwn(source, 'sourceRecordsContinuation')
+    && (typeof token !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(token))) return null;
   return {
     projectId: typeof source.projectId === 'string' ? source.projectId.trim() : '',
     entityId: typeof source.entityId === 'string' ? source.entityId.trim() : '',
     limit: Number.isSafeInteger(Number(source.limit)) ? Number(source.limit) : 8,
+    ...(token ? { sourceRecordsContinuation: token } : {}),
   };
 }
 
@@ -22456,6 +22509,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
         projectId,
         entityId: safePayload.entityId,
         limit: safePayload.limit,
+        ...(job.sourceRecordsAfter ? { sourceRecordsAfter: job.sourceRecordsAfter } : {}),
       },
       capabilitySnapshot: {
         platformId: 'node',
@@ -22467,6 +22521,7 @@ async function handleWorkspaceAtlasEntityDossierQuery(safePayload, job) {
         },
       },
     }, index.read);
+    if (job.sourceRecordsAfter && (!dossier.ok || dossier.value.state !== 'ready')) throw overviewStale();
     if (!dossier.ok) {
       return {
         ok: true,
@@ -43932,6 +43987,7 @@ guardedProtocolHandle('ui:workspace-query-bridge', async (_, request) => {
   if (queryId === WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER) {
     // Bind selection, scheduling and derivation to the same validated fields.
     const selection = normalizeAtlasEntityDossierPayload({ ...payload });
+    if (!selection) return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
     const request = captureDossierRequest(_, selection);
     if (!request) return { ok: false, error: { code: 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED' } };
     return runScheduledAtlasAnalyticsQuery(queryId, selection, handler, null, null, request);
