@@ -3,10 +3,12 @@ import { ATLAS_WORKSPACE_AUTHORED_KIND } from './atlasSurfacePresentationModel.m
 import { ATLAS_DEEP_LINK_KIND, ATLAS_DOSSIER_LOD } from '../core/atlas-dossier-layout-links-v1.mjs';
 
 export const ATLAS_DOSSIER_PRESENTATION_SCHEMA_VERSION = 'yalken.renderer.atlasDossierLayoutPresentation.v1';
+const DOSSIER_LINK_TEXT_LIMIT = 320;
+const SAVED_SOURCE_LABELS = { decision: 'Решение', suppression: 'Подавление', reassignment: 'Переназначение' };
 
 function compare(left, right) { return left < right ? -1 : left > right ? 1 : 0; }
 function freezeDeep(value) { if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value; for (const child of Object.values(value)) freezeDeep(child); return Object.freeze(value); }
-function safeText(value, fallback = '', maximum = 320) { if (typeof value !== 'string') return fallback; const text = value.normalize('NFC').replace(/[\u0000-\u001f\u007f]/gu, '').trim(); return text.slice(0, maximum) || fallback; }
+function safeText(value, fallback = '', maximum = DOSSIER_LINK_TEXT_LIMIT) { if (typeof value !== 'string') return fallback; const text = value.normalize('NFC').replace(/[\u0000-\u001f\u007f]/gu, '').trim(); return text.slice(0, maximum) || fallback; }
 function safeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : 0; }
 function normalizeLod(value) { return Object.values(ATLAS_DOSSIER_LOD).includes(value) ? value : ATLAS_DOSSIER_LOD.CONTEXT; }
 function stablePosition(rowId) {
@@ -78,6 +80,59 @@ export function getAtlasDossierSavedReattachments(dossier, projectId, entityId) 
   });
 }
 
+function normalizeSavedSourceText(value) {
+  return typeof value === 'string'
+    ? value.normalize('NFC').replace(/[\uD800-\uDFFF]/gu, '').replace(/[\u0000-\u001f\u007f]+/gu, ' ').replace(/\s+/gu, ' ').trim()
+    : '';
+}
+
+function clipSavedSourceText(text, budget) {
+  if (text.length <= budget) return text;
+  if (budget <= 0) return '';
+  if (typeof Intl.Segmenter !== 'function') return '…';
+  let end = 0;
+  for (const { index, segment } of new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(text)) {
+    if (index + segment.length >= budget) break;
+    end = index + segment.length;
+  }
+  return text.slice(0, end) + '…';
+}
+
+function savedReattachmentLinks(records) {
+  const maximumOrdinal = `Источник ${records.length} · `.length;
+  const entries = records.map(record => {
+    const { sceneId, startOffset, endOffset } = record.currentEvidenceAnchor;
+    const original = record.evidenceAnchor;
+    const quote = normalizeSavedSourceText(original?.quote);
+    const context = [normalizeSavedSourceText(original?.prefixSelector), quote ? `«${quote}»` : '',
+      normalizeSavedSourceText(original?.suffixSelector)].filter(Boolean).join(' ');
+    const originalRange = Number.isSafeInteger(original?.startOffset) && original.startOffset >= 0
+      && Number.isSafeInteger(original?.endOffset) && original.endOffset > original.startOffset
+      ? ` · [${original.startOffset}, ${original.endOffset})` : '';
+    const scene = clipSavedSourceText(normalizeSavedSourceText(sceneId), 96);
+    const lead = `${SAVED_SOURCE_LABELS[record.sourceRecordKind]} · исходно `;
+    const tail = `${originalRange} · сейчас ${scene} · [${startOffset}, ${endOffset})`;
+    const budget = DOSSIER_LINK_TEXT_LIMIT - maximumOrdinal - lead.length - tail.length;
+    return { record, meta: lead + clipSavedSourceText(context || 'контекст недоступен', budget) + tail };
+  });
+
+  // Group by the displayed text. Reserving the ordinal in every budget keeps
+  // groups distinct even when their full excerpts differ beyond the cutoff.
+  const counts = new Map(), ordinals = new Map();
+  for (const { meta } of entries) counts.set(meta, (counts.get(meta) || 0) + 1);
+  return entries.map(({ record, meta }) => {
+    const { sceneId, startOffset, endOffset } = record.currentEvidenceAnchor;
+    const ordinal = (ordinals.get(meta) || 0) + 1;
+    ordinals.set(meta, ordinal);
+    const detail = counts.get(meta) > 1 ? `Источник ${ordinal} · ${meta}` : meta;
+    return {
+      ...typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, record.ledgerRowId, 'Найти сохранённую привязку', detail),
+      savedReattachment: { projectId: record.projectId, entityId: record.entityId, sourceDigest: hashCanonicalValue(record),
+        sceneId, startOffset, endOffset },
+    };
+  });
+}
+
 function buildSelectedDossier(row, entityDossier = {}, relationDossier = {}, projectId) {
   if (!row) return freezeDeep({ state: 'empty', rowId: '', kicker: 'Dossier', title: 'Select an Atlas item', meta: 'Evidence and typed links stay bound to the current selection.', evidence: [], typedLinks: [] });
   if (row.kind === ATLAS_WORKSPACE_AUTHORED_KIND) return freezeDeep({
@@ -107,16 +162,7 @@ function buildSelectedDossier(row, entityDossier = {}, relationDossier = {}, pro
       typedLinks.push(typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, item.evidenceId, 'Locate evidence', item.sceneId));
     }
   }
-  for (const record of savedReattachments) {
-    if (targetCounts.has(record.ledgerRowId)) continue;
-    const { sceneId, startOffset, endOffset } = record.currentEvidenceAnchor;
-    typedLinks.push({
-      ...typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, record.ledgerRowId, 'Найти сохранённую привязку',
-        `${sceneId} · [${startOffset}, ${endOffset})`),
-      savedReattachment: { projectId: record.projectId, entityId: record.entityId, sourceDigest: hashCanonicalValue(record),
-        sceneId, startOffset, endOffset },
-    });
-  }
+  typedLinks.push(...savedReattachmentLinks(savedReattachments.filter(record => !targetCounts.has(record.ledgerRowId))));
   return freezeDeep({
     state: 'ready', rowId: row.rowId, kicker: `${row.kind} dossier`, title: row.title,
     meta: `${row.subtitle} · ${evidence.length} evidence ${evidence.length === 1 ? 'item' : 'items'}`,

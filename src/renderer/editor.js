@@ -929,6 +929,7 @@ let atlasSurfaceSelectedRowId = '';
 let atlasSurfacePresentationState = null;
 let atlasDossierLod = ATLAS_DOSSIER_LOD.CONTEXT;
 let atlasDossierPresentationState = null;
+let atlasDossierFocusOwner = null;
 let atlasEntityDossierState = {
   state: 'empty',
   projectId: '',
@@ -16274,6 +16275,23 @@ function createAtlasWorkspaceAuthoredSource(row, projection) {
 
 function renderAtlasWorkspaceState() {
   if (!(atlasWorkspace instanceof HTMLElement) || !(atlasWorkspaceContent instanceof HTMLElement)) return;
+  const previousDossier = atlasDossierPresentationState;
+  const content = atlasWorkspaceContent;
+  const previousFocus = content.contains(document.activeElement) ? document.activeElement : null;
+  const evidenceId = previousFocus?.dataset.atlasDeepLinkTargetId;
+  const savedLink = snapshot => {
+    const matches = snapshot?.dossier.typedLinks.filter(link => link.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE && link.targetId === evidenceId);
+    return matches?.length === 1 ? matches[0].savedReattachment : null;
+  };
+  const previousSaved = previousFocus?.dataset.atlasDeepLinkKind === ATLAS_DEEP_LINK_KIND.EVIDENCE
+    && previousDossier?.selectedRowId === atlasSurfaceSelectedRowId && atlasDossierFocusOwner?.() ? savedLink(previousDossier) : null;
+  const ownedSavedFocus = previousSaved && previousSaved.projectId === currentProjectId && previousSaved.entityId === atlasSelectedEntityId;
+  // A parallel Atlas render can arrive before the accepted entity answer.
+  // Keep the focused published button mounted during that same-owner gap.
+  if (ownedSavedFocus && atlasEntityDossierState.state === 'loading'
+    && atlasEntityDossierState.projectId === currentProjectId
+    && atlasEntityDossierState.requestedEntityId === atlasSelectedEntityId) return;
+
   const showAuthored = isAtlasWorkspaceAuthoredVisible();
   const authoredAssociations = showAuthored ? getAtlasWorkspaceAuthoredProjection() : null;
   const overview = normalizeAtlasOverview(showAuthored && atlasOverviewState.projectId !== currentProjectId
@@ -16296,6 +16314,12 @@ function renderAtlasWorkspaceState() {
     relationDossier: atlasRelationDossierState,
   }), presentation);
   atlasDossierPresentationState = dossierPresentation;
+  const publication = captureAtlasPublication(null, false);
+  const tab = currentRightTab, surface = currentAtlasSurface;
+  const posture = atlasSurfacePosture, view = atlasSurfaceView;
+  const ownsDossierFocus = () => publication() && atlasWorkspaceContent === content && atlasDossierPresentationState === dossierPresentation
+    && currentRightTab === tab && currentAtlasSurface === surface && atlasSurfacePosture === posture && atlasSurfaceView === view;
+  atlasDossierFocusOwner = ownsDossierFocus;
   applyAtlasResolvedSurfaceBinding('workspace', atlasWorkspace, 'atlasWorkspaceProvider');
   syncAtlasWorkspaceLayout(presentation);
   if (atlasWorkspaceMeta) atlasWorkspaceMeta.textContent = `${presentation.rowCount} shared rows · ${presentation.summary.evidenceHealth}`;
@@ -16322,6 +16346,11 @@ function renderAtlasWorkspaceState() {
   const focused = atlasWorkspaceContent.contains(document.activeElement) ? document.activeElement : null;
   const focusScope = focused?.getAttribute('data-atlas-matrices-source-scope');
   const focusRow = focused?.getAttribute('data-atlas-row-id');
+  const nextSaved = ownedSavedFocus && focused === previousFocus && previousDossier.selectedRowId === dossierPresentation.selectedRowId
+    ? savedLink(dossierPresentation) : null;
+  const restoreSavedFocus = nextSaved && nextSaved.projectId === previousSaved.projectId && nextSaved.entityId === previousSaved.entityId
+    && nextSaved.sourceDigest === previousSaved.sourceDigest && nextSaved.sceneId === previousSaved.sceneId
+    && nextSaved.startOffset === previousSaved.startOffset && nextSaved.endOffset === previousSaved.endOffset;
   atlasWorkspaceContent.innerHTML = '';
   if (showAuthored) appendAtlasMatricesSourceScopeControls(atlasWorkspaceContent, describeAtlasWorkspaceAuthoredState(presentation, authoredAssociations));
   const body = document.createElement('div');
@@ -16348,6 +16377,10 @@ function renderAtlasWorkspaceState() {
     const next = Array.from(atlasWorkspaceContent.querySelectorAll('[' + focusAttribute + ']'))
       .find(element => element.getAttribute(focusAttribute) === (focusScope || focusRow));
     if (next && !next.disabled) next.focus({ preventScroll: true });
+  } else if (restoreSavedFocus && document.activeElement === document.body && ownsDossierFocus()) {
+    const matches = Array.from(content.querySelectorAll('[data-atlas-deep-link-kind]')).filter(button =>
+      button.dataset.atlasDeepLinkKind === ATLAS_DEEP_LINK_KIND.EVIDENCE && button.dataset.atlasDeepLinkTargetId === evidenceId);
+    if (matches.length === 1 && !matches[0].disabled) matches[0].focus({ preventScroll: true });
   }
 }
 

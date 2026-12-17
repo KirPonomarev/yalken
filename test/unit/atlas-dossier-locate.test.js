@@ -566,6 +566,72 @@ test('Dossier Locate finds a saved reattachment outside Exact evidence', async (
   const target = publication(sceneId, text, 'saved-target-publication');
   const ordinaryOrigin = publication(originId, 'Another scene.', 'saved-origin-publication');
 
+  const { ATLAS_SURFACE_POSTURE, ATLAS_SURFACE_VIEW } = await import('../../src/core/atlas-surface-v1.mjs');
+  const workspaceApi = {
+    ...await import('../../src/renderer/atlasSurfacePresentationModel.mjs'),
+    ...await import('../../src/renderer/atlasDossierLayoutPresentationModel.mjs'),
+    ATLAS_DEEP_LINK_KIND, ATLAS_SURFACE_POSTURE, ATLAS_SURFACE_VIEW,
+  };
+  const measureFocus = (initial, fresh, options) => observeSavedDossierWorkspaceRefresh({
+    projectId, entityId, sceneId, ledgerRowId, initial, fresh, api: workspaceApi, ...options,
+  });
+  const retained = await measureFocus(published, published, { redrawWhileLoading: true });
+  const versionChanged = await measureFocus(published, changedId);
+  const displaced = await measureFocus(partialA, partialB);
+  const outside = await measureFocus(published, published, { moveOutside: true });
+  const reopened = await measureFocus(published, published, { newOpening: true });
+  const scope = await measureFocus(published, published, { focusAttribute: 'data-atlas-matrices-source-scope', focusId: 'BOOK' });
+  const row = await measureFocus(published, published, { focusAttribute: 'data-atlas-row-id', focusId: 'entity:' + entityId });
+  assert.equal(versionChanged.linkIds.includes(ledgerRowId), true);
+  assert.equal(displaced.linkIds.includes(ledgerRowId), false);
+  assert.equal(displaced.linkIds.includes(nearby.ledgerRowId), true);
+  assert.deepEqual([retained.focus, versionChanged.focus, displaced.focus, outside.focus, reopened.focus, scope.focus, row.focus],
+    [ledgerRowId, 'BODY', 'BODY', 'outside', 'BODY', 'BOOK', 'entity:' + entityId],
+    'Accepted workspace refresh must restore focus to the same saved source only');
+  assert.deepEqual([retained.calls, versionChanged.calls, displaced.calls, outside.calls, reopened.calls, scope.calls, row.calls],
+    [[ledgerRowId], [], [], [], [], ['BOOK'], ['entity:' + entityId]]);
+
+  const longQuote = '🦊👩‍💻a'.repeat(40);
+  const longOriginal = 'p'.repeat(23) + ' ' + longQuote + ' ' + 's'.repeat(23);
+  let longBook = transaction(createInitialCoreState(), ids.PROJECT_CREATE, { sceneId, title: 'Saved reattachment' });
+  longBook = transaction(longBook, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text: longOriginal });
+  longBook = transaction(longBook, ids.ATLAS_ENTITY_CREATE, { entityId, entityKind: 'character', name: 'Anna' });
+  const longAnchor = anchor(sceneId, longOriginal, 24, 344);
+  assert.deepEqual([longAnchor.quote.length, longAnchor.prefixSelector.length, longAnchor.suffixSelector.length], [320, 24, 24]);
+  for (const decisionId of [aId, bId]) longBook = transaction(longBook, ids.ATLAS_MENTION_CONFIRM,
+    { sceneId, entityId, decisionId, mentionId: longAnchor.anchorId, evidenceAnchor: longAnchor });
+  longBook = transaction(longBook, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text });
+  const longProject = longBook.data.projects[projectId];
+  longProject.sceneOrder = [sceneId, ...neighbors];
+  for (const id of neighbors) longProject.scenes[id] = { id, title: id, text: 'Anna waits.' };
+  for (const [sourceRecordId, reattachmentId] of [[aId, 'long-a'], [bId, 'long-b']]) {
+    longBook = transaction(longBook, ids.ATLAS_EVIDENCE_REATTACH, { sourceRecordKind: 'decision', sourceRecordId, reattachmentId,
+      expectedSourceRecordHash: hashCanonicalValue(longBook.data.projects[projectId].atlas.decisions[sourceRecordId]),
+      staleEvidenceAnchor: longAnchor, newEvidenceAnchor: current, reason: 'author-reviewed' });
+  }
+  const bothLong = read(longBook), labelled = await measureFocus(bothLong, bothLong);
+  const savedButtons = labelled.buttons.filter(button => button.id.startsWith('atlas-ledger-source:'));
+  assert.deepEqual(savedButtons.map(({ id, role, start, end }) => [id, role, start, end]),
+    [[nearby.ledgerRowId, 'ATLAS_EVIDENCE', '4', '8'], [ledgerRowId, 'ATLAS_EVIDENCE', '4', '8']]);
+  assert.match(savedButtons[0].name, /Источник 1/u);
+  assert.match(savedButtons[1].name, /Источник 2/u);
+  for (const button of savedButtons) {
+    const excerpt = button.name.match(/исходно (.+) · \[24, 344\)/u)?.[1];
+    assert.match(excerpt, /🦊👩‍💻a/u);
+    assert.match(excerpt, /(?:🦊|👩‍💻|a)…$/u);
+    assert.doesNotMatch(button.name, /[\uD800-\uDFFF]/u);
+    assert.ok(button.detailLength <= 320);
+    assert.match(button.name, /\[4, 8\)$/u);
+  }
+  const ordinaryButton = labelled.buttons.find(button => button.sceneId === sceneId && button.start === '9' && button.end === '13');
+  assert.match(ordinaryButton?.name, /^Locate evidence /u);
+
+  const distinctSources = structuredClone(bothLong);
+  const distinct = distinctSources.evidenceLedger.sourceRecords.find(record => record.ledgerRowId === ledgerRowId);
+  distinct.evidenceAnchor.prefixSelector = 'Different excerpt';
+  const distinctButtons = (await measureFocus(distinctSources, distinctSources)).buttons.filter(button => button.id.startsWith('atlas-ledger-source:'));
+  for (const button of distinctButtons) assert.doesNotMatch(button.name, /Источник [12]/u);
+
   async function locate({ initial = published, fresh = initial, saved = true, otherScene = false, change,
     reject = false, expectedReads = saved ? 1 : 0 }) {
     let ui, opens = 0, reads = 0, established = false;
@@ -624,6 +690,112 @@ test('Dossier Locate finds a saved reattachment outside Exact evidence', async (
   }
   await locate({ change: 'dirty', reject: true, expectedReads: 0 });
 });
+
+async function observeSavedDossierWorkspaceRefresh({ projectId, entityId, sceneId, ledgerRowId, initial, fresh, api,
+  redrawWhileLoading = false, moveOutside = false, newOpening = false,
+  focusAttribute = 'data-atlas-deep-link-target-id', focusId = ledgerRowId }) {
+  const calls = [];
+  class Element {
+    children = [];
+    dataset = {};
+    attributes = {};
+    textContent = '';
+    parent = null;
+    constructor(tag) { this.tag = tag; }
+    appendChild(child) { child.parent = this; this.children.push(child); return child; }
+    append(...children) { for (const child of children) this.appendChild(child); }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+    set innerHTML(html) {
+      assert.equal(html, '');
+      if (this.contains(document.activeElement)) document.activeElement = document.body;
+      for (const child of this.children) child.parent = null;
+      this.children = [];
+    }
+    get isConnected() { return document.body.contains(this); }
+    setAttribute(key, value) { this.attributes[key] = String(value); }
+    getAttribute(key) {
+      const field = key.startsWith('data-') ? key.slice(5).replace(/-([a-z])/gu, (_, char) => char.toUpperCase()) : '';
+      return this.attributes[key] ?? this.dataset[field] ?? null;
+    }
+    querySelectorAll(selector) {
+      const attr = /^\[([a-z-]+)\]$/u.exec(selector)?.[1];
+      assert.ok(attr, selector);
+      return this.children.flatMap(child => [
+        ...(child.getAttribute(attr) !== null ? [child] : []), ...child.querySelectorAll(selector),
+      ]);
+    }
+    focus(options) {
+      assert.equal(this.isConnected, true);
+      assert.deepEqual({ ...options }, { preventScroll: true });
+      document.activeElement = this;
+      calls.push(identity(this));
+    }
+  }
+  const document = { body: new Element('body'), activeElement: null,
+    createElement: tag => new Element(tag), querySelectorAll: selector => document.body.querySelectorAll(selector) };
+  const identity = element => element === document.body ? 'BODY'
+    : element.dataset.atlasDeepLinkTargetId || element.dataset.atlasRowId || element.dataset.atlasMatricesSourceScope;
+  const workspace = new Element('section'), content = new Element('div'), external = new Element('button');
+  external.dataset.atlasRowId = 'outside';
+  document.body.append(workspace, external);
+  workspace.appendChild(content);
+  const reply = Promise.withResolvers();
+  let requests = 0;
+  const state = {
+    ...api, HTMLElement: Element, document, window: { innerWidth: 1512, __PRODUCT_PROFILE: 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21' },
+    atlasWorkspace: workspace, atlasWorkspaceContent: content, atlasWorkspaceMeta: null, atlasWorkspaceStatus: null,
+    atlasEntityDossierHost: null, atlasRelationDossierState: {}, atlasEntityDossierState: initial,
+    atlasSurfacePresentationState: null, atlasSurfaceSelectedRowId: 'entity:' + entityId,
+    atlasDossierLod: 'CONTEXT', atlasSurfacePosture: api.ATLAS_SURFACE_POSTURE.FULL, atlasSurfaceView: api.ATLAS_SURFACE_VIEW.LIST,
+    atlasOverviewState: { state: 'ready', projectId, topEntities: [{ entityId, name: 'Anna', entityKind: 'character' }] },
+    atlasSelectedEntityId: entityId, atlasViewButtons: [], atlasMatricesState: {}, atlasMatricesSourceScope: { kind: 'BOOK' },
+    atlasWorkspaceAssociationPublication: null, atlasPublicationEpoch: 1, atlasCommandPublicationSequence: 0,
+    currentProjectId: projectId, currentDocumentId: sceneId, currentRightTab: 'atlas', currentAtlasSurface: 'entity',
+    currentTreeContentPublicationId: 'workspace-focus', localEditGeneration: 0, lastAckedGeneration: 0, localDirty: false,
+    manualMapDraftOwnership: null, atlasJourneyDraftRevision: 0, manualMapDraftRevision: 0, atlasQueryPublicationSequences: new Map(),
+    ATLAS_ENTITY_DOSSIER_QUERY_ID: WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER,
+    applyAtlasResolvedSurfaceBinding() {}, syncAtlasWorkspaceLayout() {},
+    invokeWorkspaceQueryBridge(id, payload) {
+      requests++;
+      assert.equal(id, WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER);
+      assert.deepEqual({ ...payload }, { projectId, entityId, limit: 8 });
+      return reply.promise;
+    },
+  };
+  const workspaceFunctions = [
+    editorSection('let atlasDossierPresentationState = null;', '\nlet atlasEntityDossierState = {'),
+    editorSection('function reviewSurfaceIsPlainObject(', '\nfunction reviewSurfaceText('),
+    editorSection('function normalizeAtlasOverview(', '\nfunction appendAtlasOverviewMetric('),
+    editorSection('function renderAtlasWorkspaceDossier(', '\nfunction renderAtlasWorkspaceTable('),
+    editorSection('function isAtlasWorkspaceAuthoredVisible(', '\nfunction createAtlasWorkspaceAuthoredSource('),
+    editorSection('function renderAtlasWorkspaceState(', '\nfunction setAtlasSurfacePosture('),
+    editorSection('function captureAtlasPublication(', '\nfunction manualMapNumber('),
+    editorSection('function normalizeAtlasEntityDossier(', '\nfunction selectAtlasEntity('),
+    editorSection('function appendAtlasMatricesSourceScopeControls(', '\nfunction appendAtlasMatrixAuthoredAssociations('),
+    '({ renderAtlasWorkspaceState, refreshAtlasEntityDossier })',
+  ].join('\n');
+  const entry = vm.runInNewContext(workspaceFunctions, state);
+  entry.renderAtlasWorkspaceState();
+  const old = content.querySelectorAll('[' + focusAttribute + ']').find(element => element.getAttribute(focusAttribute) === focusId);
+  assert.ok(old, focusId);
+  document.activeElement = old;
+  if (newOpening) state.atlasPublicationEpoch++;
+  const pending = entry.refreshAtlasEntityDossier();
+  if (moveOutside) document.activeElement = external;
+  if (redrawWhileLoading) entry.renderAtlasWorkspaceState();
+  reply.resolve({ ok: true, atlasEntityDossier: fresh });
+  await pending;
+  assert.equal(requests, 1);
+  assert.equal(state.atlasEntityDossierState.state, 'ready');
+  assert.equal(old.isConnected, false);
+  const buttons = content.querySelectorAll('[data-atlas-deep-link-target-id]').map(button => ({
+    id: button.dataset.atlasDeepLinkTargetId, role: button.dataset.atlasDeepLinkKind, sceneId: button.dataset.atlasDeepLinkSceneId,
+    start: button.dataset.atlasDeepLinkStart, end: button.dataset.atlasDeepLinkEnd,
+    name: button.children.map(child => child.textContent).join(' '),
+    detailLength: button.children[1].textContent.slice('evidence · '.length).length,
+  }));
+  return { focus: identity(document.activeElement), calls, linkIds: buttons.map(button => button.id), buttons };
+}
 
 test('registered Dossier Locate selects only the publication from its own Open', { timeout: 30000 }, async t => {
   const host = await openMain(t, { completeStartup: true });
