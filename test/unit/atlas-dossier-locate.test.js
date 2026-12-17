@@ -2157,20 +2157,23 @@ test('registered Entity Dossier continues saved source records at the same limit
     return reply.atlasCurrentScene;
   };
   const original = (await sceneDossier()).mentions.find(row => row.entityId === entityId);
-  const ids = ['decision-01-visible', 'decision-02-visible', 'decision-review'];
+  const limit = 8;
+  const visibleIds = Array.from({ length: limit }, (_, index) => `decision-0${index + 1}-visible`);
+  const nextId = 'decision-review';
+  const ids = [...visibleIds, nextId];
   for (const decisionId of ids) {
     await f.ok('atlas.mention.confirm', { projectId, sceneId, entityId, decisionId, mentionId: original.mentionId,
       evidenceAnchor: original.evidenceAnchor, editorMode: 'tiptap' });
   }
   await saveDossierText(f, '🧭 walks Anna.');
   const read = (selectors = {}) => f.query(WORKSPACE_QUERY_IDS.ATLAS_ENTITY_DOSSIER,
-    { projectId, entityId, limit: 2, ...selectors });
+    { projectId, entityId, limit, ...selectors });
   const first = await read();
   assert.equal(first.ok, true, JSON.stringify(first.error));
   const initial = first.atlasEntityDossier.evidenceLedger;
-  assert.deepEqual(initial.sourceRecords.map(record => record.sourceRecordId), ids.slice(0, 2));
+  assert.deepEqual(initial.sourceRecords.map(record => record.sourceRecordId), visibleIds);
   assert.equal(initial.sourceRecords.every(record => record.evidenceState === 'REVIEW_REQUIRED'), true);
-  assert.deepEqual([initial.sourceRecordsComplete, initial.sourceRecordCount], [false, 3]);
+  assert.deepEqual([initial.sourceRecordsComplete, initial.sourceRecordCount], [false, ids.length]);
 
   const token = initial.sourceRecordsContinuation;
   assert.equal(typeof token, 'string');
@@ -2186,14 +2189,14 @@ test('registered Entity Dossier continues saved source records at the same limit
   const next = await read({ sourceRecordsContinuation: token });
   assert.equal(next.ok, true, JSON.stringify(next.error));
   const continued = next.atlasEntityDossier.evidenceLedger;
-  assert.deepEqual(continued.sourceRecords.map(record => record.sourceRecordId), [ids[2]]);
+  assert.deepEqual(continued.sourceRecords.map(record => record.sourceRecordId), [nextId]);
   const [selected] = continued.sourceRecords;
   const { hashCanonicalValue } = await import('../../src/core/browser-safe-hash.mjs');
   assert.deepEqual([selected.ledgerRowId, selected.rowKind, selected.sourceRecordKind, selected.evidenceState,
     selected.sourceRecordHash, selected.evidenceAnchor],
-  ['atlas-ledger-source:decision:' + ids[2], 'sourceRecord', 'decision', 'REVIEW_REQUIRED',
-    hashCanonicalValue(f.manifest().atlas.decisions[ids[2]]), original.evidenceAnchor]);
-  assert.deepEqual([continued.sourceRecordsComplete, continued.sourceRecordCount], [false, 3]);
+  ['atlas-ledger-source:decision:' + nextId, 'sourceRecord', 'decision', 'REVIEW_REQUIRED',
+    hashCanonicalValue(f.manifest().atlas.decisions[nextId]), original.evidenceAnchor]);
+  assert.deepEqual([continued.sourceRecordsComplete, continued.sourceRecordCount], [false, ids.length]);
   assert.equal(Object.hasOwn(continued, 'sourceRecordsContinuation'), false);
   assert.deepEqual(continued.rows, initial.rows);
   checkDossierRefusal(await read({ sourceRecordsContinuation: token }));
@@ -2204,9 +2207,17 @@ test('registered Entity Dossier continues saved source records at the same limit
     sourceRecordId: source.sourceRecordId, expectedSourceRecordHash: source.sourceRecordHash, staleEvidenceAnchor: source.evidenceAnchor,
     newEvidenceAnchor: target.evidenceAnchor, reattachmentId: 'reattached-' + source.sourceRecordId,
     reason: 'author-reviewed', editorMode: 'tiptap' });
-  for (const record of initial.sourceRecords) await attach(record);
+  const reorderToken = (await read()).atlasEntityDossier.evidenceLedger.sourceRecordsContinuation;
+  await attach(initial.sourceRecords[1]);
+  checkDossierRefusal(await read({ sourceRecordsContinuation: reorderToken }));
+  const reordered = await read();
+  const reorderedRows = reordered.atlasEntityDossier.evidenceLedger.sourceRecords;
+  assert.deepEqual(reorderedRows.map(row => row.sourceRecordId), [ids[1], ids[0], ...visibleIds.slice(2)]);
+  assert.deepEqual(reorderedRows[1], initial.sourceRecords[0]);
+
+  for (const record of initial.sourceRecords.filter(row => row.sourceRecordId !== ids[1])) await attach(record);
   const before = (await read()).atlasEntityDossier.evidenceLedger;
-  assert.deepEqual(before.sourceRecords.map(row => row.sourceRecordId), ids.slice(0, 2));
+  assert.deepEqual(before.sourceRecords.map(row => row.sourceRecordId), visibleIds);
   assert.ok(before.sourceRecords.every(row => row.evidenceState === 'REATTACHED'));
   await attach(selected);
 
@@ -2282,11 +2293,47 @@ test('registered Entity Dossier continues saved source records at the same limit
   function button(key, value) {
     return walk(view.atlasEntityDossierHost).find(node => node.dataset[key] === value);
   }
+  const sourceButton = id => button('atlasSourceRecordSelect', id);
+  function choose(node, record) {
+    assert.equal(node.disabled, false);
+    assert.equal(Object.hasOwn(node.attributes, 'aria-label') || Object.hasOwn(node.attributes, 'aria-labelledby'), false);
+    node.listeners.get('click')();
+    assert.equal(view.atlasJourneyDraft.reattachmentSource.ledgerRowId, record.ledgerRowId);
+    assert.equal(view.atlasJourneyDraft.reattachmentSource.sourceRecordHash, record.sourceRecordHash);
+    assert.equal(hashCanonicalValue(view.atlasJourneyDraft.reattachmentSource), hashCanonicalValue(record));
+    assert.equal(dispatches.length, 0);
+  }
+  const ordinal = /^Источник (\d+) · /u;
+  const originalFirst = sourceButton(ids[0]);
+  const lastOnFirst = sourceButton(visibleIds.at(-1));
+  assert.deepEqual([originalFirst.textContent.match(ordinal)?.[1], lastOnFirst.textContent.match(ordinal)?.[1]],
+    ['1', '8'], 'Equal Review Inbox labels have distinct visible names on page one');
+  const boundaryText = lastOnFirst.textContent.replace(ordinal, '');
+  assert.equal(originalFirst.textContent.replace(ordinal, ''), boundaryText);
+  assert.deepEqual([initial.sourceRecordsOffset, continued.sourceRecordsOffset], [0, 8]);
+  choose(originalFirst, initial.sourceRecords[0]);
+  choose(lastOnFirst, initial.sourceRecords.at(-1));
+  const draftBeforeReorder = view.atlasJourneyDraft;
+
+  firstResponse = () => reordered;
+  await ui.select(entityId);
+  const currentFirst = sourceButton(ids[0]);
+  assert.ok(!walk(view.atlasEntityDossierHost).includes(originalFirst));
+  assert.equal(currentFirst.textContent.match(ordinal)?.[1], '2');
+  originalFirst.listeners.get('click')();
+  assert.equal(view.atlasJourneyDraft, draftBeforeReorder);
+  Object.defineProperty(originalFirst, 'isConnected', { value: false });
+  originalFirst.listeners.get('click')();
+  assert.equal(view.atlasJourneyDraft, draftBeforeReorder);
+  choose(currentFirst, initial.sourceRecords[0]);
+
+  firstResponse = () => first;
+  await ui.select(entityId);
   const warning = 'Список источников изменился. Обновите досье.';
   const hasWarning = () => walk(view.atlasEntityDossierHost).some(node =>
     node.attributes.role === 'alert' && !node.hidden && node.textContent === warning);
   const follow = () => button('atlasSourceRecordsNext', '').listeners.get('click')();
-  button('atlasSourceRecordSelect', ids[1]).listeners.get('click')();
+  choose(sourceButton(ids[1]), initial.sourceRecords[1]);
   const draft = view.atlasJourneyDraft;
   const displayed = view.atlasEntityDossierState;
   assert.equal(draft.reattachmentSource.sourceRecordId, ids[1]);
@@ -2356,6 +2403,16 @@ test('registered Entity Dossier continues saved source records at the same limit
   assert.equal(dispatches.length, 0);
 
   await ui.select(entityId);
+  for (const offset of [Number.MAX_SAFE_INTEGER + 1, limit - 1]) {
+    continuedResponse = () => Promise.resolve({ ...next, atlasEntityDossier: { ...next.atlasEntityDossier,
+      evidenceLedger: { ...continued, sourceRecordsOffset: offset } } });
+    await follow();
+    assert.equal(hasWarning(), true);
+    assert.equal(sourceButton(nextId), undefined);
+    assert.equal(view.atlasJourneyDraft, draft);
+    assert.equal(dispatches.length, 0);
+  }
+  await ui.select(entityId);
   continuedResponse = () => Promise.resolve(next);
   const locateDossier = view.atlasEntityDossierState;
   await follow();
@@ -2363,16 +2420,18 @@ test('registered Entity Dossier continues saved source records at the same limit
   assert.deepEqual(locateDossier.evidenceLedger.rows, refreshed.atlasEntityDossier.evidenceLedger.rows);
   assert.deepEqual(locateDossier.evidenceLedger.sourceRecords, refreshed.atlasEntityDossier.evidenceLedger.sourceRecords);
   assert.equal(view.atlasJourneyDraft, draft);
-  assert.equal(button('atlasSourceRecordSelect', ids[1]), undefined);
-  button('atlasSourceRecordSelect', ids[2]).listeners.get('click')();
-  assert.equal(dispatches.length, 0);
+  assert.equal(sourceButton(ids[1]), undefined);
+  const firstOnNext = sourceButton(nextId);
+  assert.equal(firstOnNext.textContent.match(ordinal)?.[1], '9');
+  assert.equal(firstOnNext.textContent.replace(ordinal, ''), boundaryText);
+  choose(firstOnNext, selected);
   view.atlasJourneyDraft.reattachmentTarget = target.mentionId;
   const submit = vm.runInContext(editorSection('async function runAtlasReattachmentCommand(',
     '\nfunction getAtlasSuppressionContext(') + '\nrunAtlasReattachmentCommand;', view);
   assert.equal((await submit()).ok, true);
   assert.deepEqual(dispatches.map(([id, payload]) => [id, payload.sourceRecordKind, payload.sourceRecordId,
     payload.expectedSourceRecordHash, payload.staleEvidenceAnchor, payload.newEvidenceAnchor]),
-  [['atlas.evidence.reattach', 'decision', ids[2], selected.sourceRecordHash, selected.evidenceAnchor, target.evidenceAnchor]]);
+  [['atlas.evidence.reattach', 'decision', nextId, selected.sourceRecordHash, selected.evidenceAnchor, target.evidenceAnchor]]);
 });
 
 test('registered Entity Dossier settles only the submitted reattachment across an Atlas panel visit', async () => {
