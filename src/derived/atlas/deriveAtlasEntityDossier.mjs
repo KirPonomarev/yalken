@@ -342,7 +342,7 @@ function buildSavedMergeOperations(project, projectId, entityId, limit) {
   return { rows, totalCount: related.length, complete: related.length <= limit };
 }
 
-function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temporal, inbox, limit, meta }) {
+function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temporal, inbox, limit, sourceRecordsAfter, meta }) {
   const project = getProject(coreState, projectId);
   if (!project) {
     throw createDerivedError('E_ATLAS_PROJECT_NOT_FOUND', ATLAS_ENTITY_DOSSIER_VIEW_ID, 'PROJECT_NOT_FOUND', { projectId });
@@ -375,6 +375,18 @@ function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temp
   const observations = (Array.isArray(aggregate?.observations) ? aggregate.observations : [])
     .filter((observation) => observation.entityId === entityId);
   const sourceRows = sourceRecordLedgerRows(inbox, entityId, project);
+  let firstSource = 0;
+  if (sourceRecordsAfter) {
+    const matches = sourceRows.filter(row => row.ledgerRowId === sourceRecordsAfter.ledgerRowId);
+    if (matches.length !== 1 || hashCanonicalValue(matches[0]) !== sourceRecordsAfter.sourceDigest) {
+      throw createDerivedError('E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', ATLAS_ENTITY_DOSSIER_VIEW_ID, 'SOURCE_RECORD_BOUNDARY_CHANGED');
+    }
+    firstSource = sourceRows.indexOf(matches[0]) + 1;
+    if (firstSource === sourceRows.length) {
+      throw createDerivedError('E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED', ATLAS_ENTITY_DOSSIER_VIEW_ID, 'SOURCE_RECORD_BOUNDARY_EXHAUSTED');
+    }
+  }
+  const lastSource = firstSource + limit;
   const savedMergeOperations = buildSavedMergeOperations(project, projectId, entityId, limit);
   const relationRows = buildRelationRows(temporal, entityId, limit);
   const absenceIntervals = (Array.isArray(temporal?.absenceIntervals) ? temporal.absenceIntervals : [])
@@ -424,8 +436,9 @@ function buildDossier({ coreState, projectId, requestedEntityId, aggregate, temp
     },
     relationRows,
     absenceIntervals,
-    evidenceLedger: { ...buildEvidenceLedger(rows), sourceRecords: sourceRows.slice(0, limit),
-      sourceRecordCount: sourceRows.length, sourceRecordsComplete: sourceRows.length <= limit },
+    evidenceLedger: { ...buildEvidenceLedger(rows), sourceRecords: sourceRows.slice(firstSource, lastSource),
+      sourceRecordCount: sourceRows.length, sourceRecordsComplete: firstSource === 0 && sourceRows.length <= limit,
+      ...(firstSource > 0 ? { sourceRecordsHasMore: lastSource < sourceRows.length } : {}) },
     savedMergeOperations,
     evidence: buildEvidence({ dossierHash, sourceHashes: sourceHashBundle }),
   };
@@ -501,6 +514,7 @@ export function deriveAtlasEntityDossier(input = {}, buildIndex) {
         temporal: temporalResult.value,
         inbox,
         limit,
+        sourceRecordsAfter: params.sourceRecordsAfter,
         meta,
       });
     },
