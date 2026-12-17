@@ -113,18 +113,22 @@ function savedReattachmentLinks(records) {
     const lead = `${SAVED_SOURCE_LABELS[record.sourceRecordKind]} · исходно `;
     const tail = `${originalRange} · сейчас ${scene} · [${startOffset}, ${endOffset})`;
     const budget = DOSSIER_LINK_TEXT_LIMIT - maximumOrdinal - lead.length - tail.length;
-    return { record, meta: lead + clipSavedSourceText(context || 'контекст недоступен', budget) + tail };
+    const destination = JSON.stringify([sceneId, startOffset, endOffset]);
+    return { record, destination, meta: lead + clipSavedSourceText(context || 'контекст недоступен', budget) + tail };
   });
 
-  // Group by the displayed text. Reserving the ordinal in every budget keeps
-  // groups distinct even when their full excerpts differ beyond the cutoff.
-  const counts = new Map(), ordinals = new Map();
-  for (const { meta } of entries) counts.set(meta, (counts.get(meta) || 0) + 1);
-  return entries.map(({ record, meta }) => {
+  // Captions can look identical after clipping or with invisible Unicode.
+  // Sort persisted IDs to keep the ordinals stable for the same destination group.
+  const sourcesByDestination = new Map();
+  for (const { record, destination } of entries) {
+    if (!sourcesByDestination.has(destination)) sourcesByDestination.set(destination, []);
+    sourcesByDestination.get(destination).push(record.ledgerRowId);
+  }
+  for (const ids of sourcesByDestination.values()) ids.sort(compare);
+  return entries.map(({ record, destination, meta }) => {
     const { sceneId, startOffset, endOffset } = record.currentEvidenceAnchor;
-    const ordinal = (ordinals.get(meta) || 0) + 1;
-    ordinals.set(meta, ordinal);
-    const detail = counts.get(meta) > 1 ? `Источник ${ordinal} · ${meta}` : meta;
+    const ids = sourcesByDestination.get(destination);
+    const detail = ids.length > 1 ? `Источник ${ids.indexOf(record.ledgerRowId) + 1} · ${meta}` : meta;
     return {
       ...typedLink(ATLAS_DEEP_LINK_KIND.EVIDENCE, record.ledgerRowId, 'Найти сохранённую привязку', detail),
       savedReattachment: { projectId: record.projectId, entityId: record.entityId, sourceDigest: hashCanonicalValue(record),

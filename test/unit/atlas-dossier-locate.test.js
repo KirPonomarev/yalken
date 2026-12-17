@@ -524,11 +524,12 @@ test('Dossier Locate finds a saved reattachment outside Exact evidence', async (
   const neighbors = Array.from({ length: 6 }, (_, index) => 'neighbor-' + index);
   project.sceneOrder = [sceneId, ...neighbors];
   for (const id of neighbors) project.scenes[id] = { id, title: id, text: 'Anna waits.' };
-  const save = (state, sourceRecordId, reattachmentId) => transaction(state, ids.ATLAS_EVIDENCE_REATTACH, {
-    sourceRecordKind: 'decision', sourceRecordId, reattachmentId,
-    expectedSourceRecordHash: hashCanonicalValue(state.data.projects[projectId].atlas.decisions[sourceRecordId]),
-    staleEvidenceAnchor: old, newEvidenceAnchor: current, reason: 'author-reviewed',
-  });
+  const save = (state, sourceRecordId, reattachmentId, staleEvidenceAnchor = old, newEvidenceAnchor = current) =>
+    transaction(state, ids.ATLAS_EVIDENCE_REATTACH, {
+      sourceRecordKind: 'decision', sourceRecordId, reattachmentId,
+      expectedSourceRecordHash: hashCanonicalValue(state.data.projects[projectId].atlas.decisions[sourceRecordId]),
+      staleEvidenceAnchor, newEvidenceAnchor, reason: 'author-reviewed',
+    });
   const capabilitySnapshot = { platformId: 'node', capabilities: {
     atlasMentionIndex: true, 'atlas.mentionIndex': true, atlasEntityDossier: true,
     atlasObservationAggregate: true, atlasTemporalContinuity: true, atlasEvidenceReattachmentInbox: true,
@@ -626,18 +627,63 @@ test('Dossier Locate finds a saved reattachment outside Exact evidence', async (
   const ordinaryButton = labelled.buttons.find(button => button.sceneId === sceneId && button.start === '9' && button.end === '13');
   assert.match(ordinaryButton?.name, /^Locate evidence /u);
 
-  const distinctSources = structuredClone(bothLong);
-  const distinct = distinctSources.evidenceLedger.sourceRecords.find(record => record.ledgerRowId === ledgerRowId);
-  distinct.evidenceAnchor.prefixSelector = 'Different excerpt';
-  const distinctButtons = (await measureFocus(distinctSources, distinctSources)).buttons.filter(button => button.id.startsWith('atlas-ledger-source:'));
-  for (const button of distinctButtons) assert.doesNotMatch(button.name, /Источник [12]/u);
+  function overlappingSources(secondText) {
+    let sourceBook = transaction(createInitialCoreState(), ids.PROJECT_CREATE, { sceneId, title: 'Saved reattachment' });
+    sourceBook = transaction(sourceBook, ids.ATLAS_ENTITY_CREATE, { entityId, entityKind: 'character', name: 'Anna' });
+    const originals = new Map();
+    for (const [decisionId, originalText] of [[aId, original], [bId, secondText]]) {
+      sourceBook = transaction(sourceBook, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text: originalText });
+      const evidenceAnchor = anchor(sceneId, originalText, 0, 4);
+      originals.set(decisionId, evidenceAnchor);
+      sourceBook = transaction(sourceBook, ids.ATLAS_MENTION_CONFIRM,
+        { sceneId, entityId, decisionId, mentionId: evidenceAnchor.anchorId, evidenceAnchor });
+    }
+    sourceBook = transaction(sourceBook, ids.PROJECT_APPLY_TEXT_EDIT, { sceneId, text });
+    const sourceProject = sourceBook.data.projects[projectId];
+    sourceProject.sceneOrder = [sceneId, ...neighbors];
+    for (const id of neighbors) sourceProject.scenes[id] = { id, title: id, text: 'Anna waits.' };
+    const acceptedA = save(sourceBook, aId, 'overlap-a', originals.get(aId));
+    const acceptedBoth = save(acceptedA, bId, 'overlap-b', originals.get(bId));
+    return {
+      projection: read(acceptedBoth),
+      changeB: () => read(save(acceptedBoth, bId, 'overlap-b-new', originals.get(bId))),
+      separateB: () => read(save(acceptedA, bId, 'separate-b', originals.get(bId), anchor(sceneId, text, 9, 13))),
+    };
+  }
+  const exactBId = nearby.ledgerRowId;
+  const equalContexts = overlappingSources(original).projection;
+  const hiddenContext = overlappingSources('Anna walks\u200B.');
+  const overlap = hiddenContext.projection;
+  const oldSuffix = (projection, id) => projection.evidenceLedger.sourceRecords.find(record => record.ledgerRowId === id).evidenceAnchor.suffixSelector;
+  assert.equal(oldSuffix(overlap, ledgerRowId), ' walks.');
+  assert.equal(oldSuffix(overlap, exactBId), ' walks\u200B.');
+  const typedSources = async (projection) => (await measureFocus(projection, projection)).buttons
+    .filter(button => [ledgerRowId, exactBId].includes(button.id));
+  const evidenceOrdinal = button => button.name.match(/Источник (\d+)/u)?.[1];
+  assert.deepEqual((await typedSources(equalContexts)).map(evidenceOrdinal), ['1', '2']);
+  const overlappingButtons = await typedSources(overlap);
+  assert.deepEqual(overlappingButtons.map(button => [button.id, evidenceOrdinal(button), button.role, button.start, button.end]),
+    [[exactBId, '1', 'ATLAS_EVIDENCE', '4', '8'], [ledgerRowId, '2', 'ATLAS_EVIDENCE', '4', '8']],
+    'Saved sources sharing a destination must have distinct visible ordinals even with an invisible context difference');
+
+  const reversedSourceRecords = {
+    ...overlap,
+    evidenceLedger: { ...overlap.evidenceLedger, sourceRecords: [...overlap.evidenceLedger.sourceRecords].reverse() },
+  };
+  assert.deepEqual((await typedSources(reversedSourceRecords)).map(button => [button.id, evidenceOrdinal(button)]),
+    [[ledgerRowId, '2'], [exactBId, '1']]);
+  assert.deepEqual((await typedSources(hiddenContext.separateB())).map(button => [button.start, button.end, evidenceOrdinal(button)]),
+    [['9', '13', undefined], ['4', '8', undefined]]);
+  const revisedB = hiddenContext.changeB();
+  const changedOwner = await measureFocus(overlap, revisedB, { focusId: exactBId });
+  assert.deepEqual([changedOwner.focus, changedOwner.calls], ['BODY', []]);
 
   async function locate({ initial = published, fresh = initial, saved = true, otherScene = false, change,
-    reject = false, expectedReads = saved ? 1 : 0 }) {
+    reject = false, expectedReads = saved ? 1 : 0, savedEvidenceId = ledgerRowId }) {
     let ui, opens = 0, reads = 0, established = false;
     const targetEffect = [['focus', sceneId], ['select', sceneId, 4, 8, 'Anna']];
     ui = mountPublishedDossier({ projectId, entityId, sceneId, projection: structuredClone(initial), api, range: [4, 8],
-      ...(saved ? { savedEvidenceId: ledgerRowId } : {}), bridges: {
+      ...(saved ? { savedEvidenceId } : {}), bridges: {
         async open(id, payload, options) {
           opens++;
           assert.ok(otherScene && options.isCurrentPresentation());
@@ -681,6 +727,9 @@ test('Dossier Locate finds a saved reattachment outside Exact evidence', async (
   await locate({});
   await locate({ saved: false });
   await locate({ fresh: changedId, reject: true });
+  await locate({ initial: overlap, fresh: revisedB });
+  await locate({ initial: overlap, savedEvidenceId: exactBId });
+  await locate({ initial: overlap, fresh: revisedB, savedEvidenceId: exactBId, reject: true });
   await locate({ initial: partialA });
   await locate({ initial: partialA, fresh: partialB, reject: true });
   await locate({ otherScene: true, expectedReads: 2 });
