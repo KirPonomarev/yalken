@@ -5129,6 +5129,33 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   scroll-margin-block: 48px;
 }
 
+[data-atlas-diagnostics-host] {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  padding-bottom: 48px;
+}
+
+[data-atlas-diagnostics-host] :is(.right-rail-atlas-overview-section, .right-rail-atlas-overview-section__body) {
+  min-width: 0;
+}
+
+[data-atlas-diagnostics-host] .right-rail-atlas-overview-metric,
+[data-atlas-diagnostics-host] summary,
+[data-atlas-diagnostics-host] .right-rail-atlas-matrix-list-row__main {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-atlas-diagnostics-host] details:not([open]) > .right-rail-atlas-overview-section__body {
+  display: none;
+}
+
+[data-atlas-diagnostics-host] :is(summary, button, [data-atlas-diagnostics-row]):focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: -2px;
+  scroll-margin-block: 48px;
+}
+
 .right-rail-surface--atlas-diagnostics {
   display: grid;
   gap: 8px;
