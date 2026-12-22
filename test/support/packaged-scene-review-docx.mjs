@@ -5318,13 +5318,17 @@ function mac16FirstFailure() {
     at(check) { operand = check; },
     finishLink(link) { finishLink = link; },
     test(check, value) { if (!value) operand = check; return value; },
-    fail(error) {
+    fail(error, code) {
       if (emitted) return;
       emitted = true;
       try {
-        receipt('mac16-history-first-failure', { phaseName, checkpoint,
-          failure: error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception',
-          ...(operand ? { operand } : {}), ...(finishLink ? { finishLink } : {}) });
+        const failure = error?.code === 'ERR_ASSERTION' ? 'assertion' : 'exception';
+        const checkpointStatusFailure = phaseName === 'warm' && checkpoint === 'checkpoint-setup'
+          && operand === 'checkpoint-status' && failure === 'exception'
+          && (code === 'CHECKPOINT_STATUS_DEADLINE' || code === 'CHECKPOINT_STATUS_READ_REJECTED');
+        receipt('mac16-history-first-failure', { phaseName, checkpoint, failure,
+          ...(operand ? { operand } : {}), ...(finishLink ? { finishLink } : {}),
+          ...(checkpointStatusFailure ? { code } : {}) });
       } catch {
         // A failure in the diagnostic cannot replace the original error.
       }
@@ -6753,7 +6757,20 @@ async function exerciseMac16History({ driver, cdp, rendererPath, confirm, focusF
   trace.at('checkpoint-create-input');
   await click(mac16History + ' [data-scene-history-checkpoint]:not(:disabled)');
   trace.at('checkpoint-status');
-  await until(() => evaluate('document.querySelector("#status")?.textContent === "Снимок истории создан"'), 'MAC-16 new checkpoint status');
+  let checkpointStatusCode;
+  try {
+    await until(async () => {
+      try {
+        return await evaluate('document.querySelector("#status")?.textContent === "Снимок истории создан"');
+      } catch (error) {
+        checkpointStatusCode = 'CHECKPOINT_STATUS_READ_REJECTED';
+        throw error;
+      }
+    }, 'MAC-16 new checkpoint status', undefined, () => { checkpointStatusCode = 'CHECKPOINT_STATUS_DEADLINE'; });
+  } catch (error) {
+    if (checkpointStatusCode) trace.fail(error, checkpointStatusCode);
+    throw error;
+  }
   trace.at('checkpoint-created-role');
   const chosen = mac16AddedSnapshot(snapshots, selected.file, archived);
   mark('current-setup');

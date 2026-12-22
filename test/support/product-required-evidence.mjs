@@ -809,7 +809,7 @@ function mac16SaveReceipt(row, rows, sealed, child) {
     decorationKey, lateDecorationKey: mac16LateDecorationKey(rows, row, prefix, decorationKey, firstRendererCall, normalEof) };
 }
 
-function technicalReceipts(name, rows, evidence, failed, sealed, child) {
+function technicalReceipts(name, rows, evidence, failed, sealed, child, allowCheckpointStatusCode = false) {
   const keys = ['phaseName', 'checkpoint', 'operand', 'failure', 'failurePhase', 'step', 'stage',
     'name', 'pid', 'warmPid', 'coldPid', 'revision', 'positive', 'over', 'noWrite', 'saved',
     'head', 'tree', 'asarSha256', 'members', 'metadataCompanions', 'archiveBytes', 'archiveSha256',
@@ -830,6 +830,14 @@ function technicalReceipts(name, rows, evidence, failed, sealed, child) {
     const selected = scenarioPhase(row) ? { phase: row.phase } : { status: row.status };
     for (const key of keys) {
       const value = row[key];
+      if (key === 'code') {
+        const checkpointStatusCode = value === 'CHECKPOINT_STATUS_DEADLINE' || value === 'CHECKPOINT_STATUS_READ_REJECTED';
+        const historyFailure = row.phase === 'mac16-history-first-failure';
+        if ((historyFailure || checkpointStatusCode) &&
+            (!allowCheckpointStatusCode || !historyFailure || row !== firstFailure || row.phaseName !== 'warm' ||
+             row.checkpoint !== 'checkpoint-setup' || row.operand !== 'checkpoint-status' ||
+             row.failure !== 'exception' || !checkpointStatusCode)) continue;
+      }
       if (typeof value === 'boolean' || Number.isSafeInteger(value) ||
           (typeof value === 'string' && (TOKEN.test(value) || /^sha256:[a-f0-9]{64}$/u.test(value)))) selected[key] = value;
     }
@@ -893,7 +901,10 @@ export async function runProductConsumer(name, sealed, observe, run) {
       receipts: technicalReceipts(name, rows, undefined, started && !completed, sealed, { ...child, modules: null }) };
   }
   const evidence = completed && parsed && readStockEvidence(name, rows, sealed, child);
-  const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed, sealed, child);
+  const allowCheckpointStatusCode = name === 'mac16' && started && Number.isSafeInteger(child.code)
+    && child.code > 0 && child.signal === null;
+  const receipts = technicalReceipts(name, rows, evidence || undefined, started && !completed, sealed, child,
+    allowCheckpointStatusCode);
   const status = started && !completed ? 'FAIL' : evidence ? 'PASS' : 'MISSING';
   const failure = completed ? {} : {
     exit: Number.isSafeInteger(child.code) ? child.code : null,
