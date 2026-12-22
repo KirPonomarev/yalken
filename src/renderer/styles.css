@@ -4404,6 +4404,26 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   text-align: start;
 }
 
+[data-atlas-overview-host] [data-atlas-overview-graph] {
+  padding-block-end: 48px;
+}
+
+[data-atlas-overview-host] [data-atlas-overview-graph] [role="list"] {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+[data-atlas-overview-host] [data-atlas-overview-graph] :is(summary, [tabindex]) {
+  scroll-margin-block: 56px 48px;
+}
+
+[data-atlas-overview-host] [data-atlas-overview-graph] :is(summary, [tabindex]):focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: 2px;
+  background: var(--a11y-focus-surface);
+}
+
 .right-rail-atlas-entity-dossier-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
