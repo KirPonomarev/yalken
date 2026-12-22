@@ -4770,6 +4770,17 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   gap: 8px;
 }
 
+[data-atlas-continuity-ledger-host] [data-atlas-continuity-ledger-close],
+[data-atlas-continuity-ledger-host] [data-atlas-continuity-field],
+[data-atlas-continuity-ledger-host] [data-atlas-continuity-read-focus] {
+  scroll-margin-block: 56px 48px;
+}
+
+[data-atlas-continuity-ledger-host] [data-atlas-continuity-read-focus]:focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: 2px;
+}
+
 .right-rail-atlas-temporal-slider {
   display: grid;
   gap: 6px;
