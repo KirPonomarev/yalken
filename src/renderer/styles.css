@@ -4426,6 +4426,34 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+[data-atlas-entity-dossier-host] [data-atlas-entity-aliases] {
+  min-width: 0;
+}
+
+[data-atlas-entity-dossier-host] [data-atlas-entity-aliases]:not([open]) > .right-rail-atlas-overview-section__body {
+  display: none;
+}
+
+[data-atlas-entity-dossier-host] [data-atlas-entity-aliases] :is([role="list"], .right-rail-atlas-overview-row) {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+[data-atlas-entity-dossier-host] [data-atlas-entity-aliases] :is(.right-rail-atlas-overview-row__main, .right-rail-atlas-overview-row__tag) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+[data-atlas-entity-dossier-host] [data-atlas-entity-aliases] :is([role="listitem"], button, summary):focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: -2px;
+  background: var(--a11y-focus-surface);
+  scroll-margin-block: 56px 48px;
+}
+
 [data-atlas-relation-dossier-host] .right-rail-atlas-pair-evidence-controls {
   display: grid;
   gap: 6px;

@@ -10456,18 +10456,22 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
   const canRestoreFocus = restoreEditorFocus ? captureAtlasDocumentAutoFocus() : null;
   const reportsAreActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'reports';
   const diagnosticsAreActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'diagnostics';
+  const entityDossierIsActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'entity';
   const startedInReports = canRestoreFocus && reportsAreActive();
   const startedInDiagnostics = canRestoreFocus && diagnosticsAreActive();
-  const focusOwner = startedInReports || startedInDiagnostics ? document.activeElement : null;
+  const startedInEntity = canRestoreFocus && entityDossierIsActive() && typeof atlasAliasView !== 'undefined';
+  const focusOwner = startedInReports || startedInDiagnostics || startedInEntity ? document.activeElement : null;
   const reportsPublication = startedInReports ? atlasReportsPublication : null;
   const diagnosticsEpoch = startedInDiagnostics ? atlasPublicationEpoch : null;
-  const diagnosticsTab = startedInDiagnostics && focusOwner?.dataset?.atlasSurfaceButton === 'diagnostics'
-    ? focusOwner : null;
+  const focusedSurface = focusOwner?.dataset?.atlasSurfaceButton;
+  const ownsTabClick = (startedInDiagnostics && focusedSurface === 'diagnostics')
+    || (startedInEntity && focusedSurface === 'entity');
+  const focusTab = ownsTabClick ? focusOwner : null;
   let focusReleased = false;
   const releaseFocus = () => { focusReleased = true; };
   focusOwner?.addEventListener('focusout', releaseFocus, { once: true });
   // Reactivating the tab can start another read without moving focus.
-  diagnosticsTab?.addEventListener('click', releaseFocus);
+  focusTab?.addEventListener('click', releaseFocus);
   requestAnimationFrame(() => {
     const activeRow = treeContainer.querySelector('.tree__row[data-active-document="true"]');
     if (activeRow instanceof HTMLElement) {
@@ -10476,18 +10480,24 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
     if (canRestoreFocus) {
       requestAnimationFrame(() => {
         focusOwner?.removeEventListener('focusout', releaseFocus);
-        diagnosticsTab?.removeEventListener('click', releaseFocus);
+        focusTab?.removeEventListener('click', releaseFocus);
         if (!canRestoreFocus()) return;
         if (startedInReports && (focusReleased || document.activeElement !== focusOwner
           || !reportsAreActive() || atlasReportsPublication !== reportsPublication)) return;
         if (startedInDiagnostics && (focusReleased || document.activeElement !== focusOwner
           || !diagnosticsAreActive() || atlasPublicationEpoch !== diagnosticsEpoch)) return;
+        const entityDossierActive = entityDossierIsActive() && typeof atlasAliasView !== 'undefined';
+        if (entityDossierActive && (!startedInEntity || focusReleased || document.activeElement !== focusOwner)) return;
         if (reportsAreActive()) {
           if (!startedInReports || atlasReportsHost?.contains(document.activeElement)) return;
           // Do not queue another frame that could overtake a click in the report form.
           focusEditorSurface('current', { immediate: true });
         } else if (diagnosticsAreActive()) {
           if (!startedInDiagnostics || atlasDiagnosticsHost?.contains(document.activeElement)) return;
+          focusEditorSurface('current', { immediate: true });
+        } else if (entityDossierActive && (atlasAliasView?.active() || atlasEntityDossierState.state === 'loading')) {
+          if (atlasAliasView?.root.contains(document.activeElement)) return;
+          // A pending dossier can publish a focusable alias before another editor frame.
           focusEditorSurface('current', { immediate: true });
         } else {
           focusEditorSurface('current');
@@ -16570,6 +16580,7 @@ function invalidateAtlasPublications(contextChanged = false) {
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability(contextChanged);
   if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability(contextChanged);
+  if (typeof syncAtlasAliasAvailability === 'function') syncAtlasAliasAvailability();
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
@@ -22263,7 +22274,8 @@ function normalizeAtlasEntityDossier(result = {}) {
       activeObservationCount: Number.isInteger(summary.activeObservationCount) ? Math.max(0, summary.activeObservationCount) : 0,
       suppressedObservationCount: Number.isInteger(summary.suppressedObservationCount) ? Math.max(0, summary.suppressedObservationCount) : 0,
       sceneCount: Number.isInteger(summary.sceneCount) ? Math.max(0, summary.sceneCount) : 0,
-      aliasCount: Number.isInteger(summary.aliasCount) ? Math.max(0, summary.aliasCount) : 0,
+      aliasCount: Number.isSafeInteger(summary.aliasCount) && summary.aliasCount >= 0
+        && Array.isArray(source.aliases) && source.aliases.length === summary.aliasCount ? summary.aliasCount : null,
       relationCount: Number.isInteger(summary.relationCount) ? Math.max(0, summary.relationCount) : 0,
       evidenceRowCount: Number.isInteger(summary.evidenceRowCount) ? Math.max(0, summary.evidenceRowCount) : 0,
       sourceRecordEvidenceCount: Number.isInteger(summary.sourceRecordEvidenceCount) ? Math.max(0, summary.sourceRecordEvidenceCount) : 0,
@@ -22291,6 +22303,21 @@ function normalizeAtlasEntityDossier(result = {}) {
   };
 }
 
+// The bridge must still pass its full publication guard. After acceptance,
+// selecting a saved merge or evidence row only changes the adjacent form.
+function captureAtlasAliasPage() {
+  const project = currentProjectId, documentId = currentDocumentId, generation = localEditGeneration;
+  const epoch = atlasPublicationEpoch, publication = currentTreeContentPublicationId;
+  const request = atlasQueryPublicationSequences.get('atlasEntityDossier'), command = atlasCommandPublicationSequence;
+  const mapOwner = manualMapDraftOwnership, mapRevision = manualMapDraftRevision;
+  return () => project === currentProjectId && documentId === currentDocumentId && generation === localEditGeneration
+    && epoch === atlasPublicationEpoch && publication === currentTreeContentPublicationId
+    && request === atlasQueryPublicationSequences.get('atlasEntityDossier') && command === atlasCommandPublicationSequence
+    && mapOwner === manualMapDraftOwnership && mapRevision === manualMapDraftRevision;
+}
+
+let atlasAliasPublication = null;
+let atlasAliasView = null;
 let atlasReattachmentSourceWarning = null;
 let atlasReattachmentSourceNotice = null;
 
@@ -22306,9 +22333,173 @@ function updateAtlasReattachmentSourceWarning() {
   atlasReattachmentSourceNotice.textContent = visible ? 'Список источников изменился. Обновите досье.' : '';
 }
 
+function canReadAtlasEntityAliases() {
+  return typeof localDirty !== 'undefined' && !localDirty
+    && typeof lastAckedGeneration !== 'undefined' && lastAckedGeneration === localEditGeneration;
+}
+
+function syncAtlasAliasAvailability() {
+  if (currentRightTab !== 'atlas' || currentAtlasSurface !== 'entity') return;
+  if (atlasAliasPublication && atlasEntityDossierState.state === 'loading'
+    && (!atlasAliasPublication() || !canReadAtlasEntityAliases())) {
+    // Drop the pending owner's identity before the old response arrives.
+    atlasAliasPublication = null;
+    atlasEntityDossierState = normalizeAtlasEntityDossier({
+      state: 'unavailable', projectId: currentProjectId, unavailableReason: 'ATLAS_ENTITY_DOSSIER_SOURCE_CHANGED',
+    });
+    renderAtlasEntityDossierState();
+    return;
+  }
+  atlasAliasView?.sync();
+}
+
+function appendAtlasAliasRetry(parent) {
+  const owner = atlasEntityDossierState;
+  const selection = atlasSelectedEntityId;
+  const message = document.createElement('div');
+  message.className = 'right-rail-atlas-state';
+  message.setAttribute('role', 'status');
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.dataset.atlasAliasRetry = 'true';
+  retry.className = 'right-rail-atlas-action';
+  retry.textContent = 'Обновить досье';
+  const owns = () => owner === atlasEntityDossierState && owner.projectId === currentProjectId && currentProjectId
+    && currentRightTab === 'atlas' && currentAtlasSurface === 'entity' && selection === atlasSelectedEntityId
+    && atlasAliasView?.root === retry;
+  const active = () => owns() && atlasEntityDossierHost.contains(retry);
+  const sync = () => {
+    const canRead = canReadAtlasEntityAliases();
+    const text = canRead ? 'Псевдонимы недоступны. Обновите досье.' : 'Сохраните изменения, затем обновите досье.';
+    if (message.textContent !== text) message.textContent = text;
+    const disabled = !canRead || !owns();
+    if (retry.disabled !== disabled) retry.disabled = disabled;
+  };
+  retry.addEventListener('click', () => {
+    if (active() && canReadAtlasEntityAliases()) void refreshAtlasEntityDossier();
+  });
+  parent.append(message, retry);
+  atlasAliasView = { root: retry, active, sync };
+  sync();
+}
+
+function appendAtlasEntityAliases(state) {
+  const aliases = state.aliases;
+  const size = 6;
+  const owner = atlasEntityDossierState;
+  const current = atlasAliasPublication || captureAtlasAliasPage();
+  const valid = () => current() && canReadAtlasEntityAliases() && currentRightTab === 'atlas' && currentAtlasSurface === 'entity'
+    && currentProjectId === state.projectId && atlasSelectedEntityId === state.selectedEntityId
+    && owner === atlasEntityDossierState && owner.summary?.dossierHash === state.summary.dossierHash;
+  if (!valid()) return appendAtlasAliasRetry(atlasEntityDossierHost);
+
+  const total = state.summary.aliasCount === aliases.length
+    && (state.entity?.aliasCount === undefined || state.entity.aliasCount === aliases.length)
+    ? 'из ' + aliases.length : '· всего неизвестно';
+  const section = document.createElement('details');
+  section.className = 'right-rail-atlas-overview-section';
+  section.dataset.atlasEntityAliases = 'true';
+  const summary = document.createElement('summary');
+  summary.tabIndex = 0;
+  summary.textContent = `Aliases · Получено ${aliases.length} ${total}`;
+  const body = document.createElement('div');
+  body.className = 'right-rail-atlas-overview-section__body';
+  section.append(summary, body);
+  atlasEntityDossierHost.appendChild(section);
+  atlasAliasView = {
+    root: section,
+    active: () => valid() && atlasEntityDossierHost.contains(section),
+    sync() {
+      if (valid() || !atlasEntityDossierHost.contains(section)) return;
+      const fallback = document.createElement('div');
+      section.replaceWith(fallback);
+      appendAtlasAliasRetry(fallback);
+    },
+  };
+  const position = document.createElement('div');
+  position.className = 'right-rail-atlas-state';
+  position.setAttribute('role', 'status');
+  body.appendChild(position);
+  if (!aliases.length) {
+    position.textContent = 'Псевдонимы не получены.';
+    return;
+  }
+  const list = document.createElement('div');
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', 'Псевдонимы');
+  body.appendChild(list);
+  let start = 0;
+  const owns = element => valid() && atlasEntityDossierHost.contains(element);
+  // Native focus can leave a row inside the scrollport but behind the sticky tabs.
+  const reveal = row => {
+    if (document.activeElement === row && owns(row)) {
+      row.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    }
+  };
+  const button = (direction, label, step) => {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.dataset.atlasAliasPage = direction;
+    control.className = 'right-rail-atlas-action';
+    control.textContent = label;
+    control.addEventListener('click', () => {
+      if (owns(control) && !control.disabled) show(start + step, true);
+    });
+    return control;
+  };
+  const previous = button('previous', 'Предыдущие', -size);
+  const next = button('next', 'Следующие', size);
+  if (aliases.length > size) body.append(previous, next);
+
+  function navigate(event, row, index) {
+    if (event.defaultPrevented || event.isComposing || event.shiftKey || event.altKey || event.metaKey
+      || document.activeElement !== row || !owns(row)) return;
+    let target;
+    if (event.key === 'Home') target = 0;
+    else if (event.key === 'End') target = aliases.length - 1;
+    else if (event.key === 'ArrowUp') target = index - 1;
+    else if (event.key === 'ArrowDown') target = index + 1;
+    else if (event.key === 'PageUp') target = index - size;
+    else if (event.key === 'PageDown') target = index + size;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    target = Math.max(0, Math.min(target, aliases.length - 1));
+    if (target === index) reveal(row);
+    else if (target >= start && target < start + size) list.children[target - start].focus();
+    else show(target, true);
+  }
+
+  function show(index, focus) {
+    if (index < 0 || index >= aliases.length) return;
+    start = Math.floor(index / size) * size;
+    const end = Math.min(start + size, aliases.length);
+    position.textContent = `Строки ${start + 1}–${end} из ${aliases.length} полученных`;
+    list.innerHTML = '';
+    for (let i = start; i < end; i += 1) {
+      const alias = aliases[i];
+      const name = alias.value || alias.aliasId || 'alias';
+      const row = appendAtlasOverviewRow(list, name, alias.scope, alias.sceneId);
+      row.tabIndex = 0;
+      row.dataset.atlasAliasRow = String(i + 1);
+      row.setAttribute('role', 'listitem');
+      row.setAttribute('aria-posinset', String(i + 1));
+      row.setAttribute('aria-setsize', String(aliases.length));
+      row.setAttribute('aria-label', [`Псевдоним ${i + 1} из ${aliases.length}`, name, alias.scope, alias.sceneId].filter(Boolean).join(' · '));
+      row.addEventListener('focus', () => reveal(row));
+      row.addEventListener('keydown', event => navigate(event, row, i));
+    }
+    previous.disabled = start === 0;
+    next.disabled = end === aliases.length;
+    if (focus) list.children[index - start].focus();
+  }
+  show(0, false);
+}
+
 function renderAtlasEntityDossierState() {
   if (!(atlasEntityDossierHost instanceof HTMLElement)) return;
   const state = normalizeAtlasEntityDossier(atlasEntityDossierState);
+  atlasAliasView = null;
   atlasEntityDossierHost.innerHTML = '';
   atlasEntityDossierHost.dataset.atlasEntityDossierStatus = state.state;
   applyAtlasResolvedSurfaceBinding('entity', atlasEntityDossierHost, 'atlasEntityDossierProvider');
@@ -22339,6 +22530,7 @@ function renderAtlasEntityDossierState() {
     unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
     unavailable.textContent = state.unavailableReason || 'ATLAS_ENTITY_DOSSIER_UNAVAILABLE';
     atlasEntityDossierHost.appendChild(unavailable);
+    if (currentProjectId && currentAtlasSurface === 'entity') appendAtlasAliasRetry(atlasEntityDossierHost);
     return;
   }
   if (state.state === 'loading') {
@@ -22366,12 +22558,7 @@ function renderAtlasEntityDossierState() {
   if (typeof window !== 'undefined' && ['WRITER_LOCAL_ATLAS_ENTITY_CORRECTIONS_V10', 'WRITER_LOCAL_IDEA_MEANING_AUTHORING_V11', 'WRITER_LOCAL_SCENE_LANGUAGE_TAG_V12', 'WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)
     && state.savedMergeOperations) renderAtlasSavedMergeSelection(atlasEntityDossierHost, state);
 
-  if (state.aliases.length > 0) {
-    const aliases = appendAtlasOverviewSection(atlasEntityDossierHost, 'Aliases');
-    for (const alias of state.aliases.slice(0, 6)) {
-      appendAtlasOverviewRow(aliases, alias.value || alias.aliasId || 'alias', alias.scope || 'project', alias.sceneId || '');
-    }
-  }
+  if (currentAtlasSurface === 'entity') appendAtlasEntityAliases(state);
 
   const relations = appendAtlasOverviewSection(atlasEntityDossierHost, 'Relations');
   for (const relation of state.relationRows.slice(0, 8)) {
@@ -22405,29 +22592,46 @@ async function refreshAtlasEntityDossier(options = {}) {
   const current = beginAtlasQueryPublication('atlasEntityDossier', options), requestProject = currentProjectId;
   if (!current) return;
   const selection = atlasSelectedEntityId;
-  atlasEntityDossierState = {
-    ...atlasEntityDossierState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-    requestedEntityId: atlasSelectedEntityId || '',
-  };
-  renderAtlasEntityDossierState();
-  const result = await invokeWorkspaceQueryBridge(ATLAS_ENTITY_DOSSIER_QUERY_ID, {
-    projectId: currentProjectId,
-    entityId: atlasSelectedEntityId || '',
-    limit: 8,
+  const surface = currentAtlasSurface;
+  const loading = normalizeAtlasEntityDossier({
+    state: requestProject ? 'loading' : 'empty',
+    projectId: requestProject || '',
+    requestedEntityId: selection || '',
   });
-  if (!current() || selection !== atlasSelectedEntityId) return;
-  const projection = readAtlasQueryProjection(result, 'atlasEntityDossier', requestProject);
-  const nextState = projection && projection.requestedEntityId === (selection || '') ? projection
-    : { state: 'unavailable', unavailableReason: 'ATLAS_ENTITY_DOSSIER_QUERY_FAILED', projectId: requestProject };
+  atlasAliasPublication = current;
+  atlasEntityDossierState = loading;
+  renderAtlasEntityDossierState();
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_ENTITY_DOSSIER_QUERY_ID, {
+      projectId: requestProject, entityId: selection || '', limit: 8,
+    });
+  } catch {
+    result = null;
+  }
+  if (atlasEntityDossierState !== loading || selection !== atlasSelectedEntityId || requestProject !== currentProjectId
+    || currentRightTab !== 'atlas' || currentAtlasSurface !== surface) return;
+  const projection = current() && readAtlasQueryProjection(result, 'atlasEntityDossier', requestProject);
+  const selected = projection?.selectedEntityId;
+  const hash = projection?.summary?.dossierHash;
+  const matches = projection && projection.requestedEntityId === (selection || '')
+    && ['ready', 'empty'].includes(projection.state)
+    && (!selected || !selection || selected === selection)
+    && (!projection.aliases?.length || (selected && projection.entity?.entityId === selected
+      && typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)
+      && (!projection.evidence?.dossierHash || projection.evidence.dossierHash === hash)));
+  const nextState = matches ? projection : {
+    state: 'unavailable', projectId: requestProject,
+    unavailableReason: projection?.state === 'unavailable' && projection.unavailableReason || 'ATLAS_ENTITY_DOSSIER_QUERY_FAILED',
+  };
   atlasEntityDossierState = normalizeAtlasEntityDossier(nextState);
+  if (matches && selected && surface === 'entity') atlasAliasPublication = captureAtlasAliasPage();
   atlasSelectedEntityId = atlasEntityDossierState.selectedEntityId || atlasSelectedEntityId || '';
   if (ownsAtlasReattachmentSourceWarning() && getAtlasReattachmentSources(atlasEntityDossierState)) {
     atlasReattachmentSourceWarning = null;
   }
   renderAtlasEntityDossierState();
-  renderAtlasWorkspaceState();
+  if (current()) renderAtlasWorkspaceState();
 }
 
 function selectAtlasEntity(entityId = '') {
@@ -32767,6 +32971,7 @@ function markAsModified() {
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
   if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability();
+  if (typeof syncAtlasAliasAvailability === 'function') syncAtlasAliasAvailability();
 }
 
 function normalizeFontWeightPreset(value) {
@@ -36568,6 +36773,7 @@ if (window.electronAPI) {
     if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
     if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
     if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability();
+    if (typeof syncAtlasAliasAvailability === 'function') syncAtlasAliasAvailability();
     if (typeof invalidateVisibleAtlasGlobalCompositeSource === 'function') invalidateVisibleAtlasGlobalCompositeSource();
   });
 }
