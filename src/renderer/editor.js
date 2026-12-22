@@ -1020,6 +1020,7 @@ let atlasMatricesKeyboardBound = false;
 let atlasMatrixListView = null;
 let atlasMatrixListReturn = null;
 let atlasHeatmapExplicitOpen = false;
+let atlasHeatmapPublication = null;
 let atlasHeatmapState = {
   state: 'empty',
   projectId: '',
@@ -15604,7 +15605,6 @@ function refreshActiveAtlasSurface(options = {}) {
   }
   if (surface === 'heatmap') {
     atlasHeatmapExplicitOpen = true;
-    renderAtlasHeatmapState();
     return refreshAtlasHeatmap(options);
   }
   if (surface === 'temporal') {
@@ -15621,9 +15621,11 @@ function refreshActiveAtlasSurface(options = {}) {
 }
 
 function setCurrentAtlasSurface(surfaceId, options = {}) {
+  setCurrentAtlasSurface.cancelTabFocus?.();
   const previous = currentAtlasSurface;
   currentAtlasSurface = normalizeAtlasSurface(surfaceId);
   if (previous === 'journey' && currentAtlasSurface !== previous) atlasJourneyEntityDraftOwner = null;
+  if (previous === 'heatmap' && currentAtlasSurface !== previous && typeof atlasHeatmapPublication !== 'undefined' && atlasHeatmapExplicitOpen) resetAtlasHeatmapPresentation();
   if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
     atlasBookLocateIntent.revoked = true;
   }
@@ -15646,7 +15648,26 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
     && (previous === 'relation' || matrixReturn.tab)) clearAtlasMatrixListReturn();
   if (options.focus === true && !returningToMatrixList) {
     const button = atlasSurfaceButtons.find((item) => item instanceof HTMLElement && item.dataset.atlasSurfaceButton === currentAtlasSurface);
-    requestAnimationFrame(() => button?.focus({ preventScroll: true }));
+    if (previous === 'heatmap' || currentAtlasSurface === 'heatmap') {
+      button?.focus({ preventScroll: true });
+    } else if (button && options.focusOwner instanceof HTMLElement && document.activeElement === options.focusOwner) {
+      const owner = options.focusOwner;
+      const cancel = () => {
+        owner.removeEventListener?.('focusout', cancel);
+        if (setCurrentAtlasSurface.cancelTabFocus === cancel) setCurrentAtlasSurface.cancelTabFocus = null;
+      };
+      setCurrentAtlasSurface.cancelTabFocus = cancel;
+      owner.addEventListener('focusout', cancel, { once: true });
+      requestAnimationFrame(() => {
+        if (setCurrentAtlasSurface.cancelTabFocus !== cancel) return;
+        cancel();
+        if (document.activeElement === owner && currentRightTab === 'atlas'
+          && currentAtlasSurface === button.dataset.atlasSurfaceButton
+          && button.isConnected && !button.hidden && !button.disabled) {
+          button.focus({ preventScroll: true });
+        }
+      });
+    }
   }
   if (options.refresh !== false) {
     refreshActiveAtlasSurface();
@@ -15728,6 +15749,7 @@ function applyRightTab(tab) {
   if (environmentChanged && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   if (environmentChanged && tab !== 'atlas') {
     if (typeof atlasMatrixListReturn !== 'undefined') clearAtlasMatrixListReturn();
+    if (currentAtlasSurface === 'heatmap' && typeof atlasHeatmapPublication !== 'undefined') resetAtlasHeatmapPresentation();
     atlasJourneyEntityDraftOwner = null;
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
@@ -16504,6 +16526,7 @@ function manualMapText(value, fallback = '') {
 
 function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
+  if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
@@ -23793,7 +23816,7 @@ function handleAtlasMatrixGridClick(event) {
   }
   const heatmapOpen = event.target instanceof Element ? event.target.closest('[data-atlas-heatmap-open]') : null;
   if (heatmapOpen instanceof HTMLElement && atlasMatricesHost instanceof HTMLElement && atlasMatricesHost.contains(heatmapOpen)) {
-    openAtlasHeatmapSurface();
+    openAtlasHeatmapSurface(heatmapOpen);
     return;
   }
   const temporalLayoutOpen = event.target instanceof Element ? event.target.closest('[data-atlas-temporal-layout-open]') : null;
@@ -24207,17 +24230,67 @@ async function refreshAtlasMatrices(options = {}) {
   render(current);
 }
 
+function isAtlasHeatmapActive() {
+  return atlasHeatmapExplicitOpen === true && currentRightTab === 'atlas' && currentAtlasSurface === 'heatmap';
+}
+
+function ownsAtlasHeatmapEscape(event) {
+  return event.key === 'Escape' && !(event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)
+    && isAtlasHeatmapActive() && event.target === document.activeElement && atlasHeatmapHost?.contains(event.target);
+}
+
+function canReadAtlasHeatmap() {
+  return Boolean(currentProjectId) && !localDirty && localEditGeneration === lastAckedGeneration;
+}
+
+function atlasHeatmapUnavailableText(reason) {
+  if (reason === 'ATLAS_SOURCE_UNSAVED' || reason === 'ATLAS_HEATMAP_SOURCE_CHANGED') {
+    return canReadAtlasHeatmap() ? 'Снимок тепловой карты устарел. Обновите карту.'
+      : 'Сохраните изменения, затем обновите тепловую карту.';
+  }
+  return 'Не удалось получить тепловую карту. Обновите карту для повторного чтения.';
+}
+
+function setAtlasHeatmapUnavailable(reason) {
+  atlasHeatmapPublication = null;
+  atlasHeatmapState = normalizeAtlasHeatmap({ state: 'unavailable', projectId: currentProjectId || '', unavailableReason: reason });
+  renderAtlasHeatmapState();
+}
+
+function syncAtlasHeatmapAvailability() {
+  if (!isAtlasHeatmapActive()) return;
+  if (atlasHeatmapPublication && (!canReadAtlasHeatmap() || !atlasHeatmapPublication.current())) {
+    setAtlasHeatmapUnavailable(canReadAtlasHeatmap() ? 'ATLAS_HEATMAP_SOURCE_CHANGED' : 'ATLAS_SOURCE_UNSAVED');
+    return;
+  }
+  if (atlasHeatmapState.state === 'unavailable') {
+    const retry = atlasHeatmapHost?.querySelector('[data-atlas-heatmap-retry]');
+    const status = atlasHeatmapHost?.querySelector('[data-atlas-heatmap-unavailable]');
+    if (retry) retry.disabled = !canReadAtlasHeatmap();
+    if (status) status.textContent = atlasHeatmapUnavailableText(atlasHeatmapState.unavailableReason);
+  }
+}
+
+function resetAtlasHeatmapPresentation() {
+  atlasHeatmapExplicitOpen = false;
+  atlasHeatmapPublication = null;
+  atlasHeatmapState = normalizeAtlasHeatmap();
+  renderAtlasHeatmapState();
+}
+
 function renderAtlasHeatmapState() {
   if (!(atlasHeatmapHost instanceof HTMLElement)) return;
-  if (atlasHeatmapShell instanceof HTMLElement) {
-    atlasHeatmapShell.hidden = !isAtlasSurfaceActive('heatmap') || atlasHeatmapExplicitOpen !== true;
-  }
+  const active = isAtlasHeatmapActive(), previouslyFocused = document.activeElement;
+  const restoreFocus = active && atlasHeatmapHost.contains(previouslyFocused);
+  if (atlasHeatmapShell instanceof HTMLElement) atlasHeatmapShell.hidden = !active;
   atlasHeatmapHost.innerHTML = '';
-  atlasHeatmapHost.dataset.atlasHeatmapStatus = atlasHeatmapExplicitOpen ? atlasHeatmapState.state : 'closed';
+  atlasHeatmapHost.dataset.atlasHeatmapStatus = active ? atlasHeatmapState.state : 'closed';
   applyAtlasResolvedSurfaceBinding('heatmap', atlasHeatmapHost, 'atlasHeatmapProvider');
-  if (atlasHeatmapExplicitOpen !== true) return;
+  if (!active) return;
 
-  const state = normalizeAtlasHeatmap(atlasHeatmapState);
+  const bound = atlasHeatmapState, state = normalizeAtlasHeatmap(bound);
+  const ownsControl = element => isAtlasHeatmapActive() && bound === atlasHeatmapState && atlasHeatmapHost.contains(element);
+  const ownsData = element => ownsControl(element) && canReadAtlasHeatmap() && atlasHeatmapPublication?.current() === true;
   const header = document.createElement('div');
   header.className = 'right-rail-atlas-matrices-head right-rail-atlas-heatmap-head';
   const label = document.createElement('div');
@@ -24225,20 +24298,22 @@ function renderAtlasHeatmapState() {
   label.textContent = 'Heatmap';
   const title = document.createElement('strong');
   title.className = 'right-rail-atlas-matrices-title';
-  title.textContent = 'Atlas density heatmap';
+  title.textContent = 'Тепловая карта · вся книга';
   const hash = document.createElement('span');
   hash.className = 'right-rail-atlas-overview-hash';
   hash.textContent = state.summary.heatmapHash ? state.summary.heatmapHash.slice(0, 8) : state.state;
   header.append(label, title, hash);
   atlasHeatmapHost.appendChild(header);
 
-  const metrics = document.createElement('div');
-  metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
-  appendAtlasOverviewMetric(metrics, 'tiles', state.summary.renderedTileCount);
-  appendAtlasOverviewMetric(metrics, 'omitted', state.summary.omittedTileCount, state.viewportBudgetProof?.clippingHonest ? 'reviewRequired' : 'current');
-  appendAtlasOverviewMetric(metrics, 'max', state.summary.maxObservationCount);
-  appendAtlasOverviewMetric(metrics, 'budget', state.viewportBudgetProof?.tileLimit || 0);
-  atlasHeatmapHost.appendChild(metrics);
+  if (state.state === 'ready' || state.state === 'empty') {
+    const metrics = document.createElement('div');
+    metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
+    appendAtlasOverviewMetric(metrics, 'Ячеек карты', state.summary.renderedTileCount);
+    appendAtlasOverviewMetric(metrics, 'Ячеек вне карты', state.summary.omittedTileCount, state.viewportBudgetProof?.clippingHonest ? 'reviewRequired' : 'current');
+    appendAtlasOverviewMetric(metrics, 'Макс. наблюдений', state.summary.maxObservationCount);
+    appendAtlasOverviewMetric(metrics, 'Лимит ячеек', state.viewportBudgetProof?.tileLimit || 0);
+    atlasHeatmapHost.appendChild(metrics);
+  }
 
   const actionBar = document.createElement('div');
   actionBar.className = 'right-rail-atlas-action-bar';
@@ -24246,34 +24321,52 @@ function renderAtlasHeatmapState() {
   closeButton.type = 'button';
   closeButton.className = 'right-rail-atlas-action';
   closeButton.dataset.atlasHeatmapClose = 'true';
-  closeButton.textContent = 'Close';
+  closeButton.textContent = 'К матрицам';
+  closeButton.addEventListener('click', () => { if (ownsControl(closeButton)) closeAtlasHeatmapSurface(); });
   actionBar.appendChild(closeButton);
   atlasHeatmapHost.appendChild(actionBar);
+  if (restoreFocus && (document.activeElement === document.body || document.activeElement === previouslyFocused)) {
+    closeButton.focus({ preventScroll: true });
+  }
 
-  if (state.state === 'unavailable') {
+  if (state.state === 'unavailable' || state.state === 'stale') {
     const unavailable = document.createElement('div');
     unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_HEATMAP_UNAVAILABLE';
+    unavailable.dataset.atlasHeatmapUnavailable = 'true';
+    unavailable.setAttribute('role', 'status');
+    unavailable.textContent = atlasHeatmapUnavailableText(state.unavailableReason);
     atlasHeatmapHost.appendChild(unavailable);
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'right-rail-atlas-action';
+    retry.dataset.atlasHeatmapRetry = 'true';
+    retry.textContent = 'Обновить карту';
+    retry.disabled = !canReadAtlasHeatmap();
+    retry.addEventListener('click', () => {
+      if (ownsControl(retry) && canReadAtlasHeatmap()) void refreshAtlasHeatmap();
+    });
+    actionBar.appendChild(retry);
     return;
   }
   if (state.state === 'loading') {
     const loading = document.createElement('div');
     loading.className = 'right-rail-atlas-state';
-    loading.textContent = 'Atlas heatmap загружается только после явного открытия.';
+    loading.setAttribute('role', 'status');
+    loading.textContent = 'Тепловая карта загружается.';
     atlasHeatmapHost.appendChild(loading);
     return;
   }
   if (state.state === 'empty') {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
-    empty.textContent = 'Heatmap appears after entity-scene observations exist.';
+    empty.textContent = 'Тепловая карта появится после наблюдений в сценах.';
     atlasHeatmapHost.appendChild(empty);
+    appendAtlasHeatmapTextRows(atlasHeatmapHost, state.degradedVisualFallback, ownsData);
     return;
   }
 
   const packet = state.tilePacket;
-  const tableSection = appendAtlasOverviewSection(atlasHeatmapHost, 'Density tiles', { open: true });
+  const tableSection = appendAtlasOverviewSection(atlasHeatmapHost, 'Таблица плотности наблюдений', { open: true });
   const wrapper = document.createElement('div');
   wrapper.className = 'right-rail-atlas-matrix-wrap';
   const table = document.createElement('table');
@@ -24288,25 +24381,37 @@ function renderAtlasHeatmapState() {
   headRow.setAttribute('role', 'row');
   const corner = document.createElement('th');
   corner.scope = 'col';
-  corner.textContent = 'Scene';
+  corner.textContent = 'Сцена';
   headRow.appendChild(corner);
-  for (const column of packet.columns) {
+  const distinctTitles = (titles, unit) => {
+    const keys = titles.map(title => title.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase());
+    const counts = new Map();
+    for (const key of keys) counts.set(key, (counts.get(key) || 0) + 1);
+    return titles.map((title, index) => title + (counts.get(keys[index]) > 1 ? ` · ${unit} ${index + 1}` : ''));
+  };
+  const sceneTitles = distinctTitles(packet.columns.map(column => column.sceneTitle || column.sceneId || 'Сцена'), 'столбец');
+  const entityTitles = distinctTitles(packet.rows.map(row => row.name || row.entityId || 'Сущность'), 'строка');
+  for (const title of sceneTitles) {
     const th = document.createElement('th');
     th.scope = 'col';
     th.setAttribute('role', 'columnheader');
-    th.textContent = column.sceneTitle || column.sceneId || 'Scene';
+    th.textContent = title;
     headRow.appendChild(th);
   }
   thead.appendChild(headRow);
   table.appendChild(thead);
   const tbody = document.createElement('tbody');
   const tilesByPosition = new Map(packet.tiles.map((tile) => [`${tile.rowIndex}:${tile.columnIndex}`, tile]));
+  const cells = [];
+  let tabCell = null;
   packet.rows.forEach((row, rowIndex) => {
+    const rowCells = [];
+    cells.push(rowCells);
     const tr = document.createElement('tr');
     tr.setAttribute('role', 'row');
     const rowHeader = document.createElement('th');
     rowHeader.scope = 'row';
-    rowHeader.textContent = row.name || row.entityId || 'Entity';
+    rowHeader.textContent = entityTitles[rowIndex];
     tr.appendChild(rowHeader);
     packet.columns.forEach((column, columnIndex) => {
       const tile = tilesByPosition.get(`${rowIndex}:${columnIndex}`) || {};
@@ -24314,8 +24419,38 @@ function renderAtlasHeatmapState() {
       td.setAttribute('role', 'gridcell');
       td.dataset.atlasHeatmapTile = 'true';
       td.dataset.atlasHeatmapBand = tile.intensityBand || 'none';
-      td.setAttribute('aria-label', tile.ariaLabel || `${rowHeader.textContent} in ${column.sceneTitle || 'Scene'}: no rendered heatmap tile`);
+      const label = tile.ariaLabel || `${rowHeader.textContent} · ${column.sceneTitle || column.sceneId || 'Сцена'}: ячейка не передана`;
+      td.setAttribute('aria-label', `${label} · строка ${rowIndex + 1}, столбец ${columnIndex + 1}`);
       td.textContent = Number.isInteger(tile.observationCount) ? String(tile.observationCount) : '·';
+      td.tabIndex = tabCell ? -1 : 0;
+      if (!tabCell) tabCell = td;
+      rowCells.push(td);
+      td.addEventListener('focus', () => {
+        if (!ownsData(td)) return;
+        tabCell.tabIndex = -1;
+        tabCell = td;
+        td.tabIndex = 0;
+        td.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      });
+      td.addEventListener('keydown', event => {
+        if (!ownsData(td)) return;
+        const key = event.key, lastRow = cells.length - 1, lastColumn = rowCells.length - 1;
+        let nextRow = rowIndex, nextColumn = columnIndex;
+        if (key === 'ArrowUp') nextRow = Math.max(0, rowIndex - 1);
+        else if (key === 'ArrowDown') nextRow = Math.min(lastRow, rowIndex + 1);
+        else if (key === 'ArrowLeft') nextColumn = Math.max(0, columnIndex - 1);
+        else if (key === 'ArrowRight') nextColumn = Math.min(lastColumn, columnIndex + 1);
+        else if (key === 'Home') { nextColumn = 0; if (event.ctrlKey) nextRow = 0; }
+        else if (key === 'End') { nextColumn = lastColumn; if (event.ctrlKey) nextRow = lastRow; }
+        else return;
+        event.preventDefault();
+        event.stopPropagation();
+        const target = cells[nextRow]?.[nextColumn];
+        if (target && ownsData(target)) {
+          if (target === document.activeElement) target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+          else target.focus({ preventScroll: true });
+        }
+      });
       tr.appendChild(td);
     });
     tbody.appendChild(tr);
@@ -24324,7 +24459,8 @@ function renderAtlasHeatmapState() {
   wrapper.appendChild(table);
   tableSection.appendChild(wrapper);
 
-  const legendSection = appendAtlasOverviewSection(atlasHeatmapHost, 'Legend and fallback', { open: false });
+  const legendSection = appendAtlasOverviewSection(atlasHeatmapHost,
+    `Легенда и текстовый список · ${state.degradedVisualFallback.length} строк`, { open: false });
   const legend = document.createElement('div');
   legend.className = 'right-rail-atlas-heatmap-legend';
   for (const band of state.legend.bands) {
@@ -24335,57 +24471,122 @@ function renderAtlasHeatmapState() {
     legend.appendChild(item);
   }
   legendSection.appendChild(legend);
-  appendAtlasMatrixListRows(legendSection, state.degradedVisualFallback.map((row) => ({
-    entityName: row.entityName,
-    sceneTitle: row.sceneTitle,
-    appearanceCount: row.observationCount,
-    evidenceAnchorIds: Array.from({ length: row.evidenceAnchorCount || 0 }, (_, index) => String(index)),
-  })), 'entityScene', Math.max(0, state.degradedVisualFallback.length - 12));
+  appendAtlasHeatmapTextRows(legendSection, state.degradedVisualFallback, ownsData);
 
   if (state.viewportBudgetProof?.clippingHonest) {
     const budget = document.createElement('div');
     budget.className = 'right-rail-atlas-state';
-    budget.textContent = `Virtualized ${state.viewportBudgetProof.renderedTileCount || 0}/${state.viewportBudgetProof.totalTileCount || 0} tiles. Typing path stays nonblocking.`;
+    const proof = state.viewportBudgetProof;
+    budget.textContent = `Окно таблицы: ${proof.visibleRows} из ${proof.totalRows} сущностей · ${proof.visibleColumns} из ${proof.totalColumns} сцен.`;
     atlasHeatmapHost.appendChild(budget);
   }
 }
 
-function closeAtlasHeatmapSurface() {
-  atlasHeatmapExplicitOpen = false;
-  setCurrentAtlasSurface('matrices', { refresh: true });
-  renderAtlasHeatmapState();
+function appendAtlasHeatmapTextRows(parent, rows, ownsData) {
+  const status = document.createElement('div');
+  status.className = 'right-rail-atlas-state';
+  status.textContent = `Доступно ${rows.length} полученных строк · лимит запроса 16. Общее число строк не передаётся.`;
+  parent.appendChild(status);
+  if (!rows.length) return;
+
+  const list = document.createElement('div');
+  list.className = 'right-rail-atlas-matrix-list';
+  list.dataset.atlasHeatmapTextList = 'true';
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', 'Наблюдения по сущностям и сценам');
+  const titles = rows.map(row => `${row.entityName || row.entityId || 'Сущность'} · ${row.sceneTitle || row.sceneId || 'Сцена'}`);
+  const keys = titles.map(title => title.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase());
+  const counts = new Map();
+  for (const key of keys) counts.set(key, (counts.get(key) || 0) + 1);
+  const number = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'нет данных';
+  const items = [];
+  rows.forEach((row, index) => {
+    const item = document.createElement('div');
+    item.className = 'right-rail-atlas-matrix-list-row';
+    item.dataset.atlasHeatmapTextRow = String(index + 1);
+    item.setAttribute('role', 'listitem');
+    item.tabIndex = 0;
+    const main = document.createElement('span');
+    main.className = 'right-rail-atlas-matrix-list-row__main';
+    main.textContent = titles[index] + (counts.get(keys[index]) > 1 ? ` · строка ${index + 1}` : '');
+    const meta = document.createElement('span');
+    meta.className = 'right-rail-atlas-matrix-list-row__meta';
+    meta.textContent = `Наблюдений ${number(row.observationCount)} · якорей ${number(row.evidenceAnchorCount)}`
+      + (row.visibleInHeatmap === false ? ' · вне показанной таблицы' : '');
+    item.append(main, meta);
+    item.setAttribute('aria-label', `Строка ${index + 1} из ${rows.length} · ${main.textContent} · ${meta.textContent}`);
+    items.push(item);
+    item.addEventListener('keydown', event => {
+      if (!ownsData(item)) return;
+      const key = event.key;
+      let next = index;
+      if (key === 'ArrowUp' || key === 'ArrowLeft') next = Math.max(0, index - 1);
+      else if (key === 'ArrowDown' || key === 'ArrowRight') next = Math.min(items.length - 1, index + 1);
+      else if (key === 'Home') next = 0;
+      else if (key === 'End') next = items.length - 1;
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (ownsData(items[next])) items[next].focus();
+    });
+    list.appendChild(item);
+  });
+  parent.appendChild(list);
 }
 
-function openAtlasHeatmapSurface() {
+function closeAtlasHeatmapSurface() {
+  if (!isAtlasHeatmapActive()) return;
+  resetAtlasHeatmapPresentation();
+  setCurrentAtlasSurface('matrices', { refresh: true });
+  atlasSurfaceButtons.find(button => button.dataset.atlasSurfaceButton === 'matrices')?.focus({ preventScroll: true });
+}
+
+function openAtlasHeatmapSurface(opener) {
+  if (currentRightTab !== 'atlas' || currentAtlasSurface !== 'matrices' || !(opener instanceof HTMLElement)
+    || !atlasMatricesHost.contains(opener) || opener.disabled) return;
   atlasHeatmapExplicitOpen = true;
   setCurrentAtlasSurface('heatmap', { refresh: false });
-  renderAtlasHeatmapState();
-  refreshAtlasHeatmap();
+  void refreshAtlasHeatmap();
+  atlasHeatmapHost.querySelector('[data-atlas-heatmap-close]')?.focus({ preventScroll: true });
 }
 
 async function refreshAtlasHeatmap(options = {}) {
-  if (currentRightTab !== 'atlas') return;
-  if (atlasHeatmapExplicitOpen !== true) return;
+  if (!isAtlasHeatmapActive()) return;
   const current = beginAtlasQueryPublication('atlasHeatmap', options), requestProject = currentProjectId;
   if (!current) return;
-  atlasHeatmapState = {
-    ...atlasHeatmapState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-  };
+  atlasHeatmapPublication = null;
+  if (requestProject && !canReadAtlasHeatmap()) return setAtlasHeatmapUnavailable('ATLAS_SOURCE_UNSAVED');
+  const publication = { current };
+  atlasHeatmapPublication = publication;
+  atlasHeatmapState = normalizeAtlasHeatmap({ state: requestProject ? 'loading' : 'empty', projectId: requestProject || '' });
   renderAtlasHeatmapState();
-  const result = await invokeWorkspaceQueryBridge(ATLAS_HEATMAP_QUERY_ID, {
-    projectId: currentProjectId,
-    explicitOpen: atlasHeatmapExplicitOpen === true,
-    rowLimit: 10,
-    columnLimit: 10,
-    tileLimit: 64,
-    listLimit: 16,
-  });
-  if (!current() || atlasHeatmapExplicitOpen !== true) return;
-  const nextState = readAtlasQueryProjection(result, 'atlasHeatmap', requestProject)
-    || { state: 'unavailable', unavailableReason: 'ATLAS_HEATMAP_QUERY_FAILED', projectId: requestProject };
-  atlasHeatmapState = normalizeAtlasHeatmap(nextState);
+  if (!requestProject) return;
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_HEATMAP_QUERY_ID, {
+      projectId: requestProject,
+      explicitOpen: true,
+      rowLimit: 10,
+      columnLimit: 10,
+      tileLimit: 64,
+      listLimit: 16,
+    });
+  } catch {
+    result = null;
+  }
+  if (publication !== atlasHeatmapPublication || !isAtlasHeatmapActive()) return;
+  if (!current() || !canReadAtlasHeatmap()) {
+    return setAtlasHeatmapUnavailable(canReadAtlasHeatmap() ? 'ATLAS_HEATMAP_SOURCE_CHANGED' : 'ATLAS_SOURCE_UNSAVED');
+  }
+  const projection = readAtlasQueryProjection(result, 'atlasHeatmap', requestProject);
+  if (!projection || !['ready', 'empty'].includes(projection.state)) {
+    return setAtlasHeatmapUnavailable(projection?.unavailableReason || 'ATLAS_HEATMAP_QUERY_FAILED');
+  }
+  const next = normalizeAtlasHeatmap(projection);
+  if (next.state === 'ready' && ![next.summary.heatmapHash, next.summary.matrixHash].every(hash => /^[a-f0-9]{64}$/.test(hash))) {
+    return setAtlasHeatmapUnavailable('ATLAS_HEATMAP_SOURCE_CHANGED');
+  }
+  atlasHeatmapState = next;
   renderAtlasHeatmapState();
 }
 
@@ -32292,6 +32493,7 @@ function markAsModified() {
   scheduleAutoSave();
   if (typeof atlasLanguageAnalysisView !== 'undefined' && atlasLanguageAnalysisView) renderAtlasLanguageAnalysis();
   if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
+  if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
 }
 
 function normalizeFontWeightPreset(value) {
@@ -34555,6 +34757,7 @@ if (atlasSurfaceNav) {
     setCurrentAtlasSurface(buttons[nextIndex].dataset.atlasSurfaceButton || 'currentScene', {
       refresh: true,
       focus: true,
+      focusOwner: activeButton,
       matrixReturnTab: buttons[nextIndex],
     });
   });
@@ -34713,11 +34916,12 @@ atlasRelationDossierHost?.addEventListener('click', async (event) => {
   action.disabled = false;
 });
 
-atlasHeatmapHost?.addEventListener('click', (event) => {
-  const closeButton = event.target instanceof Element
-    ? event.target.closest('[data-atlas-heatmap-close]')
-    : null;
-  if (!(closeButton instanceof HTMLButtonElement)) return;
+atlasHeatmapHost?.addEventListener('keydown', (event) => {
+  if (!ownsAtlasHeatmapEscape(event) || event.defaultPrevented || event.isComposing || event.keyCode === 229
+    || fullEnvironmentComposing || legacyCompositionActive || isLinkDialogOpen() || activeNumberingDialog
+    || event.docxImportPreviewOwnsKeydown || event.importSurfaceOwnsKeydown || event.exportSurfaceOwnsKeydown) return;
+  event.preventDefault();
+  event.stopPropagation();
   closeAtlasHeatmapSurface();
 });
 
@@ -34944,6 +35148,7 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape' && rightRailOverlayOpen) {
     if (event.target?.id === 'atlas-overview-search' && atlasOverviewPublication?.ownsSearchEscape?.(event)) return;
+    if (typeof ownsAtlasHeatmapEscape === 'function' && ownsAtlasHeatmapEscape(event)) return;
     event.preventDefault();
     event.stopPropagation();
     setRightRailOverlayOpen(false);
@@ -36087,6 +36292,7 @@ if (window.electronAPI) {
     void refreshVisibleCommentProjection();
     updateInspectorSnapshot();
     if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
+    if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
     if (typeof invalidateVisibleAtlasGlobalCompositeSource === 'function') invalidateVisibleAtlasGlobalCompositeSource();
   });
 }

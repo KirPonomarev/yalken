@@ -5045,6 +5045,45 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   background: rgba(62, 111, 76, 0.28);
 }
 
+[data-atlas-heatmap-host] {
+  padding-bottom: 48px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-atlas-heatmap-host] .right-rail-atlas-overview-section,
+[data-atlas-heatmap-host] .right-rail-atlas-overview-section__body,
+[data-atlas-heatmap-host] .right-rail-atlas-matrix-wrap {
+  min-width: 0;
+}
+
+[data-atlas-heatmap-host] .right-rail-atlas-matrix-wrap {
+  padding-bottom: 16px;
+  scroll-behavior: auto;
+}
+
+[data-atlas-heatmap-host] .right-rail-atlas-heatmap th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-atlas-heatmap-host] :is(button, summary, [data-atlas-heatmap-tile]):focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: -2px;
+  scroll-margin-block: 48px;
+}
+
+[data-atlas-heatmap-host] [data-atlas-heatmap-text-list] :is(.right-rail-atlas-matrix-list-row__main, .right-rail-atlas-matrix-list-row__meta) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-atlas-heatmap-host] [data-atlas-heatmap-text-row]:focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: -2px;
+  scroll-margin-block: 48px;
+}
+
 .right-rail-atlas-heatmap-legend {
   display: flex;
   flex-wrap: wrap;
