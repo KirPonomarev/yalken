@@ -10459,19 +10459,24 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
   const entityDossierIsActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'entity';
   const relationDossierIsActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'relation'
     && typeof atlasRelationHistoryView !== 'undefined';
+  const overviewIsActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'overview'
+    && typeof atlasOverviewPublication !== 'undefined';
   const startedInReports = canRestoreFocus && reportsAreActive();
   const startedInDiagnostics = canRestoreFocus && diagnosticsAreActive();
   const startedInEntity = canRestoreFocus && entityDossierIsActive() && typeof atlasAliasView !== 'undefined';
   const startedInRelation = canRestoreFocus && relationDossierIsActive();
-  const focusOwner = startedInReports || startedInDiagnostics || startedInEntity || startedInRelation
+  const startedInOverview = canRestoreFocus && overviewIsActive();
+  const focusOwner = startedInReports || startedInDiagnostics || startedInEntity || startedInRelation || startedInOverview
     ? document.activeElement : null;
+  const overviewEpoch = startedInOverview ? atlasPublicationEpoch : null;
   const relationEpoch = startedInRelation ? atlasPublicationEpoch : null;
   const reportsPublication = startedInReports ? atlasReportsPublication : null;
   const diagnosticsEpoch = startedInDiagnostics ? atlasPublicationEpoch : null;
   const focusedSurface = focusOwner?.dataset?.atlasSurfaceButton;
   const ownsTabClick = (startedInDiagnostics && focusedSurface === 'diagnostics')
     || (startedInEntity && focusedSurface === 'entity')
-    || (startedInRelation && focusedSurface === 'relation');
+    || (startedInRelation && focusedSurface === 'relation')
+    || (startedInOverview && focusedSurface === 'overview');
   const focusTab = ownsTabClick ? focusOwner : null;
   let focusReleased = false;
   const releaseFocus = () => { focusReleased = true; };
@@ -10494,6 +10499,8 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
           || !diagnosticsAreActive() || atlasPublicationEpoch !== diagnosticsEpoch)) return;
         if (startedInRelation && (focusReleased || document.activeElement !== focusOwner
           || !relationDossierIsActive() || atlasPublicationEpoch !== relationEpoch)) return;
+        if (startedInOverview && (focusReleased || document.activeElement !== focusOwner
+          || !overviewIsActive() || atlasPublicationEpoch !== overviewEpoch)) return;
         const entityDossierActive = entityDossierIsActive() && typeof atlasAliasView !== 'undefined';
         if (entityDossierActive && (!startedInEntity || focusReleased || document.activeElement !== focusOwner)) return;
         if (reportsAreActive()) {
@@ -10510,6 +10517,11 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
             && history.sections.some(({ details }) => details.contains(document.activeElement))) return;
           // Pending and empty replies must not leave a later Writer focus queued.
           focusEditorSurface('current', { immediate: true });
+        } else if (overviewIsActive()) {
+          const graph = atlasOverviewPublication?.graph;
+          if (!startedInOverview || graph?.root.contains(document.activeElement)) return;
+          // A graph row or tab can take focus before the next animation frame.
+          focusEditorSurface('current', { immediate: Boolean(graph) || focusedSurface === 'overview' });
         } else if (entityDossierActive && (atlasAliasView?.active() || atlasEntityDossierState.state === 'loading')) {
           if (atlasAliasView?.root.contains(document.activeElement)) return;
           // A pending dossier can publish a focusable alias before another editor frame.
@@ -16592,6 +16604,7 @@ function manualMapText(value, fallback = '') {
 
 function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
+  if (typeof atlasOverviewPublication !== 'undefined') atlasOverviewPublication?.graph?.retire();
   if (typeof retireAtlasRelationHistory === 'function') retireAtlasRelationHistory();
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability(contextChanged);
@@ -21751,6 +21764,79 @@ function appendAtlasOverviewSearch(parent, state) {
   update();
 }
 
+function appendAtlasOverviewGraph(parent, state) {
+  const preview = state.graphPreview;
+  const clusters = preview.clusters;
+  const graph = appendAtlasOverviewSection(parent, 'Граф');
+  const details = graph.parentElement;
+  details.dataset.atlasOverviewGraph = '';
+  const publication = atlasOverviewPublication;
+  if (publication) {
+    publication.graph = {
+      root: details,
+      retire() {
+        publication.graph = null;
+        graph.replaceChildren();
+        details.children[0].textContent = 'Граф · Обзор устарел';
+      },
+    };
+  }
+  const current = () => checkAtlasOverviewAction(publication, details)
+    && state.summary.overviewHash === atlasOverviewState.summary.overviewHash;
+  const reveal = event => {
+    if (current()) event.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  };
+  details.children[0].addEventListener('focus', reveal);
+  details.addEventListener('toggle', current);
+
+  const number = value => Number.isSafeInteger(value) && value >= 0 ? value : 'неизвестно';
+  const sizes = item => `Узлов ${number(item.nodeCount)} · рёбер ${number(item.edgeCount)}`;
+  const total = preview.clusterCount;
+  // Missing overview counters are normalized to zero before the rail receives them.
+  const confirmed = Number.isSafeInteger(total) && total > 0 && total >= clusters.length
+    && total === state.summary.graphClusterCount;
+  const coverage = confirmed ? `Получено групп ${clusters.length} из ${total}`
+    : `Получено групп ${clusters.length} · Всего неизвестно`;
+  const limits = [];
+  if (preview.omittedNodeCount > 0) limits.push(`узлов ${preview.omittedNodeCount}`);
+  if (preview.omittedEdgeCount > 0) limits.push(`рёбер ${preview.omittedEdgeCount}`);
+  const info = appendAtlasOverviewRow(graph, coverage, sizes(preview),
+    limits.length ? `За пределами графа · ${limits.join(' · ')}` : '');
+  info.tabIndex = 0;
+  info.addEventListener('focus', reveal);
+  if (!clusters.length) {
+    appendAtlasOverviewRow(graph, preview.state === 'empty' ? 'В ответе нет групп' : 'Группы не переданы');
+    return;
+  }
+  const list = document.createElement('div');
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', 'Группы графа');
+  graph.appendChild(list);
+  clusters.forEach((cluster, index) => {
+    const kind = cluster.clusterKind === 'isolatedNode' ? 'Отдельный узел'
+      : cluster.clusterKind === 'connectedComponent' ? 'Связная группа' : cluster.clusterKind || 'Тип не указан';
+    const row = appendAtlasOverviewRow(list, `№${index + 1} · ${kind}`,
+      `Индекс ${number(cluster.ordinal)} · ${sizes(cluster)}`, cluster.clusterId || '');
+    row.dataset.atlasGraphCluster = cluster.clusterId || '';
+    row.setAttribute('role', 'listitem');
+    row.tabIndex = 0;
+    row.addEventListener('focus', reveal);
+    row.addEventListener('keydown', event => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        || document.activeElement !== row || !current()) return;
+      let target;
+      if (event.key === 'Home') target = 0;
+      else if (event.key === 'End') target = clusters.length - 1;
+      else if (event.key === 'ArrowUp') target = Math.max(0, index - 1);
+      else if (event.key === 'ArrowDown') target = Math.min(clusters.length - 1, index + 1);
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      list.children[target].focus({ preventScroll: true });
+    });
+  });
+}
+
 function renderAtlasOverviewState() {
   if (!(atlasOverviewHost instanceof HTMLElement)) return;
   const state = normalizeAtlasOverview(atlasOverviewState, ATLAS_OVERVIEW_LIMIT);
@@ -21829,12 +21915,7 @@ function renderAtlasOverviewState() {
     appendAtlasOverviewRow(health, description || item.detail || item.code || 'Неполные данные');
   }
 
-  const graph = appendAtlasOverviewSection(atlasOverviewHost, 'Граф');
-  appendAtlasOverviewRow(graph, `Групп ${state.graphPreview.clusterCount}`,
-    `Узлов ${state.graphPreview.nodeCount} · рёбер ${state.graphPreview.edgeCount}`, state.graphPreview.state);
-  for (const cluster of state.graphPreview.clusters.slice(0, 4)) {
-    appendAtlasOverviewRow(graph, cluster.clusterKind || 'Группа', `Узлов ${cluster.nodeCount || 0} · рёбер ${cluster.edgeCount || 0}`);
-  }
+  appendAtlasOverviewGraph(atlasOverviewHost, state);
 }
 
 async function refreshAtlasOverview(options = {}) {
@@ -33036,6 +33117,7 @@ function markAsModified() {
   localEditGeneration += 1;
   clearPeriodicBackupStatus();
   localDirty = true;
+  if (typeof atlasOverviewPublication !== 'undefined') atlasOverviewPublication?.graph?.retire();
   if (typeof retireAtlasRelationHistory === 'function') retireAtlasRelationHistory();
   if (typeof atlasRelationEvidenceView !== 'undefined') atlasRelationEvidenceView?.syncAvailability();
   if (typeof atlasCausalFragmentScope !== 'undefined' && atlasCausalFragmentScope) updateAtlasCausalFragmentSelection();
