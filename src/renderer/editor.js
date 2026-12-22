@@ -1017,6 +1017,8 @@ let atlasMatricesState = {
   unavailableReason: '',
 };
 let atlasMatricesKeyboardBound = false;
+let atlasMatrixListView = null;
+let atlasMatrixListReturn = null;
 let atlasHeatmapExplicitOpen = false;
 let atlasHeatmapState = {
   state: 'empty',
@@ -15637,7 +15639,12 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
     if (currentAtlasSurface === 'continuity') atlasContinuityLedgerExplicitOpen = true;
   }
   syncAtlasSurfaceCompositionState();
-  if (options.focus === true) {
+  const matrixReturn = typeof atlasMatrixListReturn !== 'undefined' && atlasMatrixListReturn;
+  const returningToMatrixList = matrixReturn && previous === 'relation' && currentAtlasSurface === 'matrices'
+    && options.matrixReturnTab && beginAtlasMatrixListReturn(options.matrixReturnTab);
+  if (matrixReturn && !returningToMatrixList && previous !== currentAtlasSurface
+    && (previous === 'relation' || matrixReturn.tab)) clearAtlasMatrixListReturn();
+  if (options.focus === true && !returningToMatrixList) {
     const button = atlasSurfaceButtons.find((item) => item instanceof HTMLElement && item.dataset.atlasSurfaceButton === currentAtlasSurface);
     requestAnimationFrame(() => button?.focus({ preventScroll: true }));
   }
@@ -15720,6 +15727,7 @@ function applyRightTab(tab) {
   currentRightTab = tab;
   if (environmentChanged && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) atlasBookLocateIntent.revoked = true;
   if (environmentChanged && tab !== 'atlas') {
+    if (typeof atlasMatrixListReturn !== 'undefined') clearAtlasMatrixListReturn();
     atlasJourneyEntityDraftOwner = null;
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
@@ -23507,7 +23515,183 @@ function appendAtlasMatrixTable(parent, matrix, gridId, label, mode) {
   return table;
 }
 
-function appendAtlasMatrixListRows(parent, rows, kind, omittedCount = 0) {
+function sameAtlasMatrixScope(left, right) {
+  return ['kind', 'sceneId', 'sceneTextHash', 'startOffset', 'endOffset'].every(key => left[key] === right?.[key]);
+}
+
+function sameAtlasMatrixPair(left, right) {
+  return left.pairId === right.pairId && left.leftEntityId === right.leftEntityId && left.rightEntityId === right.rightEntityId;
+}
+
+function clearAtlasMatrixListReturn() {
+  atlasMatrixListReturn?.events?.abort();
+  atlasMatrixListReturn = null;
+}
+
+function clearAtlasMatrixListView() {
+  atlasMatrixListView = null;
+  clearAtlasMatrixListReturn();
+}
+
+function beginAtlasMatrixListReturn(tab) {
+  const trip = atlasMatrixListReturn;
+  if (!trip?.view.current() || !sameAtlasMatrixPair(trip.pair, atlasSelectedRelation)) {
+    clearAtlasMatrixListReturn();
+    return false;
+  }
+  tab.focus({ preventScroll: true });
+  if (document.activeElement !== tab) {
+    clearAtlasMatrixListReturn();
+    return false;
+  }
+  const events = new AbortController();
+  atlasMatrixListReturn = { ...trip, tab, events };
+  for (const type of ['pointerdown', 'keydown', 'focusin']) {
+    document.addEventListener(type, clearAtlasMatrixListReturn, { capture: true, signal: events.signal });
+  }
+  return true;
+}
+
+function appendAtlasPagedMatrixList(parent, rows, kind, omittedCount, { canUse, offsets, openPair }) {
+  const panel = document.createElement('div');
+  panel.className = 'right-rail-atlas-matrix-list';
+  panel.dataset.atlasMatrixListKind = kind;
+  const list = document.createElement('div');
+  list.className = 'atlas-matrix-list-items';
+  list.setAttribute('role', 'list');
+  list.setAttribute('aria-label', kind === 'relation' ? 'Пары участников' : 'Сущности и сцены');
+  const status = document.createElement('div');
+  status.className = 'right-rail-atlas-state';
+  status.setAttribute('role', 'status');
+  panel.append(status);
+
+  const pageSize = 12;
+  let offset = Math.min(offsets[kind] || 0, Math.floor(Math.max(0, rows.length - 1) / pageSize) * pageSize);
+  let back, next;
+  const idCounts = new Map(), labelCounts = new Map(), buttons = new Map();
+  const validId = id => typeof id === 'string' && id.length > 0 && id === id.trim();
+  const names = rows.map(row => {
+    const title = kind === 'relation'
+      ? `${row.leftName || row.leftEntityId || 'Участник'} ↔ ${row.rightName || row.rightEntityId || 'Участник'}`
+      : `${row.entityName || row.entityId || 'Сущность'} · ${row.sceneTitle || row.sceneId || 'Сцена'}`;
+    const key = title.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase();
+    labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+    idCounts.set(row.pairId, (idCounts.get(row.pairId) || 0) + 1);
+    return { title, key };
+  });
+  const actionableRows = kind === 'relation' ? rows.flatMap((row, index) => {
+    const { pairId, leftEntityId, rightEntityId } = row;
+    return idCounts.get(pairId) === 1 && [pairId, leftEntityId, rightEntityId].every(validId) && leftEntityId !== rightEntityId
+      ? [index] : [];
+  }) : [];
+  const actionable = new Set(actionableRows);
+
+  function show() {
+    offsets[kind] = offset;
+    const end = Math.min(rows.length, offset + pageSize);
+    buttons.clear();
+    list.replaceChildren();
+    for (let index = offset; index < end; index += 1) {
+      const row = rows[index];
+      const entry = document.createElement('div');
+      entry.setAttribute('role', 'listitem');
+      const isButton = actionable.has(index);
+      const item = document.createElement(isButton ? 'button' : 'div');
+      item.className = 'right-rail-atlas-matrix-list-row';
+      const main = document.createElement('span');
+      main.className = 'right-rail-atlas-matrix-list-row__main';
+      const { title, key } = names[index];
+      main.textContent = title + (labelCounts.get(key) > 1 ? ` · строка ${index + 1}` : '');
+      const meta = document.createElement('span');
+      meta.className = 'right-rail-atlas-matrix-list-row__meta';
+      meta.textContent = kind === 'relation'
+        ? `Совпадений ${row.occurrenceCount || 0} · сцен ${row.sceneCount || 0}${isButton ? '' : ' · Досье недоступно'}`
+        : `Упоминаний ${row.appearanceCount || 0} · источников ${row.evidenceAnchorIds?.length || 0}`;
+      item.append(main, meta);
+      entry.appendChild(item);
+      list.appendChild(entry);
+      if (!isButton) continue;
+
+      const { pairId, leftEntityId, rightEntityId } = row;
+      const pair = { pairId, leftEntityId, rightEntityId };
+      const identity = { atlasRelationPairId: pairId, atlasRelationLeftEntityId: leftEntityId, atlasRelationRightEntityId: rightEntityId };
+      buttons.set(index, item);
+      item.type = 'button';
+      Object.assign(item.dataset, identity);
+      item.setAttribute('aria-label', `Открыть досье пары ${main.textContent} · ${meta.textContent}`);
+      const ownsRow = () => buttons.get(index) === item && list.contains(item) && canUse(item)
+        && Object.entries(identity).every(([key, value]) => item.dataset[key] === value);
+      item.addEventListener('click', event => {
+        event.stopPropagation();
+        if (ownsRow()) openPair(pair);
+      });
+      item.addEventListener('keydown', event => {
+        if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !ownsRow()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const position = actionableRows.indexOf(index);
+        const step = event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 1;
+        const nextPosition = event.key === 'Home' ? 0 : event.key === 'End' ? actionableRows.length - 1
+          : Math.max(0, Math.min(actionableRows.length - 1, position + step));
+        focusRow(actionableRows[nextPosition]);
+      });
+    }
+    const range = rows.length ? `Показано ${offset + 1}–${end}` : 'Список пуст';
+    status.textContent = `${range} · загружено ${rows.length} из ${rows.length + omittedCount}`
+      + (omittedCount ? ` · за пределами выдачи ${omittedCount}` : '');
+    if (back) {
+      back.disabled = offset === 0;
+      next.disabled = end === rows.length;
+    }
+  }
+
+  function focusRow(index) {
+    const pageOffset = Math.floor(index / pageSize) * pageSize;
+    if (offset !== pageOffset) {
+      offset = pageOffset;
+      show();
+    }
+    const button = buttons.get(index);
+    if (button && canUse(button)) button.focus();
+  }
+
+  if (rows.length > pageSize) {
+    const controls = document.createElement('div');
+    controls.className = 'right-rail-atlas-action-bar atlas-matrix-list-pages';
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', kind === 'relation' ? 'Страницы списка пар' : 'Страницы списка сущностей и сцен');
+    const pageButton = label => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'right-rail-atlas-action';
+      button.textContent = label;
+      controls.appendChild(button);
+      return button;
+    };
+    back = pageButton('Предыдущие');
+    next = pageButton('Следующие');
+    const move = (button, other, step) => button.addEventListener('click', event => {
+      event.stopPropagation();
+      if (!canUse(button) || !controls.contains(button) || button.disabled) return;
+      offset += step * pageSize;
+      show();
+      if (button.disabled) other.focus();
+    });
+    move(back, next, -1);
+    move(next, back, 1);
+    panel.appendChild(controls);
+  }
+  panel.appendChild(list);
+  show();
+  parent.appendChild(panel);
+  return pair => {
+    const index = actionableRows.find(index => sameAtlasMatrixPair(rows[index], pair));
+    if (index !== undefined) focusRow(index);
+  };
+}
+
+function appendAtlasMatrixListRows(parent, rows, kind, omittedCount = 0, presentation = null) {
+  if (presentation) return appendAtlasPagedMatrixList(parent, rows, kind, omittedCount, presentation);
   const list = document.createElement('div');
   list.className = 'right-rail-atlas-matrix-list';
   list.dataset.atlasMatrixListKind = kind;
@@ -23574,7 +23758,9 @@ function activateAtlasMatrixCell(cell) {
 
 function handleAtlasMatrixGridKeydown(event) {
   const target = event.target instanceof Element ? event.target.closest('[data-atlas-matrix-cell]') : null;
-  if (!(target instanceof HTMLElement) || !(atlasMatricesHost instanceof HTMLElement) || !atlasMatricesHost.contains(target)) return;
+  if (!(target instanceof HTMLElement) || !(atlasMatricesHost instanceof HTMLElement) || !atlasMatricesHost.contains(target)
+    || !target.closest('table[role="grid"]') || currentAtlasSurface !== 'matrices' || currentRightTab !== 'atlas'
+    || atlasMatricesState.state !== 'ready' || !atlasMatrixListView?.current()) return;
   const key = event.key;
   if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].includes(key)) return;
   event.preventDefault();
@@ -23620,18 +23806,11 @@ function handleAtlasMatrixGridClick(event) {
     openAtlasContinuityLedgerSurface();
     return;
   }
-  const target = event.target instanceof Element ? event.target.closest('[data-atlas-matrix-cell], [data-atlas-relation-pair-id]') : null;
-  if (!(target instanceof HTMLElement) || !(atlasMatricesHost instanceof HTMLElement) || !atlasMatricesHost.contains(target)) return;
-  if (target.dataset.atlasMatrixCell === 'true') {
+  const target = event.target instanceof Element ? event.target.closest('[data-atlas-matrix-cell]') : null;
+  if (target instanceof HTMLElement && atlasMatricesHost instanceof HTMLElement && atlasMatricesHost.contains(target)
+    && target.closest('table[role="grid"]') && currentAtlasSurface === 'matrices' && currentRightTab === 'atlas'
+    && atlasMatricesState.state === 'ready' && atlasMatrixListView?.current()) {
     activateAtlasMatrixCell(target);
-    return;
-  }
-  if (target.dataset.atlasRelationPairId) {
-    selectAtlasRelation({
-      pairId: target.dataset.atlasRelationPairId || '',
-      leftEntityId: target.dataset.atlasRelationLeftEntityId || '',
-      rightEntityId: target.dataset.atlasRelationRightEntityId || '',
-    });
   }
 }
 
@@ -23643,6 +23822,7 @@ function bindAtlasMatricesKeyboardNavigation() {
 }
 
 function setAtlasMatricesScopeUnavailable(reason, render = renderAtlasMatricesState) {
+  clearAtlasMatrixListView();
   atlasMatricesState = normalizeAtlasMatrices({ state: 'unavailable', unavailableReason: reason,
     projectId: currentProjectId || '', sourceScope: atlasMatricesSourceScope });
   render();
@@ -23664,6 +23844,7 @@ async function selectAtlasMatricesSourceScope(kind, { render = renderAtlasMatric
   if (!['BOOK', 'SCENE', 'FRAGMENT'].includes(kind) || currentRightTab !== 'atlas') return;
   const current = beginAtlasQueryPublication('atlasMatricesSourceScope', { isCurrent });
   if (!current) return;
+  clearAtlasMatrixListView();
   const unavailable = reason => setAtlasMatricesScopeUnavailable(reason, render);
   atlasMatricesScopeProjectId = currentProjectId;
   atlasMatricesSourceScope = kind === 'BOOK' ? { kind } : { kind, sceneId: currentDocumentId || '', sceneTextHash: '' };
@@ -23674,11 +23855,19 @@ async function selectAtlasMatricesSourceScope(kind, { render = renderAtlasMatric
   render();
   try {
     if (kind === 'BOOK') return await refreshAtlasMatrices({ isCurrent: current, render });
-    const entry = { projectId: currentProjectId };
-    if (!isIdeaMeaningSceneSourceCurrent(entry)) await refreshAtlasCurrentScene({ force: true, isCurrent: current });
+    const entry = { projectId: currentProjectId }, previousScene = atlasCurrentSceneState;
+    await refreshAtlasCurrentScene({ force: true, isCurrent: current });
     if (!current()) return;
     if (localDirty || localEditGeneration !== lastAckedGeneration) return unavailable('ATLAS_SOURCE_UNSAVED');
-    if (!isIdeaMeaningSceneSourceCurrent(entry)) return unavailable('ATLAS_MATRICES_SCOPE_SOURCE_CHANGED');
+    if (atlasCurrentSceneState === previousScene || !isIdeaMeaningSceneSourceCurrent(entry)) {
+      return unavailable('ATLAS_MATRICES_SCOPE_SOURCE_CHANGED');
+    }
+    const source = parseDocumentContent(composeDocumentContent()), liveText = getPlainText();
+    if (source.issue || typeof source.text !== 'string' || !liveText.startsWith(source.text)
+      || !/^\n*$/u.test(liveText.slice(source.text.length))
+      || hashCanonicalValue(source.text) !== atlasCurrentSceneState.summary.sceneTextHash) {
+      return unavailable('ATLAS_MATRICES_SCOPE_SOURCE_CHANGED');
+    }
     const scope = { kind, sceneId: currentDocumentId, sceneTextHash: atlasCurrentSceneState.summary.sceneTextHash };
     if (kind === 'FRAGMENT') {
       const origin = getIdeaMeaningSceneOrigin(entry);
@@ -23782,6 +23971,11 @@ function invalidateAtlasMatrixAuthoredSource({ workspace = false, render = rende
 }
 
 function invalidateVisibleAtlasAuthoredSource() {
+  if (currentRightTab === 'atlas' && currentAtlasSurface === 'matrices' && localDirty
+    && (atlasMatricesState.state === 'loading' || (atlasMatricesState.state === 'ready' && !atlasMatrixListView?.current()))) {
+    const render = isAtlasWorkspaceAuthoredVisible() ? renderAtlasMatricesAndWorkspace : renderAtlasMatricesState;
+    return setAtlasMatricesScopeUnavailable('ATLAS_SOURCE_UNSAVED', render);
+  }
   if (isAtlasWorkspaceAuthoredVisible()) {
     invalidateAtlasMatrixAuthoredSource({ workspace: true, render: renderAtlasMatricesAndWorkspace });
   } else {
@@ -23830,6 +24024,7 @@ function renderAtlasMatricesState() {
       ATLAS_MATRICES_SCOPE_RANGE_INVALID: 'Выделите непустой фрагмент сохранённой сцены и нажмите «Фрагмент».',
       ATLAS_AUTHORED_ASSOCIATION_PROFILE_UNAVAILABLE: 'Авторские связи недоступны в текущем профиле.',
       ATLAS_AUTHORED_ASSOCIATION_REQUEST_INVALID: 'Снова выберите область Atlas.',
+      ATLAS_MATRICES_QUERY_FAILED: 'Матрицы недоступны. Снова выберите область Atlas.',
     }[state.unavailableReason] || state.unavailableReason || 'ATLAS_MATRICES_UNAVAILABLE';
     atlasMatricesHost.appendChild(unavailable);
     return;
@@ -23881,16 +24076,43 @@ function renderAtlasMatricesState() {
     empty.className = 'right-rail-atlas-state';
     empty.textContent = 'Atlas matrix rows appear after entity observations exist.';
     atlasMatricesHost.appendChild(empty);
+    for (const [kind, label, rows, omitted] of [
+      ['entityScene', 'Entity-scene matrix', state.listParity.entitySceneRows, state.listParity.omittedEntitySceneRowCount],
+      ['relation', 'Relation matrix', state.listParity.relationRows, state.listParity.omittedRelationRowCount],
+    ]) {
+      const section = appendAtlasOverviewSection(atlasMatricesHost, label, { open: true });
+      appendAtlasMatrixListRows(section, rows, kind, omitted, { canUse: () => false, offsets: {}, openPair: () => {} });
+    }
     return;
   }
 
+  const bound = atlasMatricesState, view = atlasMatrixListView;
+  if (!view?.current()) {
+    const status = document.createElement('div');
+    status.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
+    status.textContent = 'Снимок матриц устарел. Снова выберите область Atlas.';
+    atlasMatricesHost.appendChild(status);
+    return;
+  }
+  const canUse = control => atlasMatricesHost.contains(control) && currentRightTab === 'atlas' && currentAtlasSurface === 'matrices'
+    && bound === atlasMatricesState && atlasMatrixListView === view && view.current();
+  const presentation = {
+    canUse,
+    offsets: view.offsets,
+    openPair: pair => {
+      clearAtlasMatrixListReturn();
+      atlasMatrixListReturn = { view, pair };
+      selectAtlasRelation(pair);
+      atlasSurfaceButtons.find(button => button.dataset.atlasSurfaceButton === 'relation')?.focus();
+    },
+  };
   const entityScene = appendAtlasOverviewSection(atlasMatricesHost, 'Entity-scene matrix', { open: true });
   appendAtlasMatrixTable(entityScene, state.entitySceneMatrix, 'entity-scene', 'Entity by scene observations', 'entityScene');
-  appendAtlasMatrixListRows(entityScene, state.listParity.entitySceneRows, 'entityScene', state.listParity.omittedEntitySceneRowCount);
+  appendAtlasMatrixListRows(entityScene, state.listParity.entitySceneRows, 'entityScene', state.listParity.omittedEntitySceneRowCount, presentation);
 
   const relation = appendAtlasOverviewSection(atlasMatricesHost, 'Relation matrix', { open: true });
   appendAtlasMatrixTable(relation, state.relationMatrix, 'relation', 'Entity relation co-occurrences', 'relation');
-  appendAtlasMatrixListRows(relation, state.listParity.relationRows, 'relation', state.listParity.omittedRelationRowCount);
+  const focusPair = appendAtlasMatrixListRows(relation, state.listParity.relationRows, 'relation', state.listParity.omittedRelationRowCount, presentation);
 
   if (state.largeProjectBudgetProof?.clippingHonest) {
     const budget = document.createElement('div');
@@ -23898,12 +24120,19 @@ function renderAtlasMatricesState() {
     budget.textContent = `Clipped to ${state.largeProjectBudgetProof.visibleEntityRows || 0} rows, ${state.largeProjectBudgetProof.visibleSceneColumns || 0} scene columns, ${state.largeProjectBudgetProof.visibleEntitySceneListRows || 0}/${state.largeProjectBudgetProof.totalEntitySceneListRows || 0} list rows.`;
     atlasMatricesHost.appendChild(budget);
   }
+  const trip = atlasMatrixListReturn;
+  if (trip?.tab) {
+    clearAtlasMatrixListReturn();
+    if (trip.view === view && document.activeElement === trip.tab && canUse(atlasMatricesHost)
+      && sameAtlasMatrixPair(trip.pair, atlasSelectedRelation)) focusPair(trip.pair);
+  }
 }
 
 async function refreshAtlasMatrices(options = {}) {
   if (currentRightTab !== 'atlas') return;
   const render = options.render || renderAtlasMatricesState;
   if (atlasMatricesScopeProjectId !== currentProjectId) {
+    clearAtlasMatrixListView();
     atlasMatricesSourceScope = { kind: 'BOOK' };
     atlasMatricesScopeProjectId = currentProjectId;
   }
@@ -23921,14 +24150,22 @@ async function refreshAtlasMatrices(options = {}) {
   };
   render();
   const authoredRequested = typeof window !== 'undefined' && ['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE);
-  const result = await invokeWorkspaceQueryBridge(ATLAS_MATRICES_QUERY_ID, {
-    projectId: currentProjectId,
-    rowLimit: 8,
-    columnLimit: 8,
-    listLimit: 24,
-    sourceScope,
-    ...(authoredRequested ? { includeAuthoredAssociations: true } : {}),
-  });
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_MATRICES_QUERY_ID, {
+      projectId: requestProject,
+      rowLimit: 8,
+      columnLimit: 8,
+      listLimit: 24,
+      sourceScope,
+      ...(authoredRequested ? { includeAuthoredAssociations: true } : {}),
+    });
+  } catch {
+    if (current() && sameAtlasMatrixScope(sourceScope, atlasMatricesSourceScope)) {
+      setAtlasMatricesScopeUnavailable('ATLAS_MATRICES_QUERY_FAILED', render);
+    }
+    return;
+  }
   const scopeKeys = ['kind', 'sceneId', 'sceneTextHash', 'startOffset', 'endOffset'];
   if (!current() || !scopeKeys.every(key => sourceScope[key] === atlasMatricesSourceScope[key])) return;
   if (authoredRequested && !['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)) return;
@@ -23937,8 +24174,8 @@ async function refreshAtlasMatrices(options = {}) {
   }
   let nextState = readAtlasQueryProjection(result, 'atlasMatrices', requestProject)
     || { state: 'unavailable', unavailableReason: 'ATLAS_MATRICES_QUERY_FAILED', projectId: requestProject };
-  if (sourceScope.kind !== 'BOOK' && ['ready', 'empty'].includes(nextState.state)
-    && !scopeKeys.every(key => sourceScope[key] === nextState.sourceScope?.[key])) {
+  if (['ready', 'empty'].includes(nextState.state)
+    && !sameAtlasMatrixScope(sourceScope, nextState.sourceScope)) {
     nextState = { state: 'unavailable', unavailableReason: 'ATLAS_MATRICES_SCOPE_SOURCE_CHANGED', projectId: requestProject };
   }
   const normalized = normalizeAtlasMatrices(nextState);
@@ -23950,6 +24187,22 @@ async function refreshAtlasMatrices(options = {}) {
     };
   }
   if (!authoredRequested) delete normalized.authoredAssociationApplicability;
+  if (normalized.state === 'ready' && normalized.summary.matrixHash) {
+    const hash = normalized.summary.matrixHash;
+    if (!atlasMatrixListView?.current() || atlasMatrixListView.hash !== hash) {
+      clearAtlasMatrixListView();
+      const context = captureAtlasPublication(), command = atlasCommandPublicationSequence;
+      atlasMatrixListView = {
+        hash,
+        offsets: {},
+        current: () => context() && command === atlasCommandPublicationSequence
+          && sameAtlasMatrixScope(sourceScope, atlasMatricesSourceScope)
+          && (sourceScope.kind === 'BOOK' || (!localDirty && localEditGeneration === lastAckedGeneration)),
+      };
+    }
+  } else {
+    clearAtlasMatrixListView();
+  }
   atlasMatricesState = normalized;
   render(current);
 }
@@ -32038,7 +32291,7 @@ function markAsModified() {
   syncVisibleAuthoringSurfacesSurface();
   scheduleAutoSave();
   if (typeof atlasLanguageAnalysisView !== 'undefined' && atlasLanguageAnalysisView) renderAtlasLanguageAnalysis();
-  if (typeof atlasMatricesState !== 'undefined' && (atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
+  if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
 }
 
 function normalizeFontWeightPreset(value) {
@@ -34275,7 +34528,7 @@ if (atlasSurfaceNav) {
       ? event.target.closest('[data-atlas-surface-button]')
       : null;
     if (!(button instanceof HTMLElement)) return;
-    setCurrentAtlasSurface(button.dataset.atlasSurfaceButton || 'currentScene', { refresh: true });
+    setCurrentAtlasSurface(button.dataset.atlasSurfaceButton || 'currentScene', { refresh: true, matrixReturnTab: button });
   });
 
   atlasSurfaceNav.addEventListener('keydown', (event) => {
@@ -34302,6 +34555,7 @@ if (atlasSurfaceNav) {
     setCurrentAtlasSurface(buttons[nextIndex].dataset.atlasSurfaceButton || 'currentScene', {
       refresh: true,
       focus: true,
+      matrixReturnTab: buttons[nextIndex],
     });
   });
 }
@@ -35832,7 +36086,7 @@ if (window.electronAPI) {
     if (!localDirty) void refreshManuscriptNoteReferences(message);
     void refreshVisibleCommentProjection();
     updateInspectorSnapshot();
-    if (typeof atlasMatricesState !== 'undefined' && (atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
+    if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
     if (typeof invalidateVisibleAtlasGlobalCompositeSource === 'function') invalidateVisibleAtlasGlobalCompositeSource();
   });
 }
