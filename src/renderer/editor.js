@@ -1,5 +1,6 @@
 import wordListNumbering from '../core/word-list-numbering-v1.cjs';
 import { sha256Hex } from '../core/browser-safe-hash.mjs';
+import { ATLAS_OVERVIEW_LIMIT, ATLAS_OVERVIEW_PREVIEW, atlasOverviewGroups, atlasOverviewKindLabel, filterAtlasOverview } from './atlasOverviewPresentationModel.mjs';
 import { renderAtlasGlobalCompositeSurface, validateAtlasGlobalCompositeProjection } from './atlasGlobalCompositeSurface.mjs';
 import wordParagraphLayout from '../core/word-paragraph-layout-v1.cjs';
 import { validateFullEnvironmentConfiguration, createFullEnvironmentBaseline, createFullEnvironmentProfile, diffFullEnvironmentConfigurations,
@@ -15881,7 +15882,7 @@ async function refreshSceneHistory(selectedSnapshotId = sceneHistoryState.select
   renderSceneHistoryState();
 }
 
-function normalizeAtlasOverview(result = {}) {
+function normalizeAtlasOverview(result = {}, rowLimit = 5) {
   const source = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
   const summary = source.summary && typeof source.summary === 'object' && !Array.isArray(source.summary) ? source.summary : {};
   const graphPreview = source.graphPreview && typeof source.graphPreview === 'object' && !Array.isArray(source.graphPreview) ? source.graphPreview : {};
@@ -15903,9 +15904,9 @@ function normalizeAtlasOverview(result = {}) {
       evidenceHealth: typeof summary.evidenceHealth === 'string' ? summary.evidenceHealth : 'empty',
       overviewHash: typeof summary.overviewHash === 'string' ? summary.overviewHash : '',
     },
-    topEntities: Array.isArray(source.topEntities) ? source.topEntities.filter(reviewSurfaceIsPlainObject) : [],
-    topRelations: Array.isArray(source.topRelations) ? source.topRelations.filter(reviewSurfaceIsPlainObject) : [],
-    sceneCoverage: Array.isArray(source.sceneCoverage) ? source.sceneCoverage.filter(reviewSurfaceIsPlainObject) : [],
+    topEntities: Array.isArray(source.topEntities) ? source.topEntities.slice(0, rowLimit).filter(reviewSurfaceIsPlainObject) : [],
+    topRelations: Array.isArray(source.topRelations) ? source.topRelations.slice(0, rowLimit).filter(reviewSurfaceIsPlainObject) : [],
+    sceneCoverage: Array.isArray(source.sceneCoverage) ? source.sceneCoverage.slice(0, rowLimit).filter(reviewSurfaceIsPlainObject) : [],
     graphPreview: {
       state: typeof graphPreview.state === 'string' ? graphPreview.state : 'empty',
       nodeCount: Number.isInteger(graphPreview.nodeCount) ? Math.max(0, graphPreview.nodeCount) : 0,
@@ -21382,9 +21383,222 @@ async function refreshProjectionInspector(options = {}) {
   }
 }
 
+let atlasOverviewPublication = null;
+let atlasOverviewView = null;
+
+function checkAtlasOverviewAction(publication, control) {
+  if (publication !== atlasOverviewPublication || currentRightTab !== 'atlas' || currentAtlasSurface !== 'overview'
+    || !atlasOverviewHost.contains(control)) return false;
+  if (publication?.current() && atlasOverviewState.state === 'ready' && atlasOverviewState.projectId === currentProjectId) return true;
+  showAtlasOverviewStale();
+  return false;
+}
+
+function showAtlasOverviewStale() {
+  atlasOverviewView = null;
+  atlasOverviewState = normalizeAtlasOverview({ state: 'stale', projectId: currentProjectId });
+  renderAtlasOverviewState();
+}
+
+function appendAtlasOverviewItem(list, item, view) {
+  const publication = atlasOverviewPublication;
+  const kind = item.kind ? atlasOverviewKindLabel(item.kind) : '';
+  const row = appendAtlasOverviewRow(list, item.label, item.detail, kind);
+  const { entityId, pairId, leftEntityId, rightEntityId } = item;
+  const key = entityId ? 'entity:' + entityId : 'pair:' + pairId;
+  if (entityId) row.dataset.atlasEntityId = entityId;
+  else {
+    row.dataset.atlasRelationPairId = pairId;
+    row.dataset.atlasRelationLeftEntityId = leftEntityId;
+    row.dataset.atlasRelationRightEntityId = rightEntityId;
+  }
+  row.tabIndex = 0;
+  row.setAttribute('role', 'button');
+  row.setAttribute('aria-label', [`Открыть досье${entityId ? '' : ' пары'} «${item.label}»`, kind, item.detail].filter(Boolean).join(', '));
+  if (view.last === key) row.setAttribute('aria-current', 'true');
+  function activate() {
+    if (!checkAtlasOverviewAction(publication, row)) return;
+    view.last = key;
+    if (entityId) selectAtlasEntity(entityId);
+    else selectAtlasRelation({ pairId, leftEntityId, rightEntityId });
+    atlasSurfaceButtons.find(button => button.dataset.atlasSurfaceButton === currentAtlasSurface)?.focus();
+  }
+  row.addEventListener('click', activate);
+  row.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (!event.repeat) activate();
+      return;
+    }
+    const index = Array.from(list.children).indexOf(row);
+    const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: list.children.length - 1 }[event.key];
+    if (Number.isInteger(next) && checkAtlasOverviewAction(publication, row)) {
+      event.preventDefault();
+      list.children[next]?.focus();
+    }
+  });
+}
+
+function appendAtlasOverviewList(parent, group, view, searching) {
+  const { key, title, matches } = group;
+  const publication = atlasOverviewPublication;
+  const section = appendAtlasOverviewSection(parent, title, {
+    open: searching || view.expanded.has(key) || view.last.startsWith(key === 'entities' ? 'entity:' : 'pair:'),
+  });
+  const details = section.parentElement;
+  const list = document.createElement('div');
+  list.className = 'atlas-overview-list';
+  section.appendChild(list);
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'atlas-overview-more';
+  function show() {
+    const expanded = view.expanded.has(key);
+    const shown = expanded ? matches : matches.slice(0, ATLAS_OVERVIEW_PREVIEW);
+    details.children[0].textContent = `${title} · ${shown.length} из ${matches.length}`;
+    list.replaceChildren();
+    for (const item of shown) appendAtlasOverviewItem(list, item, view);
+    toggle.textContent = expanded ? 'Оставить первые 5' : `Показать ещё ${matches.length - shown.length}`;
+    toggle.setAttribute('aria-label', `${toggle.textContent} · ${title}`);
+    toggle.setAttribute('aria-expanded', String(expanded));
+  }
+  show();
+  if (matches.length > ATLAS_OVERVIEW_PREVIEW) {
+    toggle.addEventListener('click', () => {
+      if (!checkAtlasOverviewAction(publication, toggle)) return;
+      const expanding = !view.expanded.has(key);
+      if (expanding) view.expanded.add(key);
+      else view.expanded.delete(key);
+      show();
+      if (expanding) list.children[ATLAS_OVERVIEW_PREVIEW].focus();
+      else toggle.focus();
+    });
+    section.appendChild(toggle);
+  }
+  return { details, list };
+}
+
+function appendAtlasOverviewSearch(parent, state) {
+  const publication = atlasOverviewPublication;
+  const hash = state.summary.overviewHash;
+  if (!hash || atlasOverviewView?.hash !== hash || !atlasOverviewView.ownsContext()) {
+    atlasOverviewView = { hash, ownsContext: captureAtlasPublication(), term: '', filter: 'all', expanded: new Set(), last: '' };
+  }
+  const view = atlasOverviewView;
+  const groups = atlasOverviewGroups(state);
+  const partial = groups.some(group => group.total !== group.rows.length);
+  const scope = document.createElement('div');
+  scope.className = 'atlas-overview-scope';
+  scope.id = 'atlas-overview-scope';
+  scope.textContent = (partial ? 'Загружено частично' : 'Загружено') + ' · '
+    + groups.map(group => `${group.title.toLowerCase()} ${group.rows.length} из ${group.total}`).join(' · ');
+  if (!groups.some(group => group.rows.length)) {
+    parent.appendChild(scope);
+    const empty = document.createElement('div');
+    empty.className = 'right-rail-atlas-state';
+    empty.textContent = 'В обзоре нет активных сущностей и пар.';
+    parent.appendChild(empty);
+    return;
+  }
+  const controls = document.createElement('div');
+  controls.className = 'atlas-overview-search';
+  const label = document.createElement('label');
+  label.textContent = 'Поиск по загруженным спискам';
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.id = 'atlas-overview-search';
+  input.placeholder = 'Имя или участник пары';
+  input.setAttribute('aria-describedby', scope.id);
+  input.autocomplete = 'off';
+  input.maxLength = 256;
+  input.value = view.term;
+  label.appendChild(input);
+  const filter = document.createElement('select');
+  filter.setAttribute('aria-label', 'Группа или тип сущности');
+  const kinds = new Set(groups[0].rows.map(item => item.kind));
+  for (const [value, title] of [['all', 'Все результаты'], ['entities', 'Только сущности'], ['pairs', 'Только пары'],
+    ...[...kinds].map(kind => ['kind:' + kind, atlasOverviewKindLabel(kind)])]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = title;
+    filter.appendChild(option);
+  }
+  filter.value = view.filter;
+  const reset = document.createElement('button');
+  reset.type = 'button';
+  reset.textContent = 'Сбросить';
+  const status = document.createElement('div');
+  status.className = 'atlas-overview-matches';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-atomic', 'true');
+  const results = document.createElement('div');
+  results.className = 'atlas-overview-results';
+  controls.append(label, filter, reset, scope, status);
+  parent.append(controls, results);
+
+  let composing = false;
+  const composingKey = event => composing || event.isComposing || event.keyCode === 229;
+  // The overlay handles Escape in capture, before the search field sees it.
+  publication.ownsSearchEscape = event => currentRightTab === 'atlas' && currentAtlasSurface === 'overview'
+    && event.target === input && document.activeElement === input && atlasOverviewHost.contains(input)
+    && (composingKey(event) || !reset.disabled);
+  let sections = [];
+  function update() {
+    const searching = Boolean(view.term.trim()) || view.filter !== 'all';
+    const filtered = filterAtlasOverview(groups, view.term, view.filter);
+    const matched = filtered.filter(group => group.matches.length);
+    reset.disabled = !view.term && view.filter === 'all';
+    status.textContent = !searching ? '' : !matched.length ? 'В загруженных данных совпадений нет.'
+      : 'Найдено · ' + matched.map(group => `${group.title.toLowerCase()} ${group.matches.length}`).join(' · ');
+    results.replaceChildren();
+    sections = matched.map(group => appendAtlasOverviewList(results, group, view, searching));
+  }
+  function change() {
+    if (!checkAtlasOverviewAction(publication, input) || composing) return;
+    if (view.term === input.value && view.filter === filter.value) return;
+    view.term = input.value;
+    view.filter = filter.value;
+    view.last = '';
+    view.expanded.clear();
+    update();
+  }
+  function clear() {
+    if (composing || !checkAtlasOverviewAction(publication, input)) return;
+    input.value = '';
+    filter.value = 'all';
+    change();
+    input.focus();
+  }
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => { composing = false; change(); });
+  input.addEventListener('input', event => { if (!event.isComposing) change(); });
+  input.addEventListener('keydown', event => {
+    if (composingKey(event) || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Escape' && !reset.disabled) {
+      event.preventDefault();
+      clear();
+    } else if (['Enter', 'ArrowDown'].includes(event.key) && sections.length && checkAtlasOverviewAction(publication, input)) {
+      event.preventDefault();
+      const last = sections.flatMap(({ list }) => Array.from(list.children)).find(row => row.getAttribute('aria-current') === 'true');
+      const target = last || sections[0].list.children[0];
+      sections.find(({ list }) => list.contains(target)).details.open = true;
+      target.focus();
+    }
+  });
+  filter.addEventListener('change', change);
+  reset.addEventListener('click', clear);
+  update();
+}
+
 function renderAtlasOverviewState() {
   if (!(atlasOverviewHost instanceof HTMLElement)) return;
-  const state = normalizeAtlasOverview(atlasOverviewState);
+  const state = normalizeAtlasOverview(atlasOverviewState, ATLAS_OVERVIEW_LIMIT);
+  if (state.state === 'ready' && currentAtlasSurface === 'overview'
+    && (state.projectId !== currentProjectId || !atlasOverviewPublication?.current())) {
+    showAtlasOverviewStale();
+    return;
+  }
   atlasOverviewHost.innerHTML = '';
   atlasOverviewHost.dataset.atlasOverviewStatus = state.state;
   applyAtlasResolvedSurfaceBinding('overview', atlasOverviewHost, 'atlasOverviewProvider');
@@ -21393,27 +21607,34 @@ function renderAtlasOverviewState() {
   header.className = 'right-rail-atlas-overview-head';
   const label = document.createElement('div');
   label.className = 'right-rail-section__label';
-  label.textContent = 'Atlas overview';
+  label.textContent = 'Обзор Atlas';
   const hash = document.createElement('span');
   hash.className = 'right-rail-atlas-overview-hash';
-  hash.textContent = state.summary.overviewHash ? state.summary.overviewHash.slice(0, 8) : state.summary.evidenceHealth;
+  hash.textContent = state.summary.overviewHash.slice(0, 8);
   header.append(label, hash);
   atlasOverviewHost.appendChild(header);
   atlasOverviewHost.appendChild(createAtlasWorkspacePostureControls());
 
-  if (state.state === 'unavailable') {
-    const unavailable = document.createElement('div');
-    unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_OVERVIEW_UNAVAILABLE';
-    atlasOverviewHost.appendChild(unavailable);
-    return;
-  }
-
-  if (state.state === 'loading') {
-    const loading = document.createElement('div');
-    loading.className = 'right-rail-atlas-state';
-    loading.textContent = 'Atlas overview обновляется.';
-    atlasOverviewHost.appendChild(loading);
+  if (state.state !== 'ready' && state.state !== 'empty') {
+    const status = document.createElement('div');
+    status.className = 'right-rail-atlas-state';
+    status.setAttribute('role', 'status');
+    status.textContent = state.state === 'loading' ? 'Обновляем обзор…'
+      : state.state === 'stale' ? 'Данные изменились. Обновите обзор.'
+        : 'Обзор Atlas недоступен.';
+    atlasOverviewHost.appendChild(status);
+    if (state.state !== 'loading' && currentProjectId) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'atlas-overview-retry';
+      retry.textContent = 'Обновить обзор';
+      retry.addEventListener('click', () => {
+        if (currentRightTab === 'atlas' && currentAtlasSurface === 'overview' && atlasOverviewHost.contains(retry)) {
+          void refreshAtlasOverview();
+        }
+      });
+      atlasOverviewHost.appendChild(retry);
+    }
     return;
   }
 
@@ -21422,52 +21643,37 @@ function renderAtlasOverviewState() {
   appendAtlasOverviewMetric(metrics, 'сцен', state.summary.sceneCount);
   appendAtlasOverviewMetric(metrics, 'сущн.', state.summary.entityCount);
   appendAtlasOverviewMetric(metrics, 'набл.', state.summary.activeObservationCount);
-  appendAtlasOverviewMetric(metrics, 'связей', state.summary.cooccurrencePairCount);
+  appendAtlasOverviewMetric(metrics, 'пар', state.summary.cooccurrencePairCount);
   appendAtlasOverviewMetric(metrics, 'граф', `${state.summary.graphNodeCount}/${state.summary.graphEdgeCount}`, state.summary.evidenceHealth);
   atlasOverviewHost.appendChild(metrics);
 
-  if (state.summary.observationCount < 1) {
+  if (state.state === 'empty' || state.summary.observationCount < 1) {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
-    empty.textContent = 'Atlas overview пуст.';
+    empty.setAttribute('role', 'status');
+    empty.textContent = currentProjectId ? 'Обзор пуст. Пока нет наблюдений.' : 'Откройте проект для обзора Atlas.';
     atlasOverviewHost.appendChild(empty);
     return;
   }
 
-  const health = appendAtlasOverviewSection(atlasOverviewHost, 'Health', { open: true });
-  appendAtlasOverviewRow(health, state.summary.evidenceHealth, `${state.summary.evidenceAnchorCount} evidence anchors`, state.degradedCapabilities.length ? 'degraded' : 'ready');
+  appendAtlasOverviewSearch(atlasOverviewHost, state);
+  const health = appendAtlasOverviewSection(atlasOverviewHost, 'Состояние данных', { open: true });
+  appendAtlasOverviewRow(health, state.degradedCapabilities.length ? 'Есть ограничения' : 'Данные готовы',
+    `Источников ${state.summary.evidenceAnchorCount}`);
   for (const item of state.degradedCapabilities.slice(0, 4)) {
-    appendAtlasOverviewRow(health, item.code || 'ATLAS_DEGRADED', item.detail || '');
+    const description = {
+      ATLAS_EVIDENCE_INCOMPLETE: 'Не у всех наблюдений есть источник.',
+      ATLAS_TEMPORAL_EMPTY: 'Нет активных упоминаний.',
+      ATLAS_GRAPH_CLIPPED: 'Показана только часть графа.',
+    }[item.code];
+    appendAtlasOverviewRow(health, description || item.detail || item.code || 'Неполные данные');
   }
 
-  const entities = appendAtlasOverviewSection(atlasOverviewHost, 'Entities');
-  for (const entity of state.topEntities.slice(0, 5)) {
-    const row = appendAtlasOverviewRow(entities, entity.name || entity.entityId || 'Entity', `${entity.appearanceCount || 0} appearances, ${entity.sceneCount || 0} scenes`, entity.entityKind || '');
-    if (entity.entityId) {
-      row.dataset.atlasEntityId = entity.entityId;
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.setAttribute('aria-label', `Open Atlas entity ${entity.name || entity.entityId}`);
-    }
-  }
-
-  const relations = appendAtlasOverviewSection(atlasOverviewHost, 'Relations');
-  for (const relation of state.topRelations.slice(0, 5)) {
-    const row = appendAtlasOverviewRow(relations, `${relation.leftName || relation.leftEntityId} ↔ ${relation.rightName || relation.rightEntityId}`, `${relation.occurrenceCount || 0} occurrences`, `${relation.sceneCount || 0} scenes`);
-    if (relation.pairId) {
-      row.dataset.atlasRelationPairId = relation.pairId;
-      row.dataset.atlasRelationLeftEntityId = relation.leftEntityId || '';
-      row.dataset.atlasRelationRightEntityId = relation.rightEntityId || '';
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.setAttribute('aria-label', `Open Atlas relation ${relation.leftName || relation.leftEntityId} and ${relation.rightName || relation.rightEntityId}`);
-    }
-  }
-
-  const graph = appendAtlasOverviewSection(atlasOverviewHost, 'Graph');
-  appendAtlasOverviewRow(graph, `${state.graphPreview.clusterCount || 0} clusters`, `${state.graphPreview.nodeCount || 0} nodes, ${state.graphPreview.edgeCount || 0} edges`, state.graphPreview.state || 'empty');
+  const graph = appendAtlasOverviewSection(atlasOverviewHost, 'Граф');
+  appendAtlasOverviewRow(graph, `Групп ${state.graphPreview.clusterCount}`,
+    `Узлов ${state.graphPreview.nodeCount} · рёбер ${state.graphPreview.edgeCount}`, state.graphPreview.state);
   for (const cluster of state.graphPreview.clusters.slice(0, 4)) {
-    appendAtlasOverviewRow(graph, cluster.clusterKind || 'cluster', `${cluster.nodeCount || 0} nodes`, `${cluster.edgeCount || 0} edges`);
+    appendAtlasOverviewRow(graph, cluster.clusterKind || 'Группа', `Узлов ${cluster.nodeCount || 0} · рёбер ${cluster.edgeCount || 0}`);
   }
 }
 
@@ -21475,20 +21681,33 @@ async function refreshAtlasOverview(options = {}) {
   if (currentRightTab !== 'atlas') return;
   const current = beginAtlasQueryPublication('atlasOverview', options), requestProject = currentProjectId;
   if (!current) return;
-  atlasOverviewState = {
-    ...atlasOverviewState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-  };
-  renderAtlasOverviewState();
-  const result = await invokeWorkspaceQueryBridge(ATLAS_OVERVIEW_QUERY_ID, {
-    projectId: currentProjectId,
-    limit: 5,
+  // The rail can inspect more rows. The shared workspace still reads the compact five.
+  const limit = currentAtlasSurface === 'overview' ? ATLAS_OVERVIEW_LIMIT : ATLAS_OVERVIEW_PREVIEW;
+  const publication = { current };
+  atlasOverviewPublication = publication;
+  if (!requestProject || !atlasOverviewView?.ownsContext()) atlasOverviewView = null;
+  atlasOverviewState = normalizeAtlasOverview({
+    state: requestProject ? 'loading' : 'empty',
+    projectId: requestProject,
   });
-  if (!current()) return;
-  const nextState = readAtlasQueryProjection(result, 'atlasOverview', requestProject)
-    || { state: 'unavailable', unavailableReason: 'ATLAS_OVERVIEW_QUERY_FAILED', projectId: requestProject };
-  atlasOverviewState = normalizeAtlasOverview(nextState);
+  renderAtlasOverviewState();
+  if (!requestProject) return;
+  const result = await invokeWorkspaceQueryBridge(ATLAS_OVERVIEW_QUERY_ID, {
+    projectId: requestProject, limit,
+  }).catch(() => null);
+  if (publication !== atlasOverviewPublication) return;
+  if (!current()) {
+    if (currentRightTab === 'atlas' && currentAtlasSurface === 'overview' && currentProjectId === requestProject) {
+      showAtlasOverviewStale();
+    }
+    return;
+  }
+  const projection = readAtlasQueryProjection(result, 'atlasOverview', requestProject);
+  const stale = result?.error?.code === 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCARDED';
+  const nextState = projection && ['ready', 'empty', 'stale', 'unavailable'].includes(projection.state)
+    ? projection : { state: stale ? 'stale' : 'unavailable', projectId: requestProject };
+  if (nextState.state !== 'ready') atlasOverviewView = null;
+  atlasOverviewState = normalizeAtlasOverview(nextState, limit);
   renderAtlasOverviewState();
   renderAtlasWorkspaceState();
 }
@@ -33759,22 +33978,6 @@ atlasOverviewHost?.addEventListener('click', (event) => {
     setAtlasSurfacePosture(posture.dataset.atlasPosture || '');
     return;
   }
-  const entity = event.target instanceof Element
-    ? event.target.closest('[data-atlas-entity-id]')
-    : null;
-  if (entity instanceof HTMLElement) {
-    selectAtlasEntity(entity.dataset.atlasEntityId || '');
-    return;
-  }
-  const relation = event.target instanceof Element
-    ? event.target.closest('[data-atlas-relation-pair-id]')
-    : null;
-  if (!(relation instanceof HTMLElement)) return;
-  selectAtlasRelation({
-    pairId: relation.dataset.atlasRelationPairId || '',
-    leftEntityId: relation.dataset.atlasRelationLeftEntityId || '',
-    rightEntityId: relation.dataset.atlasRelationRightEntityId || '',
-  });
 });
 
 atlasWorkspace?.addEventListener('click', (event) => {
@@ -33831,28 +34034,6 @@ atlasWorkspace?.addEventListener('keydown', (event) => {
   if (!(row instanceof Element)) return;
   event.preventDefault();
   setAtlasWorkspaceRowSelection(row.getAttribute('data-atlas-row-id') || '');
-});
-
-atlasOverviewHost?.addEventListener('keydown', (event) => {
-  if (event.key !== 'Enter' && event.key !== ' ') return;
-  const entity = event.target instanceof Element
-    ? event.target.closest('[data-atlas-entity-id]')
-    : null;
-  if (entity instanceof HTMLElement) {
-    event.preventDefault();
-    selectAtlasEntity(entity.dataset.atlasEntityId || '');
-    return;
-  }
-  const relation = event.target instanceof Element
-    ? event.target.closest('[data-atlas-relation-pair-id]')
-    : null;
-  if (!(relation instanceof HTMLElement)) return;
-  event.preventDefault();
-  selectAtlasRelation({
-    pairId: relation.dataset.atlasRelationPairId || '',
-    leftEntityId: relation.dataset.atlasRelationLeftEntityId || '',
-    rightEntityId: relation.dataset.atlasRelationRightEntityId || '',
-  });
 });
 
 atlasEntityDossierHost?.addEventListener('click', (event) => {
@@ -34147,6 +34328,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'Escape' && rightRailOverlayOpen) {
+    if (event.target?.id === 'atlas-overview-search' && atlasOverviewPublication?.ownsSearchEscape?.(event)) return;
     event.preventDefault();
     event.stopPropagation();
     setRightRailOverlayOpen(false);

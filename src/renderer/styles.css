@@ -4283,6 +4283,127 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   white-space: nowrap;
 }
 
+[data-atlas-overview-host] .right-rail-atlas-postures {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+[data-atlas-overview-host] .right-rail-atlas-postures button {
+  flex: 1 1 auto;
+  padding-inline: 5px;
+}
+
+[data-atlas-overview-host] .right-rail-atlas-overview-metric:last-child {
+  grid-column: 1 / -1;
+}
+
+[data-atlas-overview-host] .atlas-overview-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+[data-atlas-overview-host] .atlas-overview-search label {
+  display: grid;
+  gap: 4px;
+  font-weight: 500;
+}
+
+[data-atlas-overview-host] .atlas-overview-search :is(label, div) {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+
+[data-atlas-overview-host] .atlas-overview-search select {
+  flex: 1 1 135px;
+}
+
+[data-atlas-overview-host] .atlas-overview-search button {
+  flex: 1 0 auto;
+}
+
+[data-atlas-overview-host] .atlas-overview-search :is(input, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 7px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--page-bg);
+  color: var(--foreground);
+  font: inherit;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+[data-atlas-overview-host] .atlas-overview-scope {
+  color: var(--atlas-rail-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-atlas-overview-host] :is(.atlas-overview-matches, .atlas-overview-results):empty {
+  display: none;
+}
+
+[data-atlas-overview-host] :is(.atlas-overview-results, .atlas-overview-list) {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+}
+
+[data-atlas-overview-host] [aria-current="true"] {
+  border-color: var(--divider);
+  background: var(--selected-bg);
+}
+
+[data-atlas-overview-host] :is(.atlas-overview-search, .atlas-overview-results) :is(input, select, button, summary, [role="button"]) {
+  scroll-margin-block-start: 48px;
+}
+
+[data-atlas-overview-host] :is(.atlas-overview-search button, .atlas-overview-more, .atlas-overview-retry) {
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+[data-atlas-overview-host] .atlas-overview-search button:disabled {
+  color: var(--atlas-rail-muted);
+  cursor: default;
+}
+
+[data-atlas-overview-host] :is(.atlas-overview-search button, .atlas-overview-more, .atlas-overview-retry):enabled:hover {
+  background: var(--hover-bg);
+}
+
+[data-atlas-overview-host] :is(input, select, button, summary, [role="button"]):focus {
+  outline: 2px solid var(--atlas-rail-muted);
+  outline-offset: 2px;
+}
+
+[data-atlas-overview-host] .right-rail-atlas-overview-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-atlas-overview-host] .right-rail-atlas-overview-row__main,
+[data-atlas-overview-host] .right-rail-atlas-overview-row__tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .right-rail-atlas-entity-dossier-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
