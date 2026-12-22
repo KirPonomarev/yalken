@@ -1137,6 +1137,7 @@ let atlasReportsState = {
   exportSafeSummary: { rows: [] },
   unavailableReason: '',
 };
+let atlasDiagnosticsPublication = null;
 let atlasDiagnosticsState = {
   state: 'empty',
   projectId: '',
@@ -10454,12 +10455,19 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
   if (!treeContainer || !currentDocumentId) return;
   const canRestoreFocus = restoreEditorFocus ? captureAtlasDocumentAutoFocus() : null;
   const reportsAreActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'reports';
+  const diagnosticsAreActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'diagnostics';
   const startedInReports = canRestoreFocus && reportsAreActive();
-  const reportsFocusOwner = startedInReports ? document.activeElement : null;
+  const startedInDiagnostics = canRestoreFocus && diagnosticsAreActive();
+  const focusOwner = startedInReports || startedInDiagnostics ? document.activeElement : null;
   const reportsPublication = startedInReports ? atlasReportsPublication : null;
-  let leftReportsFocus = false;
-  const releaseReportsFocus = () => { leftReportsFocus = true; };
-  reportsFocusOwner?.addEventListener('focusout', releaseReportsFocus, { once: true });
+  const diagnosticsEpoch = startedInDiagnostics ? atlasPublicationEpoch : null;
+  const diagnosticsTab = startedInDiagnostics && focusOwner?.dataset?.atlasSurfaceButton === 'diagnostics'
+    ? focusOwner : null;
+  let focusReleased = false;
+  const releaseFocus = () => { focusReleased = true; };
+  focusOwner?.addEventListener('focusout', releaseFocus, { once: true });
+  // Reactivating the tab can start another read without moving focus.
+  diagnosticsTab?.addEventListener('click', releaseFocus);
   requestAnimationFrame(() => {
     const activeRow = treeContainer.querySelector('.tree__row[data-active-document="true"]');
     if (activeRow instanceof HTMLElement) {
@@ -10467,13 +10475,19 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
     }
     if (canRestoreFocus) {
       requestAnimationFrame(() => {
-        reportsFocusOwner?.removeEventListener('focusout', releaseReportsFocus);
+        focusOwner?.removeEventListener('focusout', releaseFocus);
+        diagnosticsTab?.removeEventListener('click', releaseFocus);
         if (!canRestoreFocus()) return;
-        if (startedInReports && (leftReportsFocus || document.activeElement !== reportsFocusOwner
+        if (startedInReports && (focusReleased || document.activeElement !== focusOwner
           || !reportsAreActive() || atlasReportsPublication !== reportsPublication)) return;
+        if (startedInDiagnostics && (focusReleased || document.activeElement !== focusOwner
+          || !diagnosticsAreActive() || atlasPublicationEpoch !== diagnosticsEpoch)) return;
         if (reportsAreActive()) {
           if (!startedInReports || atlasReportsHost?.contains(document.activeElement)) return;
           // Do not queue another frame that could overtake a click in the report form.
+          focusEditorSurface('current', { immediate: true });
+        } else if (diagnosticsAreActive()) {
+          if (!startedInDiagnostics || atlasDiagnosticsHost?.contains(document.activeElement)) return;
           focusEditorSurface('current', { immediate: true });
         } else {
           focusEditorSurface('current');
@@ -15647,6 +15661,7 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
   currentAtlasSurface = normalizeAtlasSurface(surfaceId);
   if (previous === 'journey' && currentAtlasSurface !== previous) atlasJourneyEntityDraftOwner = null;
   if (previous === 'reports' && currentAtlasSurface !== previous && typeof atlasReportsPublication !== 'undefined') resetAtlasReportsPresentation();
+  if (previous === 'diagnostics' && currentAtlasSurface !== previous && typeof atlasDiagnosticsPublication !== 'undefined') resetAtlasDiagnosticsPresentation();
   if (previous === 'heatmap' && currentAtlasSurface !== previous && typeof atlasHeatmapPublication !== 'undefined' && atlasHeatmapExplicitOpen) resetAtlasHeatmapPresentation();
   if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
     atlasBookLocateIntent.revoked = true;
@@ -15671,7 +15686,8 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
   if (options.focus === true && !returningToMatrixList) {
     const button = atlasSurfaceButtons.find((item) => item instanceof HTMLElement && item.dataset.atlasSurfaceButton === currentAtlasSurface);
     if (previous === 'heatmap' || currentAtlasSurface === 'heatmap'
-      || previous === 'reports' || currentAtlasSurface === 'reports') {
+      || previous === 'reports' || currentAtlasSurface === 'reports'
+      || previous === 'diagnostics' || currentAtlasSurface === 'diagnostics') {
       button?.focus({ preventScroll: true });
     } else if (button && options.focusOwner instanceof HTMLElement && document.activeElement === options.focusOwner) {
       const owner = options.focusOwner;
@@ -15774,6 +15790,7 @@ function applyRightTab(tab) {
     if (typeof atlasMatrixListReturn !== 'undefined') clearAtlasMatrixListReturn();
     if (currentAtlasSurface === 'heatmap' && typeof atlasHeatmapPublication !== 'undefined') resetAtlasHeatmapPresentation();
     if (currentAtlasSurface === 'reports' && typeof atlasReportsPublication !== 'undefined') resetAtlasReportsPresentation();
+    if (currentAtlasSurface === 'diagnostics' && typeof atlasDiagnosticsPublication !== 'undefined') resetAtlasDiagnosticsPresentation();
     atlasJourneyEntityDraftOwner = null;
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
@@ -16552,6 +16569,7 @@ function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability(contextChanged);
+  if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability(contextChanged);
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
@@ -28769,22 +28787,32 @@ function normalizeAtlasDiagnosticsStageAcceptance(result = {}) {
   const audit = source.finalUiAuditReceipt && typeof source.finalUiAuditReceipt === 'object' && !Array.isArray(source.finalUiAuditReceipt)
     ? source.finalUiAuditReceipt
     : {};
-  const heuristic = source.heuristicReviewReceipt && typeof source.heuristicReviewReceipt === 'object' && !Array.isArray(source.heuristicReviewReceipt)
-    ? source.heuristicReviewReceipt
-    : {};
+  const heuristic = reviewSurfaceIsPlainObject(source.heuristicReviewReceipt) ? source.heuristicReviewReceipt : {};
+  // A missing or contradictory counter is not evidence that the list is complete or empty.
+  const confirmed = (count, rows, matches) => {
+    if (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(rows) || !rows.every(reviewSurfaceIsPlainObject)) return null;
+    return count === (matches ? rows.filter(matches).length : rows.length) ? count : null;
+  };
+  const surfaceCount = confirmed(summary.surfaceCount, inventory.rows);
+  const gateCount = confirmed(summary.acceptanceGateCount, proof.gates);
+  const passed = confirmed(summary.passedAcceptanceGateCount, proof.gates, gate => gate.status === 'PASS');
+  const stage = typeof summary.stageAcceptance === 'string' ? summary.stageAcceptance : '';
+  const verifiedPass = proof.pass === true && gateCount > 0 && passed === gateCount;
   return {
     schemaVersion: typeof source.schemaVersion === 'string' ? source.schemaVersion : 'derived.atlas.diagnosticsStageAcceptance.v1',
     state: typeof source.state === 'string' ? source.state : 'empty',
     unavailableReason: typeof source.unavailableReason === 'string' ? source.unavailableReason : '',
     projectId: typeof source.projectId === 'string' ? source.projectId : '',
     summary: {
-      surfaceCount: Number.isInteger(summary.surfaceCount) ? Math.max(0, summary.surfaceCount) : 0,
-      degradedSurfaceCount: Number.isInteger(summary.degradedSurfaceCount) ? Math.max(0, summary.degradedSurfaceCount) : 0,
-      degradedCapabilityCount: Number.isInteger(summary.degradedCapabilityCount) ? Math.max(0, summary.degradedCapabilityCount) : 0,
-      acceptanceGateCount: Number.isInteger(summary.acceptanceGateCount) ? Math.max(0, summary.acceptanceGateCount) : 0,
-      passedAcceptanceGateCount: Number.isInteger(summary.passedAcceptanceGateCount) ? Math.max(0, summary.passedAcceptanceGateCount) : 0,
-      stageAcceptance: typeof summary.stageAcceptance === 'string' ? summary.stageAcceptance : 'empty',
+      surfaceCount,
+      degradedSurfaceCount: confirmed(summary.degradedSurfaceCount, inventory.rows,
+        row => row.state === 'unavailable' || row.state === 'degraded'),
+      degradedCapabilityCount: confirmed(summary.degradedCapabilityCount, degraded.rows, row => row.severity === 'degraded'),
+      acceptanceGateCount: gateCount,
+      passedAcceptanceGateCount: passed,
+      stageAcceptance: stage === 'pass' && !verifiedPass ? '' : stage,
       diagnosticsHash: typeof summary.diagnosticsHash === 'string' ? summary.diagnosticsHash : '',
+      invalidationKey: typeof summary.invalidationKey === 'string' ? summary.invalidationKey : '',
     },
     surfaceFallbackInventory: {
       rows: Array.isArray(inventory.rows) ? inventory.rows.filter(reviewSurfaceIsPlainObject) : [],
@@ -28800,15 +28828,18 @@ function normalizeAtlasDiagnosticsStageAcceptance(result = {}) {
       finalBar: audit.finalBar && typeof audit.finalBar === 'object' && !Array.isArray(audit.finalBar) ? audit.finalBar : { status: 'EMPTY' },
     },
     heuristicReviewReceipt: {
-      usabilityScoreJudged: Number.isInteger(heuristic.usabilityScoreJudged) ? Math.max(0, Math.min(100, heuristic.usabilityScoreJudged)) : 0,
-      grade: typeof heuristic.grade === 'string' ? heuristic.grade : 'F',
+      usabilityScoreJudged: Number.isInteger(heuristic.usabilityScoreJudged) && heuristic.usabilityScoreJudged >= 0
+        && heuristic.usabilityScoreJudged <= 100 ? heuristic.usabilityScoreJudged : null,
+      grade: typeof heuristic.grade === 'string' ? heuristic.grade : '',
     },
   };
 }
 
 function renderAtlasDiagnosticsStageAcceptanceState() {
   if (!(atlasDiagnosticsHost instanceof HTMLElement)) return;
-  const state = normalizeAtlasDiagnosticsStageAcceptance(atlasDiagnosticsState);
+  const bound = atlasDiagnosticsState;
+  const state = normalizeAtlasDiagnosticsStageAcceptance(bound);
+  const owns = element => isAtlasDiagnosticsActive() && bound === atlasDiagnosticsState && atlasDiagnosticsHost.contains(element);
   atlasDiagnosticsHost.innerHTML = '';
   atlasDiagnosticsHost.dataset.atlasDiagnosticsStatus = state.state;
   applyAtlasResolvedSurfaceBinding('diagnostics', atlasDiagnosticsHost, 'atlasDiagnosticsProvider');
@@ -28820,7 +28851,7 @@ function renderAtlasDiagnosticsStageAcceptanceState() {
   label.textContent = 'Diagnostics';
   const title = document.createElement('strong');
   title.className = 'right-rail-atlas-matrices-title';
-  title.textContent = 'Stage 05 acceptance / Stage 06 handoff';
+  title.textContent = 'Локальная диагностика Atlas';
   const hash = document.createElement('span');
   hash.className = 'right-rail-atlas-overview-hash';
   hash.textContent = state.summary.diagnosticsHash ? state.summary.diagnosticsHash.slice(0, 8) : state.state;
@@ -28830,86 +28861,176 @@ function renderAtlasDiagnosticsStageAcceptanceState() {
   if (state.state === 'unavailable') {
     const unavailable = document.createElement('div');
     unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_UNAVAILABLE';
-    atlasDiagnosticsHost.appendChild(unavailable);
+    unavailable.dataset.atlasDiagnosticsUnavailable = 'true';
+    unavailable.setAttribute('role', 'status');
+    unavailable.textContent = atlasDiagnosticsUnavailableText();
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'right-rail-atlas-action';
+    retry.dataset.atlasDiagnosticsRetry = 'true';
+    retry.textContent = 'Обновить диагностику';
+    retry.disabled = !canReadAtlasDiagnostics();
+    retry.addEventListener('click', () => {
+      if (owns(retry) && canReadAtlasDiagnostics()) void refreshAtlasDiagnosticsStageAcceptance();
+    });
+    atlasDiagnosticsHost.append(unavailable, retry);
     return;
   }
   if (state.state === 'loading') {
     const loading = document.createElement('div');
     loading.className = 'right-rail-atlas-state';
-    loading.textContent = 'Atlas diagnostics обновляются.';
+    loading.setAttribute('role', 'status');
+    loading.textContent = 'Обновляем диагностику Atlas…';
     atlasDiagnosticsHost.appendChild(loading);
     return;
   }
 
   const metrics = document.createElement('div');
   metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
-  appendAtlasOverviewMetric(metrics, 'surfaces', state.summary.surfaceCount);
-  appendAtlasOverviewMetric(metrics, 'degraded', state.summary.degradedSurfaceCount + state.summary.degradedCapabilityCount, state.summary.degradedSurfaceCount > 0 ? 'reviewRequired' : 'current');
-  appendAtlasOverviewMetric(metrics, 'gates', `${state.summary.passedAcceptanceGateCount}/${state.summary.acceptanceGateCount}`, state.stageAcceptanceProof.pass ? 'current' : 'reviewRequired');
-  appendAtlasOverviewMetric(metrics, 'score', `${state.heuristicReviewReceipt.usabilityScoreJudged} ${state.heuristicReviewReceipt.grade}`, state.heuristicReviewReceipt.usabilityScoreJudged >= 80 ? 'current' : 'reviewRequired');
+  const summary = state.summary;
+  const count = value => value ?? 'нет данных';
+  const gates = summary.acceptanceGateCount === null || summary.passedAcceptanceGateCount === null
+    ? 'нет данных' : `${summary.passedAcceptanceGateCount}/${summary.acceptanceGateCount}`;
+  const score = state.heuristicReviewReceipt;
+  appendAtlasOverviewMetric(metrics, 'Поверхностей', count(summary.surfaceCount));
+  appendAtlasOverviewMetric(metrics, 'Состояние', state.state);
+  appendAtlasOverviewMetric(metrics, 'Ограничено поверхностей', count(summary.degradedSurfaceCount));
+  appendAtlasOverviewMetric(metrics, 'Ограничено возможностей', count(summary.degradedCapabilityCount));
+  appendAtlasOverviewMetric(metrics, 'Пройдено проверок', gates);
+  appendAtlasOverviewMetric(metrics, 'Итог проверок', summary.stageAcceptance || 'нет данных');
   atlasDiagnosticsHost.appendChild(metrics);
+  const advisory = document.createElement('div');
+  advisory.className = 'right-rail-atlas-state';
+  const rating = score.usabilityScoreJudged === null ? 'нет данных' : [score.usabilityScoreJudged, score.grade].join(' ').trim();
+  advisory.textContent = `Эвристическая оценка: ${rating}. Она не подтверждает готовность к выпуску.`;
+  atlasDiagnosticsHost.appendChild(advisory);
 
-  const gatesSection = appendAtlasOverviewSection(atlasDiagnosticsHost, 'Acceptance gates', { open: true });
-  const gateRows = document.createElement('div');
-  gateRows.className = 'right-rail-atlas-matrix-list';
-  for (const gate of state.stageAcceptanceProof.gates) {
-    appendAtlasReportsRow(
-      gateRows,
-      gate.label || gate.id || 'Gate',
-      `${gate.status || 'UNKNOWN'} · ${gate.evidence || ''}`,
-      gate.status === 'PASS' ? 'current' : 'reviewRequired',
-    );
-  }
-  if (state.stageAcceptanceProof.gates.length < 1) {
-    appendAtlasReportsRow(gateRows, 'No acceptance gates yet', 'Diagnostics will populate after project Atlas data is available.');
-  }
-  gatesSection.appendChild(gateRows);
+  const appendList = (name, title, rows, open, describe) => {
+    const section = appendAtlasOverviewSection(atlasDiagnosticsHost, `${title} · Получено строк: ${rows.length}`, { open });
+    const list = document.createElement('div');
+    list.className = 'right-rail-atlas-matrix-list';
+    list.dataset.atlasDiagnosticsList = name;
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-label', title);
+    const items = [];
+    for (const [index, row] of rows.entries()) {
+      const [label, detail, status] = describe(row);
+      const item = appendAtlasReportsRow(list, label, detail, status);
+      item.dataset.atlasDiagnosticsRow = String(index + 1);
+      item.setAttribute('role', 'listitem');
+      item.setAttribute('aria-label', `Строка ${index + 1} из ${rows.length} · ${label} · ${detail}`);
+      item.tabIndex = 0;
+      items.push(item);
+      item.addEventListener('keydown', event => {
+        if (event.defaultPrevented || event.isComposing || event.shiftKey || event.altKey || event.metaKey
+          || document.activeElement !== item || !owns(item) || !canReadAtlasDiagnostics() || !atlasDiagnosticsPublication?.()) return;
+        let next;
+        if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = items.length - 1;
+        else if (event.key === 'ArrowUp') next = Math.max(0, index - 1);
+        else if (event.key === 'ArrowDown') next = Math.min(items.length - 1, index + 1);
+        else return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (owns(items[next])) items[next].focus();
+      });
+    }
+    section.appendChild(list);
+    if (!rows.length) appendAtlasOverviewRow(section, 'Строки не получены.');
+  };
+  appendList('gates', 'Acceptance gates', state.stageAcceptanceProof.gates, true, gate => [
+    gate.label || gate.id || 'Gate',
+    `${gate.status || 'UNKNOWN'} · ${gate.evidence || ''}`,
+    gate.status === 'PASS' ? 'current' : 'reviewRequired',
+  ]);
+  appendList('capabilities', 'Degraded capability report', state.degradedCapabilityReport.rows, true, row => [
+    row.label || row.code || 'Capability',
+    [row.severity || 'unknown', row.code, row.surfaceId !== row.label ? row.surfaceId : '', row.detail].filter(Boolean).join(' · '),
+    row.severity === 'degraded' ? 'reviewRequired' : '',
+  ]);
+  appendList('inventory', 'Fallback inventory', state.surfaceFallbackInventory.rows, false, row => [
+    row.surfaceId || 'Surface',
+    `${row.state || 'unknown'} · ${row.fallback || ''}`,
+    row.state === 'unavailable' || row.state === 'degraded' ? 'reviewRequired' : '',
+  ]);
+  for (const disclosure of atlasDiagnosticsHost.querySelectorAll('summary')) disclosure.tabIndex = 0;
+}
 
-  const degradedSection = appendAtlasOverviewSection(atlasDiagnosticsHost, 'Degraded capability report', { open: true });
-  const degradedRows = document.createElement('div');
-  degradedRows.className = 'right-rail-atlas-matrix-list';
-  for (const row of state.degradedCapabilityReport.rows.slice(0, 10)) {
-    appendAtlasReportsRow(
-      degradedRows,
-      row.label || row.code || 'Capability',
-      `${row.severity || 'info'} · ${row.detail || row.surfaceId || ''}`,
-      row.severity === 'degraded' ? 'reviewRequired' : 'current',
-    );
-  }
-  degradedSection.appendChild(degradedRows);
+function isAtlasDiagnosticsActive() {
+  return currentRightTab === 'atlas' && currentAtlasSurface === 'diagnostics';
+}
 
-  const inventorySection = appendAtlasOverviewSection(atlasDiagnosticsHost, 'Fallback inventory', { open: false });
-  const inventoryRows = document.createElement('div');
-  inventoryRows.className = 'right-rail-atlas-matrix-list';
-  for (const row of state.surfaceFallbackInventory.rows.slice(0, 10)) {
-    appendAtlasReportsRow(
-      inventoryRows,
-      row.surfaceId || 'Surface',
-      `${row.state || 'unknown'} · ${row.fallback || ''}`,
-      row.state === 'unavailable' || row.state === 'degraded' ? 'reviewRequired' : 'current',
-    );
+function canReadAtlasDiagnostics() {
+  return Boolean(currentProjectId) && !localDirty && localEditGeneration === lastAckedGeneration;
+}
+
+function resetAtlasDiagnosticsPresentation() {
+  atlasDiagnosticsPublication = null;
+  atlasDiagnosticsState = normalizeAtlasDiagnosticsStageAcceptance();
+  if (atlasDiagnosticsHost instanceof HTMLElement) {
+    atlasDiagnosticsHost.innerHTML = '';
+    atlasDiagnosticsHost.dataset.atlasDiagnosticsStatus = 'closed';
   }
-  inventorySection.appendChild(inventoryRows);
+}
+
+function atlasDiagnosticsUnavailableText() {
+  if (!currentProjectId) return 'Откройте книгу для диагностики.';
+  if (!canReadAtlasDiagnostics()) return 'Сохраните изменения, затем обновите диагностику.';
+  if (atlasDiagnosticsState.unavailableReason === 'ATLAS_DIAGNOSTICS_SOURCE_CHANGED') {
+    return 'Данные изменились. Обновите диагностику.';
+  }
+  return 'Не удалось получить диагностику. Повторите запрос.';
+}
+
+function setAtlasDiagnosticsUnavailable(reason) {
+  atlasDiagnosticsPublication = null;
+  atlasDiagnosticsState = normalizeAtlasDiagnosticsStageAcceptance({
+    state: 'unavailable', projectId: currentProjectId || '', unavailableReason: reason,
+  });
+  renderAtlasDiagnosticsStageAcceptanceState();
+}
+
+function syncAtlasDiagnosticsAvailability(contextChanged = false) {
+  if (!isAtlasDiagnosticsActive()) return;
+  if (contextChanged || atlasDiagnosticsState.projectId !== currentProjectId
+    || (atlasDiagnosticsPublication && (!canReadAtlasDiagnostics() || !atlasDiagnosticsPublication()))) {
+    return setAtlasDiagnosticsUnavailable('ATLAS_DIAGNOSTICS_SOURCE_CHANGED');
+  }
+  if (atlasDiagnosticsState.state !== 'unavailable') return;
+  const retry = atlasDiagnosticsHost?.querySelector('[data-atlas-diagnostics-retry]');
+  const message = atlasDiagnosticsHost?.querySelector('[data-atlas-diagnostics-unavailable]');
+  if (retry) retry.disabled = !canReadAtlasDiagnostics();
+  const text = atlasDiagnosticsUnavailableText();
+  if (message && message.textContent !== text) message.textContent = text;
 }
 
 async function refreshAtlasDiagnosticsStageAcceptance(options = {}) {
-  if (currentRightTab !== 'atlas') return;
+  if (!isAtlasDiagnosticsActive()) return;
   const current = beginAtlasQueryPublication('atlasDiagnosticsStageAcceptance', options), requestProject = currentProjectId;
   if (!current) return;
-  atlasDiagnosticsState = {
-    ...atlasDiagnosticsState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-  };
+  if (!canReadAtlasDiagnostics()) return setAtlasDiagnosticsUnavailable('ATLAS_DIAGNOSTICS_SOURCE_CHANGED');
+  atlasDiagnosticsPublication = current;
+  atlasDiagnosticsState = normalizeAtlasDiagnosticsStageAcceptance({ state: 'loading', projectId: requestProject });
   renderAtlasDiagnosticsStageAcceptanceState();
-  const result = await invokeWorkspaceQueryBridge(ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_QUERY_ID, {
-    projectId: currentProjectId,
-  });
-  if (!current()) return;
-  const nextState = readAtlasQueryProjection(result, 'atlasDiagnosticsStageAcceptance', requestProject)
-    || { state: 'unavailable', unavailableReason: 'ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_QUERY_FAILED', projectId: requestProject };
-  atlasDiagnosticsState = normalizeAtlasDiagnosticsStageAcceptance(nextState);
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_QUERY_ID, { projectId: requestProject });
+  } catch {
+    result = null;
+  }
+  if (atlasDiagnosticsPublication !== current || !isAtlasDiagnosticsActive()) return;
+  if (!current() || !canReadAtlasDiagnostics()) return setAtlasDiagnosticsUnavailable('ATLAS_DIAGNOSTICS_SOURCE_CHANGED');
+  const projection = readAtlasQueryProjection(result, 'atlasDiagnosticsStageAcceptance', requestProject);
+  if (!projection || !['ready', 'degraded', 'empty'].includes(projection.state)) {
+    return setAtlasDiagnosticsUnavailable(projection?.unavailableReason || 'ATLAS_DIAGNOSTICS_STAGE_ACCEPTANCE_QUERY_FAILED');
+  }
+  const next = normalizeAtlasDiagnosticsStageAcceptance(projection);
+  const { diagnosticsHash, invalidationKey } = next.summary;
+  if ((next.state !== 'empty' || diagnosticsHash || invalidationKey)
+    && ![diagnosticsHash, invalidationKey].every(value => /^[a-f0-9]{64}$/.test(value))) {
+    return setAtlasDiagnosticsUnavailable('ATLAS_DIAGNOSTICS_SOURCE_CHANGED');
+  }
+  atlasDiagnosticsState = next;
   renderAtlasDiagnosticsStageAcceptanceState();
 }
 
@@ -32645,6 +32766,7 @@ function markAsModified() {
   if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
   if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
+  if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability();
 }
 
 function normalizeFontWeightPreset(value) {
@@ -36445,6 +36567,7 @@ if (window.electronAPI) {
     if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
     if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
     if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
+    if (typeof atlasDiagnosticsPublication !== 'undefined') syncAtlasDiagnosticsAvailability();
     if (typeof invalidateVisibleAtlasGlobalCompositeSource === 'function') invalidateVisibleAtlasGlobalCompositeSource();
   });
 }
