@@ -5085,6 +5085,35 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   margin-top: 7px;
 }
 
+[data-atlas-matrices-host] {
+  padding-bottom: 48px;
+}
+
+[data-atlas-matrices-host] .atlas-matrix-list-items {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+[data-atlas-matrices-host] .atlas-matrix-list-items :is(.right-rail-atlas-matrix-list-row__main, .right-rail-atlas-matrix-list-row__meta) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-atlas-matrices-host] .atlas-matrix-list-items button {
+  cursor: pointer;
+}
+
+[data-atlas-matrices-host] :is(.atlas-matrix-list-items, .atlas-matrix-list-pages) button:focus {
+  outline: 2px solid var(--atlas-rail-muted);
+  outline-offset: 2px;
+  scroll-margin-block: 48px;
+}
+
+[data-atlas-matrices-host] .atlas-matrix-list-pages {
+  flex-wrap: wrap;
+}
+
 .right-rail-atlas-matrix-list-row {
   display: grid;
   gap: 1px;
