@@ -1119,6 +1119,8 @@ let atlasContinuityLedgerState = {
   keyboardContract: {},
   unavailableReason: '',
 };
+let atlasReportsPublication = null;
+let atlasReportsForm = null;
 let atlasReportsState = {
   state: 'empty',
   projectId: '',
@@ -1211,11 +1213,13 @@ let atlasContinuityAuthorDraft = {
   note: '',
   factId: '',
 };
-let atlasReportsAuthorDraft = {
+const atlasReportsDrafts = new Map();
+const initialAtlasReportsDraft = {
   savedQueryId: 'saved-query-r3-c02-visible',
   name: 'R3 C02 visible saved query',
   reportType: 'overview',
 };
+let atlasReportsAuthorDraft = initialAtlasReportsDraft;
 // Unsaved author input keeps its original source context until explicit cancel
 // or an acknowledged decision. A refresh must never silently rebind a reason.
 let authoredAlternativeDraft = null;
@@ -10449,6 +10453,13 @@ function revealActiveDocumentAncestors({ persist = false } = {}) {
 function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
   if (!treeContainer || !currentDocumentId) return;
   const canRestoreFocus = restoreEditorFocus ? captureAtlasDocumentAutoFocus() : null;
+  const reportsAreActive = () => currentRightTab === 'atlas' && currentAtlasSurface === 'reports';
+  const startedInReports = canRestoreFocus && reportsAreActive();
+  const reportsFocusOwner = startedInReports ? document.activeElement : null;
+  const reportsPublication = startedInReports ? atlasReportsPublication : null;
+  let leftReportsFocus = false;
+  const releaseReportsFocus = () => { leftReportsFocus = true; };
+  reportsFocusOwner?.addEventListener('focusout', releaseReportsFocus, { once: true });
   requestAnimationFrame(() => {
     const activeRow = treeContainer.querySelector('.tree__row[data-active-document="true"]');
     if (activeRow instanceof HTMLElement) {
@@ -10456,7 +10467,17 @@ function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
     }
     if (canRestoreFocus) {
       requestAnimationFrame(() => {
-        if (canRestoreFocus()) focusEditorSurface('current');
+        reportsFocusOwner?.removeEventListener('focusout', releaseReportsFocus);
+        if (!canRestoreFocus()) return;
+        if (startedInReports && (leftReportsFocus || document.activeElement !== reportsFocusOwner
+          || !reportsAreActive() || atlasReportsPublication !== reportsPublication)) return;
+        if (reportsAreActive()) {
+          if (!startedInReports || atlasReportsHost?.contains(document.activeElement)) return;
+          // Do not queue another frame that could overtake a click in the report form.
+          focusEditorSurface('current', { immediate: true });
+        } else {
+          focusEditorSurface('current');
+        }
       });
     }
   });
@@ -15625,6 +15646,7 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
   const previous = currentAtlasSurface;
   currentAtlasSurface = normalizeAtlasSurface(surfaceId);
   if (previous === 'journey' && currentAtlasSurface !== previous) atlasJourneyEntityDraftOwner = null;
+  if (previous === 'reports' && currentAtlasSurface !== previous && typeof atlasReportsPublication !== 'undefined') resetAtlasReportsPresentation();
   if (previous === 'heatmap' && currentAtlasSurface !== previous && typeof atlasHeatmapPublication !== 'undefined' && atlasHeatmapExplicitOpen) resetAtlasHeatmapPresentation();
   if (previous !== currentAtlasSurface && typeof atlasBookLocateIntent !== 'undefined' && atlasBookLocateIntent) {
     atlasBookLocateIntent.revoked = true;
@@ -15648,7 +15670,8 @@ function setCurrentAtlasSurface(surfaceId, options = {}) {
     && (previous === 'relation' || matrixReturn.tab)) clearAtlasMatrixListReturn();
   if (options.focus === true && !returningToMatrixList) {
     const button = atlasSurfaceButtons.find((item) => item instanceof HTMLElement && item.dataset.atlasSurfaceButton === currentAtlasSurface);
-    if (previous === 'heatmap' || currentAtlasSurface === 'heatmap') {
+    if (previous === 'heatmap' || currentAtlasSurface === 'heatmap'
+      || previous === 'reports' || currentAtlasSurface === 'reports') {
       button?.focus({ preventScroll: true });
     } else if (button && options.focusOwner instanceof HTMLElement && document.activeElement === options.focusOwner) {
       const owner = options.focusOwner;
@@ -15750,6 +15773,7 @@ function applyRightTab(tab) {
   if (environmentChanged && tab !== 'atlas') {
     if (typeof atlasMatrixListReturn !== 'undefined') clearAtlasMatrixListReturn();
     if (currentAtlasSurface === 'heatmap' && typeof atlasHeatmapPublication !== 'undefined') resetAtlasHeatmapPresentation();
+    if (currentAtlasSurface === 'reports' && typeof atlasReportsPublication !== 'undefined') resetAtlasReportsPresentation();
     atlasJourneyEntityDraftOwner = null;
     atlasStoryEventPanel?.invalidate();
     if (typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
@@ -16527,6 +16551,7 @@ function manualMapText(value, fallback = '') {
 function invalidateAtlasPublications(contextChanged = false) {
   atlasPublicationEpoch += 1;
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
+  if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability(contextChanged);
   if (contextChanged && typeof atlasPromiseFragmentScope !== 'undefined') atlasPromiseFragmentScope = null;
   if (contextChanged && typeof atlasKnowledgeFragmentScope !== 'undefined') atlasKnowledgeFragmentScope = null;
   if (contextChanged && typeof atlasStoryClockFragmentScope !== 'undefined') atlasStoryClockFragmentScope = null;
@@ -20309,10 +20334,8 @@ function isAtlasSelectedKnowledgeCurrent(projection, sourceRevision) {
 }
 
 function setAtlasReportsDraftField(fieldName, value) {
-  atlasReportsAuthorDraft = {
-    ...atlasReportsAuthorDraft,
-    [fieldName]: value,
-  };
+  atlasReportsAuthorDraft = { ...atlasReportsAuthorDraft, [fieldName]: value };
+  atlasReportsDrafts.set(currentProjectId, atlasReportsAuthorDraft);
 }
 
 function appendAtlasTemporalAuthorControls(parent) {
@@ -20586,6 +20609,12 @@ function appendAtlasContinuityAuthorControls(parent) {
 
 function appendAtlasSavedQueryControls(parent) {
   const section = appendAtlasOverviewSection(parent, 'Save query', { open: true });
+  const projectId = currentProjectId;
+  atlasReportsAuthorDraft = atlasReportsDrafts.get(projectId) || initialAtlasReportsDraft;
+  const ownsForm = () => isAtlasReportsActive() && currentProjectId === projectId && parent.contains(section);
+  const assign = (field, value) => {
+    if (ownsForm()) setAtlasReportsDraftField(field, value);
+  };
   const fields = document.createElement('div');
   fields.className = 'right-rail-atlas-journey-fields';
   appendAtlasSurfaceField(fields, {
@@ -20593,13 +20622,13 @@ function appendAtlasSavedQueryControls(parent) {
     fieldName: 'savedQueryId',
     label: 'Query id',
     placeholder: 'saved-query',
-  }, atlasReportsAuthorDraft, setAtlasReportsDraftField);
+  }, atlasReportsAuthorDraft, assign);
   appendAtlasSurfaceField(fields, {
     datasetName: 'atlasReportsField',
     fieldName: 'name',
     label: 'Query name',
     placeholder: 'Saved query name',
-  }, atlasReportsAuthorDraft, setAtlasReportsDraftField);
+  }, atlasReportsAuthorDraft, assign);
   appendAtlasSurfaceSelect(fields, {
     datasetName: 'atlasReportsField',
     fieldName: 'reportType',
@@ -20612,18 +20641,23 @@ function appendAtlasSavedQueryControls(parent) {
       { value: 'matrix', label: 'Matrix' },
       { value: 'heatmap', label: 'Heatmap' },
     ],
-  }, atlasReportsAuthorDraft, setAtlasReportsDraftField);
+  }, atlasReportsAuthorDraft, assign);
   section.appendChild(fields);
   const actions = document.createElement('div');
   actions.className = 'right-rail-atlas-action-bar';
-  actions.appendChild(makeAtlasSurfaceCommandButton('Save query', 'atlas.savedQuery.save', getAtlasSavedQueryPayload, {
+  const save = makeAtlasSurfaceCommandButton('Save query', 'atlas.savedQuery.save', () => {
+    if (!ownsForm() || !['ready', 'empty'].includes(atlasReportsState.state) || !atlasReportsPublication?.()) return null;
+    return getAtlasSavedQueryPayload();
+  }, {
     actionDatasetName: 'atlasReportsAction',
     actionId: 'save-query',
     statusLabel: 'Atlas saved query',
     disabled: !currentProjectId,
     reason: currentProjectId ? '' : 'Project is not open',
-  }));
+  });
+  actions.appendChild(save);
   section.appendChild(actions);
+  atlasReportsForm = { projectId, element: section.parentElement, save };
 }
 
 async function refreshAtlasProductSurfaces(options = {}) {
@@ -28492,8 +28526,19 @@ function appendAtlasReportsRow(parent, primary, secondary = '', state = '') {
 
 function renderAtlasReportsSavedQueriesState() {
   if (!(atlasReportsHost instanceof HTMLElement)) return;
-  const state = normalizeAtlasReportsSavedQueries(atlasReportsState);
-  atlasReportsHost.innerHTML = '';
+  const bound = atlasReportsState;
+  const state = normalizeAtlasReportsSavedQueries(bound);
+  const owns = element => isAtlasReportsActive() && bound === atlasReportsState && atlasReportsHost.contains(element);
+  // Keep the live fields in place during a same-book refresh, including focus and selection.
+  if (atlasReportsForm && atlasReportsForm.projectId === currentProjectId && atlasReportsHost.contains(atlasReportsForm.element)) {
+    for (const child of [...atlasReportsHost.children]) {
+      if (child !== atlasReportsForm.element) child.remove();
+    }
+    atlasReportsForm.save.disabled = !['ready', 'empty'].includes(state.state);
+  } else {
+    atlasReportsForm = null;
+    atlasReportsHost.innerHTML = '';
+  }
   atlasReportsHost.dataset.atlasReportsStatus = state.state;
   applyAtlasResolvedSurfaceBinding('reports', atlasReportsHost, 'atlasReportsProvider');
 
@@ -28509,30 +28554,43 @@ function renderAtlasReportsSavedQueriesState() {
   hash.className = 'right-rail-atlas-overview-hash';
   hash.textContent = state.summary.reportHash ? state.summary.reportHash.slice(0, 8) : state.state;
   header.append(label, title, hash);
-  atlasReportsHost.appendChild(header);
+  atlasReportsHost.prepend(header);
 
   if (state.state === 'unavailable') {
     const unavailable = document.createElement('div');
     unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_REPORTS_SAVED_QUERIES_UNAVAILABLE';
-    atlasReportsHost.appendChild(unavailable);
+    unavailable.dataset.atlasReportsUnavailable = 'true';
+    unavailable.setAttribute('role', 'status');
+    unavailable.textContent = atlasReportsUnavailableText();
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'right-rail-atlas-action';
+    retry.dataset.atlasReportsRetry = 'true';
+    retry.textContent = 'Обновить отчёты';
+    retry.disabled = !canReadAtlasReports();
+    retry.addEventListener('click', () => {
+      if (owns(retry) && canReadAtlasReports()) void refreshAtlasReportsSavedQueries();
+    });
+    atlasReportsHost.append(unavailable, retry);
     return;
   }
   if (state.state === 'loading') {
     const loading = document.createElement('div');
     loading.className = 'right-rail-atlas-state';
-    loading.textContent = 'Atlas reports обновляются.';
+    loading.setAttribute('role', 'status');
+    loading.textContent = 'Обновляем отчёты Atlas…';
     atlasReportsHost.appendChild(loading);
     return;
   }
-  appendAtlasSavedQueryControls(atlasReportsHost);
+  if (!atlasReportsForm) appendAtlasSavedQueryControls(atlasReportsHost);
 
   const metrics = document.createElement('div');
   metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
-  appendAtlasOverviewMetric(metrics, 'reports', state.summary.reportCount);
-  appendAtlasOverviewMetric(metrics, 'queries', state.summary.savedQueryCount);
-  appendAtlasOverviewMetric(metrics, 'stale', state.summary.staleSavedQueryCount, state.summary.staleSavedQueryCount > 0 ? 'reviewRequired' : 'current');
-  appendAtlasOverviewMetric(metrics, 'export rows', state.summary.exportSafeRowCount);
+  const stale = state.savedQueries.filter(query => query.stale === true).length;
+  appendAtlasOverviewMetric(metrics, 'Разделов', state.localReportPacket.sections.length);
+  appendAtlasOverviewMetric(metrics, 'Запросов получено', state.savedQueries.length);
+  appendAtlasOverviewMetric(metrics, 'Устаревших', stale, stale ? 'reviewRequired' : 'current');
+  appendAtlasOverviewMetric(metrics, 'Строк сводки', state.exportSafeSummary.rows.length);
   atlasReportsHost.appendChild(metrics);
 
   const reportSection = appendAtlasOverviewSection(atlasReportsHost, 'Report packet', { open: true });
@@ -28565,42 +28623,134 @@ function renderAtlasReportsSavedQueriesState() {
     appendAtlasReportsRow(
       queryRows,
       query.name || query.id || 'Saved query',
-      `${query.reportType || 'overview'} · ${filterCount} filters · ${query.stale ? 'stale source' : 'current source'}`,
+      [query.id, query.reportType, `${filterCount} filters`, query.stale ? 'stale source' : 'current source'].filter(Boolean).join(' · '),
       query.stale ? 'reviewRequired' : 'current',
     );
   }
   if (state.savedQueries.length < 1) {
-    appendAtlasReportsRow(queryRows, 'No saved queries yet', 'Command boundary: atlas.savedQuery.save');
+    appendAtlasReportsRow(queryRows, total === 0 ? 'Пока нет сохранённых запросов' : 'Запросы не получены');
   }
   querySection.appendChild(queryRows);
 
-  const exportSection = appendAtlasOverviewSection(atlasReportsHost, 'Export-safe summary', { open: false });
+  const rows = state.exportSafeSummary.rows;
+  const exportSection = appendAtlasOverviewSection(atlasReportsHost, `Export-safe summary · Получено строк: ${rows.length}`, { open: false });
   const exportRows = document.createElement('div');
   exportRows.className = 'right-rail-atlas-matrix-list';
-  for (const row of state.exportSafeSummary.rows.slice(0, 8)) {
-    appendAtlasReportsRow(exportRows, row.label || row.id || row.kind || 'row', row.summary || '');
+  exportRows.dataset.atlasReportsSummary = '';
+  exportRows.setAttribute('role', 'list');
+  exportRows.setAttribute('aria-label', 'Сводка отчётов и сохранённых запросов');
+  const items = [];
+  for (const [index, row] of rows.entries()) {
+    const label = row.label || row.id || row.kind || 'Строка сводки';
+    const detail = [row.kind === 'savedQuery' ? row.id : '', row.summary].filter(Boolean).join(' · ');
+    const item = appendAtlasReportsRow(exportRows, label, detail);
+    item.dataset.atlasReportsSummaryRow = String(index + 1);
+    item.setAttribute('role', 'listitem');
+    item.setAttribute('aria-label', `Строка ${index + 1} из ${rows.length} · ${label} · ${detail}`);
+    item.tabIndex = 0;
+    items.push(item);
+    item.addEventListener('keydown', event => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.shiftKey
+        || document.activeElement !== item || !owns(item) || !canReadAtlasReports() || !atlasReportsPublication?.()) return;
+      let next;
+      if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = items.length - 1;
+      else if (event.key === 'ArrowUp') next = Math.max(0, index - 1);
+      else if (event.key === 'ArrowDown') next = Math.min(items.length - 1, index + 1);
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (owns(items[next])) items[next].focus();
+    });
   }
-  exportSection.appendChild(exportRows);
+  if (rows.length) exportSection.appendChild(exportRows);
+  else appendAtlasOverviewRow(exportSection, 'Строки сводки не получены.');
+
+  // The compact rail's Tab loop includes explicit tab stops but omits native summaries.
+  for (const disclosure of atlasReportsHost.querySelectorAll('summary')) disclosure.tabIndex = 0;
+}
+
+function isAtlasReportsActive() {
+  return currentRightTab === 'atlas' && currentAtlasSurface === 'reports';
+}
+
+function canReadAtlasReports() {
+  return Boolean(currentProjectId) && !localDirty && localEditGeneration === lastAckedGeneration;
+}
+
+function resetAtlasReportsPresentation() {
+  atlasReportsPublication = null;
+  atlasReportsForm = null;
+  atlasReportsState = normalizeAtlasReportsSavedQueries();
+  if (atlasReportsHost instanceof HTMLElement) {
+    atlasReportsHost.innerHTML = '';
+    atlasReportsHost.dataset.atlasReportsStatus = 'closed';
+  }
+}
+
+function setAtlasReportsUnavailable(reason) {
+  atlasReportsPublication = null;
+  atlasReportsState = normalizeAtlasReportsSavedQueries({
+    state: 'unavailable', projectId: currentProjectId || '', unavailableReason: reason,
+  });
+  renderAtlasReportsSavedQueriesState();
+}
+
+function atlasReportsUnavailableText() {
+  if (!currentProjectId) return 'Откройте книгу, чтобы прочитать отчёты.';
+  if (!canReadAtlasReports()) return 'Сохраните изменения, затем обновите отчёты.';
+  if (['ATLAS_SOURCE_UNSAVED', 'ATLAS_REPORTS_SOURCE_CHANGED'].includes(atlasReportsState.unavailableReason)) {
+    return 'Данные изменились. Обновите отчёты.';
+  }
+  return 'Не удалось получить отчёты. Повторите запрос.';
+}
+
+function syncAtlasReportsAvailability(contextChanged = false) {
+  if (!isAtlasReportsActive()) return;
+  const reset = contextChanged || atlasReportsState.projectId !== currentProjectId;
+  if (reset) atlasReportsForm = null;
+  if (reset || (atlasReportsPublication && (!canReadAtlasReports() || !atlasReportsPublication()))) {
+    return setAtlasReportsUnavailable(canReadAtlasReports() ? 'ATLAS_REPORTS_SOURCE_CHANGED' : 'ATLAS_SOURCE_UNSAVED');
+  }
+  if (atlasReportsState.state !== 'unavailable') return;
+  const retry = atlasReportsHost?.querySelector('[data-atlas-reports-retry]');
+  const message = atlasReportsHost?.querySelector('[data-atlas-reports-unavailable]');
+  if (retry) retry.disabled = !canReadAtlasReports();
+  const text = atlasReportsUnavailableText();
+  if (message && message.textContent !== text) message.textContent = text;
 }
 
 async function refreshAtlasReportsSavedQueries(options = {}) {
-  if (currentRightTab !== 'atlas') return;
+  if (!isAtlasReportsActive()) return;
   const current = beginAtlasQueryPublication('atlasReportsSavedQueries', options), requestProject = currentProjectId;
   if (!current) return;
-  atlasReportsState = {
-    ...atlasReportsState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-  };
+  if (!canReadAtlasReports()) return setAtlasReportsUnavailable('ATLAS_SOURCE_UNSAVED');
+  atlasReportsPublication = current;
+  atlasReportsState = normalizeAtlasReportsSavedQueries({ state: 'loading', projectId: requestProject });
   renderAtlasReportsSavedQueriesState();
-  const result = await invokeWorkspaceQueryBridge(ATLAS_REPORTS_SAVED_QUERIES_QUERY_ID, {
-    projectId: currentProjectId,
-    limit: 12,
-  });
-  if (!current()) return;
-  const nextState = readAtlasQueryProjection(result, 'atlasReportsSavedQueries', requestProject)
-    || { state: 'unavailable', unavailableReason: 'ATLAS_REPORTS_SAVED_QUERIES_QUERY_FAILED', projectId: requestProject };
-  atlasReportsState = normalizeAtlasReportsSavedQueries(nextState);
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_REPORTS_SAVED_QUERIES_QUERY_ID, {
+      projectId: requestProject,
+      limit: 12,
+    });
+  } catch {
+    result = null;
+  }
+  if (atlasReportsPublication !== current || !isAtlasReportsActive()) return;
+  if (!current() || !canReadAtlasReports()) return setAtlasReportsUnavailable('ATLAS_REPORTS_SOURCE_CHANGED');
+  const projection = readAtlasQueryProjection(result, 'atlasReportsSavedQueries', requestProject);
+  if (!projection || !['ready', 'empty'].includes(projection.state)) {
+    return setAtlasReportsUnavailable(projection?.unavailableReason || 'ATLAS_REPORTS_SAVED_QUERIES_QUERY_FAILED');
+  }
+  const next = normalizeAtlasReportsSavedQueries(projection);
+  const { reportHash, sourceHash } = next.summary;
+  if (![reportHash, sourceHash].every(hash => /^[a-f0-9]{64}$/.test(hash))
+    || projection.localReportPacket?.sourceHash !== sourceHash
+    || (projection.evidence && (projection.evidence.reportHash !== reportHash || projection.evidence.sourceHash !== sourceHash))) {
+    return setAtlasReportsUnavailable('ATLAS_REPORTS_SOURCE_CHANGED');
+  }
+  atlasReportsState = next;
   renderAtlasReportsSavedQueriesState();
 }
 
@@ -32494,6 +32644,7 @@ function markAsModified() {
   if (typeof atlasLanguageAnalysisView !== 'undefined' && atlasLanguageAnalysisView) renderAtlasLanguageAnalysis();
   if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
   if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
+  if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
 }
 
 function normalizeFontWeightPreset(value) {
@@ -36293,6 +36444,7 @@ if (window.electronAPI) {
     updateInspectorSnapshot();
     if (typeof atlasMatricesState !== 'undefined' && (currentAtlasSurface === 'matrices' || atlasMatricesState.authoredAssociationApplicability || atlasMatricesState.state === 'loading')) invalidateVisibleAtlasAuthoredSource();
     if (typeof atlasHeatmapPublication !== 'undefined') syncAtlasHeatmapAvailability();
+    if (typeof atlasReportsPublication !== 'undefined') syncAtlasReportsAvailability();
     if (typeof invalidateVisibleAtlasGlobalCompositeSource === 'function') invalidateVisibleAtlasGlobalCompositeSource();
   });
 }
