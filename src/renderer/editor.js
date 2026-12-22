@@ -25128,7 +25128,8 @@ function focusAtlasTemporalEvent(offset) {
   const events = Array.from(atlasTemporalLayoutHost.querySelectorAll('[data-atlas-temporal-event]'))
     .filter((item) => item instanceof HTMLElement);
   if (events.length < 1) return;
-  const currentIndex = Math.max(0, events.findIndex((item) => item.getAttribute('tabindex') === '0' || item === document.activeElement));
+  const focused = events.indexOf(document.activeElement);
+  const currentIndex = focused >= 0 ? focused : Math.max(0, events.findIndex(item => item.tabIndex === 0));
   const nextIndex = Math.max(0, Math.min(events.length - 1, currentIndex + offset));
   events.forEach((item, index) => { item.tabIndex = index === nextIndex ? 0 : -1; });
   events[nextIndex].focus();
@@ -25191,6 +25192,7 @@ async function openAtlasTemporalLayoutScene(button) {
 }
 
 function handleAtlasTemporalLayoutKeydown(event) {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const target = event.target instanceof Element ? event.target.closest('[data-atlas-temporal-event]') : null;
   if (!(target instanceof HTMLElement) || !(atlasTemporalLayoutHost instanceof HTMLElement) || !atlasTemporalLayoutHost.contains(target)) return;
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].includes(event.key)) return;
@@ -25238,15 +25240,20 @@ function bindAtlasTemporalLayoutKeyboardNavigation() {
 function appendAtlasTemporalLayoutList(parent, rows, omittedCount = 0) {
   const list = document.createElement('div');
   list.className = 'right-rail-atlas-temporal-list';
+  list.dataset.atlasTemporalRows = '';
   for (const row of rows.slice(0, 48)) {
     const item = document.createElement('button');
     item.type = 'button';
     item.className = 'right-rail-atlas-temporal-list-row';
     item.dataset.atlasTemporalSceneId = row.sceneId || '';
+    item.addEventListener('focus', () => {
+      if (item.matches(':focus-visible')) item.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    });
     item.dataset.state = row.selected ? 'selected' : row.temporalState || 'anchored';
     const main = document.createElement('span');
     main.className = 'right-rail-atlas-matrix-list-row__main';
-    main.textContent = row.sceneTitle || row.sceneId || 'Scene';
+    const number = Number.isSafeInteger(row.sceneOrdinal) && row.sceneOrdinal >= 0 ? `№${row.sceneOrdinal + 1} · ` : '';
+    main.textContent = number + (row.sceneTitle || row.sceneId || 'Scene');
     const meta = document.createElement('span');
     meta.className = 'right-rail-atlas-matrix-list-row__meta';
     meta.textContent = `${row.storyLabel || 'unknown'} · ${row.relationSegmentCount || 0} segments`;
@@ -25363,18 +25370,39 @@ function renderAtlasTemporalLayoutState() {
   const timelineSection = appendAtlasOverviewSection(atlasTemporalLayoutHost, 'Temporal layout', { open: true });
   const rail = document.createElement('div');
   rail.className = 'right-rail-atlas-temporal-rail';
-  rail.setAttribute('role', 'list');
-  for (const event of state.layoutPacket.events.slice(0, 48)) {
+  rail.setAttribute('role', 'group');
+  rail.setAttribute('aria-label', 'Сцены на шкале времени. Выбор стрелками влево и вправо.');
+  rail.dataset.atlasTemporalTracks = '';
+  const events = state.layoutPacket.events.slice(0, 48);
+  const numbers = events.map(event => Number.isSafeInteger(event.sceneOrdinal) && event.sceneOrdinal >= 0
+    ? String(event.sceneOrdinal + 1) : '?');
+  const width = Math.max(26, ...numbers.map(label => label.length * 7 + 8));
+  rail.style.setProperty('--atlas-temporal-marker-width', width + 'px');
+  // Keep the time coordinate. Reserve clearance on the narrowest 96px track,
+  // so a panel resize never needs to rebuild the buttons or move focus.
+  const tracks = [];
+  for (const [index, event] of events.entries()) {
+    const x = Number(event.xPercent || 0);
+    let track = tracks.findIndex(points => points.every(other => Math.abs(x - other) * 96 >= (width + 8) * 100));
+    if (track < 0) track = tracks.push([]) - 1;
+    tracks[track].push(x);
     const marker = document.createElement('button');
     marker.type = 'button';
     marker.className = 'right-rail-atlas-temporal-event';
     marker.dataset.atlasTemporalEvent = 'true';
     marker.dataset.atlasTemporalSceneId = event.sceneId || '';
     marker.dataset.state = event.selected ? 'selected' : event.temporalState || 'anchored';
-    marker.style.setProperty('--atlas-temporal-x', `${Number(event.xPercent || 0)}%`);
+    marker.style.setProperty('--atlas-temporal-x', `${x}%`);
+    marker.style.setProperty('--atlas-temporal-marker-row', String(track + 1));
     marker.tabIndex = Number(event.focusIndex || 0) === 0 ? 0 : -1;
-    marker.setAttribute('aria-label', event.ariaLabel || `${event.sceneTitle || event.sceneId || 'Scene'} timeline event`);
-    marker.textContent = String(Number(event.sceneOrdinal || 0) + 1);
+    const label = event.ariaLabel || event.sceneTitle || event.sceneId || 'Scene';
+    marker.title = `№${numbers[index]} · ${label}`;
+    marker.setAttribute('aria-label', marker.title);
+    marker.textContent = numbers[index];
+    marker.addEventListener('focus', () => {
+      for (const item of rail.children) item.tabIndex = item === marker ? 0 : -1;
+      if (marker.matches(':focus-visible')) marker.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    });
     rail.appendChild(marker);
   }
   timelineSection.appendChild(rail);
