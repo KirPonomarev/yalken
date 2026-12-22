@@ -4829,6 +4829,49 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   cursor: pointer;
 }
 
+[data-atlas-temporal-layout-host] [data-atlas-temporal-tracks] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: 36px;
+  min-height: 0;
+  min-width: 98px;
+  margin-inline: calc(var(--atlas-temporal-marker-width) / 2 + 6px) calc(var(--atlas-temporal-marker-width) / 2 + 20px);
+}
+
+[data-atlas-temporal-layout-host] [data-atlas-temporal-tracks]::before {
+  inset: 0;
+  border: 0;
+  background: repeating-linear-gradient(to bottom, transparent 0 17px, var(--divider) 17px 18px, transparent 18px 36px);
+  pointer-events: none;
+}
+
+[data-atlas-temporal-layout-host] [data-atlas-temporal-tracks] .right-rail-atlas-temporal-event {
+  position: relative;
+  grid-area: var(--atlas-temporal-marker-row) / 1;
+  place-self: center start;
+  left: var(--atlas-temporal-x);
+  top: auto;
+  transform: translateX(-50%);
+  width: var(--atlas-temporal-marker-width);
+  height: 26px;
+  margin: 0;
+  padding: 0;
+}
+
+[data-atlas-temporal-layout-host] [data-atlas-temporal-rows] {
+  padding-block-end: 48px;
+  padding-inline-end: 14px;
+}
+
+[data-atlas-temporal-layout-host] [data-atlas-temporal-rows] .right-rail-atlas-matrix-list-row__main {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+[data-atlas-temporal-layout-host] :is([data-atlas-temporal-tracks], [data-atlas-temporal-rows]) button {
+  scroll-margin-block: 56px 48px;
+}
+
 .right-rail-atlas-temporal-event[data-state="unknown"] {
   border-color: rgba(138, 59, 46, 0.34);
   background: var(--hover-bg);
