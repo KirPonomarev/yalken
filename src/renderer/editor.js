@@ -10262,6 +10262,7 @@ function showWriterHomeSurface() {
 }
 
 function showEditorPanelFor(title, { preserveEditorContext = false, moveCaretToEnd = true } = {}) {
+  const canRestoreFocus = !isTiptapMode && !preserveEditorContext ? captureAtlasDocumentAutoFocus() : null;
   hideManualMapPlanWorkspace();
   hideNotesWorkspace();
   hideProjectSearchWorkspace();
@@ -10287,7 +10288,7 @@ function showEditorPanelFor(title, { preserveEditorContext = false, moveCaretToE
     if (editor) {
       if (!preserveEditorContext) {
         editor.scrollTop = 0;
-        if (!isTiptapMode) {
+        if (!isTiptapMode && canRestoreFocus?.()) {
           focusEditorSurface('current');
           if (moveCaretToEnd) positionCaretForCurrentText();
         }
@@ -10444,14 +10445,15 @@ function revealActiveDocumentAncestors({ persist = false } = {}) {
 
 function scheduleActiveTreeRowReveal({ restoreEditorFocus = false } = {}) {
   if (!treeContainer || !currentDocumentId) return;
+  const canRestoreFocus = restoreEditorFocus ? captureAtlasDocumentAutoFocus() : null;
   requestAnimationFrame(() => {
     const activeRow = treeContainer.querySelector('.tree__row[data-active-document="true"]');
     if (activeRow instanceof HTMLElement) {
       activeRow.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
-    if (restoreEditorFocus) {
+    if (canRestoreFocus) {
       requestAnimationFrame(() => {
-        focusEditorSurface('current');
+        if (canRestoreFocus()) focusEditorSurface('current');
       });
     }
   });
@@ -19476,26 +19478,46 @@ function makeAtlasCommandButton(label, commandId, payload, options = {}) {
 }
 
 let atlasDossierEvidenceRequest = null;
+let atlasDossierAutoFocusEpoch = 0;
 
-async function openAtlasDossierEvidenceInScene(button) {
-  const request = { onDestinationRefresh: null };
-  atlasDossierEvidenceRequest = request;
-  const projectId = currentProjectId, rowId = atlasSurfaceSelectedRowId;
-  const evidenceId = button.dataset.atlasDeepLinkTargetId;
+function atlasDossierReservesEditorFocus() {
+  const target = atlasDossierEvidenceRequest?.focusTarget;
+  return Boolean(target && target.projectId === currentProjectId && (
+    atlasPublicationEpoch === target.epoch && currentDocumentId === target.origin
+    || atlasPublicationEpoch === target.epoch + 1 && currentDocumentId === target.destination
+  ));
+}
+
+function captureAtlasDocumentAutoFocus() {
+  const epoch = atlasDossierAutoFocusEpoch;
+  const reserved = atlasDossierReservesEditorFocus();
+  return () => !reserved && epoch === atlasDossierAutoFocusEpoch && !atlasDossierReservesEditorFocus();
+}
+
+async function openAtlasDossierEvidenceInScene(button, rail = null) {
+  const projectId = currentProjectId, rowId = rail ? 'relation:' + rail.pairId : atlasSurfaceSelectedRowId;
+  const evidenceId = rail ? rail.evidenceId : button.dataset.atlasDeepLinkTargetId;
   const entity = rowId.startsWith('entity:');
   const publishedLink = () => {
+    if (rail) return rail.link();
     if (atlasDossierPresentationState?.selectedRowId !== rowId) return null;
     const links = atlasDossierPresentationState.dossier.typedLinks.filter(link => link.kind === ATLAS_DEEP_LINK_KIND.EVIDENCE
       && link.targetId === evidenceId);
     return links.length === 1 ? links[0] : null;
   };
   if (!projectId || !evidenceId || (!entity && !rowId.startsWith('relation:'))
-    || !atlasWorkspaceContent.contains(button)) return;
+    || !(rail ? rail.startsAt(button) : atlasWorkspaceContent.contains(button))) return;
   const link = publishedLink();
   if (!link) return;
   const savedReattachment = link.savedReattachment;
   const ownerId = rowId.slice(rowId.indexOf(':') + 1);
   if (savedReattachment && (!entity || savedReattachment.projectId !== projectId || savedReattachment.entityId !== ownerId)) return;
+  const request = { onDestinationRefresh: null };
+  if (rail) {
+    atlasDossierAutoFocusEpoch++;
+    request.focusTarget = { projectId, epoch: atlasPublicationEpoch, origin: currentDocumentId, destination: null };
+  }
+  atlasDossierEvidenceRequest = request;
   const offersEvidence = () => {
     const currentLink = publishedLink();
     return !!currentLink && (savedReattachment
@@ -19506,17 +19528,21 @@ async function openAtlasDossierEvidenceInScene(button) {
   const generation = localEditGeneration, surface = currentAtlasSurface, posture = atlasSurfacePosture;
   let interrupted = false;
   const owns = () => !interrupted && request === atlasDossierEvidenceRequest && projectId === currentProjectId
-    && currentRightTab === 'atlas' && currentAtlasSurface === surface && atlasSurfacePosture === posture && atlasSurfaceSelectedRowId === rowId
+    && currentRightTab === 'atlas' && currentAtlasSurface === surface && atlasSurfacePosture === posture
+    && (rail ? rail.ownsView() : atlasSurfaceSelectedRowId === rowId)
     && (entity ? atlasSelectedEntityId : atlasSelectedRelation.pairId) === ownerId;
   const clean = () => !localDirty && !(flowModeState.active && flowModeState.dirty)
     && !metadataUpdatePending && !metadataUpdateInFlight
-    && localEditGeneration === generation && lastAckedGeneration === generation;
+    && localEditGeneration === generation && lastAckedGeneration === generation && (!rail || rail.clean());
   const unavailable = () => {
-    if (owns()) updateStatusText('Источник Atlas недоступен. Проверьте сохранение сцены и обновите досье.', { visible: true });
+    if (!owns()) return;
+    if (rail) rail.unavailable();
+    else updateStatusText('Источник Atlas недоступен. Проверьте сохранение сцены и обновите досье.', { visible: true });
   };
   function sourceRow(dossier) {
     if (dossier?.state !== 'ready' || dossier.projectId !== projectId
       || (entity ? dossier.selectedEntityId : dossier.selectedPairId) !== ownerId) return null;
+    if (rail) return rail.sourceRow(dossier);
     if (savedReattachment) {
       const row = getAtlasDossierSavedReattachments(dossier, projectId, ownerId).find(item => item.ledgerRowId === evidenceId);
       return row && hashCanonicalValue(row) === savedReattachment.sourceDigest ? row : null;
@@ -19538,7 +19564,11 @@ async function openAtlasDossierEvidenceInScene(button) {
   }
   const publishedSource = () => sourceRow(entity ? atlasEntityDossierState : atlasRelationDossierState);
   const original = publishedSource();
-  if (!original || !owns() || !clean()) return unavailable();
+  if (!original || !owns() || !clean()) {
+    unavailable();
+    if (atlasDossierEvidenceRequest === request) atlasDossierEvidenceRequest = null;
+    return;
+  }
   const sceneId = original.sceneId;
   const anchor = { ...(original.rowKind === 'sourceRecord' ? original.currentEvidenceAnchor : original.evidenceAnchor) };
   const interactions = new AbortController();
@@ -19560,11 +19590,22 @@ async function openAtlasDossierEvidenceInScene(button) {
       const fresh = sourceRow(dossier);
       return !!fresh && hashCanonicalValue(fresh) === sourceDigest;
     };
+    if (rail) {
+      const current = captureAtlasPublication(() => rail.startsAt(button));
+      if (!await readFreshSource(current) || !current() || !offersEvidence()) return unavailable();
+    }
     if (sceneId !== currentDocumentId) {
       const epoch = atlasPublicationEpoch;
       const command = EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN;
       if (!isNavigatorContextCommandAvailable(command) || !isProjectTreeDocumentId(sceneId)) return unavailable();
       let destinationRefresh;
+      if (rail) {
+        request.focusTarget.destination = sceneId;
+        const originPublicationId = destinationPublicationId;
+        request.acceptsRailDestination = view => rail.view === view && owns() && clean()
+          && currentDocumentId === sceneId && atlasPublicationEpoch === epoch + 1
+          && currentPeriodicBackupPublicationId !== originPublicationId;
+      }
       request.onDestinationRefresh = refresh => {
         if (!owns() || currentDocumentId !== sceneId || atlasPublicationEpoch !== epoch + 1
           || surface !== (entity ? 'entity' : 'relation')) return;
@@ -19615,6 +19656,12 @@ async function openAtlasDossierEvidenceInScene(button) {
     const focusOrigin = document.activeElement;
     if (tiptap) await new Promise(resolve => requestAnimationFrame(resolve));
     if (document.activeElement !== focusOrigin || !canSelect()) return unavailable();
+    // Closing an overlay releases the editor from inert. Do this after the
+    // last asynchronous guard and let the existing route own editor focus.
+    if (rail && rightRailOverlayOpen) {
+      setRightRailOverlayOpen(false, { restoreFocus: false });
+      if (!canSelect() || mainContent?.inert) return unavailable();
+    }
     const focus = focusEditorSurface('atlas-dossier', { immediate: true });
     // DOM focus can synchronously publish a new editor state or revoke this row.
     if (!focus.performed || !canSelect() || (view && !view.hasFocus())) return unavailable();
@@ -19625,7 +19672,10 @@ async function openAtlasDossierEvidenceInScene(button) {
     } else {
       setSelectionRange(anchor.startOffset, anchor.endOffset);
     }
-    if (canSelect()) updateStatusText('Atlas exact evidence opened in the manuscript');
+    if (canSelect()) {
+      if (rail) rail.located();
+      else updateStatusText('Atlas exact evidence opened in the manuscript');
+    }
   } catch (error) {
     console.error('ATLAS_DOSSIER_EVIDENCE_NAVIGATION_FAILED', error);
     unavailable();
@@ -22806,9 +22856,295 @@ function appendAtlasRelationAction(parent, action) {
   return button;
 }
 
+let atlasRelationEvidenceView = null;
+const ATLAS_RELATION_EVIDENCE_PAGE_SIZE = 8;
+
+function atlasRelationEvidenceProblem(row, occurrences) {
+  if (typeof row.evidenceRowId !== 'string' || row.evidenceRowId.trim() !== row.evidenceRowId
+    || !row.evidenceRowId) return 'Идентификатор цитаты недоступен';
+  if (occurrences !== 1) return 'Неоднозначная цитата';
+  if (row.evidenceState === 'REVIEW_REQUIRED') return 'Источник требует проверки';
+
+  const observation = row.rowKind === 'observation';
+  const record = row.rowKind === 'sourceRecord';
+  const anchor = record ? row.currentEvidenceAnchor : row.evidenceAnchor;
+  const supported = observation && ['CURRENT', 'SUPPRESSED'].includes(row.evidenceState)
+    || record && ['CURRENT', 'REATTACHED'].includes(row.evidenceState);
+  if (!supported || !anchor || !anchor.anchorId || !row.sceneId || anchor.sceneId !== row.sceneId
+    || !Number.isSafeInteger(anchor.startOffset) || !Number.isSafeInteger(anchor.endOffset)
+    || anchor.startOffset < 0 || anchor.endOffset <= anchor.startOffset
+    || anchor.startOffset !== row.startOffset || anchor.endOffset !== row.endOffset
+    || typeof row.quote !== 'string' || row.quote !== anchor.quote || row.quote.length !== anchor.endOffset - anchor.startOffset
+    || !/^[a-f0-9]{64}$/u.test(anchor.sceneTextHash || '') || !/^[a-f0-9]{64}$/u.test(anchor.quoteHash || '')) return 'Точный источник недоступен';
+  return '';
+}
+
+function appendAtlasRelationEvidence(parent, state) {
+  const rows = state.evidencePacket.rows;
+  const filters = document.createElement('div');
+  filters.className = 'right-rail-atlas-pair-evidence-controls';
+  if (rows.length) parent.appendChild(filters);
+  const evidence = appendAtlasOverviewSection(parent, 'Pair evidence');
+  const details = evidence.parentElement;
+  details.dataset.atlasPairEvidence = '';
+  if (!rows.length) {
+    appendAtlasOverviewRow(evidence, 'Нет цитат для этой пары', '', '');
+    return;
+  }
+
+  const bound = atlasRelationDossierState;
+  const current = captureAtlasPublication();
+  const hash = state.summary.dossierHash;
+  const pairId = state.selectedPairId;
+  const projectId = state.projectId;
+  const previous = atlasRelationEvidenceView;
+  const retain = hash && previous?.projectId === projectId && previous.pairId === pairId && previous.hash === hash
+    && (previous.current() || atlasDossierEvidenceRequest?.acceptsRailDestination?.(previous));
+  const view = retain ? previous : { projectId, pairId, hash, participant: '', scene: '', offset: 0, opened: '' };
+  view.current = current;
+  atlasRelationEvidenceView = view;
+  details.open = Boolean(view.opened || view.offset || view.participant || view.scene);
+  const attached = () => atlasRelationEvidenceView === view && atlasRelationDossierState === bound
+    && currentRightTab === 'atlas' && currentAtlasSurface === 'relation'
+    && projectId === currentProjectId && pairId === atlasSelectedRelation.pairId;
+  const own = () => attached() && current();
+  const occurrences = new Map(), sceneLabels = new Map();
+  const navigatorNames = new Map();
+  if (typeof treeRoot !== 'undefined' && treeRoot) {
+    const stack = [treeRoot];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      const title = node.label || node.name;
+      if (typeof title === 'string' && title) navigatorNames.set(getEffectiveDocumentId(node), title);
+      for (const child of node.children || []) stack.push(child);
+    }
+  }
+  for (const row of rows) {
+    occurrences.set(row.evidenceRowId, (occurrences.get(row.evidenceRowId) || 0) + 1);
+    if (typeof row.sceneId !== 'string' || !row.sceneId || sceneLabels.has(row.sceneId)) continue;
+    const title = navigatorNames.get(row.sceneId) || '';
+    const ordinal = sceneLabels.size + 1;
+    sceneLabels.set(row.sceneId, title ? `${title} · №${ordinal}` : `Сцена №${ordinal}`);
+  }
+  const relation = state.relation;
+  const participants = new Map(relation ? [
+    [relation.leftEntityId, relation.leftName || 'Участник 1'],
+    [relation.rightEntityId, relation.rightName || 'Участник 2'],
+  ] : []);
+  if (participants.size === 2 && new Set(participants.values()).size === 1) {
+    [...participants.entries()].forEach(([id, name], i) => participants.set(id, `${name} · №${i + 1}`));
+  }
+  const makeSelect = (label, all, options, value) => {
+    const field = document.createElement('label');
+    field.textContent = label;
+    const select = document.createElement('select');
+    for (const [value, text] of [['', all], ...options]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      select.appendChild(option);
+    }
+    select.value = options.has(value) ? value : '';
+    field.appendChild(select);
+    filters.appendChild(field);
+    return select;
+  };
+  const participant = makeSelect('Участник', 'Все участники', participants, view.participant);
+  const scene = makeSelect('Сцена', 'Все сцены', sceneLabels, view.scene);
+  const makeButton = (parent, label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'right-rail-atlas-action';
+    button.textContent = label;
+    parent.appendChild(button);
+    return button;
+  };
+  const reset = makeButton(filters, 'Сбросить фильтры');
+  const resume = makeButton(filters, 'К выбранной цитате');
+  const reload = makeButton(filters, 'Обновить досье');
+  reload.hidden = true;
+  reload.addEventListener('click', () => {
+    if (attached() && !reload.hidden && !reload.disabled && reload.isConnected && clean()) {
+      void refreshAtlasRelationDossier();
+    }
+  });
+  const status = document.createElement('div');
+  status.className = 'right-rail-atlas-state';
+  status.setAttribute('role', 'status');
+  filters.appendChild(status);
+  const pager = document.createElement('div');
+  pager.className = 'right-rail-atlas-action-bar';
+  details.appendChild(pager);
+  const back = makeButton(pager, 'Предыдущие');
+  const next = makeButton(pager, 'Следующие');
+  const range = document.createElement('span');
+  range.className = 'right-rail-atlas-state';
+  range.setAttribute('aria-live', 'polite');
+  pager.appendChild(range);
+  const notices = {
+    CURRENT: '',
+    SUPPRESSED: 'Упоминание скрыто автором',
+    REATTACHED: 'Источник привязан заново',
+    REVIEW_REQUIRED: 'Требует проверки',
+  };
+  const pageSize = ATLAS_RELATION_EVIDENCE_PAGE_SIZE;
+  let matches, selectedButton;
+  const shownButtons = new Map();
+  const clean = () => {
+    const draft = atlasAssociationAuthorDrafts.get(projectId);
+    return !flowModeState.active && !draft?.dirty && !draft?.pending && !localDirty
+      && !metadataUpdatePending && !metadataUpdateInFlight && localEditGeneration === lastAckedGeneration;
+  };
+  view.syncAvailability = () => {
+    if (!attached() || current()) return;
+    participant.value = view.participant;
+    scene.value = view.scene;
+    const editing = !clean();
+    reload.hidden = false;
+    reload.disabled = editing;
+    for (const control of [participant, scene, reset, resume, back, next, ...shownButtons.values()]) control.disabled = true;
+    const message = editing ? 'Досье устарело. Сохраните изменения перед обновлением.'
+      : 'Досье устарело. Обновите его для поиска источника.';
+    if (status.textContent !== message) status.textContent = message;
+  };
+  function checkControl(control) {
+    if (!attached() || !control.isConnected) return false;
+    if (current()) return true;
+    view.syncAvailability();
+    return false;
+  }
+  function renderRow(row, index) {
+    const part = participants.get(row.entityId) || 'Участник не указан';
+    const sceneName = sceneLabels.get(row.sceneId) || 'Сцена не определена';
+    const label = `${sceneName} · ${part}`;
+    const problem = atlasRelationEvidenceProblem(row, occurrences.get(row.evidenceRowId))
+      || (!participants.has(row.entityId) || !hash ? 'Точный источник недоступен' : '');
+    const rendered = appendAtlasOverviewRow(evidence, row.quote || row.sourceRecordId || row.observationId || 'Цитата',
+      `${label} · №${index + 1}`, problem || notices[row.evidenceState]);
+    if (problem) return;
+    const button = makeButton(rendered, 'Открыть источник');
+    button.dataset.atlasRelationEvidenceId = row.evidenceRowId;
+    button.setAttribute('aria-label', `Открыть источник цитаты №${index + 1} · ${label} · ${row.quote}`);
+    const evidenceId = row.evidenceRowId;
+    shownButtons.set(evidenceId, button);
+    const startsAt = target => own() && target === button && button.isConnected && evidence.contains(button);
+    button.addEventListener('click', () => {
+      if (!checkControl(button) || !startsAt(button)) return;
+      if (!clean()) {
+        status.textContent = 'Сохраните изменения или завершите текущий ввод перед переходом к источнику.';
+        return;
+      }
+      if (!isProjectTreeDocumentId(row.sceneId)
+        || (row.sceneId !== currentDocumentId && !isNavigatorContextCommandAvailable(EXTRA_COMMAND_IDS.PROJECT_DOCUMENT_OPEN))) {
+        status.textContent = 'Открытие этой сцены недоступно.';
+        return;
+      }
+      const sourceRow = dossier => {
+        if (dossier.relation?.leftEntityId !== relation?.leftEntityId || dossier.relation?.rightEntityId !== relation?.rightEntityId
+          || dossier.relation?.pairId !== pairId || !dossier.summary?.dossierHash || dossier.summary.dossierHash !== hash
+          || dossier.evidencePacket?.readOnly !== true || dossier.evidencePacket.state !== 'ready'
+          || !Array.isArray(dossier.evidencePacket.rows)) return null;
+        const matching = dossier.evidencePacket.rows.filter(item => item?.evidenceRowId === evidenceId);
+        const item = matching[0];
+        return item && participants.has(item.entityId) && !atlasRelationEvidenceProblem(item, matching.length) ? item : null;
+      };
+      return openAtlasDossierEvidenceInScene(button, {
+        pairId, evidenceId, view, startsAt, clean, sourceRow,
+        ownsView: () => atlasRelationEvidenceView === view,
+        link: () => {
+          const dossier = atlasRelationDossierState;
+          return dossier.state === 'ready' && dossier.projectId === projectId && dossier.selectedPairId === pairId
+            && sourceRow(dossier) ? { kind: ATLAS_DEEP_LINK_KIND.EVIDENCE, targetId: evidenceId } : null;
+        },
+        unavailable() {
+          const message = 'Не удалось подтвердить точный источник. Обновите досье и повторите переход.';
+          if (own()) status.textContent = message;
+          updateStatusText(message, { visible: true });
+        },
+        located() {
+          view.opened = evidenceId;
+          view.highlight();
+          updateStatusText('Точный источник открыт. Вернуться можно из досье пары.', { visible: true });
+        },
+      });
+    });
+  }
+  function show() {
+    selectedButton = null;
+    shownButtons.clear();
+    evidence.replaceChildren();
+    for (const { row, index } of matches.slice(view.offset, view.offset + pageSize)) renderRow(row, index);
+    if (!matches.length) appendAtlasOverviewRow(evidence, 'По этим фильтрам цитат нет', '', '');
+    back.disabled = view.offset === 0;
+    next.disabled = view.offset + pageSize >= matches.length;
+    back.hidden = next.hidden = matches.length <= pageSize;
+    view.highlight();
+    range.textContent = matches.length
+      ? `${view.offset + 1}–${Math.min(view.offset + pageSize, matches.length)} из ${matches.length}`
+      : '';
+  }
+  view.highlight = () => {
+    resume.hidden = !matches.some(({ row }) => view.opened && row.evidenceRowId === view.opened
+      && occurrences.get(row.evidenceRowId) === 1);
+    for (const [id, control] of shownButtons) {
+      control.setAttribute('aria-current', String(id === view.opened));
+    }
+    selectedButton = shownButtons.get(view.opened);
+  };
+  function filterRows() {
+    matches = [];
+    rows.forEach((row, index) => {
+      if ((!view.participant || row.entityId === view.participant) && (!view.scene || row.sceneId === view.scene)) matches.push({ row, index });
+    });
+    if (view.offset >= matches.length) view.offset = 0;
+    reset.disabled = !view.participant && !view.scene;
+    status.textContent = `Найдено ${matches.length} · загружено ${rows.length} из ${Math.max(rows.length, state.summary.evidenceRowCount)}`;
+    show();
+  }
+  function change(event) {
+    if (!checkControl(event.target)) return;
+    view.participant = participant.value;
+    view.scene = scene.value;
+    view.offset = 0;
+    details.open = true;
+    filterRows();
+  }
+  participant.addEventListener('change', change);
+  scene.addEventListener('change', change);
+  reset.addEventListener('click', event => {
+    if (!checkControl(event.target)) return;
+    participant.value = scene.value = '';
+    change(event);
+    participant.focus();
+  });
+  const move = (button, other, step) => button.addEventListener('click', () => {
+    if (!checkControl(button) || button.disabled) return;
+    view.offset += step * pageSize;
+    show();
+    if (button.disabled) other.focus();
+  });
+  move(back, next, -1);
+  move(next, back, 1);
+  resume.addEventListener('click', () => {
+    if (!checkControl(resume)) return;
+    const index = matches.findIndex(({ row }) => row.evidenceRowId === view.opened);
+    if (index < 0) return;
+    view.offset = Math.floor(index / pageSize) * pageSize;
+    details.open = true;
+    show();
+    (selectedButton || participant).focus();
+  });
+  filterRows();
+}
+
 function renderAtlasRelationDossierState() {
   if (!(atlasRelationDossierHost instanceof HTMLElement)) return;
   const state = normalizeAtlasRelationDossier(atlasRelationDossierState);
+  if (atlasRelationEvidenceView && (atlasRelationEvidenceView.projectId !== state.projectId
+    || atlasRelationEvidenceView.pairId !== atlasSelectedRelation.pairId || ['empty', 'unavailable', 'stale'].includes(state.state))) {
+    atlasRelationEvidenceView = null;
+  }
   const authorEntry = ['WRITER_LOCAL_ATLAS_ASSOCIATIONS_V13', 'WRITER_LOCAL_ATLAS_GLOBAL_COMPOSITE_V14', 'WRITER_LOCAL_ATLAS_RANGE_LANGUAGE_V15', 'WRITER_LOCAL_ATLAS_PROJECT_LANGUAGE_V16', 'WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE) ? getAtlasAssociationDraft() : null;
   const retainedForm = authorEntry?.form?.parentNode === atlasRelationDossierHost;
   if (retainedForm) { for (const child of [...atlasRelationDossierHost.children]) if (child !== authorEntry.form) child.remove(); }
@@ -22835,11 +23171,28 @@ function renderAtlasRelationDossierState() {
   else atlasRelationDossierHost.appendChild(header);
   if (authorEntry) renderAtlasAuthoredAssociations(atlasRelationDossierHost, authorEntry);
 
-  if (state.state === 'unavailable') {
+  if (state.state === 'unavailable' || state.state === 'stale') {
     const unavailable = document.createElement('div');
     unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_RELATION_DOSSIER_UNAVAILABLE';
+    unavailable.setAttribute('role', 'status');
+    unavailable.textContent = state.state === 'stale'
+      ? 'Данные досье изменились. Можно повторить запрос сохранённых данных.' : 'Досье пары недоступно.';
     atlasRelationDossierHost.appendChild(unavailable);
+    if (state.projectId && state.projectId === currentProjectId) {
+      const bound = atlasRelationDossierState;
+      const selection = atlasSelectedRelation;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'right-rail-atlas-action';
+      retry.textContent = 'Повторить запрос';
+      retry.addEventListener('click', () => {
+        if (retry.isConnected && bound === atlasRelationDossierState && selection === atlasSelectedRelation
+          && state.projectId === currentProjectId && currentRightTab === 'atlas' && currentAtlasSurface === 'relation') {
+          void refreshAtlasRelationDossier();
+        }
+      });
+      atlasRelationDossierHost.appendChild(retry);
+    }
     return;
   }
   if (state.state === 'loading') {
@@ -22880,13 +23233,7 @@ function renderAtlasRelationDossierState() {
     appendAtlasOverviewRow(timeline, 'No co-occurrence timeline yet', '', '');
   }
 
-  const evidence = appendAtlasOverviewSection(atlasRelationDossierHost, 'Pair evidence');
-  for (const row of state.evidencePacket.rows.slice(0, 8)) {
-    appendAtlasOverviewRow(evidence, row.quote || row.sourceRecordId || row.observationId || 'evidence', `${row.side || 'pair'} ${row.sceneId || ''}`.trim(), row.evidenceState || 'CURRENT');
-  }
-  if (state.evidencePacket.rows.length < 1) {
-    appendAtlasOverviewRow(evidence, 'No pair evidence rows yet', '', '');
-  }
+  appendAtlasRelationEvidence(atlasRelationDossierHost, state);
 
   const absence = appendAtlasOverviewSection(atlasRelationDossierHost, 'Absence context');
   for (const row of state.absenceContext.slice(0, 6)) {
@@ -22905,7 +23252,7 @@ async function refreshAtlasRelationDossier(options = {}) {
   const current = beginAtlasQueryPublication('atlasRelationDossier', options), requestProject = currentProjectId;
   if (!current) return;
   const selection = atlasSelectedRelation;
-  atlasRelationDossierState = {
+  const pending = {
     ...atlasRelationDossierState,
     state: currentProjectId ? 'loading' : 'empty',
     projectId: currentProjectId || '',
@@ -22913,6 +23260,7 @@ async function refreshAtlasRelationDossier(options = {}) {
     requestedLeftEntityId: atlasSelectedRelation.leftEntityId || '',
     requestedRightEntityId: atlasSelectedRelation.rightEntityId || '',
   };
+  atlasRelationDossierState = pending;
   renderAtlasRelationDossierState();
   const result = await invokeWorkspaceQueryBridge(ATLAS_RELATION_DOSSIER_QUERY_ID, {
     projectId: currentProjectId,
@@ -22924,10 +23272,22 @@ async function refreshAtlasRelationDossier(options = {}) {
       authoredOffset: getAtlasAssociationDraft().offset,
       selectedAssociationId: getAtlasAssociationDraft().selectedId || getAtlasAssociationDraft().intentId || '',
     } : {}),
-  });
-  if (!current() || selection !== atlasSelectedRelation) return;
+  }).catch(() => null);
+  if (pending !== atlasRelationDossierState || selection !== atlasSelectedRelation) return;
+  if (!current()) {
+    if (requestProject === currentProjectId && currentRightTab === 'atlas' && currentAtlasSurface === 'relation') {
+      atlasRelationDossierState = normalizeAtlasRelationDossier({ state: 'stale', projectId: requestProject });
+      renderAtlasRelationDossierState();
+    }
+    return;
+  }
   const projection = readAtlasQueryProjection(result, 'atlasRelationDossier', requestProject);
-  const nextState = projection && projection.requestedPairId === (selection.pairId || '')
+  const chosenParticipants = [projection?.relation?.leftEntityId, projection?.relation?.rightEntityId];
+  const selectionMatches = !projection?.selectedPairId || (
+    (!selection.pairId || projection.selectedPairId === selection.pairId)
+    && [selection.leftEntityId, selection.rightEntityId].every(id => !id || chosenParticipants.includes(id))
+  );
+  const nextState = projection && selectionMatches && projection.requestedPairId === (selection.pairId || '')
     && projection.requestedLeftEntityId === (selection.leftEntityId || '') && projection.requestedRightEntityId === (selection.rightEntityId || '') ? projection
     : { state: 'unavailable', unavailableReason: 'ATLAS_RELATION_DOSSIER_QUERY_FAILED', projectId: requestProject };
   atlasRelationDossierState = normalizeAtlasRelationDossier(nextState);
@@ -31663,6 +32023,7 @@ function markAsModified() {
   localEditGeneration += 1;
   clearPeriodicBackupStatus();
   localDirty = true;
+  if (typeof atlasRelationEvidenceView !== 'undefined') atlasRelationEvidenceView?.syncAvailability();
   if (typeof atlasCausalFragmentScope !== 'undefined' && atlasCausalFragmentScope) updateAtlasCausalFragmentSelection();
   if (typeof atlasContinuityCausalPublication === 'function') invalidateAtlasCausalWhy();
   if (typeof atlasTemporalSceneTimeBasis !== 'undefined' && atlasTemporalSceneTimeBasis) invalidateAtlasTemporalSceneTime();
@@ -35467,6 +35828,7 @@ if (window.electronAPI) {
     const associationDraft = typeof atlasAssociationAuthorDrafts === 'undefined' ? null : atlasAssociationAuthorDrafts.get(currentProjectId);
     if (associationDraft && isAtlasAssociationPresentationCurrent(associationDraft)) syncAtlasAssociationForm(associationDraft);
     updateSaveStateText(localDirty ? 'unsaved' : 'saved');
+    if (typeof atlasRelationEvidenceView !== 'undefined') atlasRelationEvidenceView?.syncAvailability();
     if (!localDirty) void refreshManuscriptNoteReferences(message);
     void refreshVisibleCommentProjection();
     updateInspectorSnapshot();
