@@ -4509,6 +4509,35 @@ body.dark-theme [data-right-panel-atlas]:not([hidden]) {
   background: var(--selected-bg);
 }
 
+[data-atlas-relation-dossier-host] [data-atlas-relation-history] .right-rail-atlas-overview-row {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 4px;
+}
+
+[data-atlas-relation-dossier-host] [data-atlas-relation-history] :is(.right-rail-atlas-overview-row__main, .right-rail-atlas-overview-row__tag) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+[data-atlas-relation-dossier-host] [data-atlas-relation-history] :is(summary, [role="listitem"]) {
+  scroll-margin-block: 56px 48px;
+}
+
+[data-atlas-relation-dossier-host] [data-atlas-relation-history="absence"] {
+  padding-block-end: 48px;
+}
+
+[data-atlas-relation-dossier-host] [data-atlas-relation-history="timeline"] [role="listitem"]:last-child {
+  scroll-margin-block-end: 80px;
+}
+
+[data-atlas-relation-dossier-host] [data-atlas-relation-history] :is(summary, [role="listitem"]):focus {
+  outline: 2px solid var(--a11y-focus-outline);
+  outline-offset: 2px;
+  background: var(--a11y-focus-surface);
+}
+
 .right-rail-atlas-relation-dossier-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
