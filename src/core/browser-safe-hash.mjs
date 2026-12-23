@@ -21,7 +21,7 @@ function rightRotate(value, bits) {
 function encodeUtf8(input) {
   const source = String(input);
   if (typeof TextEncoder === 'function') {
-    return Array.from(new TextEncoder().encode(source));
+    return new TextEncoder().encode(source);
   }
 
   const bytes = [];
@@ -68,16 +68,15 @@ function toHex32(value) {
 }
 
 export function sha256Hex(input) {
-  const bytes = encodeUtf8(input);
-  const bitLength = bytes.length * 8;
-  bytes.push(0x80);
-  while (bytes.length % 64 !== 56) {
-    bytes.push(0);
-  }
+  const inputBytes = encodeUtf8(input);
+  const bitLength = inputBytes.length * 8;
+  const bytes = new Uint8Array(Math.ceil((inputBytes.length + 9) / 64) * 64);
+  bytes.set(inputBytes);
+  bytes[inputBytes.length] = 0x80;
 
   const highBits = Math.floor(bitLength / 0x100000000);
   const lowBits = bitLength >>> 0;
-  bytes.push(
+  bytes.set([
     (highBits >>> 24) & 0xff,
     (highBits >>> 16) & 0xff,
     (highBits >>> 8) & 0xff,
@@ -86,7 +85,7 @@ export function sha256Hex(input) {
     (lowBits >>> 16) & 0xff,
     (lowBits >>> 8) & 0xff,
     lowBits & 0xff,
-  );
+  ], bytes.length - 8);
 
   const hash = SHA256_INITIAL.slice();
   const words = new Array(64);
