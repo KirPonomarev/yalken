@@ -4185,42 +4185,171 @@ function checkDossierRefusal(reply, code = 'E_ATLAS_ANALYTICS_STALE_RESULT_DISCA
 
 // Compare the actual shard entries with the independent call count. In particular,
 // one redundant build of A cannot compensate for a missing build of B.
-async function observeShardBuilds(call) {
+let nextShardObservationId = 0;
+
+function deriveSceneShardSourceRange(source) {
+  const declarations = [...source.matchAll(/^function deriveSceneShard\([^\r\n]*\) \{\r?$/gm)];
+  assert.equal(declarations.length, 1, 'Expected one top-level deriveSceneShard declaration');
+  const startOffset = declarations[0].index;
+  const closingBrace = /^\}(?=\r?$)/m.exec(source.slice(startOffset));
+  assert.ok(closingBrace, 'Missing the closing brace of deriveSceneShard');
+  const endOffset = startOffset + closingBrace.index + closingBrace[0].length;
+  // Validate the full declaration without evaluating it. String indices are UTF-16 offsets.
+  new vm.Script(`(${source.slice(startOffset, endOffset)})`);
+  return Object.freeze({ startOffset, endOffset });
+}
+
+function createShardBuildObservation(sessionId, breakpoint, metadata) {
+  const interval = Object.freeze({ sessionId, intervalId: ++nextShardObservationId });
+  const hits = [], requests = [], callbacks = [];
+  let closed = false;
+
+  function hit(frame, hitBreakpoints) {
+    const location = frame?.location;
+    const event = Object.freeze({
+      ordinal: hits.length + 1, functionName: frame?.functionName,
+      scriptId: location?.scriptId, lineNumber: location?.lineNumber, columnNumber: location?.columnNumber ?? 0,
+      hitBreakpoints: Object.freeze([...hitBreakpoints]),
+    });
+    hits.push(event);
+    if (event.functionName !== 'deriveSceneShard' || event.scriptId !== breakpoint.scriptId
+      || event.lineNumber !== breakpoint.lineNumber || event.columnNumber !== breakpoint.columnNumber) return null;
+    // The callback owns this request and interval even if it is delivered late.
+    const request = Object.freeze({ interval, hit: event });
+    requests.push(request);
+    return (error, value) => {
+      if (closed) return;
+      const pair = value?.result?.value;
+      callbacks.push(Object.freeze({
+        request, error: !!error, pair: Array.isArray(pair) ? Object.freeze([...pair]) : null,
+      }));
+    };
+  }
+
+  return {
+    hit,
+    close(coverage) {
+      closed = true;
+      return Object.freeze({ interval, metadata, breakpoint, closed,
+        hits: Object.freeze([...hits]), requests: Object.freeze([...requests]),
+        callbacks: Object.freeze([...callbacks]), coverage: Object.freeze([...coverage]) });
+    },
+  };
+}
+
+function readShardBuildEntries(receipt, expectedEntries) {
+  const { interval, breakpoint, hits, requests, callbacks, coverage } = receipt;
+  const problems = new Set();
+  const { sourceRange } = breakpoint;
+  const hasSourceRange = Number.isSafeInteger(sourceRange?.startOffset) && Number.isSafeInteger(sourceRange?.endOffset)
+    && Number.isSafeInteger(breakpoint.offset)
+    && sourceRange.startOffset <= breakpoint.offset && breakpoint.offset < sourceRange.endOffset;
+  if (!receipt.closed || !breakpoint.scriptId || !hasSourceRange) problems.add('unclosed or unbound observation');
+  const hitSet = new Set(hits);
+  const requestSet = new Set();
+  const requestedHits = new Set();
+  for (const request of requests) {
+    if (request.interval !== interval || !hitSet.has(request.hit) || requestedHits.has(request.hit)
+      || !request.hit.hitBreakpoints.includes(breakpoint.id) || request.hit.scriptId !== breakpoint.scriptId
+      || request.hit.lineNumber !== breakpoint.lineNumber || request.hit.columnNumber !== breakpoint.columnNumber
+      || request.hit.functionName !== 'deriveSceneShard') {
+      problems.add('unbound or repeated request');
+      continue;
+    }
+    requestSet.add(request);
+    requestedHits.add(request.hit);
+  }
+  if (requestedHits.size !== hits.length) problems.add('hit without a bound request');
+  const completed = new Set(), entries = [];
+  for (const { request, error, pair } of callbacks) {
+    if (!requestSet.has(request) || completed.has(request)) {
+      problems.add('foreign or repeated callback');
+      continue;
+    }
+    completed.add(request);
+    if (error || pair?.length !== 3 || !pair.every(value => typeof value === 'string' && value.length > 0)) {
+      problems.add('callback without a scene revision');
+      continue;
+    }
+    entries.push(pair);
+  }
+  if (completed.size !== requestSet.size) problems.add('request without a completed callback');
+
+  const shards = coverage.filter(row => row.functionName === 'deriveSceneShard');
+  const observedCalls = shards.reduce((sum, row) => sum + row.ranges[0]?.count, 0);
+  for (const { scriptId, url, ranges: [range] } of shards) {
+    if (!range || !Number.isSafeInteger(range.count) || range.count < 0 || !hasSourceRange
+      || range.startOffset !== sourceRange.startOffset || range.endOffset !== sourceRange.endOffset
+      || scriptId !== breakpoint.scriptId || url !== breakpoint.url) {
+      problems.add('unbound shard coverage');
+    }
+  }
+  if (callbacks.length !== observedCalls || entries.length !== observedCalls) problems.add('shard counts differ');
+
+  if (expectedEntries) {
+    const remaining = expectedEntries.map(entry => JSON.stringify(entry));
+    for (const entry of entries) {
+      const match = remaining.indexOf(JSON.stringify(entry));
+      if (match < 0) problems.add('unexpected scene or revision');
+      else remaining.splice(match, 1);
+    }
+    if (remaining.length) problems.add('expected scene or revision missing');
+  }
+  if (problems.size) assert.fail(JSON.stringify({ observedCalls, problems: [...problems], expectedEntries, receipt }));
+  return entries;
+}
+
+async function observeShardBuilds(call, { languageCode, mode, expectedEntries } = {}) {
   const { Session } = require('node:inspector');
   const session = new Session();
+  const sessionId = ++nextShardObservationId;
   const post = require('node:util').promisify(session.post).bind(session);
   const file = require.resolve('../../src/derived/atlas/deriveAtlasMentionIndex.mjs');
   const url = require('node:url').pathToFileURL(file).href;
-  const lines = readFileSync(file, 'utf8').split('\n');
-  const lineNumber = lines.findIndex(line => line.startsWith('function deriveSceneShard(')) + 1;
-  assert.ok(lineNumber > 0);
+  const aggregateURL = new URL('deriveAtlasObservationAggregate.mjs', url).href;
+  const source = readFileSync(file, 'utf8');
+  const sourceRange = deriveSceneShardSourceRange(source);
+  const lines = source.split('\n');
+  const lineNumber = source.slice(0, sourceRange.startOffset).split('\n').length;
   await import(url);
-  const entries = [];
   session.connect();
   try {
     await post('Debugger.enable');
     const { breakpointId, locations } = await post('Debugger.setBreakpointByUrl', { url, lineNumber });
     assert.equal(locations.length, 1);
-    assert.equal(locations[0].lineNumber, lineNumber);
+    const location = locations[0];
+    assert.equal(location.lineNumber, lineNumber);
+    const columnNumber = location.columnNumber ?? 0;
+    const offset = lines.slice(0, lineNumber).reduce((sum, line) => sum + line.length + 1, columnNumber);
+    const breakpoint = Object.freeze({ id: breakpointId, url, scriptId: location.scriptId, lineNumber, columnNumber, offset, sourceRange });
+    const observation = createShardBuildObservation(sessionId, breakpoint, Object.freeze({ languageCode, mode }));
     session.on('Debugger.paused', ({ params }) => {
-      const [frame] = params.callFrames;
-      if (params.hitBreakpoints?.includes(breakpointId) && frame.functionName === 'deriveSceneShard') {
-        session.post('Debugger.evaluateOnCallFrame', {
-          callFrameId: frame.callFrameId, expression: '[projectId, sceneId, scene.sceneRevision]', returnByValue: true,
-        }, (err, value) => entries.push(err ? null : value?.result?.value));
-      }
-      session.post('Debugger.resume');
+      try {
+        if (params.hitBreakpoints?.includes(breakpointId)) {
+          const [frame] = params.callFrames;
+          const complete = observation.hit(frame, params.hitBreakpoints);
+          if (complete) session.post('Debugger.evaluateOnCallFrame', {
+            callFrameId: frame.callFrameId, expression: '[projectId, sceneId, scene.sceneRevision]', returnByValue: true,
+          }, complete);
+        }
+      } finally { session.post('Debugger.resume'); }
     });
     await post('Profiler.enable');
     await post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
     const output = await call();
     const { result } = await post('Profiler.takePreciseCoverage');
-    const calls = (source, name) => result.filter(script => script.url === source).flatMap(script => script.functions)
-      .filter(fn => fn.functionName === name).reduce((n, fn) => n + fn.ranges[0].count, 0);
-    assert.equal(entries.length, calls(url, 'deriveSceneShard'));
-    const aggregateURL = new URL('deriveAtlasObservationAggregate.mjs', url).href;
-    return { output, entries, indexes: calls(url, 'buildAtlasMentionIndex'),
-      aggregates: calls(aggregateURL, 'deriveAtlasObservationAggregate') };
+    const coverage = result.flatMap(({ scriptId, url: source, functions }) => functions.filter(({ functionName }) =>
+      (source === url && ['deriveSceneShard', 'buildAtlasMentionIndex'].includes(functionName))
+        || (source === aggregateURL && functionName === 'deriveAtlasObservationAggregate'))
+      .map(({ functionName, ranges }) => Object.freeze({
+        scriptId, url: source, functionName, ranges: Object.freeze(ranges.map(range => Object.freeze({ ...range }))),
+      })));
+    const receipt = observation.close(coverage);
+    const entries = readShardBuildEntries(receipt, expectedEntries);
+    const calls = name => coverage.filter(row => row.functionName === name)
+      .reduce((n, row) => n + row.ranges[0].count, 0);
+    return { output, entries, indexes: calls('buildAtlasMentionIndex'),
+      aggregates: calls('deriveAtlasObservationAggregate') };
   } finally { session.disconnect(); }
 }
 
@@ -4496,13 +4625,16 @@ test('Dossier shares index work across distinct language Aggregates without acce
     const full = deriveAtlasEntityDossier({ ...input, params });
     assert.equal(full.value.state, 'ready');
     const read = () => assert.fail('Unexpected work from a query payload');
-    const direct = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params, buildIndex: read }));
+    const shards = expectedShards(f);
+    const direct = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params, buildIndex: read }),
+      { languageCode, mode: 'direct', expectedEntries: [...shards, ...shards] });
     assert.deepEqual(direct.output, full);
     assert.deepEqual([direct.aggregates, direct.indexes], [2, 2]);
     const work = createDossierIndexSession()();
-    const shared = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params }, work.read));
+    const shared = await observeShardBuilds(() => deriveAtlasEntityDossier({ ...input, params }, work.read),
+      { languageCode, mode: 'shared', expectedEntries: shards });
     assert.deepEqual([shared.aggregates, shared.indexes], [2, 1]);
-    assert.deepEqual(shared.entries, expectedShards(f));
+    assert.deepEqual(shared.entries, shards);
     assert.deepEqual(shared.output, full);
   }
 });
