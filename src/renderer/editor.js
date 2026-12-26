@@ -28569,10 +28569,15 @@ function appendAtlasStoryEvents(parent) {
 
 function renderAtlasContinuityLedgerState() {
   if (!(atlasContinuityLedgerHost instanceof HTMLElement)) return;
+  const active = document.activeElement;
+  const returnToClose = active?.dataset?.atlasContinuityLedgerClose && atlasContinuityLedgerHost.contains(active);
+  const returnToRead = active?.dataset?.atlasContinuityReadFocus && atlasContinuityLedgerHost.contains(active);
   const focusedStoryLabel = typeof atlasStoryEventPanel !== 'undefined' && atlasStoryEventPanel?.label === document.activeElement
     ? document.activeElement : null;
-  const focusedField = document.activeElement?.dataset?.atlasContinuityField
-    && atlasContinuityLedgerHost.contains(document.activeElement) ? document.activeElement.dataset.atlasContinuityField : '';
+  const activeField = active?.dataset?.atlasContinuityField && atlasContinuityLedgerHost.contains(active) ? active : null;
+  const focusedField = activeField?.dataset.atlasContinuityField;
+  const fieldSelection = Number.isInteger(activeField?.selectionStart) && Number.isInteger(activeField.selectionEnd)
+    ? [activeField.selectionStart, activeField.selectionEnd, activeField.selectionDirection] : null;
   const activeKnowledgeScope = document.activeElement?.dataset;
   const returnToAsk = activeKnowledgeScope?.atlasSceneKnowledgeAsk && atlasContinuityLedgerHost.contains(document.activeElement);
   const returnToKnowledgeScope = (activeKnowledgeScope?.atlasKnowledgeFragmentRead || activeKnowledgeScope?.atlasKnowledgeFragmentScene)
@@ -28591,11 +28596,16 @@ function renderAtlasContinuityLedgerState() {
     atlasContinuityLedgerShell.hidden = !isAtlasSurfaceActive('continuity') || atlasContinuityLedgerExplicitOpen !== true;
   }
   atlasContinuityLedgerHost.innerHTML = '';
-  atlasContinuityLedgerHost.dataset.atlasContinuityLedgerStatus = atlasContinuityLedgerExplicitOpen ? atlasContinuityLedgerState.state : 'closed';
+  const owner = atlasContinuityLedgerState;
+  const sameProject = owner.projectId === currentProjectId;
+  const displayed = sameProject ? owner : { projectId: currentProjectId, state: currentProjectId ? 'loading' : 'empty' };
+  atlasContinuityLedgerHost.dataset.atlasContinuityLedgerStatus = atlasContinuityLedgerExplicitOpen ? displayed.state : 'closed';
   applyAtlasResolvedSurfaceBinding('continuity', atlasContinuityLedgerHost, 'atlasContinuityLedgerProvider');
   if (atlasContinuityLedgerExplicitOpen !== true) return;
 
-  const state = normalizeAtlasContinuityLedgerSurface(atlasContinuityLedgerState);
+  const state = normalizeAtlasContinuityLedgerSurface(displayed);
+  const waiting = state.state === 'loading';
+  const unavailable = state.state === 'unavailable' || state.state === 'stale';
   const header = document.createElement('div');
   header.className = 'right-rail-atlas-matrices-head right-rail-atlas-continuity-head';
   const label = document.createElement('div');
@@ -28606,17 +28616,19 @@ function renderAtlasContinuityLedgerState() {
   title.textContent = 'Continuity ledger';
   const hash = document.createElement('span');
   hash.className = 'right-rail-atlas-overview-hash';
-  hash.textContent = state.summary.surfaceHash ? state.summary.surfaceHash.slice(0, 8) : state.state;
+  hash.textContent = !waiting && !unavailable && state.summary.surfaceHash ? state.summary.surfaceHash.slice(0, 8) : state.state;
   header.append(label, title, hash);
   atlasContinuityLedgerHost.appendChild(header);
 
-  const metrics = document.createElement('div');
-  metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
-  appendAtlasOverviewMetric(metrics, 'findings', state.summary.findingCount, state.summary.findingCount > 0 ? 'reviewRequired' : 'current');
-  appendAtlasOverviewMetric(metrics, 'outcomes', state.summary.outcomeCount);
-  appendAtlasOverviewMetric(metrics, 'anchors', state.summary.evidenceAnchorCount);
-  appendAtlasOverviewMetric(metrics, 'routes', state.summary.correctionRouteCount);
-  atlasContinuityLedgerHost.appendChild(metrics);
+  if (!waiting && !unavailable) {
+    const metrics = document.createElement('div');
+    metrics.className = 'right-rail-atlas-overview-metrics right-rail-atlas-matrices-metrics';
+    appendAtlasOverviewMetric(metrics, 'findings', state.summary.findingCount, state.summary.findingCount > 0 ? 'reviewRequired' : 'current');
+    appendAtlasOverviewMetric(metrics, 'outcomes', state.summary.outcomeCount);
+    appendAtlasOverviewMetric(metrics, 'anchors', state.summary.evidenceAnchorCount);
+    appendAtlasOverviewMetric(metrics, 'routes', state.summary.correctionRouteCount);
+    atlasContinuityLedgerHost.appendChild(metrics);
+  }
 
   const actionBar = document.createElement('div');
   actionBar.className = 'right-rail-atlas-action-bar';
@@ -28627,6 +28639,43 @@ function renderAtlasContinuityLedgerState() {
   closeButton.textContent = 'Close';
   actionBar.appendChild(closeButton);
   atlasContinuityLedgerHost.appendChild(actionBar);
+  let readFocus = closeButton;
+  if (waiting || unavailable) {
+    const status = document.createElement('div');
+    status.className = 'right-rail-atlas-state';
+    status.dataset.atlasContinuityReadStatus = 'true';
+    status.dataset.atlasContinuityReadFocus = 'true';
+    status.tabIndex = -1;
+    status.setAttribute('role', 'status');
+    status.textContent = waiting ? 'Загружаем данные Continuity…'
+      : state.state === 'stale' ? 'Данные изменились во время чтения. Обновите Continuity.'
+        : 'Не удалось прочитать данные Continuity. Можно повторить запрос.';
+    atlasContinuityLedgerHost.appendChild(status);
+    readFocus = status;
+    if (unavailable && sameProject && state.projectId) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'right-rail-atlas-action';
+      retry.dataset.atlasContinuityRetry = 'true';
+      retry.dataset.atlasContinuityReadFocus = 'true';
+      retry.textContent = 'Повторить запрос';
+      retry.addEventListener('click', () => {
+        if (owner !== atlasContinuityLedgerState || !retry.isConnected || !atlasContinuityLedgerHost.contains(retry)
+          || state.projectId !== currentProjectId || !atlasContinuityLedgerExplicitOpen
+          || currentRightTab !== 'atlas' || !isAtlasSurfaceActive('continuity')) return;
+        void refreshAtlasContinuityLedgerSurface();
+      });
+      atlasContinuityLedgerHost.appendChild(retry);
+      readFocus = retry;
+    }
+  }
+  const canRestoreFocus = () => sameProject && currentRightTab === 'atlas' && isAtlasSurfaceActive('continuity')
+    && (!document.activeElement || document.activeElement === document.body || document.activeElement === active);
+  if ((returnToClose || returnToRead) && canRestoreFocus()) {
+    const target = returnToClose ? closeButton : readFocus;
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) target.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  }
   if (typeof window !== 'undefined' && window.__PRODUCT_PROFILE === 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21') {
     appendAtlasStoryEvents(atlasContinuityLedgerHost);
     if (focusedStoryLabel?.isConnected) focusedStoryLabel.focus({ preventScroll: true });
@@ -28666,7 +28715,14 @@ function renderAtlasContinuityLedgerState() {
   if (typeof window !== 'undefined' && ['WRITER_LOCAL_ATLAS_AUTHOR_DECISIONS_V17', 'WRITER_LOCAL_ATLAS_READER_DISCLOSURE_V18', 'WRITER_LOCAL_REVISION_PASS_V19', 'WRITER_LOCAL_ATLAS_AUTHORED_ALTERNATIVE_V20', 'WRITER_LOCAL_ATLAS_STORY_EVENTS_V21'].includes(window.__PRODUCT_PROFILE)) {
     appendAtlasAuthorDecisionMemory(atlasContinuityLedgerHost, state);
   }
-  if (focusedField && /^[a-zA-Z]+$/u.test(focusedField)) atlasContinuityLedgerHost.querySelector('[data-atlas-continuity-field="' + focusedField + '"]')?.focus({ preventScroll: true });
+  if (focusedField && /^[a-zA-Z]+$/u.test(focusedField) && canRestoreFocus()) {
+    const input = atlasContinuityLedgerHost.querySelector('[data-atlas-continuity-field="' + focusedField + '"]');
+    input?.focus({ preventScroll: true });
+    if (input && document.activeElement === input) {
+      if (fieldSelection && input.value === activeField.value) input.setSelectionRange(...fieldSelection);
+      input.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    }
+  }
   if (goalSelection) {
     const input = atlasContinuityLedgerHost.querySelector('[data-revision-pass-goal]');
     if (input && !input.disabled) {
@@ -28677,20 +28733,7 @@ function renderAtlasContinuityLedgerState() {
   if (focusedDecisionField && /^[a-zA-Z]+$/u.test(focusedDecisionField)) atlasContinuityLedgerHost.querySelector('[data-atlas-author-decision-field="' + focusedDecisionField + '"]')?.focus({ preventScroll: true });
 
   appendAtlasSelectedPromises(atlasContinuityLedgerHost, state);
-  if (state.state === 'unavailable') {
-    const unavailable = document.createElement('div');
-    unavailable.className = 'right-rail-atlas-state right-rail-atlas-state--blocked';
-    unavailable.textContent = state.unavailableReason || 'ATLAS_CONTINUITY_LEDGER_UNAVAILABLE';
-    atlasContinuityLedgerHost.appendChild(unavailable);
-    return;
-  }
-  if (state.state === 'loading') {
-    const loading = document.createElement('div');
-    loading.className = 'right-rail-atlas-state';
-    loading.textContent = 'Atlas continuity ledger загружается только после явного открытия.';
-    atlasContinuityLedgerHost.appendChild(loading);
-    return;
-  }
+  if (waiting || unavailable) return;
   if (state.state === 'empty') {
     const empty = document.createElement('div');
     empty.className = 'right-rail-atlas-state';
@@ -28759,21 +28802,27 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   atlasContinuityCausalPublication = null;
   atlasContinuitySelectedPromisesPublication = null;
   atlasPromiseFragmentPanel = null;
-  atlasContinuityLedgerState = {
-    ...atlasContinuityLedgerState,
-    state: currentProjectId ? 'loading' : 'empty',
-    projectId: currentProjectId || '',
-    authoredAlternatives: null,
-    revisionPass: null,
-    selectedKnowledge: null,
-    bookKnowledge: null,
-    fragmentKnowledge: null,
-    selectedPromises: null,
-    authoredTimeKnowledge: null,
-  };
-  renderAtlasContinuityLedgerState();
-  const requestProjectId = currentProjectId || '';
+  const requestProjectId = requestProject || '';
   const requestEpoch = ++atlasContinuityRequestEpoch;
+  const pending = {
+    ...normalizeAtlasContinuityLedgerSurface({ projectId: requestProjectId, state: requestProjectId ? 'loading' : 'empty' }),
+    alternativeOffset, alternativeFactOffset,
+  };
+  // A refresh of the same saved book keeps only its confirmed Semantic Diff.
+  const prior = atlasContinuityLedgerState;
+  const revision = prior.wseRevisionTimeObject;
+  const identity = revision?.identity;
+  const semanticDiff = revision?.views?.semanticDiff;
+  if (requestProjectId && requestedSavedScene && prior.projectId === requestProjectId
+    && revision?.projectId === requestProjectId && semanticDiff?.previousRevision
+    && identity?.sourceRevision && identity.sourceRevision === identity.currentSourceRevision
+    && identity.generation === 0 && identity.currentGeneration === 0
+    && (prior.state === 'loading' || prior.summary?.invalidationKey === identity.sourceRevision)) {
+    pending.wseRevisionTimeObject = { projectId: requestProjectId, identity, views: { semanticDiff } };
+  }
+  atlasContinuityLedgerState = pending;
+  renderAtlasContinuityLedgerState();
+  if (!requestProjectId) return;
   const request = {
     projectId: requestProjectId,
     explicitOpen: atlasContinuityLedgerExplicitOpen === true,
@@ -28833,30 +28882,44 @@ async function refreshAtlasContinuityLedgerSurface(options = {}) {
   })().catch(() => null);
   const bookRead = bookRequested ? invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID,
     { ...request, knowledgeScope: 'BOOK' }).catch(() => null) : null;
-  const result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
+  const attached = () => atlasContinuityLedgerState === pending && atlasContinuityLedgerExplicitOpen
+    && currentRightTab === 'atlas' && isAtlasSurfaceActive('continuity') && currentProjectId === requestProjectId;
+  const ownsRead = () => current() && requestEpoch === atlasContinuityRequestEpoch && requestKind === currentDocumentKind
+    && requestScene === (['scene', 'chapter-file'].includes(currentDocumentKind) ? currentDocumentId : '')
+    && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
+  const failRead = reason => {
+    if (!attached()) return;
+    atlasContinuityLedgerState = {
+      ...pending, wseRevisionTimeObject: {}, state: ownsRead() ? 'unavailable' : 'stale', unavailableReason: reason,
+    };
+    renderAtlasContinuityLedgerState();
+  };
+
+  let result;
+  try {
+    result = await invokeWorkspaceQueryBridge(ATLAS_CONTINUITY_LEDGER_SURFACE_QUERY_ID, request);
+  } catch {
+    return failRead('ATLAS_CONTINUITY_LEDGER_QUERY_FAILED');
+  }
+  if (!attached()) return;
+  const projection = result?.ok === true && result.atlasContinuityLedgerSurface;
+  if (!projection || Array.isArray(projection) || !['ready', 'empty', 'degraded', 'unavailable'].includes(projection.state)) {
+    return failRead('ATLAS_CONTINUITY_LEDGER_QUERY_FAILED');
+  }
+  if (projection.projectId !== requestProjectId) return failRead('ATLAS_CONTINUITY_LEDGER_PROJECT_MISMATCH');
+  if (projection.state === 'unavailable') return failRead(projection.unavailableReason || 'ATLAS_CONTINUITY_LEDGER_UNAVAILABLE');
+  if (!ownsRead()) return failRead('ATLAS_CONTINUITY_LEDGER_SOURCE_CHANGED');
   const bookReply = bookRead ? await bookRead : null;
   const fragmentReply = fragmentRead ? await fragmentRead : null;
   const clockReply = clockRead ? await clockRead : null;
   const causalReply = causalRead ? await causalRead : null;
-  if (!current()) return;
-  if (requestEpoch !== atlasContinuityRequestEpoch || atlasContinuityLedgerExplicitOpen !== true
-    || currentRightTab !== 'atlas' || currentProjectId !== requestProjectId) return;
-  if (requestScene !== (['scene', 'chapter-file'].includes(currentDocumentKind) ? currentDocumentId : '')
-    || requestKind !== currentDocumentKind || requestSubject !== (atlasContinuityAuthorDraft.entityId || '')) return;
-  const nextState = result && result.ok !== false && result.atlasContinuityLedgerSurface
-    && !Array.isArray(result.atlasContinuityLedgerSurface) && typeof result.atlasContinuityLedgerSurface.state === 'string'
-    ? normalizeAtlasContinuityLedgerSurface(result.atlasContinuityLedgerSurface)
-    : normalizeAtlasContinuityLedgerSurface({ state: 'unavailable', unavailableReason: 'ATLAS_CONTINUITY_LEDGER_QUERY_FAILED' });
+  if (!attached()) return;
+  if (!ownsRead()) return failRead('ATLAS_CONTINUITY_LEDGER_SOURCE_CHANGED');
+  const nextState = normalizeAtlasContinuityLedgerSurface(projection);
   if (!isAtlasSelectedKnowledgeCurrent(nextState.selectedKnowledge, nextState.summary.invalidationKey)) nextState.selectedKnowledge = null;
   nextState.alternativeOffset = nextState.authoredAlternatives?.offset ?? 0;
   nextState.alternativeFactOffset = nextState.authoredAlternatives?.factOffset ?? 0;
-  atlasContinuityLedgerState = nextState.projectId === requestProjectId
-    ? nextState
-    : normalizeAtlasContinuityLedgerSurface({
-      state: 'unavailable',
-      unavailableReason: 'ATLAS_CONTINUITY_LEDGER_PROJECT_MISMATCH',
-      projectId: requestProjectId,
-    });
+  atlasContinuityLedgerState = nextState;
   if (requestScene && requestedSavedScene && !localDirty && localEditGeneration === lastAckedGeneration) {
     atlasContinuityCausalPublication = () => current() && requestEpoch === atlasContinuityRequestEpoch
       && requestKind === currentDocumentKind && requestSubject === (atlasContinuityAuthorDraft.entityId || '');
